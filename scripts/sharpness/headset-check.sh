@@ -13,8 +13,10 @@
 #
 # Usage: scripts/sharpness/headset-check.sh SERIAL WORKDIR CAPTURES CASE...
 #   CAPTURES  a folder for the captures that pass capture-check.py, or `-` to delete every capture
-#   CASE      WIDTH,DISTANCE in meters, then `:PIXELS` for the widest picture to ask for, such as
-#             1.6,1.5 (the panel's default size and distance) or 3.0,1.5:2560
+#   CASE      WIDTH,DISTANCE in meters, then `:PIXELS` for the widest picture to ask for, then
+#             `@pentagon` for a compositor that super samples the panel (`display_sampling`; the client
+#             takes one sample for each headset pixel by default), such as 1.6,1.5 (the panel's
+#             default size and distance), 3.0,1.5:2560 or 1.6,1.5@pentagon
 # Environment: CRANVR_SHARPNESS_PORT (9961 by default). `cargo build --release -p cranvr-host` must
 # have built the host. The client must be a build of scripts/build-client.sh from this tree. Hold the
 # Quest lock. At the end the script puts the user's client back on 9950 (scripts/give-back.sh), also
@@ -86,14 +88,16 @@ done
 
 void=0
 for case in ${cases}; do
-    place=${case%%:*}
-    limit=(); [[ ${case} == *:* ]] && limit=(--ei desktop_width ${case##*:})
-    name=${${case//,/x}//:/-}
+    spec=${case%%@*}
+    sampling=(); [[ ${case} == *@* ]] && sampling=(--es display_sampling ${case##*@})
+    place=${spec%%:*}
+    limit=(); [[ ${spec} == *:* ]] && limit=(--ei desktop_width ${spec##*:})
+    name=${${${case//,/x}//:/-}//@/-}
     ${adb_cmd} shell am force-stop ${CLIENT_PACKAGE}
     quest_ready
     ${adb_cmd} reverse tcp:${port} tcp:${port} > /dev/null 2>&1
     ${adb_cmd} logcat -c
-    client_start ${host_log} ${common} --es display_place ${place} ${limit}
+    client_start ${host_log} ${common} --es display_place ${place} ${limit} ${sampling}
     [[ ${client_result} == alive ]] || { print "${case}: the client did not start (${client_result})"; void=1; continue }
     # The display's first pictures and the refresh 250 ms after them
     for i in {1..20}; do
@@ -108,6 +112,8 @@ for case in ${cases}; do
     ${adb_cmd} exec-out screencap -p > ${work}/${name}.png
     print "${case}: captured at $(date +%T), the client received ${client_fps} frames a second"
     grep -E "Native display 1: capturing" ${host_log} | tail -1 | sed -E 's/.*capturing/  host: capturing/'
+    # The compositor's layers of the frame and how many ask for super sampling
+    ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "layer settings|the frame has [0-9]+ layers" | tail -2 | sed -E 's/.*cranpose xr: /  client: /'
     if ${work}/bin/measure ${work}/${name}.png ${work}/pattern --eye left --json ${work}/${name}.json | sed 's/^/  /'; then
         :
     else
