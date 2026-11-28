@@ -2,13 +2,18 @@
 """Measures the message of a game's loading screen in a screen capture of the headset (scripts/screen-check.sh).
 
 Usage: scripts/screen-color.py CAPTURE.png NAME   prints "NAME: N message pixels at X,Y": the pixels of the
-                                                 message's color (the client's WARN_COLOR, orange) in the
-                                                 left eye and their middle
+                                                 message's warm color (the client's WARN_COLOR, orange) in
+                                                 the left eye and their middle
        scripts/screen-color.py --verdict COLORS.txt
                                                  reads the lines of the captures none, shown, turned and
                                                  hidden and exits 1 unless the message shows in shown,
                                                  stands more to the left in turned and is gone in none
                                                  and hidden
+
+The captures show the client's black background (`room=none` in scripts/screen-check.sh). The host's
+scene has grid lines of a similar orange (host/src/pattern.metal): a capture with no screen held about
+6000 pixels of the message's color in that scene (#228). On the black background the message is the one
+warm color: the panel is a dark blue grey and the other words are white and grey.
 
 macOS's `sips` turns the PNG into a BMP, which the script reads. It looks at every second pixel of every
 second row.
@@ -42,8 +47,8 @@ def message_pixels(png):
         for x in range(0, width // 2, STEP):
             start = offset + row * stride + x * size
             b, g, r = data[start], data[start + 1], data[start + 2]
-            # The message's orange: a strong red, a middle green and little blue
-            if r > 150 and r - b > 90 and 0.45 * r < g < 0.95 * r:
+            # A warm color: red over 120, at least 50 more red than blue, green between the two
+            if r > 120 and r - b > 50 and b <= g < r:
                 count += 1
                 xs += x
                 ys += y
