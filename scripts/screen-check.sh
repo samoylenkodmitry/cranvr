@@ -1,8 +1,9 @@
 #!/bin/zsh
 # Checks a game's loading screen in the headset (client/src/game_screen.rs) on a Quest on a desk. A bare
 # test host on PORT runs with no game: the script writes a game's screen into its input (`screen {...}`),
-# as a game's mailbox messages make it. The client shows its virtual room (`room=scene`). The script takes
-# a screen capture
+# as a game's mailbox messages make it. The client shows its black background (`room=none`): the host's
+# scene has orange grid lines that a count of the message's color would take for the message (#228).
+# The script takes a screen capture
 #   - before any screen (none),
 #   - while the screen shows the loading words, two lines and the message in front of the head (shown),
 #   - after the same screen came again turned 30 degrees toward the left (turned),
@@ -86,7 +87,7 @@ ${adb_cmd} reverse tcp:${port} tcp:${port} > /dev/null 2>&1
 ${adb_cmd} shell am force-stop ${CLIENT_PACKAGE}
 ${adb_cmd} shell am broadcast -a com.oculus.vrpowermanager.prox_close > /dev/null
 ${adb_cmd} logcat -c
-common=(--es host 127.0.0.1:${port} --ez connect true --ez usb_network false --es room scene --ez save_choices false \
+common=(--es host 127.0.0.1:${port} --ez connect true --ez usb_network false --es room none --ez save_choices false \
     --es panels hidden --ez console false --es forget_host_key ${forget})
 client_start ${host_log} ${common}
 warm=${EPOCHSECONDS}
