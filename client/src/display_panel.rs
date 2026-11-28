@@ -25,7 +25,7 @@ use crate::launch;
 use cranpose::prelude::*;
 use cranpose_xr::{
     Controller, Pose, ResizeLimits, ResizePolicy, SpatialExternalSurface, SpatialFrameEffect, SpatialMoveEvent, SpatialMoveEventType, SpatialPanel, SpatialResizeEventType,
-    StereoMode, SubspaceModifier, XrFrame, METERS_PER_DP,
+    StereoMode, SubspaceModifier, SuperSamplingPattern, XrFrame, METERS_PER_DP,
 };
 use cranvr_common::controls::{mouse, Hand as ControlHand};
 use cranvr_proto::message::DESKTOP_STREAM;
@@ -88,6 +88,18 @@ fn test_place() -> Option<(f32, f32)> {
     let (width, distance) = args.string("display_place")?.split_once(',')?;
     let (width, distance) = (width.trim().parse::<f32>().ok()?, distance.trim().parse::<f32>().ok()?);
     ((WIDTH_RANGE[0]..=WIDTH_RANGE[1]).contains(&width) && (0.2..=10.0).contains(&distance)).then_some((width, distance))
+}
+
+/// How the compositor samples the displays' pictures: one sample for each headset pixel. The quality
+/// super sampling of the Quest 3 softened the default panel (lines of 2 pixels 4 % to 1 % of their
+/// contrast, gaps of 16 point text 13 % to 3 % open, #222) and gained nothing on the larger ones. The
+/// launch extra `display_sampling pentagon` turns it on, for a test that compares both
+/// (`scripts/sharpness/headset-check.sh`).
+fn sampling() -> SuperSamplingPattern {
+    match launch::args().string("display_sampling") {
+        Some("pentagon") => SuperSamplingPattern::Pentagon,
+        _ => SuperSamplingPattern::None,
+    }
 }
 
 /// Where the first display's panel stands and how wide it is before the user carries it, for the
@@ -259,7 +271,7 @@ fn RoomSurface(stream: u8, name: &'static str, pose: MutableState<Pose>, width: 
 #[composable]
 fn Surface(stream: u8, modifier: SubspaceModifier, width: MutableState<f32>) {
     let id = hover::DISPLAY + u32::from(stream);
-    SpatialExternalSurface(StereoMode::Mono, modifier, move |scope| {
+    SpatialExternalSurface(StereoMode::Mono, modifier, sampling(), move |scope| {
         scope.on_surface_created(move |surface| displays().set_surface(stream, Some(surface)));
         // The decoder stops before the callback returns, as the surface's owner requires. A surface
         // that leaves sends no `Exit`: a press that was on would stay down.

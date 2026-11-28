@@ -26,7 +26,10 @@
 #   headset that lies still on a desk in a dark room gets no head pose from its runtime: its tracking
 #   cameras log "Images too dark", the client reports no eye views, the host renders no frame and the
 #   system's own picture covers the app. Every capture of that state had 15.8 % exact black, the same
-#   with the client stopped (#228). It sets `client_fps` and prints why it fails.
+#   with the client stopped (#228). A start that Horizon OS runs as a flat app, such as a start of an
+#   entry without the VR categories (#239), gets no head pose either: the system refuses the client the
+#   head tracker ("does not have access (app ops or VR focus)"). It sets `client_fps` and prints why it
+#   fails.
 
 readonly CLIENT_PACKAGE=dev.cranvr.client
 # The client takes launch extras only through this alias, which only adb's shell may start
@@ -51,7 +54,8 @@ head_pose() {
     client_fps=$(${adb_cmd} logcat -d -s Cranpose 2> /dev/null | sed -nE 's/.*connection: ([0-9.]+) fps received.*/\1/p' | tail -1)
     [[ -n ${client_fps} && ${client_fps} != 0.0 ]] && return 0
     local dark=$(${adb_cmd} logcat -d -s Tracking 2> /dev/null | grep -c "Images too dark")
-    print "void: the headset has no head pose: the client received ${client_fps:-no} frames a second; its tracking cameras logged a dark room ${dark} times"
+    local unfocused=$(${adb_cmd} logcat -d -s MemoryBroker 2> /dev/null | grep -c "HEAD_TRACKER: client ${CLIENT_PACKAGE} (.*) does not have access")
+    print "void: the headset has no head pose: the client received ${client_fps:-no} frames a second; its tracking cameras logged a dark room ${dark} times; the system refused the client the head tracker ${unfocused} times (no VR focus)"
     return 1
 }
 
