@@ -24,12 +24,14 @@ pub struct DisplayFilter {
 }
 
 impl DisplayFilter {
-    /// One sample for each headset pixel and no sharpening. The quality super sampling of the Quest 3
-    /// softened the default panel (lines of 2 pixels 4 % to 1 % of their contrast, gaps of 16 point
-    /// text 13 % to 3 % open, #222) and gained nothing on the larger ones. Its sharpening changed
-    /// nothing on a picture with more pixels than the headset gives the panel, and it cost the
-    /// compositor 0.2 to 0.6 ms.
-    pub const DEFAULT: Self = Self { sampling: SuperSamplingPattern::None, sharpening: Sharpening::None };
+    /// One sample for each headset pixel and the normal sharpening (#222). The quality super sampling of
+    /// the Quest 3 softened the default panel (lines of 2 pixels 4 % to 1 % of their contrast, gaps of
+    /// 16 point text 13 % to 3 % open) and gained nothing on the larger ones. The normal sharpening
+    /// opened more gaps of small text on a panel of 3 m at 1.5 m with a picture of 2560 or 1920, as a
+    /// display gets during a game (light 9 point text 32 % to 46 % open at 2560). It changed nothing on
+    /// a picture of 3840, which has more pixels than the headset gives the panel. It costs the
+    /// compositor 0.2 to 0.6 ms for each shown panel.
+    pub const DEFAULT: Self = Self { sampling: SuperSamplingPattern::None, sharpening: Sharpening::Normal };
 
     fn parse(text: &str) -> Option<Self> {
         let mut filter = Self { sampling: SuperSamplingPattern::None, sharpening: Sharpening::None };
