@@ -19,7 +19,8 @@
 //   --eye     looks only at the left half of a headset capture, the left eye
 //   --frame   the picture is the whole display at any size, such as a decoded picture of its stream:
 //             the script maps the pattern by the sizes and looks for no squares
-//   --json    writes the numbers to OUT as JSON as well
+//   --json    writes the numbers to OUT as JSON as well, with the squares' places in the picture and
+//             the luma along each black and white row of text on the pattern's grid
 // It exits 3 when it does not find the pattern: no projection puts light paper and dark ink in the left
 // block and the reverse in the right block, each 40 levels of 255 apart.
 import CoreGraphics
@@ -326,7 +327,8 @@ guard found >= 40 else {
 let identity = View(picture: reference, map: Homography(from: from, to: from)!)
 let scale = hypot(to[1].0 - to[0].0, to[1].1 - to[0].1) / hypot(from[1].0 - from[0].0, from[1].1 - from[0].1)
 
-var results: [String: Any] = ["scale": scale]
+// The squares' places in the picture tell how far the panel moved between two captures
+var results: [String: Any] = ["scale": scale, "markers": to.map { [$0.0, $0.1] }]
 var lines: [String] = [String(format: "scale %.3f picture pixels to a pattern pixel; %d x %d picture", scale, picture.width, picture.height)]
 for polarity in ["black_on_white", "white_on_black"] {
     let darkInk = polarity == "black_on_white"
@@ -363,7 +365,10 @@ for polarity in ["black_on_white", "white_on_black"] {
         let refD = dips(ref, at: found, darkInk: ink, range: refRange, window: window)
         let open = d.isEmpty ? 0 : Double(d.filter { $0 >= 0.25 }.count) / Double(d.count)
         let median = d.sorted()[d.count / 2]
-        rows.append(["size": size, "color": color, "gaps": d.count, "open": open, "median_gap": median, "pattern_open": Double(refD.filter { $0 >= 0.25 }.count) / Double(max(refD.count, 1))])
+        var row: [String: Any] = ["size": size, "color": color, "gaps": d.count, "open": open, "median_gap": median, "pattern_open": Double(refD.filter { $0 >= 0.25 }.count) / Double(max(refD.count, 1))]
+        // The row's luma on the pattern's grid, for a comparison of two captures (flicker.py)
+        if ["black", "white"].contains(color) { row["profile"] = profile.map { Double($0) } }
+        rows.append(row)
         rowText.append(String(format: "%@ %.0f: %.0f%% open (gap %.0f%%)", color, size, 100 * open, 100 * median))
     }
     let plain = rows.filter { ["black", "white"].contains($0["color"] as! String) }.sorted { ($0["size"] as! Double) < ($1["size"] as! Double) }
