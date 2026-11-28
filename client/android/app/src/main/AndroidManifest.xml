@@ -29,6 +29,15 @@
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="cranvr_client" />
+            <!-- Horizon OS reads the VR categories from the component that a start names. Without
+                 them a start through this entry ran as a flat app: it had window focus but no VR
+                 focus, and the headset gave it no head pose. The categories are the activity's own,
+                 without LAUNCHER, so the library shows no second entry. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+                <category android:name="com.oculus.intent.category.VR" />
+            </intent-filter>
         </activity-alias>
     </application>
 </manifest>
