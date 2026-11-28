@@ -15,6 +15,7 @@
 //! shown has no panel, no surface and no decoder.
 
 use crate::{
+    display_filter::{self, DisplayFilter},
     displays::{displays, PointerNow},
     hand_menu::{self, HandFrame},
     hover,
@@ -25,7 +26,7 @@ use crate::launch;
 use cranpose::prelude::*;
 use cranpose_xr::{
     Controller, Pose, ResizeLimits, ResizePolicy, SpatialExternalSurface, SpatialFrameEffect, SpatialMoveEvent, SpatialMoveEventType, SpatialPanel, SpatialResizeEventType,
-    StereoMode, SubspaceModifier, SuperSamplingPattern, XrFrame, METERS_PER_DP,
+    StereoMode, SubspaceModifier, XrFrame, METERS_PER_DP,
 };
 use cranvr_common::controls::{mouse, Hand as ControlHand};
 use cranvr_proto::message::DESKTOP_STREAM;
@@ -88,18 +89,6 @@ fn test_place() -> Option<(f32, f32)> {
     let (width, distance) = args.string("display_place")?.split_once(',')?;
     let (width, distance) = (width.trim().parse::<f32>().ok()?, distance.trim().parse::<f32>().ok()?);
     ((WIDTH_RANGE[0]..=WIDTH_RANGE[1]).contains(&width) && (0.2..=10.0).contains(&distance)).then_some((width, distance))
-}
-
-/// How the compositor samples the displays' pictures: one sample for each headset pixel. The quality
-/// super sampling of the Quest 3 softened the default panel (lines of 2 pixels 4 % to 1 % of their
-/// contrast, gaps of 16 point text 13 % to 3 % open, #222) and gained nothing on the larger ones. The
-/// launch extra `display_sampling pentagon` turns it on, for a test that compares both
-/// (`scripts/sharpness/headset-check.sh`).
-fn sampling() -> SuperSamplingPattern {
-    match launch::args().string("display_sampling") {
-        Some("pentagon") => SuperSamplingPattern::Pentagon,
-        _ => SuperSamplingPattern::None,
-    }
 }
 
 /// Where the first display's panel stands and how wide it is before the user carries it, for the
@@ -271,7 +260,12 @@ fn RoomSurface(stream: u8, name: &'static str, pose: MutableState<Pose>, width: 
 #[composable]
 fn Surface(stream: u8, modifier: SubspaceModifier, width: MutableState<f32>) {
     let id = hover::DISPLAY + u32::from(stream);
-    SpatialExternalSurface(StereoMode::Mono, modifier, sampling(), move |scope| {
+    let filter = rememberMutableStateOf(display_filter::first);
+    if display_filter::steps_through() {
+        FilterSteps(filter);
+    }
+    let DisplayFilter { sampling, sharpening } = filter.get();
+    SpatialExternalSurface(StereoMode::Mono, modifier, sampling, sharpening, move |scope| {
         scope.on_surface_created(move |surface| displays().set_surface(stream, Some(surface)));
         // The decoder stops before the callback returns, as the surface's owner requires. A surface
         // that leaves sends no `Exit`: a press that was on would stay down.
@@ -286,6 +280,29 @@ fn Surface(stream: u8, modifier: SubspaceModifier, width: MutableState<f32>) {
             }
             displays().on_pointer_event(stream, &event, surface_size(width.get_non_reactive(), displays().view(stream).aspect));
         });
+    });
+}
+
+/// The test steps of the launch extra `display_filters` (see `display_filter.rs`): `filter` takes
+/// each filter of the list at its time after the panel's first frame.
+#[composable]
+fn FilterSteps(filter: MutableState<DisplayFilter>) {
+    let start = rememberMutableStateOf(|| None::<Duration>);
+    let logged = rememberMutableStateOf(|| None::<usize>);
+    SpatialFrameEffect(move |frame: &XrFrame| {
+        let now = frame.predicted_display_time;
+        let first = start.get_non_reactive().unwrap_or_else(|| {
+            start.set(Some(now));
+            now
+        });
+        let (index, next) = display_filter::at(now.saturating_sub(first));
+        if logged.get_non_reactive() != Some(index) {
+            logged.set(Some(index));
+            log::info!("{}", display_filter::describe(index, next));
+        }
+        if filter.get_non_reactive() != next {
+            filter.set(next);
+        }
     });
 }
 

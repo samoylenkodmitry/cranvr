@@ -19,6 +19,7 @@ mod connection;
 mod console;
 mod console_panel;
 mod controls;
+mod display_filter;
 mod display_panel;
 mod display_wish;
 mod displays;
