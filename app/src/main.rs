@@ -23,8 +23,13 @@ mod vr_window;
 
 use cranpose::AppLauncher;
 
-/// Stops any running recording and the host once, on every exit path: window close, Cmd-Q and the
-/// Quit menu, SIGTERM/SIGINT/SIGHUP, and macOS logout or shutdown.
+/// Stops any running recording and the host once: on window close, Cmd-Q, the Quit menu,
+/// SIGTERM/SIGINT/SIGHUP, or a panic unwind. On a macOS logout or shutdown, AppKit calls `exit()`
+/// after `NSTerminateNow` without returning from `try_run`. `winit-appkit` borrows `&mut app`
+/// inside `run_app_on_demand`, so `applicationWillTerminate:` drops only that reference and runs
+/// no destructor on the app closure. At a real logout, macOS ends every process. The host's
+/// parent-watch thread (`host/src/status.rs`) also ends the host when its parent exits. The
+/// recorder's journal (`recorder.rs`) keeps a running recording whole after a kill.
 fn stop_at_exit() {
     static STOPPED: std::sync::Once = std::sync::Once::new();
     STOPPED.call_once(|| {
@@ -33,8 +38,7 @@ fn stop_at_exit() {
     });
 }
 
-/// Runs `stop_at_exit` when the event loop tears down the app closure, including on macOS logout or
-/// shutdown where AppKit terminates after notifying `NSApplicationWillTerminateNotification`.
+/// Runs `stop_at_exit` when the app closure is dropped, such as on a panic unwind inside `try_run`.
 struct ExitCleanup;
 
 impl Drop for ExitCleanup {
