@@ -1,10 +1,11 @@
-// Asks Wine for the OpenGL context that Google Earth VR asks for and draws with a shader of GLSL 1.10. A check of
-// cranvr's Wine build: on macOS, winemac must make a core context for a request of OpenGL 3.2 with the compatibility
-// profile (patch 0002), and opengl32 must compile the legacy GLSL of such a program (patch 0003).
-//
-// It makes a hidden window, a context with the attributes of Earth VR (3.2, no flags, the compatibility profile), a
-// texture of 64x64 as the target of a framebuffer, and a program of GLSL 1.10 that uses attribute, varying,
-// texture2D and gl_FragColor. It draws one quad that samples a texture of one orange pixel and reads the result back.
+// Asks Wine for an OpenGL context as Google Earth VR and Age of Sail do, and draws with legacy GLSL 1.10.
+// A check of cranvr's Wine build on macOS:
+// - a default wglCreateContext gets a 3.2+ core profile context (patch 0010),
+// - a request of OpenGL 3.2 with the compatibility profile gets a core context (patch 0002),
+// - glGetString(GL_EXTENSIONS) returns a list with promoted ARB extensions such as GL_ARB_texture_multisample
+//   and glTexImage2DMultisample loads (patch 0011),
+// - opengl32 compiles GLSL 1.10 including a parameter named "texture" (patch 0003),
+// - VAO 0 and client-side vertex and index arrays draw without OpenGL errors (patch 0011).
 //
 // Usage: gl_compat_check.exe
 // Prints "gl_compat_check: PASS" or "gl_compat_check: FAIL" with the reason.
@@ -13,6 +14,7 @@
 #include <GL/gl.h>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -57,7 +59,8 @@ const char fragment_source[] =
     "#version 110\n"
     "uniform sampler2D uTexture;\n"
     "varying vec2 vCoord;\n"
-    "void main() { gl_FragColor = texture2D(uTexture, vCoord); }\n";
+    "vec4 sample_color(in sampler2D texture, in vec2 uv) { return texture2D(texture, uv); }\n"
+    "void main() { gl_FragColor = sample_color(uTexture, vCoord); }\n";
 
 } // namespace
 
@@ -82,6 +85,16 @@ int main()
     if (!chosen || !SetPixelFormat(dc, chosen, &format)) return fail("no pixel format");
     HGLRC first = wglCreateContext(dc);
     if (!first || !wglMakeCurrent(dc, first)) return fail("no first context");
+    // Patch 0010: a plain wglCreateContext gets a 3.2+ core context on macOS instead of legacy 2.1.
+    const char *default_ver = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    if (!default_ver || default_ver[0] < '3') return fail("default wglCreateContext returned OpenGL < 3.0");
+    // Patch 0011: glGetString(GL_EXTENSIONS) works in core profile and includes core-promoted ARB extensions.
+    const char *exts = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+    if (!exts || !std::strstr(exts, "GL_ARB_texture_multisample"))
+        return fail("glGetString(GL_EXTENSIONS) missing GL_ARB_texture_multisample in core profile");
+    if (glGetError() != GL_NO_ERROR) return fail("glGetString(GL_EXTENSIONS) left a GL error");
+    if (!wglGetProcAddress("glTexImage2DMultisample")) return fail("no glTexImage2DMultisample");
+
     auto create = reinterpret_cast<PFN_wglCreateContextAttribsARB>(wglGetProcAddress("wglCreateContextAttribsARB"));
     if (!create) return fail("no wglCreateContextAttribsARB");
     // WGL_CONTEXT_MAJOR_VERSION_ARB 3, WGL_CONTEXT_MINOR_VERSION_ARB 2, WGL_CONTEXT_FLAGS_ARB 0,
@@ -92,7 +105,8 @@ int main()
     wglDeleteContext(first);
     if (!context) return fail("no context of OpenGL 3.2 with the compatibility profile");
     if (!wglMakeCurrent(dc, context)) return fail("the context does not become current");
-    std::printf("gl_compat_check: OpenGL %s, GLSL %s\n", reinterpret_cast<const char *>(glGetString(GL_VERSION)),
+    std::printf("gl_compat_check: default %s, compat %s, GLSL %s\n", default_ver,
+                reinterpret_cast<const char *>(glGetString(GL_VERSION)),
                 reinterpret_cast<const char *>(glGetString(0x8B8C /* GL_SHADING_LANGUAGE_VERSION */)));
 
     PFN_glGenObjects GenFramebuffers, GenVertexArrays, GenBuffers;
@@ -182,14 +196,46 @@ int main()
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     unsigned char pixel[4] = {};
     glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
-    const GLenum error = glGetError();
-    std::printf("gl_compat_check: the quad's middle is %u %u %u, GL error 0x%x\n", pixel[0], pixel[1], pixel[2], error);
+    GLenum error = glGetError();
+    std::printf("gl_compat_check: VAO+VBO quad middle is %u %u %u, GL error 0x%x\n", pixel[0], pixel[1], pixel[2], error);
+    if (error != GL_NO_ERROR) return fail("a GL error on VAO+VBO draw");
+    if (pixel[0] != orange[0] || pixel[1] != orange[1] || pixel[2] != orange[2]) return fail("the VAO+VBO quad does not have the texture's color");
+
+    // Patch 0011: VAO 0 with client-side vertex array (glDrawArrays) and client-side index array (glDrawElements)
+    BindVertexArray(0);
+    GLint bound_vao = -1;
+    glGetIntegerv(0x85B5 /* GL_VERTEX_ARRAY_BINDING */, &bound_vao);
+    if (bound_vao != 0) return fail("GL_VERTEX_ARRAY_BINDING did not report 0 after glBindVertexArray(0)");
+    BindBuffer(0x8892 /* GL_ARRAY_BUFFER */, 0);
+    EnableVertexAttribArray(0);
+    VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    unsigned char client_pixel[4] = {};
+    glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, client_pixel);
+    error = glGetError();
+    std::printf("gl_compat_check: VAO 0 client DrawArrays middle is %u %u %u, GL error 0x%x\n",
+                client_pixel[0], client_pixel[1], client_pixel[2], error);
+    if (error != GL_NO_ERROR) return fail("a GL error on VAO 0 client DrawArrays");
+    if (client_pixel[0] != orange[0] || client_pixel[1] != orange[1] || client_pixel[2] != orange[2])
+        return fail("the VAO 0 client DrawArrays quad does not have the texture's color");
+
+    const unsigned short quad_indices[6] = { 0, 1, 2, 2, 1, 3 };
+    BindBuffer(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, quad_indices);
+    unsigned char elem_pixel[4] = {};
+    glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, elem_pixel);
+    error = glGetError();
+    std::printf("gl_compat_check: VAO 0 client DrawElements middle is %u %u %u, GL error 0x%x\n",
+                elem_pixel[0], elem_pixel[1], elem_pixel[2], error);
     wglMakeCurrent(nullptr, nullptr);
     wglDeleteContext(context);
     ReleaseDC(window, dc);
     DestroyWindow(window);
-    if (error != GL_NO_ERROR) return fail("a GL error");
-    if (pixel[0] != orange[0] || pixel[1] != orange[1] || pixel[2] != orange[2]) return fail("the quad does not have the texture's color");
+    if (error != GL_NO_ERROR) return fail("a GL error on VAO 0 client DrawElements");
+    if (elem_pixel[0] != orange[0] || elem_pixel[1] != orange[1] || elem_pixel[2] != orange[2])
+        return fail("the VAO 0 client DrawElements quad does not have the texture's color");
     std::printf("gl_compat_check: PASS\n");
     return 0;
 }

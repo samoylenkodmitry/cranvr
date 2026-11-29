@@ -1,7 +1,7 @@
-diff --git a/dlls/opengl32/make_opengl b/dlls/opengl32/make_opengl
+diff --git i/dlls/opengl32/make_opengl w/dlls/opengl32/make_opengl
 index 3dec39c..e3ee427 100755
---- a/dlls/opengl32/make_opengl
-+++ b/dlls/opengl32/make_opengl
+--- i/dlls/opengl32/make_opengl
++++ w/dlls/opengl32/make_opengl
 @@ -197,6 +197,10 @@ sub manual_unix_thunks($)
      return "glFenceSync"                    if $name =~ /^glFenceSync/;
      return "glImportSyncEXT"                if $name =~ /^glImportSync/;
@@ -13,10 +13,10 @@ index 3dec39c..e3ee427 100755
      return 0                                if $name =~ /^glDrawBufferRegion/;
      return "glDrawBuffers"                  if $name =~ /^glDrawBuffers/;
      return "glDrawBuffer"                   if $name =~ /^glDrawBuffer/;
-diff --git a/dlls/opengl32/unix_thunks.c b/dlls/opengl32/unix_thunks.c
+diff --git i/dlls/opengl32/unix_thunks.c w/dlls/opengl32/unix_thunks.c
 index ad93a86..4a556c0 100644
---- a/dlls/opengl32/unix_thunks.c
-+++ b/dlls/opengl32/unix_thunks.c
+--- i/dlls/opengl32/unix_thunks.c
++++ w/dlls/opengl32/unix_thunks.c
 @@ -5804,7 +5804,7 @@ static NTSTATUS ext_glCompileShader( void *args )
      struct glCompileShader_params *params = args;
      const struct opengl_funcs *funcs = params->teb->glTable;
@@ -71,10 +71,10 @@ index ad93a86..4a556c0 100644
      set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
      free( string );
      return STATUS_SUCCESS;
-diff --git a/dlls/opengl32/unix_thunks.h b/dlls/opengl32/unix_thunks.h
+diff --git i/dlls/opengl32/unix_thunks.h w/dlls/opengl32/unix_thunks.h
 index 77c5b81..19889b8 100644
---- a/dlls/opengl32/unix_thunks.h
-+++ b/dlls/opengl32/unix_thunks.h
+--- i/dlls/opengl32/unix_thunks.h
++++ w/dlls/opengl32/unix_thunks.h
 @@ -23,6 +23,7 @@ extern void wrap_glViewport( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei
  extern GLsync wrap_glCreateSyncFromCLeventARB( TEB *teb, struct _cl_context *context, struct _cl_event *event, GLbitfield flags, GLsync handle, PFN_glCreateSyncFromCLeventARB func );
  extern void wrap_glDebugMessageCallback( TEB *teb, GLDEBUGPROC callback, const void *userParam, PFN_glDebugMessageCallback func );
@@ -96,10 +96,10 @@ index 77c5b81..19889b8 100644
  extern HGLRC wrap_wglCreateContextAttribsARB( TEB *teb, HDC hDC, HGLRC hShareContext, const int *attribList, HGLRC handle );
  extern HPBUFFERARB wrap_wglCreatePbufferARB( TEB *teb, HDC hDC, int iPixelFormat, int iWidth, int iHeight, const int *piAttribList, HPBUFFERARB handle );
  extern BOOL wrap_wglMakeContextCurrentARB( TEB *teb, HDC hDrawDC, HDC hReadDC, HGLRC hglrc );
-diff --git a/dlls/opengl32/unix_wgl.c b/dlls/opengl32/unix_wgl.c
-index 762c315..18f1afb 100644
---- a/dlls/opengl32/unix_wgl.c
-+++ b/dlls/opengl32/unix_wgl.c
+diff --git i/dlls/opengl32/unix_wgl.c w/dlls/opengl32/unix_wgl.c
+index 762c315..ad53742 100644
+--- i/dlls/opengl32/unix_wgl.c
++++ w/dlls/opengl32/unix_wgl.c
 @@ -26,6 +26,8 @@
  
  #include <stdarg.h>
@@ -109,7 +109,7 @@ index 762c315..18f1afb 100644
  #include <assert.h>
  
  #include <pthread.h>
-@@ -1244,6 +1246,365 @@ static void flush_context( TEB *teb, void (*flush)(void) )
+@@ -1244,6 +1246,385 @@ static void flush_context( TEB *teb, void (*flush)(void) )
      }
  }
  
@@ -338,19 +338,32 @@ index 762c315..18f1afb 100644
 +
 +static char *translate_legacy_glsl( GLenum type, const char *src, size_t len )
 +{
++    /* Wrapper functions keep texture2D/texture2DProj/textureCube from colliding with shader variables
++     * or parameters named "texture", which are legal in GLSL 1.10/1.20/ES 1.00 and would otherwise
++     * shadow the GLSL 1.50 built-in texture(). */
++    static const char texture_helpers_common[] =
++        "vec4 wine_texture2D(sampler2D s, vec2 p) { return texture(s, p); }\n"
++        "vec4 wine_texture2DProj(sampler2D s, vec3 p) { return textureProj(s, p); }\n"
++        "vec4 wine_texture2DProj(sampler2D s, vec4 p) { return textureProj(s, p); }\n"
++        "vec4 wine_textureCube(samplerCube s, vec3 p) { return texture(s, p); }\n";
++    static const char texture_helpers_frag[] =
++        "vec4 wine_texture2D(sampler2D s, vec2 p, float b) { return texture(s, p, b); }\n"
++        "vec4 wine_texture2DProj(sampler2D s, vec3 p, float b) { return textureProj(s, p, b); }\n"
++        "vec4 wine_texture2DProj(sampler2D s, vec4 p, float b) { return textureProj(s, p, b); }\n"
++        "vec4 wine_textureCube(samplerCube s, vec3 p, float b) { return texture(s, p, b); }\n";
 +    static const char texture_names[] =
-+        "#define texture2D texture\n"
-+        "#define texture2DProj textureProj\n"
++        "#define texture2D wine_texture2D\n"
++        "#define texture2DProj wine_texture2DProj\n"
 +        "#define texture2DLod textureLod\n"
 +        "#define texture2DProjLod textureProjLod\n"
-+        "#define textureCube texture\n"
++        "#define textureCube wine_textureCube\n"
 +        "#define textureCubeLod textureLod\n"
 +        "#define texture2DLodEXT textureLod\n"
 +        "#define texture2DProjLodEXT textureProjLod\n"
 +        "#define texture2DGradEXT textureGrad\n"
 +        "#define textureCubeLodEXT textureLod\n"
 +        "#define gl_FragDepthEXT gl_FragDepth\n";
-+    const char *end = src + len, *start, *after, *stage = "", *output = "";
++    const char *end = src + len, *start, *after, *stage = "", *output = "", *helpers = "", *frag_helpers = "";
 +    int version, size;
 +    char *ret, *body;
 +    BOOL es;
@@ -383,9 +396,16 @@ index 762c315..18f1afb 100644
 +    else
 +        return NULL;
 +
++    if (glsl_uses_name( src, end, "texture2D" ) || glsl_uses_name( src, end, "texture2DProj" )
++        || glsl_uses_name( src, end, "textureCube" ))
++    {
++        helpers = texture_helpers_common;
++        if (type == GL_FRAGMENT_SHADER) frag_helpers = texture_helpers_frag;
++    }
++
 +    /* The #version line becomes a blank one, so the lines of the source keep their numbers after #line 1 */
-+    size = asprintf( &ret, "#version %d\n%s%s%s#line 1\n%.*s%*s%.*s", !es && version >= 140 ? version : 150,
-+                     stage, output, texture_names,
++    size = asprintf( &ret, "#version %d\n%s%s%s%s%s#line 1\n%.*s%*s%.*s", !es && version >= 140 ? version : 150,
++                     stage, output, helpers, frag_helpers, texture_names,
 +                     (int)(start ? start - src : 0), src, (int)(start ? after - start : 0), "",
 +                     (int)(start ? end - after : len), start ? after : src );
 +    if (size < 0) return NULL;

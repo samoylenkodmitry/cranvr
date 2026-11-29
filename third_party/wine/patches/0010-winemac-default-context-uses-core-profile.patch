@@ -1,0 +1,44 @@
+diff --git i/dlls/winemac.drv/opengl.c w/dlls/winemac.drv/opengl.c
+index 7f140cd..69fd6b2 100644
+--- i/dlls/winemac.drv/opengl.c
++++ w/dlls/winemac.drv/opengl.c
+@@ -2109,7 +2109,7 @@ static BOOL macdrv_context_create(int format, void *shared, const int *attrib_li
+     struct macdrv_context *context;
+     const int *iptr;
+     int major = 1, minor = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, flags = 0;
+-    BOOL core = FALSE;
++    BOOL core = FALSE, explicit_version = FALSE;
+     GLint renderer_id = 0;
+ 
+     TRACE("format %d, share_context %p, attrib_list %p\n", format, share_context, attrib_list);
+@@ -2125,10 +2125,12 @@ static BOOL macdrv_context_create(int format, void *shared, const int *attrib_li
+         {
+             case WGL_CONTEXT_MAJOR_VERSION_ARB:
+                 major = value;
++                explicit_version = TRUE;
+                 break;
+ 
+             case WGL_CONTEXT_MINOR_VERSION_ARB:
+                 minor = value;
++                explicit_version = TRUE;
+                 break;
+ 
+             case WGL_CONTEXT_LAYER_PLANE_ARB:
+@@ -2160,6 +2162,17 @@ static BOOL macdrv_context_create(int format, void *shared, const int *attrib_li
+         }
+     }
+ 
++    /* On Windows a plain wglCreateContext(hdc) returns the highest OpenGL version the driver supports.
++     * On macOS winemac returned legacy OpenGL 2.1 unless a 3.2+ version was requested, which leaves
++     * modern OpenGL VR games without GLSL 1.50, MSAA textures and framebuffer blits. Upgrade versionless
++     * requests to the highest core profile while honoring explicit 1.x and 2.x version requests. */
++    if (!explicit_version && gl_info.max_major >= 3)
++    {
++        major = gl_info.max_major;
++        minor = gl_info.max_minor;
++        WARN("No OpenGL version requested; making a %u.%u core profile context\n", major, minor);
++    }
++
+     if ((major == 3 && (minor == 2 || minor == 3)) ||
+         (major == 4 && (minor == 0 || minor == 1)))
+     {

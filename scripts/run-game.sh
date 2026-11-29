@@ -96,14 +96,22 @@ fi
 
 program=$1
 shift
-# Run from the program's folder: many games load files relative to it
+# Run from CRANVR_WORKING_DIR when set, else the game's install folder for a Steam game (matching Steam),
+# else the program's own folder.
 if [[ ${program} == [A-Za-z]:\\* ]]; then
     dir=$("${wine_root}/bin/wine" winepath -u "${program}" 2>/dev/null)
     dir=${dir:h}
 else
     dir=${program:A:h}
 fi
-cd "${dir}"
+if [[ -n ${CRANVR_WORKING_DIR:-} ]]; then
+    cd "${CRANVR_WORKING_DIR}"
+elif [[ ${dir} == */steamapps/common/* ]]; then
+    steam_install=${dir%%/steamapps/common/*}/steamapps/common/${${dir#*/steamapps/common/}%%/*}
+    cd "${steam_install}"
+else
+    cd "${dir}"
+fi
 app_id=${CRANVR_STEAM_APP_ID:-}
 if [[ -z ${app_id} && -f ${home}/app.json ]]; then
     # The launch options are saved by the program's Windows path (C:\ inside the prefix, Z:\ elsewhere)
