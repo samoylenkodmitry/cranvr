@@ -36,7 +36,6 @@ use cranvr_proto::{
 use cranvr_vt::{EncodedFrame, Encoder, EncoderConfig, Flipper, PixelBuffer, Scaler};
 use std::{
     collections::VecDeque,
-    ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
@@ -738,30 +737,61 @@ impl LogState {
     }
 }
 
+fn is_older_seq(last: Option<u32>, seq: u32) -> bool {
+    last.is_some_and(|prev| prev.wrapping_sub(seq) < 1000)
+}
+
+fn next_mouse(receiver: &Receiver<Mouse>, pending: &mut Option<Mouse>, last_seq: Option<u32>, last_buttons: u8, wait: Duration) -> Result<Option<Mouse>, RecvTimeoutError> {
+    let mut message = match pending.take() {
+        Some(message) => message,
+        None => match receiver.recv_timeout(wait) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+        },
+    };
+    // Stale packets pass through so the caller discards them. Every button transition returns at
+    // its own coordinates instead of collapsing into a later move or drag.
+    if is_older_seq(last_seq, message.seq) || message.buttons != last_buttons {
+        return Ok(Some(message));
+    }
+    let mut seen_seq = Some(message.seq);
+    // Collapse queued moves that keep the same button mask. Stop before the next button change.
+    while let Ok(newer) = receiver.try_recv() {
+        if is_older_seq(seen_seq, newer.seq) {
+            continue;
+        }
+        if newer.buttons != message.buttons {
+            *pending = Some(newer);
+            break;
+        }
+        seen_seq = Some(newer.seq);
+        message = newer;
+    }
+    Ok(Some(message))
+}
+
 /// Moves the Mac's mouse to where the client says a controller points on the panel, clicks and
 /// scrolls. A client that falls silent with its trigger down gets its button lifted.
 fn pointer_loop(inner: &Inner, receiver: &Receiver<Mouse>) {
     let mut pointer: Option<desktop::Pointer> = None;
     let mut last_seq: Option<u32> = None;
+    let mut last_buttons = 0u8;
+    let mut pending: Option<Mouse> = None;
     let mut last_update = Instant::now();
     let mut active = false;
     while !inner.stop.load(Ordering::Relaxed) {
         // While nothing points and nothing is held, the thread has nothing to time: it wakes for a
         // datagram or twice a second to look at `stop`
         let wait = if active { Duration::from_millis(50) } else { Duration::from_millis(500) };
-        let message = match receiver.recv_timeout(wait) {
-            Ok(mut message) => {
-                // Only the newest of a burst counts
-                while let Ok(newer) = receiver.try_recv() {
-                    message = newer;
-                }
-                Some(message)
-            }
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+        let message = match next_mouse(receiver, &mut pending, last_seq, last_buttons, wait) {
+            Ok(message) => message,
+            Err(_) => return,
         };
         let display = inner.display.load(Ordering::Relaxed);
         if display == 0 {
+            pending = None;
+            last_buttons = 0;
             continue;
         }
         let pointer = pointer.get_or_insert_with(|| desktop::Pointer::new(display));
@@ -771,10 +801,11 @@ fn pointer_loop(inner: &Inner, receiver: &Receiver<Mouse>) {
             Some(p) => {
                 // UDP may swap datagrams: an older one would move the mouse back. A far older
                 // number means a new client session that counts from 0 again.
-                if last_seq.is_some_and(|last| last.wrapping_sub(p.seq) < 1000) {
+                if is_older_seq(last_seq, p.seq) {
                     continue;
                 }
                 last_seq = Some(p.seq);
+                last_buttons = p.buttons;
                 // The scroll of one update is 20 pixels at 72 updates a second: scale it to the
                 // time since the last update, so the speed does not depend on the client's rate
                 let dt = now.duration_since(last_update).as_secs_f32().min(0.05);
@@ -785,6 +816,7 @@ fn pointer_loop(inner: &Inner, receiver: &Receiver<Mouse>) {
             // Every button that is down goes up
             None if active && now.duration_since(last_update) > POINTER_STALE => {
                 pointer.update_mouse(None, 0, [0.0; 2], 1.0);
+                last_buttons = 0;
                 active = false;
                 last_update = now;
             }
@@ -795,41 +827,14 @@ fn pointer_loop(inner: &Inner, receiver: &Receiver<Mouse>) {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CGPoint {
-    x: f64,
-    y: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct CGRect {
-    origin: CGPoint,
-    size: CGPoint,
+    origin: desktop::CGPoint,
+    size: desktop::CGPoint,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGEventCreate(source: *const c_void) -> *mut c_void;
-    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGDisplayBounds(display: u32) -> CGRect;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFRelease(cf: *mut c_void);
-}
-
-/// The mouse position in global display coordinates. Reading it needs no permission.
-fn mouse_location() -> Option<CGPoint> {
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        if event.is_null() {
-            return None;
-        }
-        let point = CGEventGetLocation(event);
-        CFRelease(event);
-        Some(point)
-    }
 }
 
 /// Sends the Mac's cursor position on the captured display every 2 ms while it moves. It sends it every
@@ -854,9 +859,9 @@ fn cursor_loop(inner: &Inner, session: &Session) {
         let bounds = unsafe { CGDisplayBounds(display) };
         let point = if circle {
             let a = start.elapsed().as_secs_f64() * std::f64::consts::TAU;
-            Some(CGPoint { x: bounds.origin.x + bounds.size.x * (0.5 + 0.2 * a.cos()), y: bounds.origin.y + bounds.size.y * (0.5 + 0.2 * a.sin()) })
+            Some(desktop::CGPoint { x: bounds.origin.x + bounds.size.x * (0.5 + 0.2 * a.cos()), y: bounds.origin.y + bounds.size.y * (0.5 + 0.2 * a.sin()) })
         } else {
-            mouse_location()
+            desktop::mouse_location()
         };
         let Some(point) = point else { continue };
         let on = (bounds.origin.x..bounds.origin.x + bounds.size.x).contains(&point.x)
@@ -879,3 +884,7 @@ mod quality_tests;
 #[cfg(test)]
 #[path = "../../tests/display_scale.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "../../tests/pointer_burst.rs"]
+mod pointer_tests;

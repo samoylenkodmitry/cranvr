@@ -78,9 +78,9 @@ extern "C" {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct CGPoint {
-    x: f64,
-    y: f64,
+pub(crate) struct CGPoint {
+    pub x: f64,
+    pub y: f64,
 }
 
 #[repr(C)]
@@ -93,10 +93,25 @@ struct CGRect {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, point: CGPoint, button: u32) -> *mut c_void;
     fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> *mut c_void;
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+}
+
+/// The mouse position in global display coordinates. Reading it needs no permission.
+pub(crate) fn mouse_location() -> Option<CGPoint> {
+    unsafe {
+        let event = CGEventCreate(std::ptr::null());
+        if event.is_null() {
+            return None;
+        }
+        let point = CGEventGetLocation(event);
+        CFRelease(event);
+        Some(point)
+    }
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -396,6 +411,14 @@ const MOUSE_EVENT_CLICK_STATE: u32 = 1;
 /// A lean inside this share of the stick's range scrolls nothing
 const SCROLL_DEAD_ZONE: f32 = 0.15;
 
+#[derive(Clone, Copy)]
+struct PointerInput {
+    hit: Option<[f32; 2]>,
+    buttons: u8,
+    lean: [f32; 2],
+    scroll_scale: f32,
+}
+
 impl Pointer {
     pub fn new(display_id: u32) -> Self {
         let trusted = unsafe { AXIsProcessTrusted() };
@@ -420,6 +443,10 @@ impl Pointer {
         self.update_mouse(hit, trigger_buttons(self.held, trigger), [0.0, stick_y], 1.0);
     }
 
+    fn starts_press(&self, buttons: u8) -> bool {
+        buttons & (LEFT | RIGHT | MIDDLE) & !self.held != 0
+    }
+
     /// Call once per update of the client. `hit` is where the controller points on the screen, if
     /// anywhere. `buttons` holds the bits of the buttons that are down. `lean` is the thumbstick's
     /// lean across and forward, each from -1 to 1. The scroll of one call at full lean is 20
@@ -439,7 +466,9 @@ impl Pointer {
             return;
         }
         let bounds = unsafe { CGDisplayBounds(self.display_id) };
-        for event in self.plan(bounds, hit, buttons, lean, scroll_scale, std::time::Instant::now()) {
+        let cursor = (hit.is_some() && self.last.is_some() && self.starts_press(buttons)).then(mouse_location).flatten();
+        let input = PointerInput { hit, buttons, lean, scroll_scale };
+        for event in self.plan(bounds, input, std::time::Instant::now(), cursor) {
             post(event);
         }
     }
@@ -447,16 +476,23 @@ impl Pointer {
     /// The mouse events that a change of the controller calls for, in the order in which they go
     /// out: the move, then each button that went down or up, then the scroll. The state of the
     /// pointer moves on as if the caller posted them.
-    fn plan(&mut self, bounds: CGRect, hit: Option<[f32; 2]>, buttons: u8, lean: [f32; 2], scroll_scale: f32, now: std::time::Instant) -> Vec<Out> {
+    fn plan(&mut self, bounds: CGRect, input: PointerInput, now: std::time::Instant, cursor: Option<CGPoint>) -> Vec<Out> {
+        let PointerInput { hit, buttons, lean, scroll_scale } = input;
         let mut out = Vec::new();
+        let pressing = self.starts_press(buttons);
         if let Some([u, v]) = hit {
             let point = CGPoint { x: bounds.origin.x + u as f64 * bounds.size.x, y: bounds.origin.y + v as f64 * bounds.size.y };
             // A controller at rest shakes by a point or two: it moves the mouse only when it
             // points 3 points away, so the Mac's own mouse wins over a resting controller. A
-            // pressed button follows every point, for drags.
+            // pressed button follows every point, for drags. A press moves the cursor back to this
+            // display when the Mac mouse moved away while the pointer rested.
             let step = if self.held != 0 { 1.0 } else { 3.0 };
-            let moved = self.last.is_none_or(|l| (l.x - point.x).abs() + (l.y - point.y).abs() >= step);
-            if moved {
+            let needs_move = self.last.is_none_or(|l| {
+                let moved = (l.x - point.x).abs() + (l.y - point.y).abs() >= step;
+                let cursor_elsewhere = pressing && cursor.is_some_and(|c| (c.x - l.x).abs() + (c.y - l.y).abs() >= 1.0);
+                moved || cursor_elsewhere
+            });
+            if needs_move {
                 // The Mac drags with the button that went down first
                 let drag = [LEFT, RIGHT, MIDDLE].into_iter().find(|bit| self.held & bit != 0);
                 out.push(Out::Move { drag, point });
@@ -781,7 +817,28 @@ mod tests {
     }
 
     fn plan(pointer: &mut Pointer, hit: Option<[f32; 2]>, buttons: u8, lean: [f32; 2]) -> Vec<Out> {
-        pointer.plan(display(), hit, buttons, lean, 1.0, std::time::Instant::now())
+        let cursor = pointer.last;
+        let input = PointerInput { hit, buttons, lean, scroll_scale: 1.0 };
+        pointer.plan(display(), input, std::time::Instant::now(), cursor)
+    }
+
+    #[test]
+    fn a_press_moves_the_mouse_first_when_the_cursor_moved_to_another_display() {
+        let mut pointer = pointer();
+        let virtual_display = CGRect { origin: CGPoint { x: 3840.0, y: 0.0 }, size: CGPoint { x: 1920.0, y: 1080.0 } };
+        let now = std::time::Instant::now();
+        let target = CGPoint { x: 4800.0, y: 540.0 };
+        let step = |hit, buttons| PointerInput { hit, buttons, lean: [0.0; 2], scroll_scale: 1.0 };
+        // First hover records the point on the virtual display.
+        assert_eq!(pointer.plan(virtual_display, step(Some([0.5, 0.5]), 0), now, None), vec![Out::Move { drag: None, point: target }]);
+        // Meanwhile the Mac cursor moved onto the main display.
+        let elsewhere = Some(CGPoint { x: 500.0, y: 500.0 });
+        // A resting controller within 3 points still leaves the Mac mouse alone.
+        assert!(pointer.plan(virtual_display, step(Some([0.5005, 0.5]), 0), now, elsewhere).is_empty());
+        // Pressing a button must move the cursor back onto the virtual display before clicking.
+        let click_point = CGPoint { x: 3840.0 + 0.5005_f32 as f64 * 1920.0, y: 540.0 };
+        let press = pointer.plan(virtual_display, step(Some([0.5005, 0.5]), LEFT), now, elsewhere);
+        assert_eq!(press, vec![Out::Move { drag: None, point: click_point }, Out::Button { bit: LEFT, down: true, point: click_point, clicks: 1 }]);
     }
 
     #[test]
@@ -869,8 +926,8 @@ mod tests {
         let start = std::time::Instant::now();
         let press = |pointer: &mut Pointer, bit: u8, point: [f32; 2], after_ms: u64| {
             let now = start + std::time::Duration::from_millis(after_ms);
-            let down = pointer.plan(display(), Some(point), bit, [0.0; 2], 1.0, now);
-            let up = pointer.plan(display(), Some(point), 0, [0.0; 2], 1.0, now + std::time::Duration::from_millis(30));
+            let down = pointer.plan(display(), PointerInput { hit: Some(point), buttons: bit, lean: [0.0; 2], scroll_scale: 1.0 }, now, pointer.last);
+            let up = pointer.plan(display(), PointerInput { hit: Some(point), buttons: 0, lean: [0.0; 2], scroll_scale: 1.0 }, now + std::time::Duration::from_millis(30), pointer.last);
             let clicks = |events: &[Out]| events.iter().find_map(|e| if let Out::Button { clicks, .. } = e { Some(*clicks) } else { None }).unwrap();
             (clicks(&down), clicks(&up))
         };
@@ -889,7 +946,7 @@ mod tests {
         let now = std::time::Instant::now();
         let step = |pointer: &mut Pointer, trigger: f32| {
             let buttons = trigger_buttons(pointer.held, trigger);
-            pointer.plan(display(), Some([0.5, 0.5]), buttons, [0.0, 0.0], 1.0, now)
+            pointer.plan(display(), PointerInput { hit: Some([0.5, 0.5]), buttons, lean: [0.0, 0.0], scroll_scale: 1.0 }, now, pointer.last)
         };
         assert_eq!(step(&mut pointer, 0.5).len(), 1, "a half pulled trigger only moves the mouse");
         assert!(step(&mut pointer, 0.7).iter().any(|e| matches!(e, Out::Button { bit: LEFT, down: true, .. })));
