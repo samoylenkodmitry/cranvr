@@ -83,6 +83,7 @@ fn usage() -> ! {
          \n  --display-width N  with --desktop: each display's wish asks for at most N pixels across (640 to 8192)\
          \n  --save-display P   with --desktop: write the luma of the first display's first key picture to P-key.pgm\
          \n                     and of its last picture to P-last.pgm, for scripts/sharpness/measure.swift\
+         \n  --identity HEX     64-hex Ed25519 seed for the probe's client key, for pairing tests\
          \n  --microphone       offer a microphone: while the host asks for it, the probe sends a click every 500 ms\
          \n                     and prints the time of each on mach_continuous_time"
     );
@@ -228,6 +229,7 @@ fn main() {
         taps: false,
         console: None,
         keyboard: Vec::new(),
+        identity: None,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -261,6 +263,7 @@ fn main() {
             "--keyboard-script" => options.keyboard.extend(default_keyboard_script()),
             "--keyboard-step" => options.keyboard.push(parse_keyboard_step(&value()).unwrap_or_else(|| usage())),
             "--pause" => options.pause = Some(parse_pause(&value()).unwrap_or_else(|| usage())),
+            "--identity" => options.identity = Some(cranvr_proto::identity::from_hex(&value()).unwrap_or_else(|| usage())),
             "--drop-percent" => options.drop_percent = value().parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }

@@ -8,7 +8,8 @@
 //! at a time: the headset's name and the code that both screens show (see
 //! `cranvr_proto::secure::approval_code`). The cranvr app lists the request in the host's status
 //! line and sends the user's answer back (`allow KEY` or `deny KEY` on the host's input). An
-//! answer for a headset that no request names does nothing. An allowed headset is paired for good.
+//! answer for a headset that no request names does nothing. An allowed headset is paired until the
+//! user forgets it (`forget KEY` on the host's input).
 //!
 //! The host has a key of its own, in `host-identity.txt` beside the file of the paired headsets.
 //! The headset remembers it when the host accepted the headset the first time. A host with another
@@ -20,7 +21,7 @@ use cranvr_proto::{
     discovery::clean_name,
     identity::{from_hex, to_hex, Identity, KEY_LEN},
 };
-use std::{io::Write, net::IpAddr, path::PathBuf, sync::Mutex};
+use std::{net::IpAddr, path::PathBuf, sync::Mutex};
 
 const FILE: &str = "paired-headsets.txt";
 const HOST_KEY_FILE: &str = "host-identity.txt";
@@ -65,6 +66,13 @@ pub fn host_identity(config_dir: &std::path::Path) -> Identity {
     identity
 }
 
+/// A headset that the user paired with this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paired {
+    pub key: [u8; KEY_LEN],
+    pub name: String,
+}
+
 /// A headset that waits for the user's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -101,15 +109,15 @@ impl Pairings {
         Self { path, keys: Mutex::new(keys), request: Mutex::new(None) }
     }
 
-    /// What the `native` status line says about pairing: the names of the paired headsets (the
-    /// start of the key for a headset without a name).
-    pub fn summary(&self) -> Vec<String> {
+    /// What the `native` status line says about pairing: each paired headset with its key and name
+    /// (the start of the key for a headset without a name).
+    pub fn paired(&self) -> Vec<Paired> {
         self
             .keys
             .lock()
             .unwrap()
             .iter()
-            .map(|(key, name)| if name.is_empty() { to_hex(&key[..4]) } else { name.clone() })
+            .map(|(key, name)| Paired { key: *key, name: if name.is_empty() { to_hex(&key[..4]) } else { name.clone() } })
             .collect()
     }
 
@@ -159,7 +167,20 @@ impl Pairings {
         }
     }
 
-    /// Remembers a headset for good: in memory and in the file.
+    /// Writes all paired headsets to `paired-headsets.txt` through a new file that replaces it.
+    fn save(&self, keys: &[([u8; KEY_LEN], String)]) -> std::io::Result<()> {
+        let mut text = String::new();
+        for (key, name) in keys {
+            if name.is_empty() {
+                text.push_str(&format!("{}\n", to_hex(key)));
+            } else {
+                text.push_str(&format!("{} {name}\n", to_hex(key)));
+            }
+        }
+        crate::private_file::write(&self.path, text.as_bytes())
+    }
+
+    /// Remembers a headset in memory and in the file.
     pub fn add(&self, key: &[u8; KEY_LEN], name: &str) {
         let mut keys = self.keys.lock().unwrap();
         if keys.iter().any(|(known, _)| known == key) {
@@ -167,10 +188,23 @@ impl Pairings {
         }
         let name = display_name(name);
         keys.push((*key, name.clone()));
-        let line = format!("{} {name}\n", to_hex(key));
-        if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(line.as_bytes())) {
+        if let Err(e) = self.save(&keys) {
             warn!("Native protocol: the pairing of {name} was not saved to {}: {e}", self.path.display());
         }
+    }
+
+    /// Forgets a paired headset in memory and in the file. Returns its name when it was paired.
+    pub fn forget(&self, key: &[u8; KEY_LEN]) -> Option<String> {
+        let mut keys = self.keys.lock().unwrap();
+        let name = keys
+            .iter()
+            .find(|(known, _)| known == key)
+            .map(|(known, name)| if name.is_empty() { to_hex(&known[..4]) } else { name.clone() })?;
+        keys.retain(|(known, _)| known != key);
+        if let Err(e) = self.save(&keys) {
+            warn!("Native protocol: the removal of {name} was not saved to {}: {e}", self.path.display());
+        }
+        Some(name)
     }
 }
 
@@ -210,16 +244,39 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_names_the_paired_headsets() {
+    fn the_list_names_the_paired_headsets_with_their_keys() {
         let dir = dir("summary");
         let headset = key(4);
         let pairings = Pairings::load(&dir);
-        assert!(pairings.summary().is_empty());
+        assert!(pairings.paired().is_empty());
         pairings.add(&headset, "Meta Quest 3");
-        assert_eq!(pairings.summary(), vec!["Meta Quest 3".to_string()]);
+        assert_eq!(pairings.paired(), [Paired { key: headset, name: "Meta Quest 3".into() }]);
         // A line without a name shows the start of the key
         std::fs::write(dir.join(FILE), format!("{} \n", to_hex(&headset))).unwrap();
-        assert_eq!(Pairings::load(&dir).summary(), [to_hex(&headset[..4])]);
+        assert_eq!(Pairings::load(&dir).paired(), [Paired { key: headset, name: to_hex(&headset[..4]) }]);
+    }
+
+    #[test]
+    fn a_forgotten_headset_goes_from_memory_and_the_file_while_others_stay() {
+        let dir = dir("forget");
+        let (first, second, unknown) = (key(6), key(7), key(8));
+        let pairings = Pairings::load(&dir);
+        pairings.add(&first, "Meta Quest 3");
+        pairings.add(&second, "Second Quest");
+        assert_eq!(pairings.forget(&unknown), None);
+        assert_eq!(pairings.paired().len(), 2);
+
+        assert_eq!(pairings.forget(&first).as_deref(), Some("Meta Quest 3"));
+        assert!(!pairings.contains(&first));
+        assert!(pairings.contains(&second));
+        assert_eq!(pairings.paired(), [Paired { key: second, name: "Second Quest".into() }]);
+        let reloaded = Pairings::load(&dir);
+        assert!(!reloaded.contains(&first) && reloaded.contains(&second));
+
+        assert_eq!(pairings.forget(&second).as_deref(), Some("Second Quest"));
+        assert!(pairings.paired().is_empty());
+        assert!(Pairings::load(&dir).paired().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "");
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct Options {
     pub mbps: u64,
     /// Accept every client without a pairing (for tests)
     pub trust_all: bool,
+    /// Ask for approval for unknown loopback clients too (for pairing tests on one Mac)
+    pub approve_loopback: bool,
     /// Listen on 127.0.0.1 alone, with no USB network listener and no discovery, for a test host
     /// that never asks macOS for Local Network access
     pub loopback: bool,

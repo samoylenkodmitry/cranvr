@@ -3,7 +3,11 @@
 //! page holds, with no code of its own for it. The test presses nothing: a press saves `app.json`.
 
 use super::{PageItems, Settings};
-use crate::{backend::Model, pages, steam::Game};
+use crate::{
+    backend::{Model, Native, PairedHeadset},
+    pages,
+    steam::Game,
+};
 use cranpose::prelude::*;
 use cranpose_testing::robot::{RobotTestRule, TestRenderer};
 use cranvr_common::menu::{Button, Buttons, Choice, Item, Opt, Page, Style, Toggle};
@@ -36,7 +40,12 @@ fn the_window_draws_every_item_of_every_page() {
         Game { app_id: "450390".into(), name: "The Lab".into(), exe: Some(PathBuf::from("/Users/x/The Lab/TheLab.exe")), ..Default::default() },
         Game { name: "Plain".into(), exe: Some(PathBuf::from("/Users/x/Plain/plain.exe")), ..Default::default() },
     ];
-    let model = Model { games, learned_sizes: vec![("TheLab.exe".into(), 0.85)], ..Default::default() };
+    let model = Model {
+        games,
+        learned_sizes: vec![("TheLab.exe".into(), 0.85)],
+        native: Some(Native { port: 9950, paired: vec![PairedHeadset { key: "a".repeat(64), name: "Meta Quest 3".into() }], pending: Vec::new() }),
+        ..Default::default()
+    };
     let settings = Settings::default();
     let pages = pages::pages(&settings, &model);
     assert!(pages.len() >= 4, "the play page, the stream page and a page for each game");
@@ -70,7 +79,10 @@ fn a_made_up_item_shows_in_the_window_with_no_code_of_its_own() {
 
 #[test]
 fn the_settings_tab_holds_the_connection_the_stream_the_sound_the_headset_and_the_mac() {
-    let model = Model::default();
+    let model = Model {
+        native: Some(Native { port: 9950, paired: vec![PairedHeadset { key: "a".repeat(64), name: "Meta Quest 3".into() }], pending: Vec::new() }),
+        ..Default::default()
+    };
     let settings = Settings::default();
     let mut robot = RobotTestRule::new(1400, 6000, TestRenderer::default(), {
         let (settings, model) = (settings.clone(), model.clone());

@@ -226,11 +226,15 @@ impl EventSource for Events {
     }
 }
 
-/// The `native` status line (see status.rs): where the host listens, the paired headsets and the
-/// headsets that wait for the user. A waiting headset has its key (the answer names it), its name,
-/// its address and the code that both screens show.
+/// The `native` status line (see status.rs): where the host listens, the paired headsets (each with
+/// its key and name) and the headsets that wait for the user. A waiting headset has its key (the
+/// answer names it), its name, its address and the code that both screens show.
 fn status_line(port: u16, pairings: &Pairings) -> Value {
-    let paired = pairings.summary();
+    let paired: Vec<Value> = pairings
+        .paired()
+        .iter()
+        .map(|headset| json!({"key": to_hex(&headset.key), "name": headset.name}))
+        .collect();
     let pending: Vec<Value> = pairings
         .waiting()
         .iter()
@@ -325,54 +329,76 @@ fn start_discovery(port: u16, config: &Config) {
 }
 
 /// Reads the cranvr app's lines from the host's input. `allow KEY` or `deny KEY` is the user's answer
-/// to a headset's request, with the key that the status line shows. `cable on` or `cable off` is the
-/// user's Connection choice: off for Wi-Fi. `menu open` opens the hand menu of the connected headset.
-/// `headset JSON` is a press of the app on the headset's own page (`HostMsg::HeadsetRequest`).
+/// to a headset's request, with the key that the status line shows. `forget KEY` removes a paired
+/// headset from memory and `paired-headsets.txt` without restarting the host. `cable on` or `cable off`
+/// is the user's Connection choice: off for Wi-Fi. `menu open` opens the hand menu of the connected
+/// headset. `headset JSON` is a press of the app on the headset's own page (`HostMsg::HeadsetRequest`).
 /// `recording JSON` is the state of the app's recording (`HostMsg::Recording`). `screen JSON` shows a
 /// game's screen in the headset (`HostMsg::GameScreen`, `null` hides it), for a check of the headset's
 /// panel with no game. A person who runs the host by hand may type them.
-pub fn read_input(pairings: Arc<Pairings>, cable: Arc<AtomicBool>, headset: Arc<dyn Headset>) {
+pub fn read_input(port: u16, pairings: Arc<Pairings>, cable: Arc<AtomicBool>, headset: Arc<dyn Headset>) {
     thread::Builder::new()
         .name("native-input".into())
         .spawn(move || {
             for line in std::io::stdin().lines().map_while(Result::ok) {
-                match parse_command(&line) {
-                    Some(Command::Answer { allow, key }) => {
-                        if !pairings.answer(&key, allow) {
-                            info!("Native protocol: no headset with the key {} waits for an answer", to_hex(&key[..4]));
-                        }
-                    }
-                    Some(Command::Cable(on)) if cable.swap(on, Ordering::Relaxed) != on => info!(
-                        "Native protocol: {}. A running link keeps its way.",
-                        if on { "the user allowed the USB cable" } else { "the user chose Wi-Fi, so the next headset on the USB cable connects over Wi-Fi" }
-                    ),
-                    Some(Command::Cable(_)) | None => {}
-                    Some(Command::OpenMenu) => {
-                        if headset.open_menu() {
-                            info!("Native protocol: the user asked the headset to open its hand menu");
-                        } else {
-                            info!("Native protocol: no headset is connected to open its hand menu");
-                        }
-                    }
-                    Some(Command::Recording(state)) => {
-                        info!("Native protocol: the recording runs: {}, blocked: {:?}", state.running, state.blocked);
-                        headset.set_recording(state);
-                    }
-                    Some(Command::Screen(screen)) => {
-                        info!("Native protocol: the input shows a game's screen: {}", crate::game_screen::describe(screen.as_ref()));
-                        headset.set_game_screen(screen);
-                    }
-                    Some(Command::Headset(request)) => {
-                        if headset.send_headset_request(&request) {
-                            info!("Native protocol: the app asks the headset for {request}");
-                        } else {
-                            info!("Native protocol: no headset is connected for {request}");
-                        }
-                    }
+                if let Some(command) = parse_command(&line) {
+                    apply_command(command, port, &pairings, &cable, &*headset, status::emit);
                 }
             }
         })
         .ok();
+}
+
+/// Runs one parsed line of the host's input.
+fn apply_command(
+    command: Command,
+    port: u16,
+    pairings: &Pairings,
+    cable: &AtomicBool,
+    headset: &dyn Headset,
+    mut emit: impl FnMut(Value),
+) {
+    match command {
+        Command::Answer { allow, key } => {
+            if !pairings.answer(&key, allow) {
+                info!("Native protocol: no headset with the key {} waits for an answer", to_hex(&key[..4]));
+            }
+        }
+        Command::Forget(key) => match pairings.forget(&key) {
+            Some(name) => {
+                info!("Native protocol: forgot {name} ({})", to_hex(&key[..4]));
+                emit(status_line(port, pairings));
+            }
+            None => info!("Native protocol: no paired headset has the key {}", to_hex(&key[..4])),
+        },
+        Command::Cable(on) if cable.swap(on, Ordering::Relaxed) != on => info!(
+            "Native protocol: {}. A running link keeps its way.",
+            if on { "the user allowed the USB cable" } else { "the user chose Wi-Fi, so the next headset on the USB cable connects over Wi-Fi" }
+        ),
+        Command::Cable(_) => {}
+        Command::OpenMenu => {
+            if headset.open_menu() {
+                info!("Native protocol: the user asked the headset to open its hand menu");
+            } else {
+                info!("Native protocol: no headset is connected to open its hand menu");
+            }
+        }
+        Command::Recording(state) => {
+            info!("Native protocol: the recording runs: {}, blocked: {:?}", state.running, state.blocked);
+            headset.set_recording(state);
+        }
+        Command::Screen(screen) => {
+            info!("Native protocol: the input shows a game's screen: {}", crate::game_screen::describe(screen.as_ref()));
+            headset.set_game_screen(screen);
+        }
+        Command::Headset(request) => {
+            if headset.send_headset_request(&request) {
+                info!("Native protocol: the app asks the headset for {request}");
+            } else {
+                info!("Native protocol: no headset is connected for {request}");
+            }
+        }
+    }
 }
 
 /// A line of the host's input.
@@ -380,6 +406,8 @@ pub fn read_input(pairings: Arc<Pairings>, cable: Arc<AtomicBool>, headset: Arc<
 enum Command {
     /// The user's answer to the headset with this key
     Answer { allow: bool, key: [u8; KEY_LEN] },
+    /// Forgets the paired headset with this key
+    Forget([u8; KEY_LEN]),
     /// Whether the host takes a link over a USB cable
     Cable(bool),
     /// The user asks the headset to open its hand menu
@@ -392,8 +420,8 @@ enum Command {
     Screen(Option<GameScreen>),
 }
 
-/// `allow KEY`, `deny KEY` (the key is 64 hex digits), `cable on`, `cable off`, `menu open`,
-/// `headset JSON`, `recording JSON` or `screen JSON`.
+/// `allow KEY`, `deny KEY`, `forget KEY` (the key is 64 hex digits), `cable on`, `cable off`,
+/// `menu open`, `headset JSON`, `recording JSON` or `screen JSON`.
 fn parse_command(line: &str) -> Option<Command> {
     if let Some(state) = line.strip_prefix("recording ") {
         return serde_json::from_str(state.trim()).ok().map(Command::Recording);
@@ -408,6 +436,7 @@ fn parse_command(line: &str) -> Option<Command> {
     let mut words = line.split_whitespace();
     let command = match words.next()? {
         word @ ("allow" | "deny") => Command::Answer { allow: word == "allow", key: from_hex(words.next()?)? },
+        "forget" => Command::Forget(from_hex(words.next()?)?),
         "cable" => Command::Cable(match words.next()? {
             "on" => true,
             "off" => false,

@@ -21,9 +21,9 @@
 //!   "incompatible_client": a headset whose cranvr app has another protocol version than the
 //!   host's, with the side to update in the message), and message
 //! - `native`: at the start and after each change of the pairings: port,
-//!   paired (the names of the paired headsets) and pending (the headsets that wait for the user:
-//!   key in hex, name, ip and code). The user's answer comes back on the host's input as
-//!   `allow KEY` or `deny KEY`.
+//!   paired (each paired headset with its key in hex and its name) and pending (the headsets that
+//!   wait for the user: key in hex, name, ip and code). The user's answer comes back on the host's
+//!   input as `allow KEY` or `deny KEY`, and forgetting a paired headset as `forget KEY`.
 //! - `black_eye`: eye, program (the game's program path, or null) and name (the game's renderer, as
 //!   in the `game` line: "SteamVR (cranvr driver)" for a game in SteamVR). Eye "right": the game's right
 //!   eye stayed black for several seconds while its left eye showed a picture. Eye "both": both
