@@ -262,6 +262,8 @@ pub struct HandState {
     pub recenter: MutableState<u32>,
     /// Display magnification mode (Off, Loupe, or Zoom)
     pub loupe: MutableState<crate::loupe::LoupeMode>,
+    /// Per-display room width and curve choice, saved per panel
+    pub shapes: MutableState<[crate::display_panel::DisplayShape; crate::displays::SLOTS]>,
 }
 
 /// How the hand's panels draw: the interface, whether the ball is a 3D crystal (see `menu_tray.rs`),
@@ -496,6 +498,15 @@ pub(crate) fn toggle_hand_display(state: HandState, stream: u8) {
 /// Takes a new layout. The room's choice is saved. A game's pick is not.
 fn commit(state: HandState, layout: Layout) {
     if !layout.in_game() {
+        if !layout.had_saved_room() && !layout.is_test() {
+            let shapes = state.shapes.get_non_reactive();
+            for (index, shape) in shapes.iter().enumerate() {
+                let name = crate::display_panel::panel_name(cranvr_proto::message::DESKTOP_STREAM + index as u8);
+                if place::saved_curved(name).is_none() {
+                    place::save_curved(name, shape.curved);
+                }
+            }
+        }
         layout.save();
     }
     state.layout.set(layout);
@@ -535,7 +546,19 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
     let listed = pages.get();
     let recorded = recording.get();
-    let input = MenuInput { layout: &layout, console_open, displays: &displays_view, wishes, place: state.place.get(), adding: busy, pages: &listed, costs: true, recording: recorded.as_ref(), loupe: state.loupe.get() };
+    let input = MenuInput {
+        layout: &layout,
+        console_open,
+        displays: &displays_view,
+        wishes,
+        place: state.place.get(),
+        adding: busy,
+        pages: &listed,
+        costs: true,
+        recording: recorded.as_ref(),
+        loupe: state.loupe.get(),
+        shapes: state.shapes.get(),
+    };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::Flat);
     // The place that the user carried the menu to is read once for each opening. Cranpose keeps the
@@ -711,6 +734,29 @@ pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<Mutab
             layout.forget_window(window_id);
             log::info!("the hand menu drops lifted window {window_id}");
             state.layout.set(layout);
+        }
+        MenuAction::ToggleCurve(stream) => {
+            let index = usize::from(stream - cranvr_proto::message::DESKTOP_STREAM);
+            let mut shapes = state.shapes.get_non_reactive();
+            if let Some(shape) = shapes.get_mut(index) {
+                shape.curved = !shape.curved;
+                let name = crate::display_panel::panel_name(stream);
+                place::save_curved(name, shape.curved);
+                log::info!("the hand menu sets display {} curve {}", index + 1, if shape.curved { "on" } else { "off" });
+                state.shapes.set(shapes);
+            }
+        }
+        MenuAction::StepDisplaySize(stream) => {
+            let index = usize::from(stream - cranvr_proto::message::DESKTOP_STREAM);
+            let mut shapes = state.shapes.get_non_reactive();
+            if let Some(shape) = shapes.get_mut(index) {
+                shape.width = crate::display_panel::next_size_step(shape.width);
+                let name = crate::display_panel::panel_name(stream);
+                place::save_width(name, shape.width);
+                place::save_curved(name, shape.curved);
+                log::info!("the hand menu sets display {} size to {:.1} m", index + 1, shape.width);
+                state.shapes.set(shapes);
+            }
         }
     }
 }

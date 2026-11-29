@@ -525,11 +525,11 @@ let scale = hypot(to[1].0 - to[0].0, to[1].1 - to[0].1) / hypot(from[1].0 - from
 // The squares' places in the picture tell how far the panel moved between two captures
 var results: [String: Any] = ["scale": scale, "markers": to.map { [$0.0, $0.1] }]
 var lines: [String] = [String(format: "scale %.3f picture pixels to a pattern pixel; %d x %d picture", scale, picture.width, picture.height)]
-if !wholeFrame, let size = layout["size"] as? [Double] {
+if !wholeFrame {
     let rects = elements.filter { $0["kind"] as? String != "marker" }.map { $0["rect"] as! [Double] }
     let (x0, y0) = (rects.map { $0[0] }.min()!, rects.map { $0[1] }.min()!)
     let (x1, y1) = (rects.map { $0[0] + $0[2] }.max()!, rects.map { $0[1] + $0[3] }.max()!)
-    if let found = register(view, identity, blocks: [x0, y0, x1 - x0, y1 - y0], center: (size[0] / 2, size[1] / 2), scale: scale) {
+    if let found = register(view, identity, blocks: [x0, y0, x1 - x0, y1 - y0], center: ((x0 + x1) / 2, (y0 + y1) / 2), scale: scale) {
         view.field = found.field
         results["registration"] = ["tiles": found.tiles, "of": found.of, "largest": found.largest, "spread": found.spread]
         lines.append(String(format: "registration: %d of %d tiles, shifts up to %.1f px, %.2f px around the fit", found.tiles, found.of, found.largest, found.spread))

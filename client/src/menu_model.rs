@@ -11,6 +11,7 @@
 
 use crate::{
     console::Interface,
+    display_panel::DisplayShape,
     display_wish::{cost_lines, Place},
     displays::DisplaysView,
     loupe::LoupeMode,
@@ -43,6 +44,10 @@ pub enum MenuAction {
     ToggleZoom,
     /// Drops a lifted Mac window panel and any standalone crop stream
     DropWindow(u32),
+    /// Toggles cylinder curve on or off for a room display panel
+    ToggleCurve(u8),
+    /// Steps a room display panel's width through its preset sizes
+    StepDisplaySize(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +94,8 @@ pub struct MenuInput<'a> {
     pub recording: Option<&'a Recording>,
     /// Current display magnification mode (off by default).
     pub loupe: LoupeMode,
+    /// Current width and curve setting for each room display panel.
+    pub shapes: [DisplayShape; crate::displays::SLOTS],
 }
 
 /// The page buttons stand three in a row
@@ -149,6 +156,25 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
             vec![format!("{place}. {}", if shown { "Shown" } else { "Hidden" })]
         };
         rows.push(MenuRow { title: display.info.name.clone(), details, buttons });
+        if shown && !on_hand {
+            let shape = input.shapes.get(index).copied().unwrap_or_default();
+            rows.push(MenuRow {
+                title: String::new(),
+                details: Vec::new(),
+                buttons: vec![
+                    MenuButton {
+                        label: "Curve".into(),
+                        action: MenuAction::ToggleCurve(stream),
+                        kind: if shape.curved { ButtonKind::On } else { ButtonKind::Normal },
+                    },
+                    MenuButton {
+                        label: format!("Size {:.1} m", shape.width),
+                        action: MenuAction::StepDisplaySize(stream),
+                        kind: ButtonKind::Normal,
+                    },
+                ],
+            });
+        }
     }
     for window in &input.displays.windows {
         let wid = window.info.window_id;
@@ -296,7 +322,19 @@ mod tests {
     }
 
     fn input<'a>(layout: &'a Layout, displays: &'a DisplaysView) -> MenuInput<'a> {
-        MenuInput { layout, console_open: false, displays, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &[], costs: true, recording: None, loupe: LoupeMode::Off }
+        MenuInput {
+            layout,
+            console_open: false,
+            displays,
+            wishes: Default::default(),
+            place: MenuPlace::Hand(cranvr_common::controls::Hand::Left),
+            adding: false,
+            pages: &[],
+            costs: true,
+            recording: None,
+            loupe: LoupeMode::Off,
+            shapes: Default::default(),
+        }
     }
 
     /// While a link runs, the menu has the row that records what the headset shows: Record, Stop
@@ -323,15 +361,20 @@ mod tests {
         let displays = view(vec![info(1, "Mac display", false), info(2, "Display 2", true)], true);
         let rows = rows(&input(&layout, &displays));
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "Display 2", "Text zoom", ""]);
+        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", "Text zoom", ""]);
         // The first display cannot be removed, an added one can
         assert_eq!(rows[4].buttons.len(), 2);
-        assert_eq!(rows[5].buttons.len(), 3);
-        assert_eq!(rows[5].buttons[2].action, MenuAction::RemoveDisplay(2));
+        // The shown room display offers Curve (on by default in a new layout) and its size step
+        assert_eq!(
+            rows[5].buttons.iter().map(|b| (b.label.as_str(), b.action, b.kind)).collect::<Vec<_>>(),
+            vec![("Curve", MenuAction::ToggleCurve(1), ButtonKind::On), ("Size 1.6 m", MenuAction::StepDisplaySize(1), ButtonKind::Normal)]
+        );
+        assert_eq!(rows[6].buttons.len(), 3);
+        assert_eq!(rows[6].buttons[2].action, MenuAction::RemoveDisplay(2));
         // The magnification row offers Loupe and Zoom, off by default
-        assert_eq!(rows[6].buttons.iter().map(|b| (b.action, b.kind)).collect::<Vec<_>>(), vec![(MenuAction::ToggleLoupe, ButtonKind::Normal), (MenuAction::ToggleZoom, ButtonKind::Normal)]);
+        assert_eq!(rows[7].buttons.iter().map(|b| (b.action, b.kind)).collect::<Vec<_>>(), vec![(MenuAction::ToggleLoupe, ButtonKind::Normal), (MenuAction::ToggleZoom, ButtonKind::Normal)]);
         // The last row adds a display, puts the panels back and opens the controls
-        let actions: Vec<MenuAction> = rows[7].buttons.iter().map(|b| b.action).collect();
+        let actions: Vec<MenuAction> = rows[8].buttons.iter().map(|b| b.action).collect();
         assert_eq!(actions, vec![MenuAction::AddDisplay, MenuAction::Recenter, MenuAction::OpenControls]);
     }
 
@@ -344,12 +387,12 @@ mod tests {
         input.pages = &pages;
         let rows = rows(&input);
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "Text zoom", "", "", ""]);
+        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Text zoom", "", "", ""]);
         let words = |row: &MenuRow| row.buttons.iter().map(|b| b.label.clone()).collect::<Vec<_>>();
-        assert_eq!(words(&rows[6]), ["Stream", "Steam", "Connection"]);
-        assert_eq!(words(&rows[7]), ["Desktop"]);
-        assert_eq!(rows[7].buttons[0].action, MenuAction::OpenPage(3));
-        assert_eq!(rows[8].buttons.last().unwrap().action, MenuAction::OpenControls);
+        assert_eq!(words(&rows[7]), ["Stream", "Steam", "Connection"]);
+        assert_eq!(words(&rows[8]), ["Desktop"]);
+        assert_eq!(rows[8].buttons[0].action, MenuAction::OpenPage(3));
+        assert_eq!(rows[9].buttons.last().unwrap().action, MenuAction::OpenControls);
     }
 
     #[test]
@@ -367,12 +410,12 @@ mod tests {
         let rows_before = rows(&input(&layout, &displays));
         // Display 1 shows in the room: Hide and Hand. Display 2 is hidden: Show and Hand.
         assert_eq!((rows_before[4].buttons[0].label.as_str(), rows_before[4].buttons[1].label.as_str()), ("Hide", "Hand"));
-        assert_eq!((rows_before[5].buttons[0].label.as_str(), rows_before[5].buttons[1].label.as_str()), ("Show", "Hand"));
+        assert_eq!((rows_before[6].buttons[0].label.as_str(), rows_before[6].buttons[1].label.as_str()), ("Show", "Hand"));
         layout.toggle_pinned(2);
         layout.set_shown(PanelId::Display(2), true);
         let rows_after = rows(&input(&layout, &displays));
-        assert_eq!((rows_after[5].buttons[0].label.as_str(), rows_after[5].buttons[1].label.as_str()), ("Hide", "Room"));
-        assert_eq!(rows_after[5].buttons[1].kind, ButtonKind::On);
+        assert_eq!((rows_after[6].buttons[0].label.as_str(), rows_after[6].buttons[1].label.as_str()), ("Hide", "Room"));
+        assert_eq!(rows_after[6].buttons[1].kind, ButtonKind::On);
     }
 
     #[test]
@@ -381,14 +424,16 @@ mod tests {
         let mut displays = view(vec![info(1, "Mac display", false), info(2, "Display 2", true)], true);
         displays.displays[0].measured = Measured { size: Some([3840, 2160]), received_fps: 58.0, decoded_fps: 58.0, mbps: 1.2, decode_ms: 2.0 };
         let rows = rows(&input(&layout, &displays));
-        assert_eq!(rows[5].details, vec!["In the room. Hidden: it costs nothing"]);
+        assert_eq!(rows[6].details, vec!["In the room. Hidden: it costs nothing"]);
         assert_eq!(rows[4].details[0], "In the room. 3840 x 2160 at 58 a second");
         assert!(rows[4].details[1].starts_with("1.2 Mbps, decode 2.0 ms"));
         layout.toggle_pinned(1);
-        // The longer place no longer fits in front of the size: it has a line of its own
+        // The longer place no longer fits in front of the size: it has a line of its own, and a
+        // hand display has no room curve/size sub-row
         let on_hand = self::rows(&input(&layout, &displays));
         assert_eq!(on_hand[4].details[0], "On the left hand");
         assert_eq!(on_hand[4].details[1], "3840 x 2160 at 58 a second");
+        assert_eq!(on_hand[5].title, "Display 2");
     }
 
     #[test]
@@ -429,8 +474,8 @@ mod tests {
         for interface in [Interface::Flat, Interface::ThreeD] {
             let h = |d: &DisplaysView| height(&rows(&input(&layout, d)), interface);
             assert!(h(&few) < h(&many));
-            // Four displays plus keyboard and text zoom still stay within reach
-            assert!(h(&many) < 860.0, "{}", h(&many));
+            // Four displays plus keyboard, text zoom and the shown display's curve/size row stay within reach
+            assert!(h(&many) < 920.0, "{}", h(&many));
         }
         assert_eq!(place_of(&layout, 1), Place::Room);
     }

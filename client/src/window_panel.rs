@@ -74,15 +74,19 @@ pub fn start_window_pose(parent_pose: Pose, slot_index: usize) -> Pose {
 }
 
 /// Pose of the display panel's pointer menu anchored at normalized `at_uv`, clamped inside the
-/// display panel bounds and lifted slightly in front of the panel.
-pub fn pointer_menu_pose(panel_pose: &Pose, panel_size_m: [f32; 2], at_uv: [f32; 2]) -> Pose {
+/// display panel bounds and lifted slightly in front of the flat or curved panel.
+pub fn pointer_menu_pose(panel_pose: &Pose, panel_size_m: [f32; 2], curve_radius: Option<f32>, at_uv: [f32; 2]) -> Pose {
     let half_menu_w = POINTER_MENU_WIDTH_DP * METERS_PER_DP * 0.5;
     let half_menu_h = 0.14;
     let max_x = (panel_size_m[0] * 0.5 - half_menu_w).max(0.0);
     let max_y = (panel_size_m[1] * 0.5 - half_menu_h).max(0.0);
     let local_x = ((at_uv[0].clamp(0.0, 1.0) - 0.5) * panel_size_m[0]).clamp(-max_x, max_x);
     let local_y = ((0.5 - at_uv[1].clamp(0.0, 1.0)) * panel_size_m[1]).clamp(-max_y, max_y);
-    panel_pose.then(&Pose::at([local_x, local_y, POINTER_MENU_LIFT_M]))
+    let clamped_uv = [
+        if panel_size_m[0] > 1e-4 { local_x / panel_size_m[0] + 0.5 } else { 0.5 },
+        if panel_size_m[1] > 1e-4 { 0.5 - local_y / panel_size_m[1] } else { 0.5 },
+    ];
+    crate::loupe::surface_point_pose(panel_pose, panel_size_m, clamped_uv, curve_radius, POINTER_MENU_LIFT_M)
 }
 
 /// Optional launch extra `lift_window` (`U,V`) for automated desk headset proofs: lifts the window
@@ -139,6 +143,7 @@ pub fn DisplayPointerMenu(
     stream: u8,
     panel_pose: Pose,
     panel_size_m: [f32; 2],
+    curve_radius: Option<f32>,
     menu_at: MutableState<Option<[f32; 2]>>,
     loupe_mode: MutableState<LoupeMode>,
 ) {
@@ -159,7 +164,7 @@ pub fn DisplayPointerMenu(
     let current_target = target.get();
     let liftable = offers_lift(current_target.as_ref(), stream).then_some(current_target).flatten();
     let height_dp = if liftable.is_some() { 268.0 } else { 156.0 };
-    let pose = pointer_menu_pose(&panel_pose, panel_size_m, at);
+    let pose = pointer_menu_pose(&panel_pose, panel_size_m, curve_radius, at);
     let modifier = SubspaceModifier::new()
         .size(POINTER_MENU_WIDTH_DP, height_dp)
         .with_pose(pose)

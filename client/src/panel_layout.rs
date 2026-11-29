@@ -88,6 +88,9 @@ pub struct Layout {
     offered: Option<(u64, BTreeSet<u8>)>,
     /// The lifted Mac window IDs currently tracked by the host in this session. Not saved.
     lifted: BTreeSet<u32>,
+    /// True when this layout came from an existing saved `panels:room` preference on disk, so
+    /// displays without an explicit saved curve stay flat instead of changing an existing layout.
+    had_saved_room: bool,
 }
 
 impl Default for Layout {
@@ -100,6 +103,7 @@ impl Default for Layout {
             test: None,
             offered: None,
             lifted: BTreeSet::new(),
+            had_saved_room: false,
         }
     }
 }
@@ -132,9 +136,20 @@ impl Layout {
         let mut layout = Self::default();
         if let Some(text) = room {
             layout.room = text.split(',').filter_map(from_name).collect();
+            layout.had_saved_room = true;
         }
         layout.pinned = pinned.and_then(|text| text.trim().parse().ok()).filter(|stream| (DESKTOP_STREAM..DESKTOP_STREAM + cranvr_proto::message::MAX_DISPLAYS).contains(stream));
         layout
+    }
+
+    /// True when this layout loaded an existing saved room preference.
+    pub fn had_saved_room(&self) -> bool {
+        self.had_saved_room
+    }
+
+    /// True when this layout came from launch test extras (`shown`, `panels=hidden` or `pinned`).
+    pub fn is_test(&self) -> bool {
+        self.test.is_some()
     }
 
     /// The saved text of the room's choice

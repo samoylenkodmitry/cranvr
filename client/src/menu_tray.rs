@@ -115,7 +115,19 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
     let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
     let listed = pages.get();
     let recorded = recording.get();
-    let input = MenuInput { layout: &layout, console_open, displays: &displays_view, wishes, place: state.place.get(), adding: busy, pages: &listed, costs: true, recording: recorded.as_ref(), loupe: state.loupe.get() };
+    let input = MenuInput {
+        layout: &layout,
+        console_open,
+        displays: &displays_view,
+        wishes,
+        place: state.place.get(),
+        adding: busy,
+        pages: &listed,
+        costs: true,
+        recording: recorded.as_ref(),
+        loupe: state.loupe.get(),
+        shapes: state.shapes.get(),
+    };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::ThreeD);
     // The place that the user carried the menu to, else its start. Cranpose keeps a carry's place

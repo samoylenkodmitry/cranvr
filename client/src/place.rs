@@ -28,7 +28,7 @@ fn pose_key(name: &str) -> String {
 /// Whether the launch puts every panel at its default place and keeps no carry, for a test that
 /// aims at the panels where the code puts them: the extra `default_places`. The user's places stay
 /// as they were.
-fn default_places() -> bool {
+pub fn default_places() -> bool {
     use std::sync::OnceLock;
     static DEFAULT: OnceLock<bool> = OnceLock::new();
     *DEFAULT.get_or_init(|| crate::launch::args().boolean("default_places").unwrap_or(false))
@@ -69,6 +69,34 @@ pub fn save_width(name: &str, width: f32) {
     }
     if let Err(e) = preferences().set(&format!("width:{name}"), &format!("{width:.4}")) {
         log::warn!("the width of the {name} panel was not saved: {e}");
+    }
+}
+
+/// Whether the user chose a curved cylinder (`Some(true)`) or a flat quad (`Some(false)`) for
+/// the display panel `name`, or `None` when no curve choice was saved yet.
+pub fn saved_curved(name: &str) -> Option<bool> {
+    if default_places() {
+        return None;
+    }
+    preferences().get(&format!("curve:{name}")).and_then(|text| curve_from_text(&text))
+}
+
+/// Keeps whether the display panel `name` is curved for the next start.
+pub fn save_curved(name: &str, curved: bool) {
+    if default_places() {
+        return;
+    }
+    let value = if curved { "on" } else { "off" };
+    if let Err(e) = preferences().set(&format!("curve:{name}"), value) {
+        log::warn!("the curve of the {name} panel was not saved: {e}");
+    }
+}
+
+fn curve_from_text(text: &str) -> Option<bool> {
+    match text.trim() {
+        "on" | "true" | "1" => Some(true),
+        "off" | "false" | "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -191,5 +219,12 @@ mod tests {
         let modifier = movable("test", SubspaceModifier::new().size(760.0, 840.0), pose, |_| {});
         assert_eq!(modifier.pose(), pose);
         assert_eq!(modifier.size_or([0.0, 0.0]), [760.0, 840.0]);
+    }
+
+    #[test]
+    fn curve_text_parses_on_and_off_and_rejects_garbage() {
+        assert_eq!(curve_from_text("on"), Some(true));
+        assert_eq!(curve_from_text("off"), Some(false));
+        assert_eq!(curve_from_text("garbage"), None);
     }
 }

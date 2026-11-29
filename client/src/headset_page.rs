@@ -63,6 +63,8 @@ fn request_of(action: MenuAction) -> Option<(&'static str, Option<String>)> {
         MenuAction::ToggleLoupe => Some(("headset.loupe", None)),
         MenuAction::ToggleZoom => Some(("headset.zoom", None)),
         MenuAction::DropWindow(window_id) => Some(("headset.drop_window", Some(window_id.to_string()))),
+        MenuAction::ToggleCurve(stream) => Some(("headset.curve", display(stream))),
+        MenuAction::StepDisplaySize(stream) => Some(("headset.size", display(stream))),
         // The Mac's window has its own Record button
         MenuAction::OpenPage(_) | MenuAction::ToggleRecording => None,
     }
@@ -154,6 +156,8 @@ pub fn remote(request: &Request) -> Option<Remote> {
         "headset.loupe" => Remote::Menu(MenuAction::ToggleLoupe),
         "headset.zoom" => Remote::Menu(MenuAction::ToggleZoom),
         "headset.drop_window" => Remote::Menu(MenuAction::DropWindow(subject.as_deref()?.parse().ok()?)),
+        "headset.curve" => Remote::Menu(MenuAction::ToggleCurve(display()?)),
+        "headset.size" => Remote::Menu(MenuAction::StepDisplaySize(display()?)),
         "headset.menu" => Remote::OpenMenu,
         "headset.disconnect" => Remote::Disconnect,
         "headset.exit" => Remote::Exit,

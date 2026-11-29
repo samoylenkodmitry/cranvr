@@ -152,6 +152,15 @@ pub fn install_once() {
             desktop_pointers(pitch);
             return;
         }
+        if args.string("scripted_pointer") == Some("curve_click") {
+            let uv = args
+                .string("scripted_click")
+                .and_then(|s| s.split_once(','))
+                .and_then(|(u, v)| Some([u.trim().parse::<f32>().ok()?, v.trim().parse::<f32>().ok()?]))
+                .unwrap_or([0.85, 0.5]);
+            curve_click_pointer(uv);
+            return;
+        }
         if args.string("scripted_pointer") == Some("hand") {
             turning_left_hand();
             return;
@@ -471,14 +480,14 @@ fn step(seconds: f32, buttons: ScriptedButtons) -> (Duration, ScriptedButtons) {
 /// | 9.0 to 10.5 | X at 9.5, which the host ignores | the trigger held, so the left button drags |
 /// | 11.0 | | the thumbstick back: scroll down |
 fn desktop_pointers(pitch: f32) {
-    let (start, width) = crate::display_panel::start_panel();
+    let (start, width, curve_radius) = crate::display_panel::start_panel();
     // The panel stands in a subspace that follows the head: its origin lies a meter ahead of the
     // head, which the room's origin is
     let head = SubspaceModifier::new().rotate(pitch, 0.0, 0.0).pose();
     let panel = head.then(&Pose::at([0.0, 0.0, -1.0])).then(&start);
     // The picture is 16 by 9, as a Mac's display is
     let size_m = [width, width * 9.0 / 16.0];
-    let on_panel = |u: f32, v: f32| panel.then(&Pose::at([(u - 0.5) * size_m[0], (0.5 - v) * size_m[1], 0.0])).position;
+    let on_panel = |u: f32, v: f32| crate::loupe::surface_point_pose(&panel, size_m, [u, v], curve_radius, 0.0).position;
     let hand_at = |x: f32| head.then(&Pose::at([x, -0.35, -0.3])).position;
     let rest = ScriptedButtons::default();
     let hold = |controller: ScriptedController, steps: &[(Duration, ScriptedButtons)]| steps.iter().fold(controller, |c, (length, buttons)| c.holding(*length, *buttons));
@@ -522,6 +531,27 @@ fn desktop_pointers(pitch: f32) {
     script_controller(right);
 }
 
+/// Plays `scripted_pointer=curve_click`: aims the right controller from near the head straight at
+/// normalized `[u, v]` on the first display panel (flat or curved) and pulls the trigger every 4 s
+/// so a dry-run host logs the exact Mac point that the ray hit.
+fn curve_click_pointer(uv: [f32; 2]) {
+    let (start, width, curve_radius) = crate::display_panel::start_panel();
+    let panel = Pose::at([0.0, 0.0, -1.0]).then(&start);
+    let size_m = [width, width * 9.0 / 16.0];
+    let target = crate::loupe::surface_point_pose(&panel, size_m, uv, curve_radius, 0.0).position;
+    let origin = [0.0, -0.25, -0.2];
+    let rest = ScriptedButtons::default();
+    let pull = ScriptedButtons { trigger: 1.0, ..rest };
+    let right = ScriptedController::new(Hand::Right, origin, target)
+        .holding(Duration::from_millis(2500), rest)
+        .holding(Duration::from_millis(400), pull)
+        .holding(Duration::from_millis(1100), rest)
+        .repeating();
+    log::info!("scripted curve_click: uv={uv:?}, radius={curve_radius:?}, origin={origin:?}, target={target:?}");
+    script_controller(missing(Hand::Left));
+    script_controller(right);
+}
+
 /// The time that a menu check waits for the link and the host's mapping before its first press
 const MENU_WAIT: Duration = Duration::from_secs(6);
 /// Where the menu check's right controller stands, in meters from the head's start, and where its
@@ -536,7 +566,7 @@ fn empty_menu_height() -> f32 {
     use crate::{displays::DisplaysView, menu_place::MenuPlace, panel_layout::Layout};
     let layout = Layout::default();
     let displays = DisplaysView::default();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &[], costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &[], costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off, shapes: Default::default() };
     menu_model::height(&menu_model::rows(&input), crate::hub::hub().console().interface)
 }
 
@@ -880,7 +910,7 @@ fn pages_script(menu: &crate::console::Menu) -> Option<ScriptedController> {
     let pages = menu.listed();
     let layout = Layout::default();
     let displays_view = displays().menu_view();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off, shapes: Default::default() };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, local.interface);
     // The place of the button of the page `index` in the hand menu
@@ -998,7 +1028,7 @@ fn ui3d_script(menu: &crate::console::Menu) -> Option<ScriptedController> {
     let pages = menu.listed();
     let layout = Layout::default();
     let displays_view = displays().menu_view();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off, shapes: Default::default() };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, local.interface);
     // The left controller holds the menu at its usual distance (`UI3D_LEFT_AT`)
@@ -1100,7 +1130,7 @@ fn record_row_script(menu: &crate::console::Menu) -> Option<ScriptedController> 
     // The row's button in the menu of the Mac's state `state`: the row is taller while a recording
     // runs, and the menu with it
     let button = |state: &Recording| {
-        let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: Some(state), loupe: crate::loupe::LoupeMode::Off };
+        let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: Some(state), loupe: crate::loupe::LoupeMode::Off, shapes: Default::default() };
         let rows = menu_model::rows(&input);
         let height = menu_model::height(&rows, Interface::Flat);
         let [x, y] = menu_model::button_center(&rows, menu_model::MenuAction::ToggleRecording, Interface::Flat)?;
@@ -1375,7 +1405,7 @@ fn touch_walk(hand: Hand) {
     let gem_at = crate::record_gem::ON_CONTROLLER;
     let gem = FacePoint { at: [(base[0] + gem_at[0]) / 1000.0, (base[1] + gem_at[1]) / 1000.0, -1.0 + (base[2] + gem_at[2]) / 1000.0], front: [0.0, 0.0, 1.0] };
     // The middle of the upper half of the first display's panel, clear of the console below it
-    let (display_pose, width) = crate::display_panel::start_panel();
+    let (display_pose, width, _) = crate::display_panel::start_panel();
     let display = FacePoint::on(&view.then(&display_pose), [0.0, width * 9.0 / 16.0 / 4.0]);
     let ms = Duration::from_millis;
     let touches: [(&str, FacePoint, Duration); 7] = [

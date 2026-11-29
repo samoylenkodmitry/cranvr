@@ -12,7 +12,19 @@ use cranvr_proto::message::DisplayInfo;
 
 fn input_rows(layout: &Layout, displays: &DisplaysView) -> Vec<MenuRow> {
     let pages = [("stream".to_string(), "Stream".to_string())];
-    rows(&MenuInput { layout, console_open: true, displays, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: false, recording: None, loupe: LoupeMode::Off })
+    rows(&MenuInput {
+        layout,
+        console_open: true,
+        displays,
+        wishes: Default::default(),
+        place: MenuPlace::Hand(cranvr_common::controls::Hand::Left),
+        adding: false,
+        pages: &pages,
+        costs: false,
+        recording: None,
+        loupe: LoupeMode::Off,
+        shapes: Default::default(),
+    })
 }
 
 fn displays() -> DisplaysView {
@@ -34,19 +46,21 @@ fn the_headsets_page_has_its_panels_its_displays_with_their_place_and_its_action
     let rows: Vec<&Buttons> = page.items.iter().filter_map(|item| if let Item::Buttons(row) = item { Some(row) } else { None }).collect();
     let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
     // The pages of the Mac are the Mac's own, so their row stays out
-    assert_eq!(titles, ["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "Display 2", "Text zoom", "", ""]);
+    assert_eq!(titles, ["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", "Text zoom", "", ""]);
     // A display says where it stands and whether it shows, not its cost, which changes every second
     assert_eq!(rows[4].detail, "In the room. Shown");
-    assert_eq!(rows[5].detail, "In the room. Hidden");
+    assert!(rows[5].buttons[0].runs("headset.curve", Some("1")));
+    assert!(rows[5].buttons[1].runs("headset.size", Some("1")));
+    assert_eq!(rows[6].detail, "In the room. Hidden");
     assert!(rows[0].buttons[0].runs("headset.panel", Some("console")));
     assert_eq!(rows[0].buttons[0].label, "Hide", "the console is open");
     assert!(rows[3].buttons[0].runs("headset.panel", Some("keyboard")));
     assert_eq!(rows[3].buttons[0].label, "Show", "the keyboard starts hidden");
-    assert!(rows[5].buttons[2].runs("headset.remove", Some("2")));
-    assert!(rows[6].buttons[0].runs("headset.loupe", None));
-    assert!(rows[6].buttons[1].runs("headset.zoom", None));
-    assert!(rows[7].buttons[0].runs("headset.add_display", None));
-    assert!(rows[8].buttons.iter().any(|button| button.runs("headset.exit", None)));
+    assert!(rows[6].buttons[2].runs("headset.remove", Some("2")));
+    assert!(rows[7].buttons[0].runs("headset.loupe", None));
+    assert!(rows[7].buttons[1].runs("headset.zoom", None));
+    assert!(rows[8].buttons[0].runs("headset.add_display", None));
+    assert!(rows[9].buttons.iter().any(|button| button.runs("headset.exit", None)));
 }
 
 #[test]
