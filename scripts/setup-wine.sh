@@ -186,11 +186,17 @@ if [[ -f ${prefix}/drive_c/wine-patched/hlsl_compile.exe ]]; then
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/gl_compat_check.exe ]]; then
-    print "Checking that an OpenGL program that asks for the compatibility profile draws with GLSL 1.10"
+    print "Checking that OpenGL uses core 4.1 by default and keeps legacy 2.1 when CRANVR_GL_LEGACY=1 is set"
     gl_out=$(cd "${prefix}/drive_c/wine-patched" && MVK_CONFIG_LOG_LEVEL=0 "${wine_root}/bin/wine" ./gl_compat_check.exe 2>&1 || true)
-    if [[ ${gl_out} != *"gl_compat_check: PASS"* ]]; then
+    if [[ ${gl_out} != *"gl_compat_check: PASS"* ]] || [[ ${gl_out} != *"Legacy OpenGL (2.1)"* ]]; then
         print -u2 "FAIL: gl_compat_check.exe (run it by hand for details):"
         print -u2 -r -- "${gl_out}"
+        exit 1
+    fi
+    gl_legacy_out=$(cd "${prefix}/drive_c/wine-patched" && CRANVR_GL_LEGACY=1 MVK_CONFIG_LOG_LEVEL=0 "${wine_root}/bin/wine" ./gl_compat_check.exe --legacy 2>&1 || true)
+    if [[ ${gl_legacy_out} != *"gl_compat_check: PASS"* ]]; then
+        print -u2 "FAIL: gl_compat_check.exe --legacy (run it by hand for details):"
+        print -u2 -r -- "${gl_legacy_out}"
         exit 1
     fi
 fi

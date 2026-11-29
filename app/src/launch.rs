@@ -64,6 +64,11 @@ pub struct GameOptions {
     pub direct3d_args: String,
     /// The game's own window on the Mac: None follows [`WineOptions::mac_window`] (see [`window`])
     pub window: Option<Window>,
+    /// Keep legacy OpenGL 2.1 for a context request that asks for no version (`CRANVR_GL_LEGACY=1`,
+    /// cranvr's Wine patch 0010). Off by default: a plain `wglCreateContext` gets OpenGL 4.1 core
+    /// profile so modern OpenGL VR games can use GLSL 1.50 and MSAA textures. Turn this on for an
+    /// older OpenGL program that draws with fixed-function calls (`glBegin`, matrix stack, `glLight`).
+    pub legacy_opengl: bool,
 }
 
 /// The size of a game's own window on the Mac.
@@ -322,6 +327,9 @@ pub fn environment(wine: &WineOptions, game: &GameOptions) -> Vec<(String, Strin
     }
     if game.eye_one_pass {
         vars.push(("DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER".to_owned(), "1".to_owned()));
+    }
+    if game.legacy_opengl {
+        vars.push(("CRANVR_GL_LEGACY".to_owned(), "1".to_owned()));
     }
     let overrides: Vec<&str> = [wine.dll_overrides.trim(), game.dll_overrides.trim()].into_iter().filter(|o| !o.is_empty()).collect();
     if !overrides.is_empty() {

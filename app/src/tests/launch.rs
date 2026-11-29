@@ -64,6 +64,20 @@ fn both_eyes_in_one_pass_reaches_the_environment_and_a_reason_without_it_is_a_le
 }
 
 #[test]
+fn legacy_opengl_reaches_the_environment_and_stays_off_by_default() {
+    let default = GameOptions::default();
+    assert!(!default.legacy_opengl);
+    assert!(!environment(&WineOptions::default(), &default).iter().any(|(name, _)| name == "CRANVR_GL_LEGACY"));
+    let legacy = GameOptions { legacy_opengl: true, ..Default::default() };
+    assert!(!legacy.is_default());
+    assert!(environment(&WineOptions::default(), &legacy).contains(&("CRANVR_GL_LEGACY".to_owned(), "1".to_owned())));
+    assert!(summary(&WineOptions::default(), &legacy, None).contains("CRANVR_GL_LEGACY=1"));
+    let text = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(serde_json::from_str::<GameOptions>(&text).unwrap(), legacy);
+    assert!(!serde_json::from_str::<GameOptions>(r#"{"args": "-x"}"#).unwrap().legacy_opengl);
+}
+
+#[test]
 fn a_game_s_options_reach_its_environment_and_arguments() {
     let game = GameOptions {
         eye_per_pass: true,

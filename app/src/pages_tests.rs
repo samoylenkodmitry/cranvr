@@ -102,6 +102,16 @@ fn a_game_s_page_shows_and_sets_its_vr_system_and_its_eyes_and_cranvrs_reason() 
     apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.eye_one_pass", "on").of(program.clone()));
     let options = &settings.launch[&program];
     assert!(options.eye_one_pass && !options.eye_per_pass && !options.eye_one_pass_declined);
+    // Legacy OpenGL (2.1) starts off, adds CRANVR_GL_LEGACY=1 when on, and leaves no entry when turned back off
+    let plain = steam::program(&added()).unwrap();
+    assert_eq!(page(&super::pages(&settings, &model_with(games.to_vec())), &game_page(&plain)).find("game.legacy_opengl", Some(&plain)).and_then(Item::value), Some("off"));
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.legacy_opengl", "on").of(plain.clone()));
+    assert!(out.changed && !out.restart && settings.launch[&plain].legacy_opengl);
+    let pages_legacy = super::pages(&settings, &model_with(games.to_vec()));
+    assert_eq!(page(&pages_legacy, &game_page(&plain)).find("game.legacy_opengl", Some(&plain)).and_then(Item::value), Some("on"));
+    assert!(page(&pages_legacy, &game_page(&plain)).items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("CRANVR_GL_LEGACY=1"))));
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.legacy_opengl", "off").of(plain.clone()));
+    assert!(out.changed && !out.restart && !settings.launch.contains_key(&plain));
     // A word that is no VR system, and a game that is not installed, change nothing
     let before = settings.clone();
     assert!(apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.openvr", "oculus").of(program.clone())).refused.is_some());

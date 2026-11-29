@@ -19,7 +19,8 @@
 # Environment: CRANVR_MAX_MSAA caps the MSAA samples a game may use (default: the app's setting, else
 # 2; 0 for no cap). The script applies no option of a particular game: set them yourself, as the
 # app's launch options do, for example BASALT_MAX_ARRAY_SIZE=1 for a game whose right eye stays
-# black, or WINEDLLOVERRIDES='winhttp=n,b' for a mod loader that does not start without its winhttp.dll
+# black, CRANVR_GL_LEGACY=1 for an older OpenGL game that needs legacy 2.1 fixed-function calls, or
+# WINEDLLOVERRIDES='winhttp=n,b' for a mod loader that does not start without its winhttp.dll
 # (BSIPA, which patches the game's files, does start without it and starts twice with it).
 #
 # Examples:

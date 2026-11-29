@@ -1,17 +1,19 @@
 diff --git i/dlls/opengl32/make_opengl w/dlls/opengl32/make_opengl
-index e3ee427..86d2d8c 100755
+index 3dec39c..992fadd 100755
 --- i/dlls/opengl32/make_opengl
 +++ w/dlls/opengl32/make_opengl
-@@ -221,6 +221,15 @@ sub manual_unix_thunks($)
+@@ -217,6 +217,17 @@ sub manual_unix_thunks($)
      return "glReadPixels"                   if $name =~ /^glReadPixels/;
      return "glGetFramebufferParameteriv"    if $name =~ /^glGetFramebufferParameteriv/;
  
++    return "glBegin"                        if $name =~ /^glBegin$/;
 +    return "glBindBuffer"                   if $name =~ /^glBindBuffer(?:ARB)?$/;
 +    return "glBindVertexArray"              if $name =~ /^glBindVertexArray$/;
 +    return "glDeleteBuffers"                if $name =~ /^glDeleteBuffers(?:ARB)?$/;
 +    return "glDeleteVertexArrays"           if $name =~ /^glDeleteVertexArrays$/;
 +    return "glDrawArrays"                   if $name =~ /^glDrawArrays$/;
 +    return "glDrawElements"                 if $name =~ /^glDrawElements$/;
++    return "glMatrixMode"                   if $name =~ /^glMatrixMode$/;
 +    return "glVertexAttribIPointer"         if $name =~ /^glVertexAttribIPointer$/;
 +    return "glVertexAttribPointer"          if $name =~ /^glVertexAttribPointer(?:ARB)?$/;
 +
@@ -19,9 +21,18 @@ index e3ee427..86d2d8c 100755
      return "wglCreateContextAttribsARB"     if $name =~ /^wglCreateContextAttribs/;
      return "wglCreateContext"               if $name =~ /^wglCreateContext/;
 diff --git i/dlls/opengl32/unix_thunks.c w/dlls/opengl32/unix_thunks.c
-index 4a556c0..42b88d4 100644
+index ad93a86..54abcb6 100644
 --- i/dlls/opengl32/unix_thunks.c
 +++ w/dlls/opengl32/unix_thunks.c
+@@ -120,7 +120,7 @@ static NTSTATUS gl_glBegin( void *args )
+     struct glBegin_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glBegin) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBegin( params->mode );
++    wrap_glBegin( params->teb, params->mode, funcs->p_glBegin );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
 @@ -735,7 +735,7 @@ static NTSTATUS gl_glDrawArrays( void *args )
      struct glDrawArrays_params *params = args;
      const struct opengl_funcs *funcs = params->teb->glTable;
@@ -37,6 +48,15 @@ index 4a556c0..42b88d4 100644
      if (!funcs->p_glDrawElements) return STATUS_NOT_IMPLEMENTED;
 -    funcs->p_glDrawElements( params->mode, params->count, params->type, params->indices );
 +    wrap_glDrawElements( params->teb, params->mode, params->count, params->type, params->indices, funcs->p_glDrawElements );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -1793,7 +1793,7 @@ static NTSTATUS gl_glMatrixMode( void *args )
+     struct glMatrixMode_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glMatrixMode) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glMatrixMode( params->mode );
++    wrap_glMatrixMode( params->teb, params->mode, funcs->p_glMatrixMode );
      set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
      return STATUS_SUCCESS;
  }
@@ -121,6 +141,15 @@ index 4a556c0..42b88d4 100644
      set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
      return STATUS_SUCCESS;
  }
+@@ -33834,7 +33834,7 @@ static NTSTATUS wow64_gl_glBegin( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glBegin) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBegin( params->mode );
++    wrap_glBegin( teb, params->mode, funcs->p_glBegin );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
 @@ -34852,7 +34852,7 @@ static NTSTATUS wow64_gl_glDrawArrays( void *args )
      TEB *teb = get_teb64( params->teb );
      const struct opengl_funcs *funcs = teb->glTable;
@@ -136,6 +165,15 @@ index 4a556c0..42b88d4 100644
      if (!funcs->p_glDrawElements) return STATUS_NOT_IMPLEMENTED;
 -    funcs->p_glDrawElements( params->mode, params->count, params->type, ULongToPtr(params->indices) );
 +    wrap_glDrawElements( teb, params->mode, params->count, params->type, ULongToPtr(params->indices), funcs->p_glDrawElements );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -36601,7 +36601,7 @@ static NTSTATUS wow64_gl_glMatrixMode( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glMatrixMode) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glMatrixMode( params->mode );
++    wrap_glMatrixMode( teb, params->mode, funcs->p_glMatrixMode );
      set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
      return STATUS_SUCCESS;
  }
@@ -203,33 +241,36 @@ index 4a556c0..42b88d4 100644
      return STATUS_SUCCESS;
  }
 diff --git i/dlls/opengl32/unix_thunks.h w/dlls/opengl32/unix_thunks.h
-index 19889b8..edcc8fa 100644
+index 77c5b81..5a5d260 100644
 --- i/dlls/opengl32/unix_thunks.h
 +++ w/dlls/opengl32/unix_thunks.h
-@@ -57,3 +57,12 @@ extern void wow64_glNamedBufferStorage( TEB *teb, GLuint buffer, GLsizeiptr size
+@@ -54,3 +54,14 @@ extern void wow64_glNamedBufferStorage( TEB *teb, GLuint buffer, GLsizeiptr size
  extern GLboolean wow64_glUnmapBuffer( TEB *teb, GLenum target, PFN_glUnmapBuffer func );
  extern GLboolean wow64_glUnmapNamedBuffer( TEB *teb, GLuint buffer, PFN_glUnmapNamedBuffer func );
  #endif
 +
++extern void wrap_glBegin( TEB *teb, GLenum mode, PFN_glBegin func );
 +extern void wrap_glBindBuffer( TEB *teb, GLenum target, GLuint buffer, PFN_glBindBuffer func );
 +extern void wrap_glBindVertexArray( TEB *teb, GLuint array, PFN_glBindVertexArray func );
 +extern void wrap_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDeleteBuffers func );
 +extern void wrap_glDeleteVertexArrays( TEB *teb, GLsizei n, const GLuint *arrays, PFN_glDeleteVertexArrays func );
 +extern void wrap_glDrawArrays( TEB *teb, GLenum mode, GLint first, GLsizei count, PFN_glDrawArrays func );
 +extern void wrap_glDrawElements( TEB *teb, GLenum mode, GLsizei count, GLenum type, const void *indices, PFN_glDrawElements func );
++extern void wrap_glMatrixMode( TEB *teb, GLenum mode, PFN_glMatrixMode func );
 +extern void wrap_glVertexAttribIPointer( TEB *teb, GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer, PFN_glVertexAttribIPointer func );
 +extern void wrap_glVertexAttribPointer( TEB *teb, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer, PFN_glVertexAttribPointer func );
 diff --git i/dlls/opengl32/unix_wgl.c w/dlls/opengl32/unix_wgl.c
-index ad53742..c7f8d7e 100644
+index 762c315..1a448c7 100644
 --- i/dlls/opengl32/unix_wgl.c
 +++ w/dlls/opengl32/unix_wgl.c
-@@ -150,6 +150,27 @@ struct context
+@@ -148,6 +148,28 @@ struct context
      GLuint draw_fbo;                            /* currently bound draw FBO name */
      GLuint read_fbo;                            /* currently bound read FBO name */
      GLboolean has_viewport;                     /* whether viewport has been initialized */
 +
 +    /* Compatibility GL_EXTENSIONS, VAO 0 and client-side vertex/index arrays for core profile contexts */
 +    BOOL is_core_profile;
++    BOOL warned_fixed_function;
 +    GLuint default_vao;
 +    GLuint app_vao;
 +    GLuint array_buffer;
@@ -251,7 +292,7 @@ index ad53742..c7f8d7e 100644
  };
  
  struct buffer
-@@ -792,6 +813,13 @@ static BOOL get_integer( TEB *teb, GLenum pname, GLint *data )
+@@ -790,6 +812,13 @@ static BOOL get_integer( TEB *teb, GLenum pname, GLint *data )
      case GL_READ_FRAMEBUFFER_BINDING:
          *data = ctx->read_fbo;
          return TRUE;
@@ -265,7 +306,7 @@ index ad53742..c7f8d7e 100644
      case GL_DEVICE_NODE_MASK_EXT:
          if (!funcs->p_query_renderer) break;
          return funcs->p_query_renderer( pname, data );
-@@ -815,11 +843,125 @@ void wrap_glGetUnsignedBytevEXT( TEB *teb, GLenum pname, GLubyte *data, PFN_glGe
+@@ -813,11 +842,125 @@ void wrap_glGetUnsignedBytevEXT( TEB *teb, GLenum pname, GLubyte *data, PFN_glGe
      return p_glGetUnsignedBytevEXT( pname, data );
  }
  
@@ -391,7 +432,7 @@ index ad53742..c7f8d7e 100644
      if ((ret = p_glGetString( name )))
      {
          if (name == GL_VENDOR && funcs->p_wglQueryCurrentRendererStringWINE)
-@@ -1086,6 +1228,21 @@ static void make_context_current( TEB *teb, const struct opengl_funcs *funcs, HD
+@@ -1084,6 +1227,21 @@ static void make_context_current( TEB *teb, const struct opengl_funcs *funcs, HD
  
      funcs->p_init_extensions( client->extensions );
  
@@ -413,7 +454,7 @@ index ad53742..c7f8d7e 100644
      if (client->major_version >= 3)
      {
          GLint extensions_count;
-@@ -1145,6 +1302,7 @@ static void free_context( struct context *ctx )
+@@ -1143,6 +1301,7 @@ static void free_context( struct context *ctx )
  {
      free( ctx->wow64_version );
      free( ctx->extensions );
@@ -421,7 +462,7 @@ index ad53742..c7f8d7e 100644
      free( ctx->attribs );
      free( ctx );
  }
-@@ -1644,6 +1802,294 @@ void wrap_glClear( TEB *teb, GLbitfield mask, PFN_glClear p_glClear )
+@@ -1263,6 +1422,315 @@ void wrap_glClear( TEB *teb, GLbitfield mask, PFN_glClear p_glClear )
      resolve_default_fbo( teb, FALSE );
  }
  
@@ -713,10 +754,31 @@ index ad53742..c7f8d7e 100644
 +    p_glDrawElements( mode, count, type, indices );
 +}
 +
++static void warn_fixed_function( struct context *ctx, const char *func )
++{
++    if (!ctx || !ctx->is_core_profile || ctx->warned_fixed_function) return;
++    ctx->warned_fixed_function = TRUE;
++    fprintf( stderr, "cranvr: fixed-function OpenGL call (%s) in a core profile context; "
++                     "turn on \"Legacy OpenGL (2.1)\" in the game's Options if the picture stays blank\n", func );
++    fflush( stderr );
++}
++
++void wrap_glBegin( TEB *teb, GLenum mode, PFN_glBegin p_glBegin )
++{
++    warn_fixed_function( get_current_context( teb, NULL, NULL ), "glBegin" );
++    p_glBegin( mode );
++}
++
++void wrap_glMatrixMode( TEB *teb, GLenum mode, PFN_glMatrixMode p_glMatrixMode )
++{
++    warn_fixed_function( get_current_context( teb, NULL, NULL ), "glMatrixMode" );
++    p_glMatrixMode( mode );
++}
++
  void wrap_glDrawPixels( TEB *teb, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels, PFN_glDrawPixels p_glDrawPixels )
  {
      flush_context( teb, NULL );
-@@ -2640,6 +3086,12 @@ void wow64_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDe
+@@ -2259,6 +2727,12 @@ void wow64_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDe
      pthread_mutex_lock( &wgl_lock );
  
      p_glDeleteBuffers( n, buffers );
