@@ -776,36 +776,44 @@ fn an_unknown_headset_waits_for_the_user_and_connects_when_the_user_allows_it() 
 }
 
 #[test]
-fn a_forgotten_headset_goes_from_the_list_and_its_next_link_asks_for_allow() {
+fn a_forgotten_headset_ends_its_link_and_its_next_link_asks_for_allow() {
     let port = free_port();
     let (pairings, mut events, headset) = asking_host(port, Duration::from_secs(30));
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let first = identity();
     let second = cranvr_proto::identity::Identity::from_seed([8; 32]);
-    let (first_key, second_key) = (first.public_key(), second.public_key());
+    let third = cranvr_proto::identity::Identity::from_seed([9; 32]);
+    let (first_key, second_key, third_key) = (first.public_key(), second.public_key(), third.public_key());
     pairings.add(&first_key, "First Quest");
     pairings.add(&second_key, "Second Quest");
-    // Paired headsets connect with no approval
+    pairings.add(&third_key, "Third Quest");
+
+    // Hold First Quest's link open while forgetting another paired headset: First Quest stays connected.
     let link = ClientLink::connect(addr, &caps("First Quest"), &first, None, Duration::from_secs(10)).unwrap();
     wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
-    link.duplex.close();
-    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
-
-    // Forgetting the first headset drops it from memory, the file and the status line without a restart
     let cable = AtomicBool::new(true);
     let mut emitted = Vec::new();
+    apply_command(Command::Forget(third_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
+    assert_eq!(emitted.len(), 1);
+    assert!(!matches!(events.next(Duration::from_millis(150)), Ok(Event::Disconnected)), "forgetting another headset keeps this link up");
+
+    // Forgetting the connected headset ends its running link at once and drops it without a host restart.
+    let started = Instant::now();
     apply_command(Command::Forget(first_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
+    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
+    assert!(started.elapsed() < Duration::from_secs(1), "running link did not end at once: {:?}", started.elapsed());
     let remaining = json!([{"key": to_hex(&second_key), "name": "Second Quest"}]);
     assert_eq!(status_line(port, &pairings)["paired"], remaining);
-    assert_eq!(emitted.len(), 1);
-    assert_eq!((emitted[0]["port"].as_u64(), &emitted[0]["paired"]), (Some(u64::from(port)), &remaining));
+    assert_eq!(emitted.len(), 2);
+    assert_eq!((emitted[1]["port"].as_u64(), &emitted[1]["paired"]), (Some(u64::from(port)), &remaining));
     // Forgetting a key that is no longer paired emits no new status line
     apply_command(Command::Forget(first_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
-    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted.len(), 2);
     let text = std::fs::read_to_string(std::env::temp_dir().join(format!("cranvr-native-test-{port}-{}", std::process::id())).join("paired-headsets.txt")).unwrap();
     assert!(!text.contains(&to_hex(&first_key)) && text.contains(&to_hex(&second_key)), "{text}");
+    link.duplex.close();
 
-    // The second headset still connects with no approval
+    // The remaining paired headset still connects with no approval
     let link = ClientLink::connect(addr, &caps("Second Quest"), &second, None, Duration::from_secs(10)).unwrap();
     wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
     link.duplex.close();

@@ -366,7 +366,12 @@ fn apply_command(
         }
         Command::Forget(key) => match pairings.forget(&key) {
             Some(name) => {
-                info!("Native protocol: forgot {name} ({})", to_hex(&key[..4]));
+                let ended = headset.disconnect_key(&key);
+                if ended {
+                    info!("Native protocol: forgot {name} ({}) and ended its link", to_hex(&key[..4]));
+                } else {
+                    info!("Native protocol: forgot {name} ({})", to_hex(&key[..4]));
+                }
                 emit(status_line(port, pairings));
             }
             None => info!("Native protocol: no paired headset has the key {}", to_hex(&key[..4])),
@@ -1839,6 +1844,15 @@ impl Headset for Native {
                 false
             }
         }
+    }
+
+    fn disconnect_key(&self, key: &[u8; KEY_LEN]) -> bool {
+        let Some(session) = self.shared.session().filter(|session| session.link.client_key == *key) else {
+            return false;
+        };
+        session.link.duplex.send_control(&HostMsg::Bye).ok();
+        session.stop();
+        true
     }
 
     fn take_stats(&self) -> Option<Value> {
