@@ -416,7 +416,7 @@ fn the_desktop_page_shows_the_2x_display_and_main_display_choices_together() {
         panic!("missing virtual_display choice");
     }
     if let Some(Item::Toggle(toggle)) = desktop.find("vr_main_display", None) {
-        assert!(!toggle.on && toggle.hint.contains("windows"), "{toggle:?}");
+        assert!(!toggle.on && toggle.hint.contains("new windows"), "{toggle:?}");
     } else {
         panic!("missing vr_main_display toggle");
     }

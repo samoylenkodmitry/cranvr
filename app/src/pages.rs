@@ -281,7 +281,7 @@ const DESKTOP_SETTINGS: &[Setting] = &[
         id: "virtual_display",
         label: "Screen in VR",
         restarts: true,
-        hint: |_| "The headset shows your main display as it is. An added display draws macOS at 2x scale, so small text is twice as large in pixels and sharper in VR. Drag windows onto it, or use the switch below to move windows there while the headset is on.",
+        hint: |_| "The headset shows your main display as it is. An added display draws macOS at 2x scale, so small text is twice as large in pixels and sharper in VR. Drag windows onto it, or use the switch below so the menu bar, the Dock and new windows open there while the headset is on.",
         kind: Kind::Choice {
             options: |_, _| VIRTUAL_DISPLAYS.iter().map(|(value, label, _)| Opt::new(*value, *label)).collect(),
             get: |s| VIRTUAL_DISPLAYS.iter().find(|(_, _, size)| *size == s.virtual_display).map_or("main", |(value, _, _)| value).into(),
@@ -297,7 +297,7 @@ const DESKTOP_SETTINGS: &[Setting] = &[
         id: "vr_main_display",
         label: "Main display while the headset is on",
         restarts: true,
-        hint: |_| "Moves the menu bar, the Dock and your windows onto the added 2x display while the headset is on. New windows open there too. Your displays and windows return when the headset leaves.",
+        hint: |_| "As the main display, the added 2x display gets the menu bar, the Dock and new windows, Steam's too. Your other displays go back when the headset leaves.",
         kind: Kind::Toggle {
             get: |s| s.virtual_display.is_some() && s.vr_main_display,
             set: |s, on| {
