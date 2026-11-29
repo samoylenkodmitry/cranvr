@@ -974,14 +974,23 @@ fn mac_page(model: &Model) -> Page {
     if let Some(problem) = &model.settings_problem {
         items.push(Item::Text { text: problem.clone(), tone: Tone::Warn });
     }
-    let paired = match &model.native {
-        None => "The host tells which headsets are paired while it runs.".to_string(),
-        Some(native) if native.paired.is_empty() => "No headset is paired yet.".to_string(),
-        Some(native) => format!("Paired headsets: {}", native.paired.join(", ")),
-    };
-    items.push(Item::Text { text: paired, tone: Tone::Normal });
-    if model.native.as_ref().is_some_and(|native| !native.paired.is_empty()) {
-        items.push(Item::Text { text: format!("To forget a headset, delete its line in paired-headsets.txt in {} and restart the host.", crate::backend::config_dir().display()), tone: Tone::Muted });
+    match &model.native {
+        None => items.push(Item::Text { text: "The host tells which headsets are paired while it runs.".into(), tone: Tone::Normal }),
+        Some(native) if native.paired.is_empty() => items.push(Item::Text { text: "No headset is paired yet.".into(), tone: Tone::Normal }),
+        Some(native) => {
+            items.push(Item::Heading { text: "Paired headsets".into() });
+            for headset in &native.paired {
+                let duplicate = native.paired.iter().filter(|other| other.name == headset.name).count() > 1;
+                let detail = if duplicate { headset.key.get(..8).unwrap_or(&headset.key).to_string() } else { String::new() };
+                items.push(Item::Buttons(Buttons {
+                    title: headset.name.clone(),
+                    detail,
+                    buttons: vec![Button::run("Forget", "pairing.forget").of(headset.key.clone()).styled(Style::Danger)],
+                    hint: String::new(),
+                }));
+            }
+            items.push(Item::Text { text: "A forgotten headset must pair again with Allow on this Mac.".into(), tone: Tone::Muted });
+        }
     }
     let port = model.native.as_ref().map_or(crate::backend::native_port(), |native| native.port);
     let addresses: Vec<String> = model.lan.iter().map(|ip| format!("{ip}:{port}")).collect();
@@ -1126,6 +1135,8 @@ pub enum Effect {
     WatchLog,
     /// Starts a recording of what the headset shows, or stops the one that runs (see recorder.rs)
     ToggleRecording,
+    /// Forgets the paired headset with this key in the running host
+    ForgetPairing(String),
 }
 
 /// What a request did.
@@ -1222,6 +1233,12 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 Some(path) if id == "programs.run" => Outcome { effects: vec![Effect::RunProgram(path.clone())], ..Default::default() },
                 Some(_) => Outcome::refused(format!("cranvr has no action {id}")),
                 None => Outcome::refused("cranvr found no such program on this Mac".into()),
+            }
+        }
+        Request::Run { id, subject } if id == "pairing.forget" => {
+            match model.native.as_ref().and_then(|native| native.paired.iter().find(|headset| Some(headset.key.as_str()) == subject.as_deref())) {
+                Some(headset) => Outcome { effects: vec![Effect::ForgetPairing(headset.key.clone())], ..Default::default() },
+                None => Outcome::refused("That headset is not paired with this Mac".into()),
             }
         }
         Request::Run { id, subject } => run(settings, games, id, subject.as_deref()),

@@ -127,7 +127,7 @@ The Console row of the hand menu shows or hides the console, a movable panel wit
 - Sound: the game sound and the microphone in games (the headset, each input of the Mac, or off).
 - Wine: its paths, the game window on the Mac, the OpenVR choice for every program and what the text fields of the window hold.
 - Headset: the Room (Passthrough or Scene) and the Volume (100% to 300%), which the headset applies.
-- Mac: the host with Restart the host, a settings file that cranvr cannot read, the paired headsets and the Mac's addresses.
+- Mac: the host with Restart the host, a settings file that cranvr cannot read, the paired headsets (each with Forget) and the Mac's addresses.
 - Add game: the Windows programs that the Mac found in the top folder of each game's folder in a Steam library and in `C:\Games`, which no game starts yet (24 at most), each with Add and Run once. The headset has no file chooser, so it adds a game from this list. A request names only a program of this list: the app refuses any other path. The window lists them too, beside its file chooser.
 - Log: Show the newest lines puts the newest 14 lines of the log on the page for a minute. The lines change all the time, so the menu carries them only then.
 

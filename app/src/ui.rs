@@ -577,7 +577,10 @@ fn NativeConnect(settings: MutableState<Settings>, model: MutableState<Model>) {
     match &native {
         None => Hint("The host tells which headsets are paired while it runs.".into()),
         Some(n) if n.paired.is_empty() => Hint("No headset is paired yet.".into()),
-        Some(n) => Hint(format!("Paired headsets: {}", n.paired.join(", "))),
+        Some(n) => {
+            let names: Vec<&str> = n.paired.iter().map(|headset| headset.name.as_str()).collect();
+            Hint(format!("Paired headsets: {}", names.join(", ")))
+        }
     }
     if lan.is_empty() {
         Hint("This Mac has no address on a local network. Connect it to Wi-Fi or Ethernet.".into());

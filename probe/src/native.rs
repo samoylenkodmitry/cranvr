@@ -122,6 +122,8 @@ pub struct Options {
     pub console: Option<(f32, String)>,
     /// Timed keyboard actions sent over the reliable control channel.
     pub keyboard: Vec<(f32, KeyboardAction)>,
+    /// Fixed Ed25519 seed for the probe's client identity, for pairing tests.
+    pub identity: Option<[u8; cranvr_proto::identity::KEY_LEN]>,
 }
 
 /// The probe's clock runs this far ahead of the process clock, as a headset's clock has its own
@@ -292,17 +294,45 @@ fn caps(tcp: bool, quest_view: bool, microphone: bool) -> ClientCaps {
     }
 }
 
+struct ApprovalObserver {
+    deadline: Option<Instant>,
+    wait_for: Duration,
+}
+
+impl cranvr_proto::link::ConnectObserver for ApprovalObserver {
+    fn waiting(&mut self, code: u32, host_name: &str) {
+        println!("probe: waiting for approval on {host_name} with code {}", cranvr_proto::identity::format_code(code));
+        self.deadline = Some(Instant::now() + self.wait_for);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
 /// Runs the probe and returns its exit code: 0 when at least half of the expected frames arrived
 /// and decoded with the right badges.
 pub fn run(o: Options) -> i32 {
     println!("probe: waiting for the host at {} (run cranvr-host)", o.connect);
     let started = Instant::now();
-    // The probe runs on this Mac or against a host that trusts every client, so its key needs no
-    // pairing
-    let identity = cranvr_proto::identity::Identity::generate().expect("random numbers for the probe's key");
+    // A fixed seed lets a pairing test reconnect with the same key; otherwise each run makes a fresh one.
+    let identity = match o.identity {
+        Some(seed) => cranvr_proto::identity::Identity::from_seed(seed),
+        None => cranvr_proto::identity::Identity::generate().expect("random numbers for the probe's key"),
+    };
+    if o.identity.is_some() {
+        println!("probe: identity {}", cranvr_proto::identity::to_hex(&identity.public_key()));
+    }
+    let wait_for = Duration::from_secs_f32(o.seconds.max(0.5));
     let link = loop {
-        match ClientLink::connect(o.connect, &caps(o.tcp, o.quest_view, o.microphone), &identity, None, Duration::from_secs(5)) {
+        let mut observer = ApprovalObserver { deadline: None, wait_for };
+        match ClientLink::connect_with(o.connect, &caps(o.tcp, o.quest_view, o.microphone), &identity, None, Duration::from_secs(5), &mut observer) {
             Ok(link) => break link,
+            // If the host asked for approval and the wait ended, stop right away instead of retrying.
+            Err(Error::Closed) if observer.deadline.is_some() => {
+                eprintln!("probe: approval timed out after {:.1} s", wait_for.as_secs_f32());
+                return 2;
+            }
             // The host is not up yet, or not ready
             Err(Error::Io(_) | Error::Timeout | Error::Closed) if started.elapsed() < Duration::from_secs(60) => {
                 thread::sleep(Duration::from_millis(200));

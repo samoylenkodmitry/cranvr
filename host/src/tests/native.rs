@@ -627,6 +627,12 @@ fn the_status_line_tells_the_app_who_is_paired_and_who_waits() {
         waiting["pending"],
         json!([{"key": cranvr_proto::identity::to_hex(&key), "name": "Meta Quest 3", "ip": "192.168.1.30", "code": "004 829"}])
     );
+    // A paired headset has its key and name too
+    pairings.add(&key, "Meta Quest 3");
+    assert_eq!(
+        status_line(9950, &pairings)["paired"],
+        json!([{"key": cranvr_proto::identity::to_hex(&key), "name": "Meta Quest 3"}])
+    );
 }
 
 #[test]
@@ -635,10 +641,15 @@ fn the_user_answers_with_a_line_that_names_the_key() {
     let hex = cranvr_proto::identity::to_hex(&key);
     assert_eq!(parse_command(&format!("allow {hex}")), Some(Command::Answer { allow: true, key }));
     assert_eq!(parse_command(&format!("  deny   {hex}  ")), Some(Command::Answer { allow: false, key }));
+    assert_eq!(parse_command(&format!("forget {hex}")), Some(Command::Forget(key)));
+    assert_eq!(parse_command(&format!("  forget   {hex}  ")), Some(Command::Forget(key)));
     assert_eq!(parse_command(&format!("allow {}", &hex[..60])), None, "a short key");
+    assert_eq!(parse_command(&format!("forget {}", &hex[..60])), None, "a short key");
     assert_eq!(parse_command(&format!("grant {hex}")), None);
     assert_eq!(parse_command(&format!("allow {hex} now")), None);
+    assert_eq!(parse_command(&format!("forget {hex} now")), None);
     assert_eq!(parse_command("allow"), None);
+    assert_eq!(parse_command("forget"), None);
     assert_eq!(parse_command(""), None);
 }
 
@@ -750,7 +761,10 @@ fn an_unknown_headset_waits_for_the_user_and_connects_when_the_user_allows_it() 
     assert!(pairings.contains(&identity().public_key()));
     until("the end of the request", || pairings.waiting().is_empty());
     assert_eq!(status_line(port, &pairings)["pending"], json!([]));
-    assert_eq!(status_line(port, &pairings)["paired"], json!(["Meta Quest 3"]));
+    assert_eq!(
+        status_line(port, &pairings)["paired"],
+        json!([{"key": cranvr_proto::identity::to_hex(&identity().public_key()), "name": "Meta Quest 3"}])
+    );
     let saved = std::fs::read_to_string(config_dir(port).join("paired-headsets.txt")).unwrap_or_default();
     assert!(saved.is_empty() || saved.contains("Meta Quest 3"), "the file belongs to this run's folder");
     client.duplex.close();
@@ -759,6 +773,62 @@ fn an_unknown_headset_waits_for_the_user_and_connects_when_the_user_allows_it() 
     let again = ClientLink::connect(addr, &caps("Meta Quest 3"), &identity(), None, Duration::from_secs(10)).unwrap();
     wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
     again.duplex.close();
+}
+
+#[test]
+fn a_forgotten_headset_ends_its_link_and_its_next_link_asks_for_allow() {
+    let port = free_port();
+    let (pairings, mut events, headset) = asking_host(port, Duration::from_secs(30));
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let first = identity();
+    let second = cranvr_proto::identity::Identity::from_seed([8; 32]);
+    let third = cranvr_proto::identity::Identity::from_seed([9; 32]);
+    let (first_key, second_key, third_key) = (first.public_key(), second.public_key(), third.public_key());
+    pairings.add(&first_key, "First Quest");
+    pairings.add(&second_key, "Second Quest");
+    pairings.add(&third_key, "Third Quest");
+
+    // Hold First Quest's link open while forgetting another paired headset: First Quest stays connected.
+    let link = ClientLink::connect(addr, &caps("First Quest"), &first, None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    let cable = AtomicBool::new(true);
+    let mut emitted = Vec::new();
+    apply_command(Command::Forget(third_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
+    assert_eq!(emitted.len(), 1);
+    assert!(!matches!(events.next(Duration::from_millis(150)), Ok(Event::Disconnected)), "forgetting another headset keeps this link up");
+
+    // Forgetting the connected headset ends its running link at once and drops it without a host restart.
+    let started = Instant::now();
+    apply_command(Command::Forget(first_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
+    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
+    assert!(started.elapsed() < Duration::from_secs(1), "running link did not end at once: {:?}", started.elapsed());
+    let remaining = json!([{"key": to_hex(&second_key), "name": "Second Quest"}]);
+    assert_eq!(status_line(port, &pairings)["paired"], remaining);
+    assert_eq!(emitted.len(), 2);
+    assert_eq!((emitted[1]["port"].as_u64(), &emitted[1]["paired"]), (Some(u64::from(port)), &remaining));
+    // Forgetting a key that is no longer paired emits no new status line
+    apply_command(Command::Forget(first_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
+    assert_eq!(emitted.len(), 2);
+    let text = std::fs::read_to_string(std::env::temp_dir().join(format!("cranvr-native-test-{port}-{}", std::process::id())).join("paired-headsets.txt")).unwrap();
+    assert!(!text.contains(&to_hex(&first_key)) && text.contains(&to_hex(&second_key)), "{text}");
+    link.duplex.close();
+
+    // The remaining paired headset still connects with no approval
+    let link = ClientLink::connect(addr, &caps("Second Quest"), &second, None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    link.duplex.close();
+    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
+
+    // The forgotten headset's next connection asks for Allow again
+    let (mut observer, seen, _) = panel();
+    let reconnecting = thread::spawn(move || ClientLink::connect_with(addr, &caps("First Quest"), &first, None, Duration::from_secs(10), &mut observer));
+    let (code, _) = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+    until("the approval request", || !pairings.waiting().is_empty());
+    assert_eq!((pairings.waiting()[0].key, pairings.waiting()[0].code), (first_key, code));
+    assert!(pairings.answer(&first_key, true));
+    let link = reconnecting.join().unwrap().unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    link.duplex.close();
 }
 
 #[test]

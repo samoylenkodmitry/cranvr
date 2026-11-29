@@ -591,3 +591,58 @@ fn a_game_s_row_and_page_say_why_its_cloud_files_hold_its_start() {
     assert_eq!(notes(&pages, &game_page(&program)), 1);
     assert_eq!(notes(&pages, &game_page(&added_program)), 1);
 }
+
+#[test]
+fn the_mac_page_lists_paired_headsets_with_forget_and_forgets_only_paired_keys() {
+    use crate::backend::{Native, PairedHeadset};
+    let settings = Settings::default();
+    let key_a = "a".repeat(64);
+    let key_b = "b".repeat(64);
+    let unknown = "c".repeat(64);
+    // Without a running host, the page offers no Forget button and refuses requests
+    let mut model = Model::default();
+    let all = pages(&settings, &model);
+    let mac = page(&all, MAC);
+    assert!(mac.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "The host tells which headsets are paired while it runs.")));
+    assert!(apply(&mut settings.clone(), &model, &Request::run("pairing.forget").of(key_a.clone())).refused.is_some());
+
+    // With no paired headsets, the page says so
+    model.native = Some(Native { port: 9950, paired: Vec::new(), pending: Vec::new() });
+    let all = pages(&settings, &model);
+    let mac = page(&all, MAC);
+    assert!(mac.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "No headset is paired yet.")));
+
+    // One paired headset shows its name and a Forget button carrying its key, with no key clutter
+    model.native = Some(Native { port: 9950, paired: vec![PairedHeadset { key: key_a.clone(), name: "Meta Quest 3".into() }], pending: Vec::new() });
+    let all = pages(&settings, &model);
+    let mac = page(&all, MAC);
+    let Some(Item::Buttons(row)) = mac.find("pairing.forget", Some(&key_a)) else { panic!("{mac:?}") };
+    assert_eq!((row.title.as_str(), row.detail.as_str()), ("Meta Quest 3", ""));
+    assert_eq!(row.buttons.len(), 1);
+    assert_eq!((row.buttons[0].label.as_str(), row.buttons[0].style), ("Forget", Style::Danger));
+    // The menu for the headset carries the same Forget button
+    let menu: Value = serde_json::from_str(&vr_menu(&settings, &model)).unwrap();
+    let vr_pages: Vec<Page> = serde_json::from_value(menu["pages"].clone()).unwrap();
+    assert!(page(&vr_pages, MAC).find("pairing.forget", Some(&key_a)).is_some());
+
+    // Two paired headsets with the same name show the start of each key so the user can tell them apart
+    model.native = Some(Native {
+        port: 9950,
+        paired: vec![
+            PairedHeadset { key: key_a.clone(), name: "Meta Quest 3".into() },
+            PairedHeadset { key: key_b.clone(), name: "Meta Quest 3".into() },
+        ],
+        pending: Vec::new(),
+    });
+    let all = pages(&settings, &model);
+    let mac = page(&all, MAC);
+    let Some(Item::Buttons(row_a)) = mac.find("pairing.forget", Some(&key_a)) else { panic!() };
+    let Some(Item::Buttons(row_b)) = mac.find("pairing.forget", Some(&key_b)) else { panic!() };
+    assert_eq!((row_a.detail.as_str(), row_b.detail.as_str()), (&key_a[..8], &key_b[..8]));
+
+    // Pressing Forget for a paired key tells the host without restarting it; unknown or missing keys are refused
+    let out = apply(&mut settings.clone(), &model, &Request::run("pairing.forget").of(key_a.clone()));
+    assert_eq!((out.changed, out.restart, out.refused, out.effects), (false, false, None, vec![Effect::ForgetPairing(key_a)]));
+    assert!(apply(&mut settings.clone(), &model, &Request::run("pairing.forget").of(unknown)).refused.is_some());
+    assert!(apply(&mut settings.clone(), &model, &Request::run("pairing.forget")).refused.is_some());
+}

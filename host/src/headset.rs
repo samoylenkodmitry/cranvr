@@ -247,6 +247,11 @@ pub trait Headset: Send + Sync {
         false
     }
 
+    /// Ends the running link when the connected headset has `key`. Returns whether a link ended.
+    fn disconnect_key(&self, _key: &[u8; cranvr_proto::identity::KEY_LEN]) -> bool {
+        false
+    }
+
     /// The state of the app's recording of what the headset shows. The link sends it to the headset
     /// now and at each new connection.
     fn set_recording(&self, _state: cranvr_proto::message::Recording) {}

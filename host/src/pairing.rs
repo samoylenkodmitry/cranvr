@@ -8,7 +8,8 @@
 //! at a time: the headset's name and the code that both screens show (see
 //! `cranvr_proto::secure::approval_code`). The cranvr app lists the request in the host's status
 //! line and sends the user's answer back (`allow KEY` or `deny KEY` on the host's input). An
-//! answer for a headset that no request names does nothing. An allowed headset is paired for good.
+//! answer for a headset that no request names does nothing. An allowed headset is paired until the
+//! user forgets it (`forget KEY` on the host's input).
 //!
 //! The host has a key of its own, in `host-identity.txt` beside the file of the paired headsets.
 //! The headset remembers it when the host accepted the headset the first time. A host with another
@@ -20,7 +21,7 @@ use cranvr_proto::{
     discovery::clean_name,
     identity::{from_hex, to_hex, Identity, KEY_LEN},
 };
-use std::{io::Write, net::IpAddr, path::PathBuf, sync::Mutex};
+use std::{net::IpAddr, path::PathBuf, sync::Mutex};
 
 const FILE: &str = "paired-headsets.txt";
 const HOST_KEY_FILE: &str = "host-identity.txt";
@@ -65,6 +66,13 @@ pub fn host_identity(config_dir: &std::path::Path) -> Identity {
     identity
 }
 
+/// A headset that the user paired with this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paired {
+    pub key: [u8; KEY_LEN],
+    pub name: String,
+}
+
 /// A headset that waits for the user's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -101,15 +109,15 @@ impl Pairings {
         Self { path, keys: Mutex::new(keys), request: Mutex::new(None) }
     }
 
-    /// What the `native` status line says about pairing: the names of the paired headsets (the
-    /// start of the key for a headset without a name).
-    pub fn summary(&self) -> Vec<String> {
+    /// What the `native` status line says about pairing: each paired headset with its key and name
+    /// (the start of the key for a headset without a name).
+    pub fn paired(&self) -> Vec<Paired> {
         self
             .keys
             .lock()
             .unwrap()
             .iter()
-            .map(|(key, name)| if name.is_empty() { to_hex(&key[..4]) } else { name.clone() })
+            .map(|(key, name)| Paired { key: *key, name: if name.is_empty() { to_hex(&key[..4]) } else { name.clone() } })
             .collect()
     }
 
@@ -159,7 +167,20 @@ impl Pairings {
         }
     }
 
-    /// Remembers a headset for good: in memory and in the file.
+    /// Writes all paired headsets to `paired-headsets.txt` through a new file that replaces it.
+    fn save(&self, keys: &[([u8; KEY_LEN], String)]) -> std::io::Result<()> {
+        let mut text = String::new();
+        for (key, name) in keys {
+            if name.is_empty() {
+                text.push_str(&format!("{}\n", to_hex(key)));
+            } else {
+                text.push_str(&format!("{} {name}\n", to_hex(key)));
+            }
+        }
+        crate::private_file::write(&self.path, text.as_bytes())
+    }
+
+    /// Remembers a headset in memory and in the file.
     pub fn add(&self, key: &[u8; KEY_LEN], name: &str) {
         let mut keys = self.keys.lock().unwrap();
         if keys.iter().any(|(known, _)| known == key) {
@@ -167,122 +188,26 @@ impl Pairings {
         }
         let name = display_name(name);
         keys.push((*key, name.clone()));
-        let line = format!("{} {name}\n", to_hex(key));
-        if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(line.as_bytes())) {
+        if let Err(e) = self.save(&keys) {
             warn!("Native protocol: the pairing of {name} was not saved to {}: {e}", self.path.display());
         }
+    }
+
+    /// Forgets a paired headset in memory and in the file. Returns its name when it was paired.
+    pub fn forget(&self, key: &[u8; KEY_LEN]) -> Option<String> {
+        let mut keys = self.keys.lock().unwrap();
+        let name = keys
+            .iter()
+            .find(|(known, _)| known == key)
+            .map(|(known, name)| if name.is_empty() { to_hex(&known[..4]) } else { name.clone() })?;
+        keys.retain(|(known, _)| known != key);
+        if let Err(e) = self.save(&keys) {
+            warn!("Native protocol: the removal of {name} was not saved to {}: {e}", self.path.display());
+        }
+        Some(name)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cranvr_proto::identity::Identity;
-
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cranvr-pairing-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::remove_file(dir.join(FILE)).ok();
-        dir
-    }
-
-    fn key(seed: u8) -> [u8; 32] {
-        Identity::from_seed([seed; 32]).public_key()
-    }
-
-    fn ip() -> IpAddr {
-        [192, 168, 1, 30].into()
-    }
-
-    #[test]
-    fn the_host_makes_its_key_once_and_keeps_it_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = dir("host-key");
-        std::fs::remove_file(dir.join(HOST_KEY_FILE)).ok();
-        let first = host_identity(&dir);
-        let again = host_identity(&dir);
-        assert_eq!(first.public_key(), again.public_key());
-        let mode = std::fs::metadata(dir.join(HOST_KEY_FILE)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "only the user reads the host's seed");
-        // A damaged file gives a new key. The host does not crash.
-        std::fs::write(dir.join(HOST_KEY_FILE), "not a key").unwrap();
-        assert_ne!(host_identity(&dir).public_key(), first.public_key());
-    }
-
-    #[test]
-    fn the_summary_names_the_paired_headsets() {
-        let dir = dir("summary");
-        let headset = key(4);
-        let pairings = Pairings::load(&dir);
-        assert!(pairings.summary().is_empty());
-        pairings.add(&headset, "Meta Quest 3");
-        assert_eq!(pairings.summary(), vec!["Meta Quest 3".to_string()]);
-        // A line without a name shows the start of the key
-        std::fs::write(dir.join(FILE), format!("{} \n", to_hex(&headset))).unwrap();
-        assert_eq!(Pairings::load(&dir).summary(), [to_hex(&headset[..4])]);
-    }
-
-    #[test]
-    fn a_request_takes_the_answer_of_its_own_key_only() {
-        let pairings = Pairings::load(&dir("request"));
-        let (headset, other) = (key(1), key(2));
-        assert!(pairings.ask(headset, "Meta Quest 3", ip(), 123_456));
-        let waiting = pairings.waiting();
-        assert_eq!(waiting.len(), 1);
-        assert_eq!((waiting[0].name.as_str(), waiting[0].code, waiting[0].ip), ("Meta Quest 3", 123_456, ip()));
-        // An answer that names another key does nothing
-        assert!(!pairings.answer(&other, true));
-        assert_eq!(pairings.answered(&headset), None);
-        assert!(pairings.answer(&headset, false));
-        assert_eq!(pairings.answered(&headset), Some(false));
-        assert_eq!(pairings.answered(&other), None);
-        // Withdrawing another key's request does nothing, and withdrawing its own ends it
-        pairings.withdraw(&other);
-        assert_eq!(pairings.waiting().len(), 1);
-        pairings.withdraw(&headset);
-        assert!(pairings.waiting().is_empty());
-        // A late answer for a request that ended does nothing
-        assert!(!pairings.answer(&headset, true));
-        assert_eq!(pairings.answered(&headset), None);
-    }
-
-    #[test]
-    fn one_request_waits_at_a_time() {
-        let pairings = Pairings::load(&dir("one"));
-        assert!(pairings.ask(key(1), "First", ip(), 1));
-        assert!(!pairings.ask(key(2), "Second", ip(), 2));
-        assert_eq!(pairings.waiting()[0].name, "First");
-        pairings.withdraw(&key(1));
-        assert!(pairings.ask(key(2), "Second", ip(), 2));
-    }
-
-    #[test]
-    fn an_allowed_headset_stays_paired_after_a_restart() {
-        let dir = dir("allowed");
-        let pairings = Pairings::load(&dir);
-        let headset = key(5);
-        pairings.add(&headset, "Meta Quest 3");
-        // A second add of the same key adds no second line
-        pairings.add(&headset, "Meta Quest 3");
-        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap().lines().count(), 1);
-        assert!(Pairings::load(&dir).contains(&headset));
-    }
-
-    #[test]
-    fn the_name_of_a_headset_is_short_and_has_no_control_characters() {
-        assert_eq!(display_name("Meta Quest 3"), "Meta Quest 3");
-        assert_eq!(display_name("\n\u{7}"), "A headset");
-        assert_eq!(display_name(""), "A headset");
-        assert!(display_name(&"x".repeat(5000)).len() <= 40);
-    }
-
-    #[test]
-    fn a_name_with_a_line_break_keeps_the_file_to_one_line_for_each_headset() {
-        let dir = dir("name");
-        let headset = key(3);
-        Pairings::load(&dir).add(&headset, "a\nb");
-        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
-        assert_eq!(text.lines().count(), 1);
-        assert!(Pairings::load(&dir).contains(&headset));
-    }
-}
+#[path = "tests/pairing.rs"]
+mod tests;

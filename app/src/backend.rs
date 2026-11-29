@@ -446,10 +446,18 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Native {
     pub port: u16,
-    /// The names of the paired headsets
-    pub paired: Vec<String>,
+    /// The headsets that are paired with this host
+    pub paired: Vec<PairedHeadset>,
     /// The headsets that wait for the user's answer. The host lists one at a time.
     pub pending: Vec<PairRequest>,
+}
+
+/// A headset that the user paired with this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedHeadset {
+    /// The headset's key in hex. Forget names it.
+    pub key: String,
+    pub name: String,
 }
 
 /// A headset that waits for the user to allow it.
@@ -643,10 +651,15 @@ impl Model {
                 }
             }
             Some("native") => {
-                let text = |request: &Value, field: &str| request[field].as_str().map(str::to_string);
+                let text = |entry: &Value, field: &str| entry[field].as_str().map(str::to_string);
                 self.native = Some(Native {
                     port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(NATIVE_PORT),
-                    paired: v["paired"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+                    paired: v["paired"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| Some(PairedHeadset { key: text(p, "key")?, name: text(p, "name")? }))
+                        .collect(),
                     pending: v["pending"]
                         .as_array()
                         .into_iter()
@@ -850,6 +863,20 @@ pub fn answer_pairing(key: &str, allow: bool) {
     }
 }
 
+/// The line that asks the host to forget a paired headset (see host/src/headset/native.rs).
+fn forget_line(key: &str) -> String {
+    format!("forget {key}\n")
+}
+
+/// Tells the running host to forget the paired headset with this key.
+pub fn forget_pairing(key: &str) {
+    let mut input = HOST_INPUT.lock().unwrap();
+    let sent = input.as_mut().map(|input| input.write_all(forget_line(key).as_bytes()).and_then(|()| input.flush()));
+    if !matches!(sent, Some(Ok(()))) {
+        notify("The host did not take the request. Start the host and try again.".into());
+    }
+}
+
 /// The line that tells the host the user's Connection choice: off for Wi-Fi, so the host takes no
 /// link over the USB cable (see host/src/headset/native.rs).
 fn cable_line(connection: Connection) -> &'static str {
@@ -924,6 +951,9 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool) -> Vec<OsString
     // access for the test's binary
     if env::var_os("CRANVR_TEST_LOOPBACK").is_some() {
         args.push("--loopback".into());
+    }
+    if env::var_os("CRANVR_TEST_APPROVE_LOOPBACK").is_some() {
+        args.push("--approve-loopback".into());
     }
     if !settings.connection.allows_usb() {
         args.push("--no-cable".into());
@@ -1527,6 +1557,7 @@ mod tests {
     fn the_answer_to_a_request_names_the_headsets_key() {
         assert_eq!(answer_line("ab12", true), "allow ab12\n");
         assert_eq!(answer_line("ab12", false), "deny ab12\n");
+        assert_eq!(forget_line("ab12"), "forget ab12\n");
     }
 
     #[test]
@@ -1536,11 +1567,13 @@ mod tests {
         let native = model.native.clone().unwrap();
         assert_eq!((native.port, native.paired.len(), native.pending.len()), (9950, 0, 0));
         model.apply_status(&serde_json::json!({
-            "type": "native", "port": 9951, "paired": ["Meta Quest 3"],
+            "type": "native", "port": 9951,
+            "paired": [{"key": "cd34", "name": "Meta Quest 3"}, {"name": "no key"}],
             "pending": [{"key": "ab12", "name": "Meta Quest 3", "ip": "192.168.1.30", "code": "482 913"}, {"name": "no key"}]
         }));
         let native = model.native.unwrap();
-        assert_eq!((native.port, native.paired), (9951, vec!["Meta Quest 3".to_string()]));
+        assert_eq!(native.port, 9951);
+        assert_eq!(native.paired, [PairedHeadset { key: "cd34".into(), name: "Meta Quest 3".into() }]);
         // A request without a key or a code cannot be answered, so the window skips it
         assert_eq!(
             native.pending,
