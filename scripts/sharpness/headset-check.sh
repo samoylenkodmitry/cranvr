@@ -27,9 +27,12 @@
 #             lasts 6 s. scripts/sharpness/flicker.py compares the captures of a case in a row.
 # Environment: CRANVR_SHARPNESS_PORT (9961 by default). CRANVR_SHARPNESS_SHOW names another picture of
 # the pattern's size to show, such as the pattern after sharpen.swift, while the measure reads the
-# plain pattern. `cargo build --release -p cranvr-host` must have built the host. The client must be a build of scripts/build-client.sh from this tree. Hold the
-# Quest lock. At the end the script puts the user's client back on 9950 (scripts/give-back.sh), also
-# after a failure. CRANVR_GIVE_BACK_APK names a build that give-back.sh installs first.
+# plain pattern. CRANVR_SHARPNESS_CROPS names a folder for the pattern cut out of each capture
+# (crop.swift), which holds no pixel of the room, for a later run of the measure without the headset.
+# `cargo build --release -p cranvr-host` must have built the host. The client must be a build of
+# scripts/build-client.sh from this tree. Hold the Quest lock. At the end the script puts the user's
+# client back on 9950 (scripts/give-back.sh), also after a failure. CRANVR_GIVE_BACK_APK names a build
+# that give-back.sh installs first.
 set -u
 zmodload zsh/datetime
 serial=$1 work=$2 captures=$3
@@ -57,7 +60,7 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 swift ${here}/pattern.swift ${work}/pattern > /dev/null || exit 1
-for tool in show measure; do
+for tool in show measure crop; do
     swiftc -O ${here}/${tool}.swift -o ${work}/bin/${tool} || exit 1
 done
 CRANVR_POINTER_DRY_RUN=1 CRANVR_DESKTOP_CURSOR_IN_VIDEO=0 ${root}/target/release/cranvr-host --status --fps 120 --mbps 200 \
@@ -108,9 +111,14 @@ shoot() {
 measure() {
     [[ -f ${work}/$1.png ]] || return
     print "$1:"
-    if ! ${work}/bin/measure ${work}/$1.png ${work}/pattern --eye left --json ${work}/$1.json | sed 's/^/  /'; then
+    ${work}/bin/measure ${work}/$1.png ${work}/pattern --eye left --json ${work}/$1.json | sed 's/^/  /'
+    # The status of the measure, not of sed: a capture with no pattern writes no JSON
+    if (( pipestatus[1] )); then
         print "  void: the capture holds no pattern"
         void=1
+    elif [[ -n ${CRANVR_SHARPNESS_CROPS:-} ]]; then
+        mkdir -p ${CRANVR_SHARPNESS_CROPS}
+        ${work}/bin/crop ${work}/$1.png ${work}/$1.json ${CRANVR_SHARPNESS_CROPS}/$1.png | sed 's/^/  /'
     fi
     python3 -I ${root}/scripts/capture-check.py ${work}/$1.png ${captures:#-} | sed 's/^/  /'
 }
