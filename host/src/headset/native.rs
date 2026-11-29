@@ -741,8 +741,8 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
             }
         }
         Incoming::Datagram(ClientDatagram::InputHold(InputHold { mut input, held })) => {
-            crate::test_input::input(&mut input);
-            session.on_input(shared, &input, held)
+            let counts = if crate::test_input::input(&mut input) { Counts::Overridden } else { Counts::Client };
+            session.on_input(shared, &input, held, counts)
         }
         Incoming::Datagram(ClientDatagram::FrameTiming(t)) => session.on_timing(&t),
         Incoming::Datagram(ClientDatagram::Loss(report)) => session.on_loss(&report),
@@ -1001,13 +1001,23 @@ impl History {
     }
 }
 
+/// Whether the counts of edges in an input are the client's (see `missed_edges.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counts {
+    Client,
+    /// The test hand of `test_input.rs` replaced the right hand. Its buttons change as the host
+    /// reads its file, and the client's counts belong to the controller that it replaced.
+    Overridden,
+}
+
 /// The inputs the host last saw. It turns a new input message into button changes.
 #[derive(Default)]
 struct InputState {
     /// What the game saw last, after the mask
     last: Option<Input>,
     /// The newest input of the client as it came, with the counts of its edges. `None` before the
-    /// first input and after a release: the next input then plays no press from before.
+    /// first input, after a release and after an input with the test hand: the next input then
+    /// plays no press from before.
     heard: Option<Input>,
     /// The hands that the app holds back from the game (see `hand_mask.rs`)
     mask: HandMask,
@@ -1091,20 +1101,22 @@ impl InputState {
     /// The buttons that the game sees change when the client sends `input` with the hands that it
     /// holds back, in their order. A press and its release that fell between this input and the one
     /// before come first (see `missed_edges.rs`). `None` for an input older than the newest one:
-    /// UDP may deliver datagrams out of their order.
-    fn changes_held(&mut self, input: &Input, held: [bool; 2]) -> Option<Vec<Button>> {
+    /// UDP may deliver datagrams out of their order. An input whose counts are not the client's
+    /// plays only its state.
+    fn changes_held(&mut self, input: &Input, held: [bool; 2], counts: Counts) -> Option<Vec<Button>> {
         if self.heard.is_some_and(|heard| input.sample_time < heard.sample_time) {
             return None;
         }
         self.held = held;
         let mut out = Vec::new();
-        if let Some(between) = self.heard.and_then(|heard| missed_edges::between(&heard, input)) {
+        let heard = std::mem::take(&mut self.heard).filter(|_| counts == Counts::Client);
+        if let Some(between) = heard.and_then(|heard| missed_edges::between(&heard, input)) {
             let masked = self.mask.apply(&between, held);
             self.changes(&masked, &mut out);
         }
         let masked = self.mask.apply(input, held);
         self.changes(&masked, &mut out);
-        self.heard = Some(*input);
+        self.heard = (counts == Counts::Client).then_some(*input);
         Some(out)
     }
 
@@ -1320,11 +1332,11 @@ impl Session {
     /// The controllers' input came, with the hands that the app holds back from the game. The
     /// buttons that the game sees change go to the host's loop. A change of the held hands goes
     /// there too, for the hand that a pinch makes a controller of.
-    fn on_input(&self, shared: &Shared, input: &Input, held: [bool; 2]) {
+    fn on_input(&self, shared: &Shared, input: &Input, held: [bool; 2], counts: Counts) {
         let (buttons, held_before) = {
             let mut state = self.input.lock().unwrap();
             let before = state.held;
-            let Some(buttons) = state.changes_held(input, held) else {
+            let Some(buttons) = state.changes_held(input, held, counts) else {
                 return;
             };
             (buttons, before)

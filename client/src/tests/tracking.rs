@@ -816,6 +816,13 @@ fn a_hand_that_the_app_holds_back_counts_no_edges() {
     push(&with_a(true), 500, false);
     let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
     assert_eq!((input.edges.buttons[0], input.edges.touches[0]), (1, 1));
+    // A press that begins on a panel and ends after the ray left it counts only its release. The
+    // count is odd while A is up as before, which the host takes for no press of the game.
+    push(&with_a(false), 600, false);
+    push(&with_a(true), 700, true);
+    push(&with_a(false), 800, false);
+    let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
+    assert_eq!(input.edges.buttons[0], 3);
 }
 
 #[test]

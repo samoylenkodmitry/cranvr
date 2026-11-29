@@ -39,10 +39,16 @@ pub fn between(before: &Input, now: &Input) -> Option<Input> {
     any.then_some(out)
 }
 
-/// The bits that have the same state in both inputs and changed in between, by their counts.
+/// The bits that have the same state in both inputs and changed in between, by their counts. A bit
+/// that came back changed an even number of times. An odd count with the same state means that the
+/// client left changes out: it counts none for a hand that a panel of the app holds back, so a press
+/// that began on a panel and ended off it counts only its release. That is no press of the game.
 fn came_back(before: u32, now: u32, counted_before: &[u8; buttons::BITS], counted_now: &[u8; buttons::BITS]) -> u32 {
     (0..buttons::BITS)
-        .filter(|&bit| (before ^ now) & (1 << bit) == 0 && counted_now[bit] != counted_before[bit])
+        .filter(|&bit| {
+            let changes = counted_now[bit].wrapping_sub(counted_before[bit]);
+            (before ^ now) & (1 << bit) == 0 && changes != 0 && changes.is_multiple_of(2)
+        })
         .fold(0, |bits, bit| bits | 1 << bit)
 }
 
