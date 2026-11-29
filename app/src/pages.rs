@@ -552,6 +552,14 @@ const GAME_SETTINGS: &[GameSetting] = &[
             },
         },
     },
+    GameSetting {
+        id: "game.legacy_opengl",
+        label: "Legacy OpenGL (2.1)",
+        kind: GameKind::Toggle {
+            get: |o| o.legacy_opengl,
+            set: |o, on| o.legacy_opengl = on,
+        },
+    },
 ];
 
 const GRAPHICS_HINT: &str = "For a game that draws with Vulkan or with Direct3D 11 as an argument tells it. Game's own adds no argument. Vulkan runs on the Mac's GPU through MoltenVK, Direct3D 11 through DXMT: try the other one for a game that draws wrong or slowly. cranvr adds the argument of the game's engine when the game's files show the engine. For another game, type the argument under Advanced in the Mac's window. A game that was built without the API does not start with it: its log says so. It applies when the game starts.";
@@ -597,6 +605,8 @@ fn window_line(wine: &launch::WineOptions, options: &GameOptions, engine: Option
 }
 
 const EYE_HINT: &str = "For a game whose picture stays black, in the right eye or in both eyes. \"Each eye in its own pass\": the runtime refuses two-eye images, so the game draws each eye apart. This costs frames. \"Both eyes in one pass\": the runtime tells the game that a vertex shader may choose the eye, as a game that draws both eyes in one pass needs, or that draws both eyes into a picture of its own, as a Unity game with the OpenVR provider does.";
+
+const LEGACY_OPENGL_HINT: &str = "For an older OpenGL game that draws a blank picture. Off by default: a game that asks for no OpenGL version gets OpenGL 4.1 core profile. Turn this on to keep OpenGL 2.1 for fixed-function calls (glBegin, the matrix stack, glLight). Direct3D and Vulkan games ignore it. It applies when the game starts.";
 
 /// Whether the request of a button runs now, as the window's pending request says.
 fn busy(model: &Model, request: &pending::Request) -> bool {
@@ -1028,7 +1038,11 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
                 subject: Some(program.to_string()),
                 label: setting.label.into(),
                 on: get(&options),
-                hint: if setting.id == "game.eye_one_pass" { EYE_HINT.into() } else { String::new() },
+                hint: match setting.id {
+                    "game.eye_one_pass" => EYE_HINT.into(),
+                    "game.legacy_opengl" => LEGACY_OPENGL_HINT.into(),
+                    _ => String::new(),
+                },
                 restarts: false,
             }),
         });

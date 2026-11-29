@@ -1,0 +1,793 @@
+diff --git i/dlls/opengl32/make_opengl w/dlls/opengl32/make_opengl
+index 3dec39c..992fadd 100755
+--- i/dlls/opengl32/make_opengl
++++ w/dlls/opengl32/make_opengl
+@@ -217,6 +217,17 @@ sub manual_unix_thunks($)
+     return "glReadPixels"                   if $name =~ /^glReadPixels/;
+     return "glGetFramebufferParameteriv"    if $name =~ /^glGetFramebufferParameteriv/;
+ 
++    return "glBegin"                        if $name =~ /^glBegin$/;
++    return "glBindBuffer"                   if $name =~ /^glBindBuffer(?:ARB)?$/;
++    return "glBindVertexArray"              if $name =~ /^glBindVertexArray$/;
++    return "glDeleteBuffers"                if $name =~ /^glDeleteBuffers(?:ARB)?$/;
++    return "glDeleteVertexArrays"           if $name =~ /^glDeleteVertexArrays$/;
++    return "glDrawArrays"                   if $name =~ /^glDrawArrays$/;
++    return "glDrawElements"                 if $name =~ /^glDrawElements$/;
++    return "glMatrixMode"                   if $name =~ /^glMatrixMode$/;
++    return "glVertexAttribIPointer"         if $name =~ /^glVertexAttribIPointer$/;
++    return "glVertexAttribPointer"          if $name =~ /^glVertexAttribPointer(?:ARB)?$/;
++
+     return "wglCopyContext"                 if $name =~ /^wglCopyContext/;
+     return "wglCreateContextAttribsARB"     if $name =~ /^wglCreateContextAttribs/;
+     return "wglCreateContext"               if $name =~ /^wglCreateContext/;
+diff --git i/dlls/opengl32/unix_thunks.c w/dlls/opengl32/unix_thunks.c
+index ad93a86..54abcb6 100644
+--- i/dlls/opengl32/unix_thunks.c
++++ w/dlls/opengl32/unix_thunks.c
+@@ -120,7 +120,7 @@ static NTSTATUS gl_glBegin( void *args )
+     struct glBegin_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glBegin) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBegin( params->mode );
++    wrap_glBegin( params->teb, params->mode, funcs->p_glBegin );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -735,7 +735,7 @@ static NTSTATUS gl_glDrawArrays( void *args )
+     struct glDrawArrays_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glDrawArrays) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDrawArrays( params->mode, params->first, params->count );
++    wrap_glDrawArrays( params->teb, params->mode, params->first, params->count, funcs->p_glDrawArrays );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -755,7 +755,7 @@ static NTSTATUS gl_glDrawElements( void *args )
+     struct glDrawElements_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glDrawElements) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDrawElements( params->mode, params->count, params->type, params->indices );
++    wrap_glDrawElements( params->teb, params->mode, params->count, params->type, params->indices, funcs->p_glDrawElements );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -1793,7 +1793,7 @@ static NTSTATUS gl_glMatrixMode( void *args )
+     struct glMatrixMode_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glMatrixMode) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glMatrixMode( params->mode );
++    wrap_glMatrixMode( params->teb, params->mode, funcs->p_glMatrixMode );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -3832,7 +3832,7 @@ static NTSTATUS ext_glBindBuffer( void *args )
+     struct glBindBuffer_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glBindBuffer) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBindBuffer( params->target, params->buffer );
++    wrap_glBindBuffer( params->teb, params->target, params->buffer, funcs->p_glBindBuffer );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -3842,7 +3842,7 @@ static NTSTATUS ext_glBindBufferARB( void *args )
+     struct glBindBufferARB_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glBindBufferARB) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBindBufferARB( params->target, params->buffer );
++    wrap_glBindBuffer( params->teb, params->target, params->buffer, funcs->p_glBindBufferARB );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -4238,7 +4238,7 @@ static NTSTATUS ext_glBindVertexArray( void *args )
+     struct glBindVertexArray_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glBindVertexArray) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBindVertexArray( params->array );
++    wrap_glBindVertexArray( params->teb, params->array, funcs->p_glBindVertexArray );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -7048,7 +7048,7 @@ static NTSTATUS ext_glDeleteBuffers( void *args )
+     struct glDeleteBuffers_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glDeleteBuffers) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDeleteBuffers( params->n, params->buffers );
++    wrap_glDeleteBuffers( params->teb, params->n, params->buffers, funcs->p_glDeleteBuffers );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -7058,7 +7058,7 @@ static NTSTATUS ext_glDeleteBuffersARB( void *args )
+     struct glDeleteBuffersARB_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glDeleteBuffersARB) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDeleteBuffersARB( params->n, params->buffers );
++    wrap_glDeleteBuffers( params->teb, params->n, params->buffers, funcs->p_glDeleteBuffersARB );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -7388,7 +7388,7 @@ static NTSTATUS ext_glDeleteVertexArrays( void *args )
+     struct glDeleteVertexArrays_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glDeleteVertexArrays) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDeleteVertexArrays( params->n, params->arrays );
++    wrap_glDeleteVertexArrays( params->teb, params->n, params->arrays, funcs->p_glDeleteVertexArrays );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -28353,7 +28353,7 @@ static NTSTATUS ext_glVertexAttribIPointer( void *args )
+     struct glVertexAttribIPointer_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glVertexAttribIPointer) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glVertexAttribIPointer( params->index, params->size, params->type, params->stride, params->pointer );
++    wrap_glVertexAttribIPointer( params->teb, params->index, params->size, params->type, params->stride, params->pointer, funcs->p_glVertexAttribIPointer );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -28843,7 +28843,7 @@ static NTSTATUS ext_glVertexAttribPointer( void *args )
+     struct glVertexAttribPointer_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glVertexAttribPointer) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glVertexAttribPointer( params->index, params->size, params->type, params->normalized, params->stride, params->pointer );
++    wrap_glVertexAttribPointer( params->teb, params->index, params->size, params->type, params->normalized, params->stride, params->pointer, funcs->p_glVertexAttribPointer );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -28853,7 +28853,7 @@ static NTSTATUS ext_glVertexAttribPointerARB( void *args )
+     struct glVertexAttribPointerARB_params *params = args;
+     const struct opengl_funcs *funcs = params->teb->glTable;
+     if (!funcs->p_glVertexAttribPointerARB) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glVertexAttribPointerARB( params->index, params->size, params->type, params->normalized, params->stride, params->pointer );
++    wrap_glVertexAttribPointer( params->teb, params->index, params->size, params->type, params->normalized, params->stride, params->pointer, funcs->p_glVertexAttribPointerARB );
+     set_context_attribute( params->teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -33834,7 +33834,7 @@ static NTSTATUS wow64_gl_glBegin( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glBegin) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBegin( params->mode );
++    wrap_glBegin( teb, params->mode, funcs->p_glBegin );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -34852,7 +34852,7 @@ static NTSTATUS wow64_gl_glDrawArrays( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glDrawArrays) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDrawArrays( params->mode, params->first, params->count );
++    wrap_glDrawArrays( teb, params->mode, params->first, params->count, funcs->p_glDrawArrays );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -34885,7 +34885,7 @@ static NTSTATUS wow64_gl_glDrawElements( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glDrawElements) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDrawElements( params->mode, params->count, params->type, ULongToPtr(params->indices) );
++    wrap_glDrawElements( teb, params->mode, params->count, params->type, ULongToPtr(params->indices), funcs->p_glDrawElements );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -36601,7 +36601,7 @@ static NTSTATUS wow64_gl_glMatrixMode( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glMatrixMode) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glMatrixMode( params->mode );
++    wrap_glMatrixMode( teb, params->mode, funcs->p_glMatrixMode );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -39960,7 +39960,7 @@ static NTSTATUS wow64_ext_glBindBuffer( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glBindBuffer) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBindBuffer( params->target, params->buffer );
++    wrap_glBindBuffer( teb, params->target, params->buffer, funcs->p_glBindBuffer );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -39976,7 +39976,7 @@ static NTSTATUS wow64_ext_glBindBufferARB( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glBindBufferARB) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBindBufferARB( params->target, params->buffer );
++    wrap_glBindBuffer( teb, params->target, params->buffer, funcs->p_glBindBufferARB );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -40653,7 +40653,7 @@ static NTSTATUS wow64_ext_glBindVertexArray( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glBindVertexArray) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glBindVertexArray( params->array );
++    wrap_glBindVertexArray( teb, params->array, funcs->p_glBindVertexArray );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -46405,7 +46405,7 @@ static NTSTATUS wow64_ext_glDeleteVertexArrays( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glDeleteVertexArrays) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glDeleteVertexArrays( params->n, ULongToPtr(params->arrays) );
++    wrap_glDeleteVertexArrays( teb, params->n, ULongToPtr(params->arrays), funcs->p_glDeleteVertexArrays );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -83264,7 +83264,7 @@ static NTSTATUS wow64_ext_glVertexAttribIPointer( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glVertexAttribIPointer) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glVertexAttribIPointer( params->index, params->size, params->type, params->stride, ULongToPtr(params->pointer) );
++    wrap_glVertexAttribIPointer( teb, params->index, params->size, params->type, params->stride, ULongToPtr(params->pointer), funcs->p_glVertexAttribIPointer );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -84106,7 +84106,7 @@ static NTSTATUS wow64_ext_glVertexAttribPointer( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glVertexAttribPointer) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glVertexAttribPointer( params->index, params->size, params->type, params->normalized, params->stride, ULongToPtr(params->pointer) );
++    wrap_glVertexAttribPointer( teb, params->index, params->size, params->type, params->normalized, params->stride, ULongToPtr(params->pointer), funcs->p_glVertexAttribPointer );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -84126,7 +84126,7 @@ static NTSTATUS wow64_ext_glVertexAttribPointerARB( void *args )
+     TEB *teb = get_teb64( params->teb );
+     const struct opengl_funcs *funcs = teb->glTable;
+     if (!funcs->p_glVertexAttribPointerARB) return STATUS_NOT_IMPLEMENTED;
+-    funcs->p_glVertexAttribPointerARB( params->index, params->size, params->type, params->normalized, params->stride, ULongToPtr(params->pointer) );
++    wrap_glVertexAttribPointer( teb, params->index, params->size, params->type, params->normalized, params->stride, ULongToPtr(params->pointer), funcs->p_glVertexAttribPointerARB );
+     set_context_attribute( teb, -1 /* unsupported */, NULL, 0 );
+     return STATUS_SUCCESS;
+ }
+diff --git i/dlls/opengl32/unix_thunks.h w/dlls/opengl32/unix_thunks.h
+index 77c5b81..5a5d260 100644
+--- i/dlls/opengl32/unix_thunks.h
++++ w/dlls/opengl32/unix_thunks.h
+@@ -54,3 +54,14 @@ extern void wow64_glNamedBufferStorage( TEB *teb, GLuint buffer, GLsizeiptr size
+ extern GLboolean wow64_glUnmapBuffer( TEB *teb, GLenum target, PFN_glUnmapBuffer func );
+ extern GLboolean wow64_glUnmapNamedBuffer( TEB *teb, GLuint buffer, PFN_glUnmapNamedBuffer func );
+ #endif
++
++extern void wrap_glBegin( TEB *teb, GLenum mode, PFN_glBegin func );
++extern void wrap_glBindBuffer( TEB *teb, GLenum target, GLuint buffer, PFN_glBindBuffer func );
++extern void wrap_glBindVertexArray( TEB *teb, GLuint array, PFN_glBindVertexArray func );
++extern void wrap_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDeleteBuffers func );
++extern void wrap_glDeleteVertexArrays( TEB *teb, GLsizei n, const GLuint *arrays, PFN_glDeleteVertexArrays func );
++extern void wrap_glDrawArrays( TEB *teb, GLenum mode, GLint first, GLsizei count, PFN_glDrawArrays func );
++extern void wrap_glDrawElements( TEB *teb, GLenum mode, GLsizei count, GLenum type, const void *indices, PFN_glDrawElements func );
++extern void wrap_glMatrixMode( TEB *teb, GLenum mode, PFN_glMatrixMode func );
++extern void wrap_glVertexAttribIPointer( TEB *teb, GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer, PFN_glVertexAttribIPointer func );
++extern void wrap_glVertexAttribPointer( TEB *teb, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer, PFN_glVertexAttribPointer func );
+diff --git i/dlls/opengl32/unix_wgl.c w/dlls/opengl32/unix_wgl.c
+index 762c315..1a448c7 100644
+--- i/dlls/opengl32/unix_wgl.c
++++ w/dlls/opengl32/unix_wgl.c
+@@ -148,6 +148,28 @@ struct context
+     GLuint draw_fbo;                            /* currently bound draw FBO name */
+     GLuint read_fbo;                            /* currently bound read FBO name */
+     GLboolean has_viewport;                     /* whether viewport has been initialized */
++
++    /* Compatibility GL_EXTENSIONS, VAO 0 and client-side vertex/index arrays for core profile contexts */
++    BOOL is_core_profile;
++    BOOL warned_fixed_function;
++    GLuint default_vao;
++    GLuint app_vao;
++    GLuint array_buffer;
++    GLuint client_vbo;
++    GLuint client_ibo;
++    void *client_staging;
++    size_t client_staging_cap;
++    UINT32 client_attrib_mask;
++    struct
++    {
++        GLuint vao;
++        GLint size;
++        GLenum type;
++        GLboolean normalized;
++        GLsizei stride;
++        const void *pointer;
++        BOOL is_int;
++    } client_attribs[32];
+ };
+ 
+ struct buffer
+@@ -790,6 +812,13 @@ static BOOL get_integer( TEB *teb, GLenum pname, GLint *data )
+     case GL_READ_FRAMEBUFFER_BINDING:
+         *data = ctx->read_fbo;
+         return TRUE;
++    case GL_VERTEX_ARRAY_BINDING:
++        if (ctx->default_vao)
++        {
++            *data = ctx->app_vao;
++            return TRUE;
++        }
++        break;
+     case GL_DEVICE_NODE_MASK_EXT:
+         if (!funcs->p_query_renderer) break;
+         return funcs->p_query_renderer( pname, data );
+@@ -813,11 +842,125 @@ void wrap_glGetUnsignedBytevEXT( TEB *teb, GLenum pname, GLubyte *data, PFN_glGe
+     return p_glGetUnsignedBytevEXT( pname, data );
+ }
+ 
++static GLubyte *build_core_extensions( struct opengl_client_context *client )
++{
++    /* Suffixless ARB extensions promoted to core in OpenGL 3.0-4.1. macOS core contexts omit them from
++     * glGetStringi, while compatibility-profile loaders such as GLEW require glGetString(GL_EXTENSIONS)
++     * to name them before loading functions like glTexImage2DMultisample. */
++    static const struct { int major, minor; const char *name; } promoted[] = {
++        { 3, 0, "GL_ARB_framebuffer_object" },
++        { 3, 0, "GL_ARB_map_buffer_range" },
++        { 3, 0, "GL_ARB_vertex_array_object" },
++        { 3, 0, "GL_ARB_depth_buffer_float" },
++        { 3, 0, "GL_ARB_half_float_pixel" },
++        { 3, 0, "GL_ARB_half_float_vertex" },
++        { 3, 0, "GL_ARB_texture_float" },
++        { 3, 0, "GL_ARB_texture_rg" },
++        { 3, 0, "GL_ARB_texture_compression_rgtc" },
++        { 3, 0, "GL_ARB_framebuffer_sRGB" },
++        { 3, 0, "GL_ARB_pixel_buffer_object" },
++        { 3, 0, "GL_ARB_texture_non_power_of_two" },
++        { 3, 1, "GL_ARB_copy_buffer" },
++        { 3, 1, "GL_ARB_uniform_buffer_object" },
++        { 3, 2, "GL_ARB_draw_elements_base_vertex" },
++        { 3, 2, "GL_ARB_fragment_coord_conventions" },
++        { 3, 2, "GL_ARB_provoking_vertex" },
++        { 3, 2, "GL_ARB_seamless_cube_map" },
++        { 3, 2, "GL_ARB_sync" },
++        { 3, 2, "GL_ARB_texture_multisample" },
++        { 3, 2, "GL_ARB_depth_clamp" },
++        { 3, 3, "GL_ARB_blend_func_extended" },
++        { 3, 3, "GL_ARB_explicit_attrib_location" },
++        { 3, 3, "GL_ARB_occlusion_query2" },
++        { 3, 3, "GL_ARB_sampler_objects" },
++        { 3, 3, "GL_ARB_shader_bit_encoding" },
++        { 3, 3, "GL_ARB_texture_rgb10_a2ui" },
++        { 3, 3, "GL_ARB_texture_swizzle" },
++        { 3, 3, "GL_ARB_timer_query" },
++        { 3, 3, "GL_ARB_vertex_type_2_10_10_10_rev" },
++        { 4, 0, "GL_ARB_draw_indirect" },
++        { 4, 0, "GL_ARB_shader_subroutine" },
++        { 4, 0, "GL_ARB_tessellation_shader" },
++        { 4, 0, "GL_ARB_gpu_shader5" },
++        { 4, 0, "GL_ARB_gpu_shader_fp64" },
++        { 4, 0, "GL_ARB_texture_cube_map_array" },
++        { 4, 0, "GL_ARB_texture_gather" },
++        { 4, 0, "GL_ARB_texture_query_lod" },
++        { 4, 0, "GL_ARB_transform_feedback2" },
++        { 4, 0, "GL_ARB_transform_feedback3" },
++        { 4, 1, "GL_ARB_ES2_compatibility" },
++        { 4, 1, "GL_ARB_get_program_binary" },
++        { 4, 1, "GL_ARB_separate_shader_objects" },
++        { 4, 1, "GL_ARB_shader_precision" },
++        { 4, 1, "GL_ARB_vertex_attrib_64bit" },
++        { 4, 1, "GL_ARB_viewport_array" },
++    };
++    BOOL listed[GL_EXTENSION_COUNT];
++    size_t total = 1, i;
++    char *ret, *p;
++
++    memset( listed, 0, sizeof(listed) );
++    for (i = 0; i < WGL_FIRST_EXTENSION; i++)
++    {
++        if (!client->extensions[i]) continue;
++        listed[i] = TRUE;
++        total += all_extensions[i].len + 1;
++    }
++    for (i = 0; i < ARRAY_SIZE(promoted); i++)
++    {
++        enum opengl_extension ext;
++        if (client->major_version < promoted[i].major
++            || (client->major_version == promoted[i].major && client->minor_version < promoted[i].minor))
++            continue;
++        ext = parse_extension( promoted[i].name, strlen( promoted[i].name ) );
++        if (ext != GL_EXTENSION_COUNT && listed[ext]) continue;
++        total += strlen( promoted[i].name ) + 1;
++    }
++
++    if (!(ret = malloc( total ))) return NULL;
++    p = ret;
++    for (i = 0; i < WGL_FIRST_EXTENSION; i++)
++    {
++        if (!listed[i]) continue;
++        memcpy( p, all_extensions[i].name, all_extensions[i].len );
++        p += all_extensions[i].len;
++        *p++ = ' ';
++    }
++    for (i = 0; i < ARRAY_SIZE(promoted); i++)
++    {
++        size_t len;
++        enum opengl_extension ext;
++        if (client->major_version < promoted[i].major
++            || (client->major_version == promoted[i].major && client->minor_version < promoted[i].minor))
++            continue;
++        len = strlen( promoted[i].name );
++        ext = parse_extension( promoted[i].name, len );
++        if (ext != GL_EXTENSION_COUNT && listed[ext]) continue;
++        memcpy( p, promoted[i].name, len );
++        p += len;
++        *p++ = ' ';
++    }
++    if (p > ret) p[-1] = 0;
++    else *p = 0;
++    return (GLubyte *)ret;
++}
++
+ const GLubyte *wrap_glGetString( TEB *teb, GLenum name, PFN_glGetString p_glGetString )
+ {
+     const struct opengl_funcs *funcs = teb->glTable;
+     const GLubyte *ret;
+ 
++    if (name == GL_EXTENSIONS)
++    {
++        struct context *ctx = get_current_context( teb, NULL, NULL );
++        if (ctx && ctx->is_core_profile)
++        {
++            struct opengl_client_context *client = opengl_client_context_from_client( ctx->base.client_context );
++            if (!ctx->extensions) ctx->extensions = build_core_extensions( client );
++            if (ctx->extensions) return ctx->extensions;
++        }
++    }
++
+     if ((ret = p_glGetString( name )))
+     {
+         if (name == GL_VENDOR && funcs->p_wglQueryCurrentRendererStringWINE)
+@@ -1084,6 +1227,21 @@ static void make_context_current( TEB *teb, const struct opengl_funcs *funcs, HD
+ 
+     funcs->p_init_extensions( client->extensions );
+ 
++    if (client->major_version > 3 || (client->major_version == 3 && client->minor_version >= 2))
++    {
++        GLint profile = 0;
++        funcs->p_glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
++        if (profile & GL_CONTEXT_CORE_PROFILE_BIT)
++        {
++            ctx->is_core_profile = TRUE;
++            if (funcs->p_glGenVertexArrays && funcs->p_glBindVertexArray)
++            {
++                funcs->p_glGenVertexArrays( 1, &ctx->default_vao );
++                if (ctx->default_vao) funcs->p_glBindVertexArray( ctx->default_vao );
++            }
++        }
++    }
++
+     if (client->major_version >= 3)
+     {
+         GLint extensions_count;
+@@ -1143,6 +1301,7 @@ static void free_context( struct context *ctx )
+ {
+     free( ctx->wow64_version );
+     free( ctx->extensions );
++    free( ctx->client_staging );
+     free( ctx->attribs );
+     free( ctx );
+ }
+@@ -1263,6 +1422,315 @@ void wrap_glClear( TEB *teb, GLbitfield mask, PFN_glClear p_glClear )
+     resolve_default_fbo( teb, FALSE );
+ }
+ 
++/* Core profile contexts reject VAO 0 and client-side vertex/index arrays (GL_ARRAY_BUFFER == 0 or
++ * GL_ELEMENT_ARRAY_BUFFER == 0 with a non-NULL pointer). Programs that ask for a compatibility
++ * profile or a default context on macOS get a 4.1 core profile context from winemac, so we keep a
++ * hidden default VAO bound whenever the app binds VAO 0 and stage client-side vertex/index data
++ * into per-context scratch buffers right before draw calls. */
++
++static size_t gl_attrib_element_bytes( GLint size, GLenum type )
++{
++    size_t comp, count;
++    switch (type)
++    {
++    case GL_BYTE:
++    case GL_UNSIGNED_BYTE:  comp = 1; break;
++    case GL_SHORT:
++    case GL_UNSIGNED_SHORT:
++    case GL_HALF_FLOAT:     comp = 2; break;
++    case GL_INT:
++    case GL_UNSIGNED_INT:
++    case GL_FLOAT:
++    case GL_FIXED:          comp = 4; break;
++    case GL_DOUBLE:         comp = 8; break;
++    case GL_INT_2_10_10_10_REV:
++    case GL_UNSIGNED_INT_2_10_10_10_REV:
++    case GL_UNSIGNED_INT_10F_11F_11F_REV:
++        return 4;
++    default:
++        return 0;
++    }
++    count = (size == GL_BGRA) ? 4 : (size > 0 ? (size_t)size : 0);
++    return comp * count;
++}
++
++static BOOL has_client_attribs( const struct context *ctx )
++{
++    UINT32 mask = ctx->client_attrib_mask;
++    while (mask)
++    {
++        unsigned int i = __builtin_ctz( mask );
++        if (ctx->client_attribs[i].vao == ctx->app_vao) return TRUE;
++        mask &= mask - 1;
++    }
++    return FALSE;
++}
++
++static void upload_client_attribs( struct context *ctx, const struct opengl_funcs *funcs,
++                                   GLint first, GLsizei count )
++{
++    size_t offsets[32], strides[32], pads[32], sizes[32], total = 0;
++    UINT32 active_mask = 0;
++    unsigned int i;
++
++    if (count <= 0 || first < 0 || !ctx->client_attrib_mask) return;
++    if (!funcs->p_glGenBuffers || !funcs->p_glBindBuffer || !funcs->p_glBufferData
++        || !funcs->p_glGetVertexAttribiv || !funcs->p_glVertexAttribPointer)
++        return;
++
++    for (i = 0; i < ARRAY_SIZE(ctx->client_attribs); i++)
++    {
++        GLint enabled = 0;
++        size_t elem_bytes, eff_stride, pad, data_bytes;
++
++        if (!(ctx->client_attrib_mask & (1u << i))) continue;
++        if (ctx->client_attribs[i].vao != ctx->app_vao) continue;
++        funcs->p_glGetVertexAttribiv( i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled );
++        if (!enabled) continue;
++        elem_bytes = gl_attrib_element_bytes( ctx->client_attribs[i].size, ctx->client_attribs[i].type );
++        if (!elem_bytes) continue;
++        eff_stride = ctx->client_attribs[i].stride > 0 ? (size_t)ctx->client_attribs[i].stride : elem_bytes;
++        pad = (size_t)first * eff_stride;
++        data_bytes = (size_t)(count - 1) * eff_stride + elem_bytes;
++
++        total = (total + 15) & ~(size_t)15;
++        offsets[i] = total;
++        strides[i] = eff_stride;
++        pads[i] = pad;
++        sizes[i] = data_bytes;
++        total += pad + data_bytes;
++        active_mask |= (1u << i);
++    }
++
++    if (!active_mask || !total) return;
++
++    if (total > ctx->client_staging_cap)
++    {
++        size_t new_cap = ctx->client_staging_cap ? ctx->client_staging_cap : 4096;
++        void *mem;
++        while (new_cap < total) new_cap *= 2;
++        if (!(mem = realloc( ctx->client_staging, new_cap ))) return;
++        ctx->client_staging = mem;
++        ctx->client_staging_cap = new_cap;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(ctx->client_attribs); i++)
++    {
++        char *dst;
++        if (!(active_mask & (1u << i))) continue;
++        dst = (char *)ctx->client_staging + offsets[i];
++        if (pads[i]) memset( dst, 0, pads[i] );
++        memcpy( dst + pads[i], (const char *)ctx->client_attribs[i].pointer + pads[i], sizes[i] );
++    }
++
++    if (!ctx->client_vbo) funcs->p_glGenBuffers( 1, &ctx->client_vbo );
++    if (!ctx->client_vbo) return;
++
++    funcs->p_glBindBuffer( GL_ARRAY_BUFFER, ctx->client_vbo );
++    funcs->p_glBufferData( GL_ARRAY_BUFFER, total, ctx->client_staging, GL_STREAM_DRAW );
++    for (i = 0; i < ARRAY_SIZE(ctx->client_attribs); i++)
++    {
++        if (!(active_mask & (1u << i))) continue;
++        if (ctx->client_attribs[i].is_int && funcs->p_glVertexAttribIPointer)
++            funcs->p_glVertexAttribIPointer( i, ctx->client_attribs[i].size, ctx->client_attribs[i].type,
++                                             (GLsizei)strides[i], (const void *)(uintptr_t)offsets[i] );
++        else
++            funcs->p_glVertexAttribPointer( i, ctx->client_attribs[i].size, ctx->client_attribs[i].type,
++                                            ctx->client_attribs[i].normalized, (GLsizei)strides[i],
++                                            (const void *)(uintptr_t)offsets[i] );
++    }
++    funcs->p_glBindBuffer( GL_ARRAY_BUFFER, ctx->array_buffer );
++}
++
++void wrap_glBindVertexArray( TEB *teb, GLuint array, PFN_glBindVertexArray p_glBindVertexArray )
++{
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    if (ctx && ctx->default_vao)
++    {
++        ctx->app_vao = array;
++        p_glBindVertexArray( array ? array : ctx->default_vao );
++        return;
++    }
++    p_glBindVertexArray( array );
++}
++
++void wrap_glDeleteVertexArrays( TEB *teb, GLsizei n, const GLuint *arrays, PFN_glDeleteVertexArrays p_glDeleteVertexArrays )
++{
++    const struct opengl_funcs *funcs = teb->glTable;
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    GLsizei i;
++
++    p_glDeleteVertexArrays( n, arrays );
++    if (!ctx || !ctx->default_vao || !arrays || n <= 0) return;
++    for (i = 0; i < n; i++)
++    {
++        unsigned int bit;
++        if (!arrays[i]) continue;
++        if (arrays[i] == ctx->app_vao)
++        {
++            ctx->app_vao = 0;
++            if (funcs->p_glBindVertexArray) funcs->p_glBindVertexArray( ctx->default_vao );
++        }
++        for (bit = 0; bit < ARRAY_SIZE(ctx->client_attribs); bit++)
++            if ((ctx->client_attrib_mask & (1u << bit)) && ctx->client_attribs[bit].vao == arrays[i])
++                ctx->client_attrib_mask &= ~(1u << bit);
++    }
++}
++
++void wrap_glBindBuffer( TEB *teb, GLenum target, GLuint buffer, PFN_glBindBuffer p_glBindBuffer )
++{
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    if (ctx && ctx->is_core_profile && target == GL_ARRAY_BUFFER)
++        ctx->array_buffer = buffer;
++    p_glBindBuffer( target, buffer );
++}
++
++void wrap_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDeleteBuffers p_glDeleteBuffers )
++{
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    GLsizei i;
++
++    p_glDeleteBuffers( n, buffers );
++    if (ctx && ctx->array_buffer && buffers && n > 0)
++    {
++        for (i = 0; i < n; i++)
++            if (buffers[i] == ctx->array_buffer) ctx->array_buffer = 0;
++    }
++}
++
++void wrap_glVertexAttribPointer( TEB *teb, GLuint index, GLint size, GLenum type, GLboolean normalized,
++                                 GLsizei stride, const void *pointer, PFN_glVertexAttribPointer p_glVertexAttribPointer )
++{
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    if (ctx && ctx->is_core_profile && index < ARRAY_SIZE(ctx->client_attribs))
++    {
++        if (!ctx->array_buffer && pointer)
++        {
++            ctx->client_attribs[index].vao = ctx->app_vao;
++            ctx->client_attribs[index].size = size;
++            ctx->client_attribs[index].type = type;
++            ctx->client_attribs[index].normalized = normalized;
++            ctx->client_attribs[index].stride = stride;
++            ctx->client_attribs[index].pointer = pointer;
++            ctx->client_attribs[index].is_int = FALSE;
++            ctx->client_attrib_mask |= (1u << index);
++            return;
++        }
++        if ((ctx->client_attrib_mask & (1u << index)) && ctx->client_attribs[index].vao == ctx->app_vao)
++            ctx->client_attrib_mask &= ~(1u << index);
++    }
++    p_glVertexAttribPointer( index, size, type, normalized, stride, pointer );
++}
++
++void wrap_glVertexAttribIPointer( TEB *teb, GLuint index, GLint size, GLenum type, GLsizei stride,
++                                  const void *pointer, PFN_glVertexAttribIPointer p_glVertexAttribIPointer )
++{
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    if (ctx && ctx->is_core_profile && index < ARRAY_SIZE(ctx->client_attribs))
++    {
++        if (!ctx->array_buffer && pointer)
++        {
++            ctx->client_attribs[index].vao = ctx->app_vao;
++            ctx->client_attribs[index].size = size;
++            ctx->client_attribs[index].type = type;
++            ctx->client_attribs[index].normalized = GL_FALSE;
++            ctx->client_attribs[index].stride = stride;
++            ctx->client_attribs[index].pointer = pointer;
++            ctx->client_attribs[index].is_int = TRUE;
++            ctx->client_attrib_mask |= (1u << index);
++            return;
++        }
++        if ((ctx->client_attrib_mask & (1u << index)) && ctx->client_attribs[index].vao == ctx->app_vao)
++            ctx->client_attrib_mask &= ~(1u << index);
++    }
++    p_glVertexAttribIPointer( index, size, type, stride, pointer );
++}
++
++void wrap_glDrawArrays( TEB *teb, GLenum mode, GLint first, GLsizei count, PFN_glDrawArrays p_glDrawArrays )
++{
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++    if (ctx && ctx->is_core_profile && ctx->client_attrib_mask && count > 0)
++        upload_client_attribs( ctx, teb->glTable, first, count );
++    p_glDrawArrays( mode, first, count );
++}
++
++void wrap_glDrawElements( TEB *teb, GLenum mode, GLsizei count, GLenum type, const void *indices,
++                          PFN_glDrawElements p_glDrawElements )
++{
++    const struct opengl_funcs *funcs = teb->glTable;
++    struct context *ctx = get_current_context( teb, NULL, NULL );
++
++    if (ctx && ctx->is_core_profile && count > 0 && ((uintptr_t)indices >= 0x10000 || has_client_attribs( ctx )))
++    {
++        GLint eab = 0;
++        funcs->p_glGetIntegerv( GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab );
++        if (!eab && indices)
++        {
++            size_t idx_size = 0;
++            GLuint max_idx = 0;
++            GLsizei i;
++
++            if (type == GL_UNSIGNED_BYTE) idx_size = 1;
++            else if (type == GL_UNSIGNED_SHORT) idx_size = 2;
++            else if (type == GL_UNSIGNED_INT) idx_size = 4;
++
++            if (idx_size && funcs->p_glGenBuffers && funcs->p_glBindBuffer && funcs->p_glBufferData)
++            {
++                if (has_client_attribs( ctx ))
++                {
++                    if (type == GL_UNSIGNED_BYTE)
++                    {
++                        const GLubyte *p = indices;
++                        for (i = 0; i < count; i++) if (p[i] > max_idx) max_idx = p[i];
++                    }
++                    else if (type == GL_UNSIGNED_SHORT)
++                    {
++                        const GLushort *p = indices;
++                        for (i = 0; i < count; i++) if (p[i] > max_idx) max_idx = p[i];
++                    }
++                    else
++                    {
++                        const GLuint *p = indices;
++                        for (i = 0; i < count; i++) if (p[i] > max_idx) max_idx = p[i];
++                    }
++                    upload_client_attribs( ctx, funcs, 0, (GLsizei)max_idx + 1 );
++                }
++                if (!ctx->client_ibo) funcs->p_glGenBuffers( 1, &ctx->client_ibo );
++                if (ctx->client_ibo)
++                {
++                    funcs->p_glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, ctx->client_ibo );
++                    funcs->p_glBufferData( GL_ELEMENT_ARRAY_BUFFER, (size_t)count * idx_size, indices, GL_STREAM_DRAW );
++                    p_glDrawElements( mode, count, type, NULL );
++                    funcs->p_glBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
++                    return;
++                }
++            }
++        }
++    }
++    p_glDrawElements( mode, count, type, indices );
++}
++
++static void warn_fixed_function( struct context *ctx, const char *func )
++{
++    if (!ctx || !ctx->is_core_profile || ctx->warned_fixed_function) return;
++    ctx->warned_fixed_function = TRUE;
++    fprintf( stderr, "cranvr: fixed-function OpenGL call (%s) in a core profile context; "
++                     "turn on \"Legacy OpenGL (2.1)\" in the game's Options if the picture stays blank\n", func );
++    fflush( stderr );
++}
++
++void wrap_glBegin( TEB *teb, GLenum mode, PFN_glBegin p_glBegin )
++{
++    warn_fixed_function( get_current_context( teb, NULL, NULL ), "glBegin" );
++    p_glBegin( mode );
++}
++
++void wrap_glMatrixMode( TEB *teb, GLenum mode, PFN_glMatrixMode p_glMatrixMode )
++{
++    warn_fixed_function( get_current_context( teb, NULL, NULL ), "glMatrixMode" );
++    p_glMatrixMode( mode );
++}
++
+ void wrap_glDrawPixels( TEB *teb, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels, PFN_glDrawPixels p_glDrawPixels )
+ {
+     flush_context( teb, NULL );
+@@ -2259,6 +2727,12 @@ void wow64_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *buffers, PFN_glDe
+     pthread_mutex_lock( &wgl_lock );
+ 
+     p_glDeleteBuffers( n, buffers );
++    {
++        struct context *ctx = get_current_context( teb, NULL, NULL );
++        if (ctx && ctx->array_buffer && buffers)
++            for (i = 0; i < n; i++)
++                if (buffers[i] == ctx->array_buffer) ctx->array_buffer = 0;
++    }
+     for (i = 0; i < n; i++)
+     {
+         if ((buffer = invalidate_buffer_name( teb, buffers[i] ))) free_buffer( funcs, buffer );

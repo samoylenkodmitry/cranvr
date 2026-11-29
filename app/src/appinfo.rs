@@ -15,8 +15,7 @@
 //!   `option3`, `othervr`). Servers, editors, tools and benchmarks never start.
 //!
 //! A program starts in the entry's `workingdir` inside the game's folder. An entry without one starts in the
-//! program's own folder, as cranvr started every game before. Steam's documentation does not say which folder
-//! Steam takes then, and it is not measured here.
+//! game's install folder, as Steam starts it.
 
 use std::{
     collections::HashMap,
@@ -227,7 +226,7 @@ pub fn choose(entries: &[Entry], folder: &Path) -> Option<Launch> {
     usable.sort_by_key(|(rank, number, _)| (*rank, *number));
     let (_, _, entry) = usable.first()?;
     let program = inside(folder, &entry.executable);
-    let working_dir = if entry.working_dir.trim().is_empty() { program.parent()?.to_owned() } else { inside(folder, entry.working_dir.trim()) };
+    let working_dir = if entry.working_dir.trim().is_empty() { folder.to_owned() } else { inside(folder, entry.working_dir.trim()) };
     Some(Launch { program, arguments: split_arguments(&entry.arguments), working_dir })
 }
 
@@ -386,7 +385,7 @@ mod tests {
         let launch = choose(&apps[&450390], &dir).unwrap();
         assert_eq!(launch.program, dir.join("TheLab/win64/TheLab.exe"));
         assert_eq!(launch.arguments, ["-popupwindow"]);
-        assert_eq!(launch.working_dir, dir.join("TheLab/win64"), "no working folder: the program's folder");
+        assert_eq!(launch.working_dir, dir, "no working folder: the game's install folder");
         // A URL is no program
         assert_eq!(choose(&apps[&228980], &dir), None);
         fs::remove_dir_all(&dir).ok();
