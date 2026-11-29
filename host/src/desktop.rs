@@ -124,6 +124,11 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+/// Whether macOS Accessibility allows this process to post mouse and keyboard events.
+pub(crate) fn accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
 /// The wait after a failed start or stop of a capture before the next try
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
@@ -601,9 +606,9 @@ pub fn injected_counts() -> InjectedCounts {
     }
 }
 
-/// Whether the pointer only logs its events: `CRANVR_POINTER_DRY_RUN=1`. The test host sets it,
-/// because a controller on a desk must not click on the user's Mac.
-fn dry_run() -> bool {
+/// Whether the pointer and keyboard only log their events: `CRANVR_POINTER_DRY_RUN=1`. The test
+/// host sets it, because a test must not click or type on the user's Mac.
+pub(crate) fn dry_run() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("CRANVR_POINTER_DRY_RUN").is_ok_and(|v| v == "1");

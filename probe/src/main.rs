@@ -76,6 +76,9 @@ fn usage() -> ! {
          \n                     the press and the release. The script of the cycle is off then.\
          \n  --console AT:JSON  at AT seconds send one request of the console in VR, as a press on its button does,\
          \n                     such as 5:{{\"action\": \"set\", \"id\": \"fps\", \"value\": \"90\"}}. The host hands it to the cranvr app.\
+         \n  --keyboard-script  send a scripted sequence of text (including Cyrillic and accents), Backspace,\
+         \n                     Return, Cmd-L and Cmd-T over the control channel\
+         \n  --keyboard-step AT:KIND:ARG  repeatable timed keyboard step: text:<utf8> or key:[cmd+][shift+][opt+][ctrl+]<key>\
          \n  --display-fps N    with --desktop: each display's wish asks for at most N pictures a second (1 to 60)\
          \n  --display-width N  with --desktop: each display's wish asks for at most N pixels across (640 to 8192)\
          \n  --save-display P   with --desktop: write the luma of the first display's first key picture to P-key.pgm\
@@ -107,6 +110,94 @@ fn parse_console(text: &str) -> Option<(f32, String)> {
     serde_json::from_str::<serde_json::Value>(request).ok()?.is_object().then(|| (at, request.to_owned()))
 }
 
+fn parse_key_spec(spec: &str) -> Option<(cranvr_proto::message::KeyCode, cranvr_proto::message::KeyModifiers)> {
+    use cranvr_proto::message::{KeyCode, KeyModifiers};
+    let mut modifiers = KeyModifiers::default();
+    let mut parts = spec.split('+').peekable();
+    let mut key_part = None;
+    while let Some(part) = parts.next() {
+        let lower = part.trim().to_ascii_lowercase();
+        if parts.peek().is_some() {
+            match lower.as_str() {
+                "cmd" | "command" => modifiers.command = true,
+                "shift" => modifiers.shift = true,
+                "opt" | "option" | "alt" => modifiers.option = true,
+                "ctrl" | "control" => modifiers.control = true,
+                _ => return None,
+            }
+        } else {
+            key_part = Some(lower);
+        }
+    }
+    let code = match key_part?.as_str() {
+        "a" => KeyCode::A,
+        "b" => KeyCode::B,
+        "c" => KeyCode::C,
+        "d" => KeyCode::D,
+        "e" => KeyCode::E,
+        "f" => KeyCode::F,
+        "g" => KeyCode::G,
+        "h" => KeyCode::H,
+        "i" => KeyCode::I,
+        "j" => KeyCode::J,
+        "k" => KeyCode::K,
+        "l" => KeyCode::L,
+        "m" => KeyCode::M,
+        "n" => KeyCode::N,
+        "o" => KeyCode::O,
+        "p" => KeyCode::P,
+        "q" => KeyCode::Q,
+        "r" => KeyCode::R,
+        "s" => KeyCode::S,
+        "t" => KeyCode::T,
+        "u" => KeyCode::U,
+        "v" => KeyCode::V,
+        "w" => KeyCode::W,
+        "x" => KeyCode::X,
+        "y" => KeyCode::Y,
+        "z" => KeyCode::Z,
+        "return" | "enter" => KeyCode::Return,
+        "tab" => KeyCode::Tab,
+        "space" => KeyCode::Space,
+        "backspace" | "bksp" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        "escape" | "esc" => KeyCode::Escape,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        _ => return None,
+    };
+    Some((code, modifiers))
+}
+
+fn parse_keyboard_step(text: &str) -> Option<(f32, native::KeyboardAction)> {
+    let (at, rest) = text.split_once(':')?;
+    let at = at.parse::<f32>().ok().filter(|at| *at >= 0.0)?;
+    let (kind, arg) = rest.split_once(':')?;
+    let action = match kind {
+        "text" => native::KeyboardAction::Text(arg.to_owned()),
+        "key" => {
+            let (code, modifiers) = parse_key_spec(arg)?;
+            native::KeyboardAction::Key { code, modifiers }
+        }
+        _ => return None,
+    };
+    Some((at, action))
+}
+
+fn default_keyboard_script() -> Vec<(f32, native::KeyboardAction)> {
+    use cranvr_proto::message::{KeyCode, KeyModifiers};
+    let cmd = KeyModifiers { command: true, ..Default::default() };
+    vec![
+        (1.5, native::KeyboardAction::Text("hello привет café".into())),
+        (1.7, native::KeyboardAction::Key { code: KeyCode::Backspace, modifiers: KeyModifiers::default() }),
+        (1.9, native::KeyboardAction::Key { code: KeyCode::Return, modifiers: KeyModifiers::default() }),
+        (2.1, native::KeyboardAction::Key { code: KeyCode::L, modifiers: cmd }),
+        (2.3, native::KeyboardAction::Key { code: KeyCode::T, modifiers: cmd }),
+    ]
+}
+
 fn main() {
     let mut options = native::Options {
         seconds: 10.0,
@@ -136,6 +227,7 @@ fn main() {
         right_trigger: None,
         taps: false,
         console: None,
+        keyboard: Vec::new(),
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -166,6 +258,8 @@ fn main() {
             "--right-trigger" => options.right_trigger = Some(parse_pull(&value()).unwrap_or_else(|| usage())),
             "--taps" => options.taps = true,
             "--console" => options.console = Some(parse_console(&value()).unwrap_or_else(|| usage())),
+            "--keyboard-script" => options.keyboard.extend(default_keyboard_script()),
+            "--keyboard-step" => options.keyboard.push(parse_keyboard_step(&value()).unwrap_or_else(|| usage())),
             "--pause" => options.pause = Some(parse_pause(&value()).unwrap_or_else(|| usage())),
             "--drop-percent" => options.drop_percent = value().parse().unwrap_or_else(|_| usage()),
             _ => usage(),

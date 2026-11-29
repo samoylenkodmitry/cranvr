@@ -41,6 +41,10 @@ fn the_display_video_messages_round_trip() {
     });
     round_trip(ClientDatagram::DisplayMouse { stream: DESKTOP_STREAM + 1, mouse: Mouse { seq: 5, sent: 0, hit: None, buttons: 0, scroll: [0.0, 0.0] } });
     round_trip(HostDatagram::DisplayCursor { stream: DESKTOP_STREAM, cursor: Cursor { seq: 3, u: 0.5, v: 0.125, on: true } });
+    round_trip(ClientMsg::KeyText("hello привет café 👋".into()));
+    round_trip(ClientMsg::Key { code: KeyCode::L, modifiers: KeyModifiers { command: true, ..Default::default() } });
+    round_trip(ClientMsg::Key { code: KeyCode::T, modifiers: KeyModifiers { command: true, shift: true, ..Default::default() } });
+    round_trip(ClientMsg::Key { code: KeyCode::Backspace, modifiers: KeyModifiers::default() });
 }
 
 /// A desktop picture and an eye frame with the same frame number are two units. Neither hides the

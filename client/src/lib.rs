@@ -33,6 +33,8 @@ mod headset_page;
 mod hold;
 mod hologram_ui;
 mod hover;
+mod keyboard_panel;
+mod mac_keyboard;
 mod menu_hint;
 mod menu_model;
 mod menu_place;

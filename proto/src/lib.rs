@@ -83,7 +83,10 @@ pub use wire::{Error, Nanos};
 ///
 /// Version 19 counts the changes of each button and touch in the input ([`message::Edges`]), so the
 /// host learns of a press and its release that fell into headset frames that never reached it.
-pub const PROTOCOL_VERSION: u16 = 19;
+///
+/// Version 20 adds [`message::ClientMsg::KeyText`] and [`message::ClientMsg::Key`], so the headset
+/// types text and key combinations into the focused Mac window.
+pub const PROTOCOL_VERSION: u16 = 20;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

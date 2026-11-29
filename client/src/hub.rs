@@ -944,6 +944,26 @@ impl Hub {
         }
     }
 
+    /// Sends Unicode text to type into the focused Mac window while streaming.
+    pub fn send_key_text(&self, text: String) {
+        if text.is_empty() || self.snapshot.lock().unwrap().state != LinkState::Streaming {
+            return;
+        }
+        if let Some(connection) = self.connection.lock().unwrap().as_ref() {
+            connection.send_key_text(text);
+        }
+    }
+
+    /// Sends a key press with modifiers to the focused Mac window while streaming.
+    pub fn send_key(&self, code: cranvr_proto::message::KeyCode, modifiers: cranvr_proto::message::KeyModifiers) {
+        if self.snapshot.lock().unwrap().state != LinkState::Streaming {
+            return;
+        }
+        if let Some(connection) = self.connection.lock().unwrap().as_ref() {
+            connection.send_key(code, modifiers);
+        }
+    }
+
     /// Whether the Mac asked to open the hand menu since the last call
     pub fn take_menu_request(&self) -> bool {
         self.menu_asked.swap(false, Ordering::Relaxed)

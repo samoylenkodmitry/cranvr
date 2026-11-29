@@ -26,8 +26,8 @@ use cranvr_proto::{
     link::{ClientLink, ClientSide, Incoming},
     media::{FrameReceiver, Received},
     message::{
-        buttons, display_index, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, Focus, HandInput, HostDatagram, HostMsg, Input, InputHold, LossReport, Ping,
-        Pong, Tracking, Views, DESKTOP_STREAM,
+        buttons, display_index, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, Focus, HandInput, HostDatagram, HostMsg, Input, InputHold, KeyCode,
+        KeyModifiers, LossReport, Ping, Pong, Tracking, Views, DESKTOP_STREAM,
     },
     tracking::{BodySet, Features},
     wire::{Codec, Fov, Motion, Pose},
@@ -45,6 +45,13 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// One timed keyboard message sent by `--keyboard-script` or `--keyboard-step`.
+#[derive(Clone, Debug)]
+pub enum KeyboardAction {
+    Text(String),
+    Key { code: KeyCode, modifiers: KeyModifiers },
+}
 
 pub struct Options {
     pub seconds: f32,
@@ -113,6 +120,8 @@ pub struct Options {
     /// Sends one request of the console at this many seconds, as a press on a button of the headset's console
     /// does: a JSON object such as `{"action": "set", "id": "fps", "value": "90"}`
     pub console: Option<(f32, String)>,
+    /// Timed keyboard actions sent over the reliable control channel.
+    pub keyboard: Vec<(f32, KeyboardAction)>,
 }
 
 /// The probe's clock runs this far ahead of the process clock, as a headset's clock has its own
@@ -221,6 +230,7 @@ struct Shared {
     right_trigger: Option<(f32, f32)>,
     taps: bool,
     console: Option<(f32, String)>,
+    keyboard: Vec<(f32, KeyboardAction)>,
     /// Frames of the eye stream that arrived, for the pause test
     units_seen: AtomicU64,
     /// What the pause test measured: frames that arrived in the first 0.3 s of the pause, frames
@@ -351,6 +361,7 @@ pub fn run(o: Options) -> i32 {
         right_trigger: o.right_trigger,
         taps: o.taps,
         console: o.console.clone(),
+        keyboard: o.keyboard.clone(),
         units_seen: AtomicU64::new(0),
         pause_result: Mutex::new(None),
     });
@@ -763,6 +774,9 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
     let (mut paused, mut counts): (bool, Vec<(f32, u64)>) = (false, Vec::new());
     let mut before = (0.0f32, 0u64);
     let mut console = shared.console.clone();
+    let mut keyboard = shared.keyboard.clone();
+    keyboard.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut keyboard_next = 0usize;
     // The input that went out last, whose counts of edges the next input carries on
     let mut sent_input = Input::default();
     // The second of the last tap of --taps
@@ -772,6 +786,22 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
         if let Some((_, request)) = console.take_if(|(at, _)| t >= *at) {
             println!("probe: {t:.2} s: the console asks the host: {request}");
             shared.link.duplex.send_control(&ClientMsg::Console(request)).ok();
+        }
+        while let Some((at, action)) = keyboard.get(keyboard_next) {
+            if t < *at {
+                break;
+            }
+            match action {
+                KeyboardAction::Text(text) => {
+                    println!("probe: {t:.2} s: keyboard text ({} UTF-16 units)", text.encode_utf16().count());
+                    shared.link.duplex.send_control(&ClientMsg::KeyText(text.clone())).ok();
+                }
+                KeyboardAction::Key { code, modifiers } => {
+                    println!("probe: {t:.2} s: keyboard key {code:?} {modifiers:?}");
+                    shared.link.duplex.send_control(&ClientMsg::Key { code: *code, modifiers: *modifiers }).ok();
+                }
+            }
+            keyboard_next += 1;
         }
         if let Some((at, length)) = shared.pause {
             let seen = shared.units_seen.load(Ordering::Relaxed);

@@ -181,7 +181,8 @@ fn Client() {
                 layout.set(next);
             }
             for fire in hub().take_fires() {
-                run_fire(fire.action, layout, typing, recenters, menu_open);
+                let streaming = snapshot.get_non_reactive().state == LinkState::Streaming;
+                run_fire(fire.action, layout, typing, recenters, menu_open, streaming);
             }
             if hub().take_menu_request() && !menu_open.get_non_reactive() {
                 log::info!("the Mac opens the hand menu {}", hand_menu::current_place().label());
@@ -221,7 +222,7 @@ fn Client() {
                 let any_display = shown.displays_shown().iter().any(|stream| displays().view(*stream).visible);
                 let beams = beams_wanted(
                     !hands_in_game.get_non_reactive(),
-                    shown.shown(PanelId::Connection) || shown.shown(PanelId::Stats),
+                    shown.shown(PanelId::Connection) || shown.shown(PanelId::Stats) || shown.shown(PanelId::Keyboard),
                     streaming,
                     console.get_non_reactive().open || menu_open.get_non_reactive(),
                     any_display,
@@ -288,6 +289,7 @@ fn Client() {
         // them to compare.
         let streaming = snapshot.get().state == LinkState::Streaming;
         let room_for_panels = !hands_in_game.get();
+        let layout_state = layout;
         let layout = layout.get();
         // The panels stand in a subspace of their own, which leaves the composition at a recenter
         // and snaps in front of the head again when it comes back. The game's picture and the
@@ -299,6 +301,9 @@ fn Client() {
                 }
                 if room_for_panels && layout.shown(PanelId::Stats) {
                     StatsPanel(snapshot);
+                }
+                if room_for_panels && layout.shown(PanelId::Keyboard) {
+                    crate::keyboard_panel::KeyboardPanel(layout_state);
                 }
                 // Each shown display stands in the room, unless it rides on the left hand. Each has its
                 // own slot of the composition: hiding one must not hand its place, its pose and its
@@ -333,7 +338,7 @@ fn Client() {
 
 /// Does a headset action that a button fired (see `controls.rs`). The console opens in the frame
 /// loop, so it is not here. The frame loop also gave the hand that fired a click.
-fn run_fire(action: ControlAction, layout: MutableState<Layout>, typing: MutableState<bool>, recenters: MutableState<u32>, menu_open: MutableState<bool>) {
+fn run_fire(action: ControlAction, layout: MutableState<Layout>, typing: MutableState<bool>, recenters: MutableState<u32>, menu_open: MutableState<bool>, streaming: bool) {
     match action {
         ControlAction::Menu => {
             let open = !menu_open.get_non_reactive();
@@ -352,11 +357,17 @@ fn run_fire(action: ControlAction, layout: MutableState<Layout>, typing: Mutable
             layout.set(next);
         }
         ControlAction::Keyboard => {
-            // The connection panel shows for the keyboard, for this run only
             let mut next = layout.get_non_reactive();
-            next.set_shown(PanelId::Connection, true);
-            layout.set(next);
-            typing.set(!typing.get());
+            if streaming {
+                next.toggle(PanelId::Keyboard);
+                log::info!("a button {} the keyboard", if next.shown(PanelId::Keyboard) { "shows" } else { "hides" });
+                layout.set(next);
+            } else {
+                // The connection panel shows for the address field, for this run only
+                next.set_shown(PanelId::Connection, true);
+                layout.set(next);
+                typing.set(!typing.get());
+            }
         }
         ControlAction::Recenter => recenters.set(recenters.get().wrapping_add(1)),
         _ => {}

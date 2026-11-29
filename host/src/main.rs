@@ -16,6 +16,7 @@ mod hand_controller;
 mod hand_interaction;
 mod hand_mask;
 mod headset;
+mod keyboard;
 mod logger;
 mod missed_edges;
 mod network;
