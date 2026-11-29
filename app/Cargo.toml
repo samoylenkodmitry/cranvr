@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 # The same Cranpose revision as the headset client (client/Cargo.toml)
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "35b2c3bd352777f9a7a30e8f70ea4a57d98800a6", features = ["desktop", "renderer-wgpu"] }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "35b2c3bd352777f9a7a30e8f70ea4a57d98800a6" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "78909419b04a8ac757c6a6a5ecde822e4df4b28f", features = ["desktop", "renderer-wgpu"] }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "78909419b04a8ac757c6a6a5ecde822e4df4b28f" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 cranvr-common.workspace = true
@@ -28,6 +28,6 @@ sha2 = "0.11"
 
 [dev-dependencies]
 # A test moves the mouse over the window's buttons with a headless shell and reads what they draw
-cranpose-testing = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "35b2c3bd352777f9a7a30e8f70ea4a57d98800a6" }
-cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "35b2c3bd352777f9a7a30e8f70ea4a57d98800a6" }
-cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "35b2c3bd352777f9a7a30e8f70ea4a57d98800a6" }
+cranpose-testing = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "78909419b04a8ac757c6a6a5ecde822e4df4b28f" }
+cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "78909419b04a8ac757c6a6a5ecde822e4df4b28f" }
+cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "78909419b04a8ac757c6a6a5ecde822e4df4b28f" }

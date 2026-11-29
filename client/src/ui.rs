@@ -320,15 +320,6 @@ fn Client() {
         // frame effect stay in the outer one, so a recenter does not touch the stream.
         key(recenters.get(), move || {
             FollowingSubspace(FollowTarget::View(FollowMode::Snap(TrackedDimensions::TranslationAndYaw)), move || {
-                // Tracks the snapped origin of this subspace outside composition so display loupes
-                // intersect the head ray with each room panel without triggering recomposition.
-                let origin_tracker = remember(|| Rc::new(RefCell::new(crate::loupe::SubspaceOrigin::default()))).with(Clone::clone);
-                let subspace_origin = remember(|| crate::display_panel::Shared::new(Pose::at([0.0, 0.0, -1.0]))).with(Clone::clone);
-                let frame_origin = subspace_origin.clone();
-                SpatialFrameEffect(move |frame| {
-                    let next = origin_tracker.borrow_mut().update(frame.device_pose, frame.recenter.is_some());
-                    frame_origin.set(next);
-                });
                 if room_for_panels && (layout.shown(PanelId::Connection) || !streaming) {
                     ConnectPanel(snapshot, address, typing);
                 }
@@ -342,8 +333,7 @@ fn Client() {
                 // own slot of the composition: hiding one must not hand its place, its pose and its
                 // surface to another.
                 for stream in layout.displays_shown().into_iter().filter(|stream| layout.pinned() != Some(*stream)) {
-                    let origin = subspace_origin.clone();
-                    key(stream, move || RoomDisplay(stream, loupe, origin.clone()));
+                    key(stream, move || RoomDisplay(stream, loupe));
                 }
             });
         });

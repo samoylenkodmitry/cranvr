@@ -84,9 +84,11 @@ fn loupe_floats_4cm_in_front_faces_head_and_delivers_1_15_to_1_35_hpx_per_dpx() 
 
     // Near the panel's side edge, the loupe turns toward the head and never slices behind the panel.
     let edge_quad = loupe_placement(&panel, panel_size, [0.1, 0.5], rect, crop_px, &head);
-    let to_head = normalize(sub(head.position, edge_quad.pose.position), [0.0, 0.0, 1.0]);
+    let to_head = [0, 1, 2].map(|i| head.position[i] - edge_quad.pose.position[i]);
+    let to_head_len = (to_head[0] * to_head[0] + to_head[1] * to_head[1] + to_head[2] * to_head[2]).sqrt();
     let edge_normal = edge_quad.pose.rotate([0.0, 0.0, 1.0]);
-    assert!(dot(edge_normal, to_head) > 0.999, "loupe must face head");
+    let facing_dot: f32 = (0..3).map(|i| edge_normal[i] * to_head[i] / to_head_len).sum();
+    assert!(facing_dot > 0.999, "loupe must face head");
     let half_w = edge_quad.size_dp[0] * METERS_PER_DP * 0.5;
     let half_h = edge_quad.size_dp[1] * METERS_PER_DP * 0.5;
     let x_ax = edge_quad.pose.rotate([1.0, 0.0, 0.0]);
@@ -188,18 +190,4 @@ fn pointer_events_on_loupe_or_zoomed_panel_map_linearly_into_crop_coordinates() 
     // Uncropped falls back to whole display.
     let full = map_pointer([200.0, 225.0], size, None);
     assert!(close(full[0], 0.25, 1e-5) && close(full[1], 0.5, 1e-5), "{full:?}");
-}
-
-#[test]
-fn subspace_origin_snaps_on_first_tracked_head_and_again_on_recenter() {
-    let mut origin = SubspaceOrigin::default();
-    let head1 = Pose::at([1.0, 1.5, 2.0]);
-    let first = origin.update(Some(head1), false);
-    assert_eq!(first.position, [1.0, 1.5, 1.0]);
-    // Subsequent head movement without recenter keeps snapped origin.
-    let head2 = Pose::at([2.0, 1.5, 3.0]);
-    assert_eq!(origin.update(Some(head2), false), first);
-    // Recenter snaps to new head pose.
-    let after = origin.update(Some(head2), true);
-    assert_eq!(after.position, [2.0, 1.5, 2.0]);
 }

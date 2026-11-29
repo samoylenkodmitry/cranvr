@@ -171,7 +171,7 @@ fn watch(stream: u8) -> MutableState<crate::displays::View> {
 
 /// Frame-updated state shared between a `SpatialFrameEffect` and a composable without triggering
 /// recomposition. Compared by pointer identity across compositions.
-pub(crate) struct Shared<T>(Rc<RefCell<T>>);
+struct Shared<T>(Rc<RefCell<T>>);
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
@@ -192,25 +192,25 @@ impl<T: Default> Default for Shared<T> {
 }
 
 impl<T> Shared<T> {
-    pub(crate) fn new(value: T) -> Self {
+    fn new(value: T) -> Self {
         Self(Rc::new(RefCell::new(value)))
     }
 
-    pub(crate) fn borrow(&self) -> Ref<'_, T> {
+    fn borrow(&self) -> Ref<'_, T> {
         self.0.borrow()
     }
 
-    pub(crate) fn borrow_mut(&self) -> RefMut<'_, T> {
+    fn borrow_mut(&self) -> RefMut<'_, T> {
         self.0.borrow_mut()
     }
 
-    pub(crate) fn set(&self, value: T) {
+    fn set(&self, value: T) {
         *self.0.borrow_mut() = value;
     }
 }
 
 impl<T: Copy> Shared<T> {
-    pub(crate) fn get(&self) -> T {
+    fn get(&self) -> T {
         *self.0.borrow()
     }
 }
@@ -284,7 +284,7 @@ impl RayHits {
 /// A display's panel in the room, its optional magnifying loupe or in-place zoom, and the Mac's
 /// cursor over it. It composes nothing while the host has no video of the display for this client.
 #[composable]
-pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, subspace_origin: Shared<Pose>) {
+pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
     let view = watch(stream);
     let name = panel_name(stream);
     let (start, start_width) = start_of(stream);
@@ -386,16 +386,16 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, subspace_ori
         let panel_pose = pose.get_non_reactive();
         let aspect = displays().view(stream).aspect;
         let panel_size_m = surface_size(width.get_non_reactive(), aspect).map(|dp| dp * METERS_PER_DP);
-        let origin = subspace_origin.get();
+        let origin = frame_panel_placement.borrow().as_ref().and_then(SurfacePlacement::subspace_origin);
         let head_local = frame.device_pose.unwrap_or(Pose::IDENTITY);
-        let head_in_subspace = origin.inverse().then(&head_local);
+        let head_in_subspace = origin.map(|origin| origin.inverse().then(&head_local));
         let (ray_gaze, aiming_loupe, any_ray) = {
             let hits = frame_hits.borrow();
             (hits.gaze(), hits.aiming_in_loupe(), hits.any())
         };
         let gaze = fixed_gaze.or_else(|| {
             let mac = displays().recent_cursor(stream, MAC_CURSOR_MAX_AGE);
-            let head = loupe::head_ray_hit(&origin, &panel_pose, panel_size_m, &head_local);
+            let head = origin.and_then(|origin| loupe::head_ray_hit(&origin, &panel_pose, panel_size_m, &head_local));
             loupe::gaze_point(ray_gaze, mac, head)
         });
 
@@ -412,13 +412,15 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, subspace_ori
 
         let next_loupe = if mode == LoupeMode::Loupe && !carrying.get_non_reactive() {
             let display_px = displays().picture_size(stream);
-            state
-                .0
-                .update(frame.predicted_display_time, gaze, display_px, aiming_loupe && fixed_gaze.is_none())
-                .map(|center| {
-                    let (source_rect, crop_px) = loupe::crop_rect(center, display_px);
-                    loupe::loupe_placement(&panel_pose, panel_size_m, center, source_rect, crop_px, &head_in_subspace)
-                })
+            head_in_subspace.and_then(|head| {
+                state
+                    .0
+                    .update(frame.predicted_display_time, gaze, display_px, aiming_loupe && fixed_gaze.is_none())
+                    .map(|center| {
+                        let (source_rect, crop_px) = loupe::crop_rect(center, display_px);
+                        loupe::loupe_placement(&panel_pose, panel_size_m, center, source_rect, crop_px, &head)
+                    })
+            })
         } else {
             state.0.reset();
             None
