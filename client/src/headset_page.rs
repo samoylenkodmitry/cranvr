@@ -44,6 +44,7 @@ fn panel_key(id: PanelId) -> String {
         PanelId::Stats => "stats".into(),
         PanelId::Keyboard => "keyboard".into(),
         PanelId::Display(stream) => format!("display:{}", stream - DESKTOP_STREAM + 1),
+        PanelId::Window(window_id) => format!("window:{window_id}"),
     }
 }
 
@@ -61,6 +62,7 @@ fn request_of(action: MenuAction) -> Option<(&'static str, Option<String>)> {
         MenuAction::OpenControls => Some(("headset.controls", None)),
         MenuAction::ToggleLoupe => Some(("headset.loupe", None)),
         MenuAction::ToggleZoom => Some(("headset.zoom", None)),
+        MenuAction::DropWindow(window_id) => Some(("headset.drop_window", Some(window_id.to_string()))),
         // The Mac's window has its own Record button
         MenuAction::OpenPage(_) | MenuAction::ToggleRecording => None,
     }
@@ -136,7 +138,13 @@ pub fn remote(request: &Request) -> Option<Remote> {
             "connection" => PanelId::Connection,
             "stats" => PanelId::Stats,
             "keyboard" => PanelId::Keyboard,
-            other => PanelId::Display(DESKTOP_STREAM + other.strip_prefix("display:")?.parse::<u8>().ok().filter(|n| (1..=crate::displays::SLOTS as u8).contains(n))? - 1),
+            other => {
+                if let Some(id) = other.strip_prefix("window:") {
+                    PanelId::Window(id.parse().ok()?)
+                } else {
+                    PanelId::Display(DESKTOP_STREAM + other.strip_prefix("display:")?.parse::<u8>().ok().filter(|n| (1..=crate::displays::SLOTS as u8).contains(n))? - 1)
+                }
+            }
         })),
         "headset.hand" => Remote::Menu(MenuAction::ToggleHand(display()?)),
         "headset.remove" => Remote::Menu(MenuAction::RemoveDisplay(display()?)),
@@ -145,6 +153,7 @@ pub fn remote(request: &Request) -> Option<Remote> {
         "headset.controls" => Remote::Menu(MenuAction::OpenControls),
         "headset.loupe" => Remote::Menu(MenuAction::ToggleLoupe),
         "headset.zoom" => Remote::Menu(MenuAction::ToggleZoom),
+        "headset.drop_window" => Remote::Menu(MenuAction::DropWindow(subject.as_deref()?.parse().ok()?)),
         "headset.menu" => Remote::OpenMenu,
         "headset.disconnect" => Remote::Disconnect,
         "headset.exit" => Remote::Exit,

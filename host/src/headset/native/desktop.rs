@@ -23,8 +23,10 @@
 
 use super::Session;
 use crate::{
+    crop::Cropper,
     desktop::{self, Capture, CaptureSpec},
     desktop_layer::LayerState,
+    window_list,
 };
 use log::{info, warn};
 use cranvr_proto::{
@@ -116,9 +118,24 @@ struct Counters {
     cursor_datagrams: AtomicU64,
 }
 
+/// One lifted window that wants a standalone cropped stream from this display's capture.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CropRequest {
+    pub window_id: u32,
+    pub stream: u8,
+    pub title: String,
+    pub bounds_uv: [f32; 4],
+    pub points: [u32; 2],
+    pub wish: DesktopWish,
+}
+
 struct Inner {
     options: Options,
     wish: Mutex<Option<DesktopWish>>,
+    /// Lifted windows assigned to this display that currently wish a standalone cropped stream
+    crops: Mutex<Vec<CropRequest>>,
+    /// Crop streams that asked for a key frame
+    crop_keys: Mutex<Vec<u8>>,
     /// The client lost a picture: the next one is a key frame
     key: AtomicBool,
     /// The display of the running capture, for the pointer. 0 while none runs.
@@ -143,10 +160,14 @@ impl Inner {
         format!("Native display {}", self.options.stream - DESKTOP_STREAM + 1)
     }
 
-    /// Tells the client the state of this display's video: its parameters, or `None` while the host
+    /// Tells the client the state of a stream's video: its parameters, or `None` while the host
     /// runs none.
+    fn announce_stream(&self, session: &Session, stream: u8, params: Option<DesktopParams>) {
+        session.link.duplex.send_control(&HostMsg::DisplayStream { stream, params }).ok();
+    }
+
     fn announce(&self, session: &Session, params: Option<DesktopParams>) {
-        session.link.duplex.send_control(&HostMsg::DisplayStream { stream: self.options.stream, params }).ok();
+        self.announce_stream(session, self.options.stream, params);
     }
 }
 
@@ -162,6 +183,8 @@ impl Desktop {
         let inner = Arc::new(Inner {
             options,
             wish: Mutex::new(None),
+            crops: Mutex::new(Vec::new()),
+            crop_keys: Mutex::new(Vec::new()),
             key: AtomicBool::new(false),
             display: AtomicU32::new(0),
             pointer,
@@ -233,6 +256,19 @@ impl Desktop {
         self.inner.key.store(true, Ordering::Relaxed);
     }
 
+    /// Updates the standalone lifted-window crop streams served by this display's shared capture.
+    pub(super) fn set_crops(&self, crops: Vec<CropRequest>) {
+        *self.inner.crops.lock().unwrap() = crops;
+    }
+
+    /// Requests a key frame on a standalone crop stream served by this display.
+    pub(super) fn request_crop_key_frame(&self, stream: u8) {
+        let mut keys = self.inner.crop_keys.lock().unwrap();
+        if !keys.contains(&stream) {
+            keys.push(stream);
+        }
+    }
+
     pub(super) fn on_mouse(&self, mouse: Mouse) {
         self.inner.counters.pointer_datagrams.fetch_add(1, Ordering::Relaxed);
         self.inner.pointer.send(mouse).ok();
@@ -245,9 +281,10 @@ fn busy(mouse: &Mouse) -> bool {
     mouse.hit.is_some() || mouse.buttons != 0
 }
 
-/// A running capture, its encoder and what the stream has sent so far.
-struct Running {
-    capture: Capture,
+/// One encoded output stream fed from a display's shared capture: either the full display stream
+/// or one standalone cropped window stream.
+struct StreamPipe {
+    stream: u8,
     encoder: DisplayEncoder,
     encoded: Receiver<EncodedFrame>,
     params: DesktopParams,
@@ -255,6 +292,27 @@ struct Running {
     feed: Feed,
     /// The parameter sets that the client has
     config: Option<Vec<u8>>,
+    next_frame: u32,
+}
+
+/// One standalone lifted-window crop stream sharing the parent display's `SCStream`.
+struct CropPipe {
+    window_id: u32,
+    title: String,
+    bounds_uv: [f32; 4],
+    crop_rect: [u32; 4],
+    pipe: StreamPipe,
+}
+
+/// One shared `SCStream` capture of a display, its optional full-display encoder and any
+/// standalone lifted-window crop encoders.
+struct Running {
+    capture: Capture,
+    capture_fps: i32,
+    counted_seq: u64,
+    display: Option<StreamPipe>,
+    crops: Vec<CropPipe>,
+    cropper: Option<Cropper>,
 }
 
 /// The highest quantizer of a display's frames while its stream stays under its bitrate. In
@@ -330,6 +388,11 @@ impl DisplayEncoder {
         self.capped
     }
 
+    /// A free NV12 buffer from this encoder's pool, for GPU crop output.
+    pub(super) fn pixel_buffer(&self) -> Option<PixelBuffer> {
+        self.encoder.pixel_buffer()
+    }
+
     /// Hands `picture` to the encoder, scaled to the stream's size and mirrored first when the
     /// conversion says so. A picture that wants the other session starts it: the old session hands
     /// over its last frames, and the picture becomes the new session's key frame.
@@ -376,6 +439,8 @@ pub(super) struct Feed {
     sent_at: Instant,
     /// The last capture goes in again once the display stays still
     refresh: bool,
+    /// Re-encode the latest capture immediately (for example when a lifted window's crop moved)
+    force_refresh: bool,
     /// The cap holds, and when it changed last
     cap: bool,
     cap_changed: Option<Instant>,
@@ -406,6 +471,7 @@ impl Feed {
             key: true,
             sent_at: now,
             refresh: false,
+            force_refresh: false,
             cap: true,
             cap_changed: None,
             out: VecDeque::new(),
@@ -415,6 +481,11 @@ impl Feed {
     /// The client lost a picture: the next one is a key frame.
     pub(super) fn request_key(&mut self) {
         self.key = true;
+    }
+
+    /// Forces the latest capture to encode again immediately without a key frame.
+    pub(super) fn request_refresh(&mut self) {
+        self.force_refresh = true;
     }
 
     /// A frame of `bytes` came out of the encoder at `now`. A key frame does not count: it comes once,
@@ -440,7 +511,7 @@ impl Feed {
         }
         let (seq, image) = latest?;
         let back = swap && self.cap;
-        let refresh = self.refresh && now.duration_since(self.sent_at) >= REFRESH_AFTER;
+        let refresh = self.force_refresh || (self.refresh && now.duration_since(self.sent_at) >= REFRESH_AFTER);
         if seq == self.last_seq && !self.key && !refresh && !back {
             return None;
         }
@@ -456,12 +527,8 @@ impl Feed {
     pub(super) fn took(&mut self, picture: &Picture, now: Instant) {
         // A new capture may need a refresh later; a refresh needs no second one
         self.refresh = picture.seq != self.last_seq;
+        self.force_refresh = false;
         (self.last_seq, self.last_presentation, self.key, self.sent_at) = (picture.seq, Some(picture.presentation), false, now);
-    }
-
-    /// Whether `picture` is a capture that did not go in before.
-    pub(super) fn is_new(&self, picture: &Picture) -> bool {
-        picture.seq != self.last_seq
     }
 }
 
@@ -487,15 +554,18 @@ fn stream_size([width, height]: [u32; 2], max_width: u32) -> [u32; 2] {
     [scaled, ((u64::from(scaled) * u64::from(height) / u64::from(width.max(1))) as u32) & !1]
 }
 
-impl Running {
-    fn open(options: &Options, wish: DesktopWish, notify: &SyncSender<()>) -> Result<Self, String> {
+/// The size of a standalone lifted-window crop stream for a crop of `source` pixels and a wish of
+/// up to `max_width` pixels across: exact 1:1 when `source[0] <= max_width`, or scaled down
+/// proportionally with even dimensions of at least 64 pixels.
+fn crop_stream_size([width, height]: [u32; 2], max_width: u32) -> [u32; 2] {
+    let scaled = width.min(max_width.max(64)).max(64) & !1;
+    let h = ((u64::from(scaled) * u64::from(height) / u64::from(width.max(1))) as u32).max(64) & !1;
+    [scaled, h]
+}
+
+impl StreamPipe {
+    fn open_display(options: &Options, capture: &Capture, wish: DesktopWish, next_frame: u32) -> Result<Self, String> {
         let fps = i32::from(wish.max_fps).clamp(1, MAX_FPS);
-        // The capture keeps the display's own pixels: the encoder's scaler shrinks them to the wish
-        // with far less blur than ScreenCaptureKit's own scaling (see `cranvr_vt::Scaler`)
-        let capture = Capture::start_with(
-            options.display_id,
-            CaptureSpec { max_width: usize::MAX, fps, cursor: cursor_in_video(), yuv: true, notify: Some(notify.clone()) },
-        )?;
         let source = [capture.size.0, capture.size.1];
         let [width, height] = stream_size(source, wish.max_width);
         let (sender, encoded) = mpsc::channel();
@@ -512,129 +582,396 @@ impl Running {
             flipped: flip_pictures(),
             cursor_in_video: cursor_in_video(),
         };
-        Ok(Self { capture, encoder, encoded, params, wish, feed: Feed::new(Instant::now(), mbps * 1_000_000), config: None })
+        Ok(Self {
+            stream: options.stream,
+            encoder,
+            encoded,
+            params,
+            wish,
+            feed: Feed::new(Instant::now(), mbps * 1_000_000),
+            config: None,
+            next_frame,
+        })
+    }
+
+    fn open_crop(options: &Options, req: &CropRequest, out_size: [u32; 2], next_frame: u32) -> Result<Self, String> {
+        let fps = i32::from(req.wish.max_fps).clamp(1, MAX_FPS);
+        let (sender, encoded) = mpsc::channel();
+        let mbps = scaled_mbps(options.mbps, out_size, fps);
+        // The Metal cropper already outputs `out_size` (and handles vertical flip when requested),
+        // so the encoder receives ready NV12 buffers with no extra scaler or flipper pass.
+        let encoder = DisplayEncoder::new(out_size, fps, mbps, sender, Conversion { source: out_size, flip: false })?;
+        let params = DesktopParams {
+            stream: req.stream,
+            codec: Codec::Hevc,
+            size: out_size,
+            points: [req.points[0] as f32, req.points[1] as f32],
+            max_fps: fps as f32,
+            bitrate_bps: mbps * 1_000_000,
+            full_range: true,
+            flipped: flip_pictures(),
+            cursor_in_video: cursor_in_video(),
+        };
+        Ok(Self {
+            stream: req.stream,
+            encoder,
+            encoded,
+            params,
+            wish: req.wish,
+            feed: Feed::new(Instant::now(), mbps * 1_000_000),
+            config: None,
+            next_frame,
+        })
     }
 }
 
-/// Runs the capture, the encoder and the send for the client's wish until the session ends.
+impl Running {
+    fn open_capture(options: &Options, fps: i32, notify: &SyncSender<()>) -> Result<Self, String> {
+        // The capture keeps the display's own pixels: the encoder's scaler (or Metal cropper for
+        // lifted windows) shrinks or crops them with far less blur than ScreenCaptureKit's scaling.
+        let capture = Capture::start_with(
+            options.display_id,
+            CaptureSpec { max_width: usize::MAX, fps, cursor: cursor_in_video(), yuv: true, notify: Some(notify.clone()) },
+        )?;
+        Ok(Self { capture, capture_fps: fps, counted_seq: 0, display: None, crops: Vec::new(), cropper: None })
+    }
+}
+
+/// Runs the shared capture, the full-display encoder and any standalone lifted-window crop
+/// encoders for one display until the session ends.
 fn desktop_loop(inner: &Inner, session: &Session) {
     let (notify, captured) = mpsc::sync_channel::<()>(1);
     let mut running: Option<Running> = None;
     let mut retry_at: Option<Instant> = None;
-    let mut next_frame = 0u32;
+    let mut next_frames = [0u32; 16];
     let mut log = LogState::new();
     let stopped = || inner.stop.load(Ordering::Relaxed) || *session.stopped.lock().unwrap();
     while !stopped() {
-        let wish = (*inner.wish.lock().unwrap()).filter(|w| w.enabled);
-        match (&mut running, wish) {
-            (None, Some(wish)) if retry_at.is_none_or(|at| Instant::now() >= at) => match Running::open(&inner.options, wish, &notify) {
+        let display_wish = (*inner.wish.lock().unwrap()).filter(|w| w.enabled);
+        let wanted_crops: Vec<CropRequest> = inner.crops.lock().unwrap().iter().filter(|c| c.wish.enabled).cloned().collect();
+        let needed_fps = display_wish
+            .iter()
+            .map(|w| i32::from(w.max_fps))
+            .chain(wanted_crops.iter().map(|c| i32::from(c.wish.max_fps)))
+            .max()
+            .map(|fps| fps.clamp(1, MAX_FPS));
+
+        match (&mut running, needed_fps) {
+            (None, Some(fps)) if retry_at.is_none_or(|at| Instant::now() >= at) => match Running::open_capture(&inner.options, fps, &notify) {
                 Ok(run) => {
-                    info!(
-                        "{}: capturing display {} at {}x{} pixels ({}x{} points), {} Mbps, up to {} pictures a second{}",
-                        inner.label(),
-                        run.capture.display_id,
-                        run.params.size[0],
-                        run.params.size[1],
-                        run.params.points[0],
-                        run.params.points[1],
-                        run.params.bitrate_bps / 1_000_000,
-                        run.params.max_fps,
-                        if cursor_in_video() { ", the cursor in the pictures" } else { "" }
-                    );
                     inner.display.store(run.capture.display_id, Ordering::Relaxed);
                     inner.options.layer.active.store(true, Ordering::Relaxed);
-                    inner.announce(session, Some(run.params));
                     running = Some(run);
                 }
                 Err(e) => {
                     warn!("{}: no capture: {e}", inner.label());
-                    inner.announce(session, None);
+                    if display_wish.is_some() {
+                        inner.announce(session, None);
+                    }
+                    for crop in &wanted_crops {
+                        inner.announce_stream(session, crop.stream, None);
+                    }
                     retry_at = Some(Instant::now() + RETRY_AFTER);
                 }
             },
-            (Some(run), Some(wish)) if wish.max_width != run.wish.max_width || wish.max_fps != run.wish.max_fps => {
-                // A new size needs a new capture and encoder. The frame numbers go on.
+            (Some(run), Some(fps)) if run.capture_fps != fps => {
+                // Capture frame rate changed: reopen the shared SCStream and rebuild its pipes on
+                // the next turn while preserving per-stream frame numbering.
+                if let Some(d) = run.display.take() {
+                    next_frames[usize::from(d.stream)] = d.next_frame;
+                }
+                for c in run.crops.drain(..) {
+                    next_frames[usize::from(c.pipe.stream)] = c.pipe.next_frame;
+                }
                 running = None;
                 inner.display.store(0, Ordering::Relaxed);
                 continue;
             }
-            (Some(_), None) => {
+            (Some(run), None) => {
+                if let Some(d) = run.display.take() {
+                    next_frames[usize::from(d.stream)] = d.next_frame;
+                    inner.announce(session, None);
+                }
+                for c in run.crops.drain(..) {
+                    next_frames[usize::from(c.pipe.stream)] = c.pipe.next_frame;
+                    inner.announce_stream(session, c.pipe.stream, None);
+                }
                 running = None;
                 inner.display.store(0, Ordering::Relaxed);
                 inner.options.layer.active.store(false, Ordering::Relaxed);
-                inner.announce(session, None);
             }
             _ => {}
         }
+
         let Some(run) = running.as_mut() else {
             thread::sleep(Duration::from_millis(20));
             continue;
         };
-        step(inner, session, run, &mut next_frame, &captured);
+
+        reconcile_display(inner, session, run, display_wish, &mut next_frames);
+        reconcile_crops(inner, session, run, &wanted_crops, &mut next_frames);
+        step(inner, session, run, &captured);
         log.maybe_log(inner);
+    }
+    if let Some(mut run) = running {
+        if run.display.take().is_some() {
+            inner.announce(session, None);
+        }
+        for c in run.crops.drain(..) {
+            inner.announce_stream(session, c.pipe.stream, None);
+        }
     }
     inner.options.layer.active.store(false, Ordering::Relaxed);
     inner.display.store(0, Ordering::Relaxed);
 }
 
-/// One pass: the encode of a new capture and the send of the frames that came out.
-fn step(inner: &Inner, session: &Session, run: &mut Running, next_frame: &mut u32, captured: &Receiver<()>) {
+fn reconcile_display(inner: &Inner, session: &Session, run: &mut Running, wish: Option<DesktopWish>, next_frames: &mut [u32; 16]) {
+    match (&run.display, wish) {
+        (Some(_), None) => {
+            if let Some(d) = run.display.take() {
+                next_frames[usize::from(d.stream)] = d.next_frame;
+            }
+            inner.announce(session, None);
+        }
+        (Some(d), Some(w)) if d.wish.max_width == w.max_width && d.wish.max_fps == w.max_fps => {}
+        (_, Some(w)) => {
+            if let Some(old) = run.display.take() {
+                next_frames[usize::from(old.stream)] = old.next_frame;
+            }
+            let next_frame = next_frames[usize::from(inner.options.stream)];
+            match StreamPipe::open_display(&inner.options, &run.capture, w, next_frame) {
+                Ok(pipe) => {
+                    info!(
+                        "{}: capturing display {} at {}x{} pixels ({}x{} points), {} Mbps, up to {} pictures a second{}",
+                        inner.label(),
+                        run.capture.display_id,
+                        pipe.params.size[0],
+                        pipe.params.size[1],
+                        pipe.params.points[0],
+                        pipe.params.points[1],
+                        pipe.params.bitrate_bps / 1_000_000,
+                        pipe.params.max_fps,
+                        if cursor_in_video() { ", the cursor in the pictures" } else { "" }
+                    );
+                    inner.announce(session, Some(pipe.params));
+                    run.display = Some(pipe);
+                }
+                Err(e) => {
+                    warn!("{}: no encoder: {e}", inner.label());
+                    inner.announce(session, None);
+                }
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn reconcile_crops(inner: &Inner, session: &Session, run: &mut Running, wanted: &[CropRequest], next_frames: &mut [u32; 16]) {
+    let mut i = 0;
+    while i < run.crops.len() {
+        let stream = run.crops[i].pipe.stream;
+        if !wanted.iter().any(|req| req.stream == stream) {
+            let removed = run.crops.remove(i);
+            next_frames[usize::from(stream)] = removed.pipe.next_frame;
+            info!("Native window {} (stream {}, {:?}): crop stream stopped", removed.window_id, stream, removed.title);
+            inner.announce_stream(session, stream, None);
+        } else {
+            i += 1;
+        }
+    }
+
+    let capture_px = [run.capture.size.0, run.capture.size.1];
+    for req in wanted {
+        let Some(crop_rect) = window_list::crop_rect_for_capture(req.bounds_uv, capture_px) else {
+            continue;
+        };
+        let out_size = crop_stream_size([crop_rect[2], crop_rect[3]], req.wish.max_width);
+        let existing_pos = run.crops.iter().position(|c| c.pipe.stream == req.stream);
+        if let Some(pos) = existing_pos {
+            let existing = &mut run.crops[pos];
+            if existing.window_id == req.window_id
+                && existing.pipe.params.size == out_size
+                && existing.pipe.wish.max_fps == req.wish.max_fps
+            {
+                if existing.crop_rect != crop_rect {
+                    existing.crop_rect = crop_rect;
+                    existing.bounds_uv = req.bounds_uv;
+                    existing.pipe.feed.request_refresh();
+                }
+                existing.title.clone_from(&req.title);
+                continue;
+            }
+            let old = run.crops.remove(pos);
+            next_frames[usize::from(req.stream)] = old.pipe.next_frame;
+        }
+        if run.cropper.is_none() {
+            match Cropper::new() {
+                Ok(cropper) => run.cropper = Some(cropper),
+                Err(e) => {
+                    warn!("Native window {} (stream {}): no Metal cropper: {e}", req.window_id, req.stream);
+                    inner.announce_stream(session, req.stream, None);
+                    continue;
+                }
+            }
+        }
+        let next_frame = next_frames[usize::from(req.stream)];
+        match StreamPipe::open_crop(&inner.options, req, out_size, next_frame) {
+            Ok(pipe) => {
+                info!(
+                    "Native window {} (stream {}, {:?}): cropping display {} rect {},{} {}x{} -> {}x{} pixels, {} Mbps, up to {} pictures a second",
+                    req.window_id,
+                    req.stream,
+                    req.title,
+                    run.capture.display_id,
+                    crop_rect[0],
+                    crop_rect[1],
+                    crop_rect[2],
+                    crop_rect[3],
+                    pipe.params.size[0],
+                    pipe.params.size[1],
+                    pipe.params.bitrate_bps / 1_000_000,
+                    pipe.params.max_fps,
+                );
+                inner.announce_stream(session, req.stream, Some(pipe.params));
+                run.crops.push(CropPipe {
+                    window_id: req.window_id,
+                    title: req.title.clone(),
+                    bounds_uv: req.bounds_uv,
+                    crop_rect,
+                    pipe,
+                });
+            }
+            Err(e) => {
+                warn!("Native window {} (stream {}): no crop encoder: {e}", req.window_id, req.stream);
+                inner.announce_stream(session, req.stream, None);
+            }
+        }
+    }
+
+    if run.crops.is_empty() {
+        run.cropper = None;
+    }
+}
+
+/// One pass: encodes a new capture for the display stream and any active crop streams, and sends
+/// completed frames.
+fn step(inner: &Inner, session: &Session, run: &mut Running, captured: &Receiver<()>) {
     captured.recv_timeout(Duration::from_millis(5)).ok();
     // A headset without the input focus gets no new pictures. Its panel keeps the last one.
     let live = !session.paused();
     run.capture.set_running(live);
     if inner.key.swap(false, Ordering::Relaxed) {
-        run.feed.request_key();
+        if let Some(d) = run.display.as_mut() {
+            d.feed.request_key();
+        }
     }
-    if live && run.encoder.in_flight() < 2 {
+    let crop_keys = std::mem::take(&mut *inner.crop_keys.lock().unwrap());
+    for stream in crop_keys {
+        if let Some(crop) = run.crops.iter_mut().find(|c| c.pipe.stream == stream) {
+            crop.pipe.feed.request_key();
+        }
+    }
+
+    let latest = if live { run.capture.latest() } else { None };
+    if let Some((seq, _)) = &latest {
+        if *seq > run.counted_seq {
+            run.counted_seq = *seq;
+            inner.counters.captured.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    if live {
         let now = Instant::now();
-        if let Some(picture) = run.feed.next(run.capture.latest(), now) {
-            if run.feed.is_new(&picture) {
-                inner.counters.captured.fetch_add(1, Ordering::Relaxed);
-            }
-            let capped = run.encoder.capped();
-            let submit = Instant::now();
-            let result = run.encoder.encode(&picture, now_ns());
-            inner.counters.submit_us.fetch_add(submit.elapsed().as_micros() as u64, Ordering::Relaxed);
-            inner.counters.submitted.fetch_add(1, Ordering::Relaxed);
-            match result {
-                Ok(()) => run.feed.took(&picture, now),
-                Err(e) => warn!("{}: the encoder refused a picture: {e}", inner.label()),
-            }
-            if capped != run.encoder.capped() {
-                info!(
-                    "{}: {}",
-                    inner.label(),
-                    if picture.cap {
-                        "the stream calmed: a session with the cap on the quantizer starts"
-                    } else {
-                        "the stream passed 2.5 times its bitrate: a session without the cap on the quantizer starts"
+        if let Some(d) = run.display.as_mut() {
+            if d.encoder.in_flight() < 2 {
+                if let Some(picture) = d.feed.next(latest.clone(), now) {
+                    let capped = d.encoder.capped();
+                    let submit = Instant::now();
+                    let result = d.encoder.encode(&picture, now_ns());
+                    inner.counters.submit_us.fetch_add(submit.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    inner.counters.submitted.fetch_add(1, Ordering::Relaxed);
+                    match result {
+                        Ok(()) => d.feed.took(&picture, now),
+                        Err(e) => warn!("{}: the encoder refused a picture: {e}", inner.label()),
                     }
-                );
+                    if capped != d.encoder.capped() {
+                        log_cap_change(&inner.label(), picture.cap);
+                    }
+                }
+            }
+        }
+        if let Some(cropper) = run.cropper.as_mut() {
+            let flip = flip_pictures();
+            for crop in &mut run.crops {
+                if crop.pipe.encoder.in_flight() >= 2 {
+                    continue;
+                }
+                let Some(picture) = crop.pipe.feed.next(latest.clone(), now) else {
+                    continue;
+                };
+                let capped = crop.pipe.encoder.capped();
+                let submit = Instant::now();
+                let result = match crop.pipe.encoder.pixel_buffer() {
+                    Some(dst) => cropper.crop(&picture.image, &dst, crop.crop_rect, flip).and_then(|()| {
+                        let cropped = Picture { image: dst, ..picture };
+                        crop.pipe.encoder.encode(&cropped, now_ns())
+                    }),
+                    None => Err("the crop encoder has no buffer pool".to_string()),
+                };
+                inner.counters.submit_us.fetch_add(submit.elapsed().as_micros() as u64, Ordering::Relaxed);
+                inner.counters.submitted.fetch_add(1, Ordering::Relaxed);
+                match result {
+                    Ok(()) => crop.pipe.feed.took(&picture, now),
+                    Err(e) => warn!("Native window {} (stream {}): crop encode failed: {e}", crop.window_id, crop.pipe.stream),
+                }
+                if capped != crop.pipe.encoder.capped() {
+                    log_cap_change(&format!("Native window {}", crop.window_id), picture.cap);
+                }
             }
         }
     }
-    while let Ok(frame) = run.encoded.try_recv() {
-        inner.counters.encoded.fetch_add(1, Ordering::Relaxed);
-        run.feed.sent(frame.data.len(), frame.is_idr, Instant::now());
-        send_frame(inner, session, run, &frame, next_frame);
+
+    if let Some(d) = run.display.as_mut() {
+        while let Ok(frame) = d.encoded.try_recv() {
+            inner.counters.encoded.fetch_add(1, Ordering::Relaxed);
+            d.feed.sent(frame.data.len(), frame.is_idr, Instant::now());
+            send_pipe_frame(inner, session, d, &frame);
+        }
+    }
+    for crop in &mut run.crops {
+        while let Ok(frame) = crop.pipe.encoded.try_recv() {
+            inner.counters.encoded.fetch_add(1, Ordering::Relaxed);
+            crop.pipe.feed.sent(frame.data.len(), frame.is_idr, Instant::now());
+            send_pipe_frame(inner, session, &mut crop.pipe, &frame);
+        }
     }
 }
 
-fn send_frame(inner: &Inner, session: &Session, run: &mut Running, frame: &EncodedFrame, next_frame: &mut u32) {
+fn log_cap_change(label: &str, cap: bool) {
+    info!(
+        "{label}: {}",
+        if cap {
+            "the stream calmed: a session with the cap on the quantizer starts"
+        } else {
+            "the stream passed 2.5 times its bitrate: a session without the cap on the quantizer starts"
+        }
+    );
+}
+
+fn send_pipe_frame(inner: &Inner, session: &Session, pipe: &mut StreamPipe, frame: &EncodedFrame) {
     // The decoder needs the parameter sets before the first key frame and again when they change
-    if let Some(config) = frame.config_nals.as_ref().filter(|c| run.config.as_ref() != Some(*c)) {
-        let message = HostMsg::DecoderConfig { stream: inner.options.stream, codec: Codec::Hevc, config: config.clone() };
+    if let Some(config) = frame.config_nals.as_ref().filter(|c| pipe.config.as_ref() != Some(*c)) {
+        let message = HostMsg::DecoderConfig { stream: pipe.stream, codec: Codec::Hevc, config: config.clone() };
         if let Err(e) = session.link.duplex.send_control(&message) {
-            warn!("{}: the decoder config did not go out: {e}", inner.label());
+            warn!("{}: the decoder config did not go out for stream {}: {e}", inner.label(), pipe.stream);
             return;
         }
-        run.config = Some(config.clone());
+        pipe.config = Some(config.clone());
     }
-    let [width, height] = run.params.size;
+    let [width, height] = pipe.params.size;
     let meta = FrameMeta {
-        stream: inner.options.stream,
-        frame: *next_frame,
+        stream: pipe.stream,
+        frame: pipe.next_frame,
         slice: 0,
         key: frame.is_idr,
         tracking_sample: 0,
@@ -643,7 +980,7 @@ fn send_frame(inner: &Inner, session: &Session, run: &mut Running, frame: &Encod
         eye_poses: [Pose::IDENTITY; 2],
         slices: vec![Rect { x: 0, y: 0, w: width, h: height }],
     };
-    *next_frame = next_frame.wrapping_add(1);
+    pipe.next_frame = pipe.next_frame.wrapping_add(1);
     let parity = session.parity.lock().unwrap().clone();
     let started = Instant::now();
     match session.link.send_unit(&meta, &frame.data, &parity) {
@@ -656,7 +993,7 @@ fn send_frame(inner: &Inner, session: &Session, run: &mut Running, frame: &Encod
             c.send_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             inner.options.layer.frames.fetch_add(1, Ordering::Relaxed);
         }
-        Err(e) => warn!("{}: a picture did not go out: {e}", inner.label()),
+        Err(e) => warn!("{}: a picture did not go out for stream {}: {e}", inner.label(), pipe.stream),
     }
 }
 

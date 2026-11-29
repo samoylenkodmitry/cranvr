@@ -114,6 +114,12 @@ pub(crate) fn mouse_location() -> Option<CGPoint> {
     }
 }
 
+/// Global display bounds `[x, y, width, height]` in points.
+pub(crate) fn display_bounds_rect(display_id: u32) -> [f64; 4] {
+    let r = unsafe { CGDisplayBounds(display_id) };
+    [r.origin.x, r.origin.y, r.size.x, r.size.y]
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *mut c_void);

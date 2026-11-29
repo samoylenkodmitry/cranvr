@@ -41,6 +41,8 @@ pub enum MenuAction {
     ToggleLoupe,
     /// Toggles zoom-in-place on Mac display panels
     ToggleZoom,
+    /// Drops a lifted Mac window panel and any standalone crop stream
+    DropWindow(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +149,26 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
             vec![format!("{place}. {}", if shown { "Shown" } else { "Hidden" })]
         };
         rows.push(MenuRow { title: display.info.name.clone(), details, buttons });
+    }
+    for window in &input.displays.windows {
+        let wid = window.info.window_id;
+        let id = PanelId::Window(wid);
+        let shown = layout.shown(id);
+        let parent_shown = layout.shown(PanelId::Display(window.info.parent_stream));
+        let buttons = vec![
+            toggle(shown, id),
+            MenuButton { label: "Drop".into(), action: MenuAction::DropWindow(wid), kind: ButtonKind::Danger },
+        ];
+        let details = if !input.costs {
+            vec![if shown { "Lifted window. Shown".into() } else { "Lifted window. Hidden".into() }]
+        } else if !shown {
+            vec!["Hidden: it costs nothing".into()]
+        } else if parent_shown {
+            vec![format!("{} x {} px, shares display (no extra stream)", window.info.size_px[0], window.info.size_px[1])]
+        } else {
+            cost_lines(true, &window.measured, None)
+        };
+        rows.push(MenuRow { title: window.info.title.clone(), details, buttons });
     }
     if !input.displays.displays.is_empty() {
         rows.push(MenuRow {
@@ -270,7 +292,7 @@ mod tests {
     }
 
     fn view(displays: Vec<DisplayInfo>, can_add: bool) -> DisplaysView {
-        DisplaysView { displays: displays.into_iter().map(|info| DisplayView { info, measured: Measured::default(), streaming: false }).collect(), can_add, notice: None }
+        DisplaysView { displays: displays.into_iter().map(|info| DisplayView { info, measured: Measured::default(), streaming: false }).collect(), windows: Vec::new(), can_add, notice: None }
     }
 
     fn input<'a>(layout: &'a Layout, displays: &'a DisplaysView) -> MenuInput<'a> {
@@ -411,5 +433,48 @@ mod tests {
             assert!(h(&many) < 860.0, "{}", h(&many));
         }
         assert_eq!(place_of(&layout, 1), Place::Room);
+    }
+
+    #[test]
+    fn lifted_windows_show_mode_details_and_zero_cost_when_hidden() {
+        use crate::displays::WindowView;
+        use cranvr_proto::message::{LiftedWindow, DESKTOP_STREAM, WINDOW_STREAM};
+
+        let mut layout = Layout::default();
+        layout.follow_windows(&[42], true);
+        let mut displays = view(vec![info(DESKTOP_STREAM, "Mac display", false)], false);
+        displays.windows.push(WindowView {
+            info: LiftedWindow {
+                window_id: 42,
+                title: "Notes".into(),
+                parent_stream: DESKTOP_STREAM,
+                crop_stream: WINDOW_STREAM,
+                bounds_uv: [0.1, 0.1, 0.5, 0.5],
+                size_px: [1600, 1000],
+                points: [800, 500],
+            },
+            measured: Measured { size: Some([1600, 1000]), received_fps: 30.0, decoded_fps: 30.0, mbps: 2.4, decode_ms: 1.5 },
+            streaming: false,
+        });
+
+        let shared = rows(&input(&layout, &displays));
+        let win_row = shared.iter().find(|r| r.title == "Notes").expect("lifted window row");
+        assert_eq!(win_row.buttons[0].action, MenuAction::TogglePanel(PanelId::Window(42)));
+        assert_eq!(win_row.buttons[0].label, "Hide");
+        assert_eq!(win_row.buttons[1].action, MenuAction::DropWindow(42));
+        assert_eq!(win_row.details, vec!["1600 x 1000 px, shares display (no extra stream)"]);
+
+        // Parent display hidden -> standalone crop stream cost line.
+        layout.set_shown(PanelId::Display(DESKTOP_STREAM), false);
+        let standalone = rows(&input(&layout, &displays));
+        let win_row = standalone.iter().find(|r| r.title == "Notes").unwrap();
+        assert_eq!(win_row.details[0], "1600 x 1000 at 30 a second");
+
+        // Lifted window hidden -> zero cost.
+        layout.set_shown(PanelId::Window(42), false);
+        let hidden = rows(&input(&layout, &displays));
+        let win_row = hidden.iter().find(|r| r.title == "Notes").unwrap();
+        assert_eq!(win_row.buttons[0].label, "Show");
+        assert_eq!(win_row.details, vec!["Hidden: it costs nothing"]);
     }
 }

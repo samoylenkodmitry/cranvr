@@ -45,6 +45,32 @@ fn the_display_video_messages_round_trip() {
     round_trip(ClientMsg::Key { code: KeyCode::L, modifiers: KeyModifiers { command: true, ..Default::default() } });
     round_trip(ClientMsg::Key { code: KeyCode::T, modifiers: KeyModifiers { command: true, shift: true, ..Default::default() } });
     round_trip(ClientMsg::Key { code: KeyCode::Backspace, modifiers: KeyModifiers::default() });
+    round_trip(ClientMsg::Window(WindowRequest::Probe { stream: DESKTOP_STREAM, at: [0.5, 0.5] }));
+    round_trip(ClientMsg::Window(WindowRequest::Lift { stream: DESKTOP_STREAM, at: [0.25, 0.75] }));
+    round_trip(ClientMsg::Window(WindowRequest::Drop { window_id: 42 }));
+    round_trip(ClientMsg::Window(WindowRequest::Focus { window_id: 42 }));
+    round_trip(HostMsg::WindowTarget(None));
+    round_trip(HostMsg::WindowTarget(Some(WindowTarget {
+        stream: DESKTOP_STREAM,
+        at: [0.5, 0.5],
+        window_id: 42,
+        title: "Terminal".into(),
+        size_px: [1600, 1000],
+    })));
+    round_trip(HostMsg::Windows(vec![LiftedWindow {
+        window_id: 42,
+        parent_stream: DESKTOP_STREAM,
+        crop_stream: WINDOW_STREAM,
+        title: "Terminal".into(),
+        bounds_uv: [0.25, 0.25, 0.75, 0.75],
+        size_px: [1600, 1000],
+        points: [800, 500],
+    }]));
+    assert_eq!(window_index(DESKTOP_STREAM), None);
+    assert_eq!(window_index(WINDOW_STREAM), Some(0));
+    assert_eq!(window_index(window_stream(MAX_WINDOWS - 1)), Some(MAX_WINDOWS - 1));
+    assert_eq!(window_index(WINDOW_STREAM + MAX_WINDOWS), None);
+    assert!(is_panel_stream(DESKTOP_STREAM) && is_panel_stream(WINDOW_STREAM) && !is_panel_stream(0));
 }
 
 /// A desktop picture and an eye frame with the same frame number are two units. Neither hides the

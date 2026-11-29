@@ -68,6 +68,8 @@ pub enum PanelId {
     Keyboard,
     /// The display that carries this stream
     Display(u8),
+    /// A lifted Mac window (`CGWindowID`). Ephemeral per session and never persisted.
+    Window(u32),
 }
 
 /// What the app shows now: the saved choice of the room, or the choice of the game that runs.
@@ -84,11 +86,21 @@ pub struct Layout {
     /// The displays that the host offers now and the number of the session that offers them. `None`
     /// while no session lists displays. It is not saved.
     offered: Option<(u64, BTreeSet<u8>)>,
+    /// The lifted Mac window IDs currently tracked by the host in this session. Not saved.
+    lifted: BTreeSet<u32>,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { room: [PanelId::Connection, PanelId::Stats, PanelId::Display(DESKTOP_STREAM)].into(), game: BTreeSet::new(), in_game: false, pinned: None, test: None, offered: None }
+        Self {
+            room: [PanelId::Connection, PanelId::Stats, PanelId::Display(DESKTOP_STREAM)].into(),
+            game: BTreeSet::new(),
+            in_game: false,
+            pinned: None,
+            test: None,
+            offered: None,
+            lifted: BTreeSet::new(),
+        }
     }
 }
 
@@ -97,7 +109,7 @@ const PINNED_KEY: &str = "panels:pinned";
 
 fn name_of(id: PanelId) -> Option<String> {
     match id {
-        PanelId::Console | PanelId::Keyboard => None,
+        PanelId::Console | PanelId::Keyboard | PanelId::Window(_) => None,
         PanelId::Connection => Some("connection".to_string()),
         PanelId::Stats => Some("stats".to_string()),
         PanelId::Display(stream) => Some(format!("display{stream}")),
@@ -289,6 +301,44 @@ impl Layout {
         if self.pinned == Some(stream) {
             self.pinned = None;
         }
+    }
+
+    /// The lifted Mac windows that show now, in window-id order: the shown ones that the host tracks.
+    pub fn windows_shown(&self) -> Vec<u32> {
+        self.set()
+            .iter()
+            .filter_map(|id| if let PanelId::Window(window_id) = id { Some(*window_id) } else { None })
+            .filter(|id| self.lifted.contains(id))
+            .collect()
+    }
+
+    /// Follows the host's list of lifted windows. Newly lifted windows show immediately unless
+    /// `auto_show` is false; windows that closed or were dropped leave both room and game sets.
+    pub fn follow_windows(&mut self, ids: &[u32], auto_show: bool) -> bool {
+        let next: BTreeSet<u32> = ids.iter().copied().collect();
+        if next == self.lifted {
+            return false;
+        }
+        let added: Vec<u32> = next.difference(&self.lifted).copied().collect();
+        let removed: Vec<u32> = self.lifted.difference(&next).copied().collect();
+        self.lifted = next;
+        if auto_show {
+            for id in added {
+                self.set_shown(PanelId::Window(id), true);
+            }
+        }
+        for id in removed {
+            self.room.remove(&PanelId::Window(id));
+            self.game.remove(&PanelId::Window(id));
+        }
+        true
+    }
+
+    /// Removes a dropped lifted window from room, game and tracked sets immediately.
+    pub fn forget_window(&mut self, window_id: u32) {
+        self.room.remove(&PanelId::Window(window_id));
+        self.game.remove(&PanelId::Window(window_id));
+        self.lifted.remove(&window_id);
     }
 }
 
@@ -548,5 +598,23 @@ mod tests {
         // The keyboard stays out of saved room layouts so restarts begin with it hidden.
         let restored = Layout::from_saved(Some(&layout.room_text()), None);
         assert!(!restored.shown(PanelId::Keyboard));
+    }
+
+    #[test]
+    fn a_lifted_window_shows_when_added_leaves_when_closed_and_is_never_saved() {
+        let mut layout = offering(&[1]);
+        assert!(layout.follow_windows(&[42], true));
+        assert_eq!(layout.windows_shown(), vec![42]);
+        assert!(layout.shown(PanelId::Window(42)));
+        // Hiding a lifted window removes it from windows_shown while keeping it tracked.
+        layout.set_shown(PanelId::Window(42), false);
+        assert!(layout.windows_shown().is_empty());
+        assert!(!layout.follow_windows(&[42], true));
+        // Closing the window on the Mac clears it completely.
+        assert!(layout.follow_windows(&[], true));
+        assert!(!layout.shown(PanelId::Window(42)));
+        // Never persisted to room text.
+        layout.follow_windows(&[99], true);
+        assert!(!layout.room_text().contains("99"));
     }
 }

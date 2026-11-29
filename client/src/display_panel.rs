@@ -15,13 +15,16 @@
 //! shown has no panel, no surface and no decoder.
 
 use crate::{
+    controls::control_of,
     display_filter::{self, DisplayFilter},
     displays::{displays, PointerNow, PointerSurface},
     hand_menu::{self, HandFrame},
     hover,
+    hub::hub,
     loupe::{self, LoupeMode, LoupeQuad, LoupeTracker, ZoomTracker, MAC_CURSOR_MAX_AGE},
     panel_layout::layer_rank,
     place,
+    window_panel::DisplayPointerMenu,
 };
 use crate::launch;
 use cranpose::{prelude::*, PointerEventKind};
@@ -29,7 +32,7 @@ use cranpose_xr::{
     Controller, Pose, ResizeLimits, ResizePolicy, SpatialExternalSurface, SpatialExternalSurfaceView, SpatialFrameEffect, SpatialMoveEvent, SpatialMoveEventType, SpatialPanel,
     SpatialResizeEventType, StereoMode, SubspaceModifier, SurfacePlacement, XrFrame, METERS_PER_DP,
 };
-use cranvr_common::controls::{mouse, Hand as ControlHand};
+use cranvr_common::controls::{mouse, Action as ControlAction, Hand as ControlHand};
 use cranvr_proto::message::DESKTOP_STREAM;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
@@ -38,7 +41,7 @@ use std::{
 };
 
 /// How fast the thumbstick resizes a carried panel, as a share of the width a second at full lean
-const RESIZE_SPEED: f32 = 0.7;
+pub(crate) const RESIZE_SPEED: f32 = 0.7;
 /// A thumbstick leaning less than this counts as at rest
 const DEAD_ZONE: f32 = 0.12;
 /// How often the panel looks at the display's state
@@ -47,7 +50,7 @@ const POLL: Duration = Duration::from_millis(100);
 const CURSOR_LIFT: f32 = 0.004;
 const CURSOR_SIZE: f32 = 26.0;
 /// The widths that the user may give a panel in the room, in meters
-const WIDTH_RANGE: [f32; 2] = [0.4, 8.0];
+pub(crate) const WIDTH_RANGE: [f32; 2] = [0.4, 8.0];
 /// The width of the hand's display at the start, and the widths that the user may give it, in meters
 const HAND_START_WIDTH: f32 = 0.42;
 const HAND_WIDTH: [f32; 2] = [0.28, 0.70];
@@ -96,6 +99,13 @@ fn test_place() -> Option<(f32, f32)> {
     ((WIDTH_RANGE[0]..=WIDTH_RANGE[1]).contains(&width) && (0.2..=10.0).contains(&distance)).then_some((width, distance))
 }
 
+/// The starting pose of display `stream` in the room (saved place or default), used to place
+/// newly lifted windows in front of their parent display even while the display itself is hidden.
+pub(crate) fn display_pose_for(stream: u8) -> Pose {
+    let (start, _) = start_of(stream);
+    place::start_pose(panel_name(stream), start)
+}
+
 /// Where the first display's panel stands and how wide it is before the user carries it, for the
 /// scripted controllers of a test build (`scripted.rs`)
 #[cfg(all(feature = "scripted-hand", target_os = "android"))]
@@ -133,7 +143,7 @@ fn synthetic_pointer(time: Duration) -> PointerNow {
 /// How far the thumbstick that leans furthest along `axis` (0 across, 1 forward) leans, from -1 to
 /// 1, with the dead zone left out. A pointer event of the surface does not say which controller
 /// points, so the stronger of the two sticks counts.
-fn stick_lean(frame: &XrFrame, axis: usize) -> f32 {
+pub(crate) fn stick_lean(frame: &XrFrame, axis: usize) -> f32 {
     [&frame.left_controller, &frame.right_controller]
         .map(|controller| [controller.thumbstick.x, controller.thumbstick.y][axis])
         .into_iter()
@@ -144,13 +154,13 @@ fn stick_lean(frame: &XrFrame, axis: usize) -> f32 {
 
 /// How far a controller's thumbstick leans across and forward, each from -1 to 1, with the dead zone
 /// left out.
-fn lean_of(controller: &Controller) -> [f32; 2] {
+pub(crate) fn lean_of(controller: &Controller) -> [f32; 2] {
     [controller.thumbstick.x, controller.thumbstick.y].map(|lean| if lean.abs() >= DEAD_ZONE { lean } else { 0.0 })
 }
 
 /// The surface's width and height in dp (a millimeter each) for a panel `width` meters wide that
 /// shows a picture of `aspect` (width over height).
-fn surface_size(width: f32, aspect: f32) -> [f32; 2] {
+pub(crate) fn surface_size(width: f32, aspect: f32) -> [f32; 2] {
     let width = width / METERS_PER_DP;
     [width, width / aspect.max(0.1)]
 }
@@ -231,6 +241,7 @@ struct SurfaceHooks {
     placement: Shared<Option<SurfacePlacement>>,
     surface_gen: MutableState<u64>,
     ray_hits: RayHitsHandle,
+    pointer_menu: MutableState<Option<[f32; 2]>>,
 }
 
 /// Non-reactive loupe quad and placement handles updated in the frame loop with zero recomposition.
@@ -246,6 +257,7 @@ impl RayHits {
         let slot = match surface {
             PointerSurface::Panel => &mut self.panel[index],
             PointerSurface::Loupe => &mut self.loupe[index],
+            PointerSurface::Window(_) => return,
         };
         if kind == PointerEventKind::Exit {
             *slot = None;
@@ -258,6 +270,7 @@ impl RayHits {
         match surface {
             PointerSurface::Panel => self.panel = [None; 2],
             PointerSurface::Loupe => self.loupe = [None; 2],
+            PointerSurface::Window(_) => {}
         }
     }
 
@@ -305,8 +318,9 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
     // Bumped when `Surface` creates or destroys its owning `ExternalSurface` so `LoupeLayer`
     // recomposes immediately even when `loupe_shown` is already true.
     let surface_gen = rememberMutableStateOf(|| 0u64);
+    let pointer_menu = rememberMutableStateOf(|| None::<[f32; 2]>);
     let ray_hits = remember(RayHitsHandle::default).with(Clone::clone);
-    let panel_hooks = SurfaceHooks { crop: panel_crop.clone(), placement: panel_placement.clone(), surface_gen, ray_hits: ray_hits.clone() };
+    let panel_hooks = SurfaceHooks { crop: panel_crop.clone(), placement: panel_placement.clone(), surface_gen, ray_hits: ray_hits.clone(), pointer_menu };
     let trackers = remember(|| Rc::new(RefCell::new((LoupeTracker::default(), ZoomTracker::default())))).with(Clone::clone);
     let fixed_gaze = remember(loupe::fixed_gaze_on_launch).with(|g| *g);
     let frame_hits = ray_hits.clone();
@@ -336,6 +350,9 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
             // A surface that leaves during a carry sends no `End`
             if carrying.get_non_reactive() {
                 carrying.set(false);
+            }
+            if pointer_menu.get_non_reactive().is_some() {
+                pointer_menu.set(None);
             }
             return;
         }
@@ -448,6 +465,8 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
     }
     RoomSurface(stream, name, (pose, width, carrying), view.aspect, filter, panel_hooks);
     LoupeLayer(stream, loupe_shown, filter, loupe_live, surface_gen, ray_hits);
+    let panel_size_m = surface_size(width.get(), view.aspect).map(|dp| dp * METERS_PER_DP);
+    DisplayPointerMenu(stream, pose.get(), panel_size_m, pointer_menu, loupe_mode);
     if !displays().cursor_in_video(stream) && launch::args().string("cursor") != Some("none") {
         CursorRing(pose, width, cursor, view.aspect, cursor_crop);
     }
@@ -528,6 +547,7 @@ fn Surface(
             if let Some(hooks) = &destroyed_hooks {
                 hooks.placement.set(None);
                 hooks.ray_hits.borrow_mut().clear_all();
+                hooks.pointer_menu.set(None);
             }
             displays().reset_pointers(stream);
             hover::clear_panel(id);
@@ -549,6 +569,18 @@ fn Surface(
                 current_crop,
                 PointerSurface::Panel,
             );
+            if matches!(event.kind, PointerEventKind::Down) {
+                displays().clear_focused_window();
+            }
+            if let (PointerEventKind::ButtonDown(button), Some(hooks)) = (event.kind, &pointer_hooks) {
+                let hand = if event.id.0 == 1 { ControlHand::Left } else { ControlHand::Right };
+                if hub().controls().action(hand, control_of(button)) == ControlAction::PanelMenu {
+                    let next = if hooks.pointer_menu.get_non_reactive().is_some() { None } else { Some(at) };
+                    hooks.pointer_menu.set(next);
+                } else {
+                    displays().clear_focused_window();
+                }
+            }
             if let Some(hooks) = &pointer_hooks {
                 hooks.ray_hits.borrow_mut().set(PointerSurface::Panel, event.id.0, event.kind, at);
             }

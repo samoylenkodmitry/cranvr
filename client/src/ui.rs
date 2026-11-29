@@ -243,7 +243,8 @@ fn Client() {
                 let shown = layout.get_non_reactive();
                 // A panel that the hand menu opens, a display in the room and the display on the hand are panels
                 // too: the beams show while any of them does
-                let any_display = shown.displays_shown().iter().any(|stream| displays().view(*stream).visible);
+                let any_display = shown.displays_shown().iter().any(|stream| displays().view(*stream).visible)
+                    || !shown.windows_shown().is_empty();
                 let beams = beams_wanted(
                     !hands_in_game.get_non_reactive(),
                     shown.shown(PanelId::Connection) || shown.shown(PanelId::Stats) || shown.shown(PanelId::Keyboard),
@@ -276,18 +277,30 @@ fn Client() {
             delay(CONSOLE_POLL).await;
         }
     });
-    // The client asks the host for the displays that show and for no other: a display that is not shown
-    // costs the Mac and the headset nothing. The list of displays also shows a display that the user
-    // adds at once. A display that the host does not offer keeps its place (see `panel_layout.rs`).
+    // The client asks the host for the displays and standalone lifted-window crop streams that
+    // show, and for no other: a hidden display or hidden lifted window costs nothing.
     LaunchedEffect((), async move |_| {
+        let mut auto_lift = crate::window_panel::lift_on_launch();
+        let auto_show_lifted = !crate::window_panel::hide_lifted_on_launch();
         loop {
             let mut current = layout.get_non_reactive();
-            if current.follow_host(displays().listed_streams()) {
+            let listed = displays().listed_streams();
+            let mut changed = current.follow_host(listed.clone());
+            let lifted_ids: Vec<u32> = displays().lifted_windows().into_iter().map(|w| w.window_id).collect();
+            changed |= current.follow_windows(&lifted_ids, auto_show_lifted);
+            if changed {
                 layout.set(current.clone());
+            }
+            if let (Some(at), Some((_, streams))) = (auto_lift, listed.as_ref()) {
+                if streams.contains(&cranvr_proto::message::DESKTOP_STREAM) {
+                    log::info!("launch extra lift_window: lifting window at ({:.3}, {:.3}) on display 1", at[0], at[1]);
+                    displays().lift_window(cranvr_proto::message::DESKTOP_STREAM, at);
+                    auto_lift = None;
+                }
             }
             let focused = crate::focus::current().is_focused();
             let streaming = hub().snapshot().state == LinkState::Streaming;
-            displays().set_wanted(if focused && streaming { displays().existing(crate::displays::wishes_of(&current)) } else { Default::default() });
+            displays().set_wanted(if focused && streaming { displays().existing_wishes(&current) } else { [None; crate::displays::STREAM_SLOTS] });
             delay(WISH_POLL).await;
         }
     });
@@ -295,8 +308,18 @@ fn Client() {
     let shown_layers = {
         let layout = layout.get();
         let streaming = snapshot.get().state == LinkState::Streaming;
-        let with_video: Vec<u8> = displays().menu_view().displays.iter().filter(|d| d.streaming).map(|d| d.info.stream).collect();
-        layers(&layout, streaming, console.get().open, menu_open.get(), !hands_in_game.get(), &with_video)
+        let menu = displays().menu_view();
+        let with_video: Vec<u8> = menu.displays.iter().filter(|d| d.streaming).map(|d| d.info.stream).collect();
+        let mut counts = layers(&layout, streaming, console.get().open, menu_open.get(), !hands_in_game.get(), &with_video);
+        for window_id in layout.windows_shown() {
+            if let Some(win) = menu.windows.iter().find(|w| w.info.window_id == window_id) {
+                let parent_shown = layout.shown(PanelId::Display(win.info.parent_stream));
+                if crate::window_panel::window_renders_surface(&win.info, parent_shown) {
+                    counts.surfaces += 1;
+                }
+            }
+        }
+        counts
     };
     LaunchedEffect(shown_layers, async move |_| {
         log::info!("layers composed by the app: {} panels and {} display surfaces", shown_layers.panels, shown_layers.surfaces);
@@ -334,6 +357,15 @@ fn Client() {
                 // surface to another.
                 for stream in layout.displays_shown().into_iter().filter(|stream| layout.pinned() != Some(*stream)) {
                     key(stream, move || RoomDisplay(stream, loupe));
+                }
+                // Lifted Mac windows stand in front of their parent display. Hidden lifted windows
+                // are not in `windows_shown()` and compose nothing (zero layers, zero streams).
+                for window_id in layout.windows_shown() {
+                    if let Some(win) = displays().lifted_window(window_id) {
+                        let parent_shown = layout.shown(PanelId::Display(win.parent_stream));
+                        let parent_pose = crate::display_panel::display_pose_for(win.parent_stream);
+                        key(window_id, move || crate::window_panel::LiftedWindowPanel(window_id, parent_pose, parent_shown));
+                    }
                 }
             });
         });

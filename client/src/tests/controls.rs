@@ -32,16 +32,21 @@ fn each_input_that_can_click_has_a_pointer_button_of_its_own() {
 fn cranpose_presses_a_button_only_for_an_input_that_a_hand_maps_to_a_mouse_button() {
     let mut controls = Controls::default();
     let mapping = pointer_mapping(&controls);
-    // The standard mapping: the trigger, A and X and the press of the stick click. The grip and B and Y
-    // do other things, so they reach no panel as a click.
+    // The standard mapping: the trigger, A and X, the press of the stick and the grip (display
+    // panel's pointer menu) reach display panels. B, Y and Menu do other things, so they reach no
+    // panel as a click.
     assert_eq!(mapping.button(ControllerInput::Trigger), Some(PointerButton::Primary));
     assert_eq!(mapping.button(ControllerInput::Primary), Some(PointerButton::Secondary));
     assert_eq!(mapping.button(ControllerInput::ThumbstickClick), Some(PointerButton::Middle));
-    for input in [ControllerInput::Squeeze, ControllerInput::Secondary, ControllerInput::Menu] {
+    assert_eq!(mapping.button(ControllerInput::Squeeze), Some(PointerButton::Back));
+    for input in [ControllerInput::Secondary, ControllerInput::Menu] {
         assert_eq!(mapping.button(input), None, "{input:?}");
     }
     assert_eq!(mapping.scroll_speed(), 800.0);
-    // One hand maps its grip to a click: the grip gets its own button
+    // Clearing both grips drops Squeeze from the pointer mapping, and mapping one back restores it.
+    controls.set(Hand::Left, Control::Grip, Action::Nothing);
+    controls.set(Hand::Right, Control::Grip, Action::Nothing);
+    assert_eq!(pointer_mapping(&controls).button(ControllerInput::Squeeze), None);
     controls.set(Hand::Left, Control::Grip, Action::RightClick);
     assert_eq!(pointer_mapping(&controls).button(ControllerInput::Squeeze), button_of(Control::Grip));
     // The trigger keeps the primary button, whatever it does

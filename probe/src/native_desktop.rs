@@ -16,7 +16,7 @@ use cranvr_proto::{
     clock::ClockSync,
     link::ClientLink,
     media::Received,
-    message::{Audio, ClientDatagram, ClientMsg, Cursor, DesktopParams, DesktopWish, HostMsg, Mouse, DESKTOP_STREAM},
+    message::{window_index, Audio, ClientDatagram, ClientMsg, Cursor, DesktopParams, DesktopWish, HostMsg, Mouse, DESKTOP_STREAM},
 };
 use cranvr_vt::{DecodedFrame, Decoder};
 use std::{
@@ -119,6 +119,8 @@ impl DesktopProbe {
     fn label(&self) -> String {
         if self.stream == DESKTOP_STREAM {
             "desktop".to_string()
+        } else if let Some(index) = window_index(self.stream) {
+            format!("window crop {}", index + 1)
         } else {
             format!("desktop display {}", self.stream - DESKTOP_STREAM + 1)
         }
@@ -128,9 +130,16 @@ impl DesktopProbe {
     pub fn name(&self) -> String {
         if self.stream == DESKTOP_STREAM {
             "the desktop".to_string()
+        } else if let Some(index) = window_index(self.stream) {
+            format!("window {}", index + 1)
         } else {
             format!("display {}", self.stream - DESKTOP_STREAM + 1)
         }
+    }
+
+    /// Count of decoded pictures whose dimensions differed from the host's announced size.
+    pub fn wrong_size(&self) -> u64 {
+        self.totals.lock().unwrap().wrong_size
     }
 
     /// Wishes the video of this display at up to `(width, fps)`, or ends the wish: the host then runs no

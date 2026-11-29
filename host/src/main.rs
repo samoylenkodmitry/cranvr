@@ -3,6 +3,7 @@
 //! game it shows a head-tracked test scene.
 
 mod bitrate;
+mod crop;
 mod desktop;
 mod desktop_layer;
 mod display_modes;
@@ -40,6 +41,7 @@ mod test_sound;
 mod tracking;
 mod virtual_display;
 mod wav;
+mod window_list;
 
 use cranvr_common::{
     foveation::{Foveation, FoveationLevel},

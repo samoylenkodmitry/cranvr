@@ -62,6 +62,7 @@ mod tracking;
 mod ui;
 mod usb;
 mod usb_network;
+mod window_panel;
 
 pub use ui::{ClientApp, PhoneApp};
 

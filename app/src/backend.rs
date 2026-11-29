@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(s.controls.action(Hand::Left, Control::Menu), Action::Recenter);
         assert_eq!(s.controls.action(Hand::Right, Control::Secondary), Action::Keyboard);
         // The wrong entry keeps the standard action
-        assert_eq!(s.controls.action(Hand::Right, Control::Grip), Action::Nothing);
+        assert_eq!(s.controls.action(Hand::Right, Control::Grip), Action::PanelMenu);
         assert_eq!(s.launch["C:\\Games\\game.exe"].args, "-vr");
         assert_eq!(s.launch["C:\\Games\\game.exe"].openvr, Some(crate::launch::OpenVr::Off));
         assert!(s.wine.mac_window);

@@ -85,6 +85,11 @@ fn usage() -> ! {
          \n                     and of its last picture to P-last.pgm, for scripts/sharpness/measure.swift\
          \n  --identity HEX     64-hex Ed25519 seed for the probe's client key, for pairing tests\
          \n  --stop-file PATH   stop cleanly once PATH exists (instead of waiting for --seconds)\
+         \n  --probe-window AT:U,V  at AT seconds ask the host if a liftable window sits at (U, V) on display 1\
+         \n  --lift-window AT:U,V   at AT seconds lift the window at (U, V) on display 1\
+         \n  --focus-window AT      at AT seconds raise the first lifted window\
+         \n  --hide-display AT      at AT seconds hide display 1 and wish the lifted window's standalone crop stream\
+         \n  --hide-window AT       at AT seconds hide the lifted window's crop stream\
          \n  --microphone       offer a microphone: while the host asks for it, the probe sends a click every 500 ms\
          \n                     and prints the time of each on mach_continuous_time"
     );
@@ -103,6 +108,14 @@ fn parse_pull(text: &str) -> Option<(f32, f32)> {
     let (at, length) = text.split_once(':')?;
     let (at, length) = (at.parse::<f32>().ok()?, length.parse::<f32>().ok()?);
     (at >= 0.0 && length > 0.0).then_some((at, length))
+}
+
+/// `AT:U,V`: seconds and normalized display point `[u, v]` in `[0, 1]`
+fn parse_at_uv(text: &str) -> Option<(f32, [f32; 2])> {
+    let (at, uv) = text.split_once(':')?;
+    let (u, v) = uv.split_once(',')?;
+    let (at, u, v) = (at.parse::<f32>().ok()?, u.parse::<f32>().ok()?, v.parse::<f32>().ok()?);
+    (at >= 0.0 && (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some((at, [u, v]))
 }
 
 /// AT:JSON: the seconds and a request of the console, such as `5:{"action": "set", "id": "fps", "value": "90"}`
@@ -232,6 +245,11 @@ fn main() {
         keyboard: Vec::new(),
         identity: None,
         stop_file: None,
+        probe_windows: Vec::new(),
+        lift_window: None,
+        focus_window: None,
+        hide_display: None,
+        hide_window: None,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -249,6 +267,11 @@ fn main() {
             "--display-fps" => options.display_fps = Some(value().parse().ok().filter(|fps| (1..=60).contains(fps)).unwrap_or_else(|| usage())),
             "--display-width" => options.display_width = Some(value().parse().ok().filter(|width| (640..=8192).contains(width)).unwrap_or_else(|| usage())),
             "--save-display" => options.save_display = Some(value().into()),
+            "--probe-window" => options.probe_windows.push(parse_at_uv(&value()).unwrap_or_else(|| usage())),
+            "--lift-window" => options.lift_window = Some(parse_at_uv(&value()).unwrap_or_else(|| usage())),
+            "--focus-window" => options.focus_window = Some(value().parse::<f32>().ok().filter(|at| *at >= 0.0).unwrap_or_else(|| usage())),
+            "--hide-display" => options.hide_display = Some(value().parse::<f32>().ok().filter(|at| *at >= 0.0).unwrap_or_else(|| usage())),
+            "--hide-window" => options.hide_window = Some(value().parse::<f32>().ok().filter(|at| *at >= 0.0).unwrap_or_else(|| usage())),
             "--hold-script" => options.hold_script = true,
             "--hold-hands" => options.hold_hands = true,
             "--tracking" => options.tracking = true,

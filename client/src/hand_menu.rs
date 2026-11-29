@@ -706,6 +706,12 @@ pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<Mutab
             log::info!("the hand menu sets display magnification to {next:?}");
             state.loupe.set(next);
         }
+        MenuAction::DropWindow(window_id) => {
+            displays().drop_window(window_id);
+            layout.forget_window(window_id);
+            log::info!("the hand menu drops lifted window {window_id}");
+            state.layout.set(layout);
+        }
     }
 }
 

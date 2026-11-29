@@ -20,6 +20,7 @@ fn displays() -> DisplaysView {
     let measured = Measured { size: Some([3840, 2160]), received_fps: 58.0, decoded_fps: 58.0, mbps: 1.2, decode_ms: 2.0 };
     DisplaysView {
         displays: vec![DisplayView { info: info(DESKTOP_STREAM, "Mac display", false), measured, streaming: true }, DisplayView { info: info(DESKTOP_STREAM + 1, "Display 2", true), measured: Measured::default(), streaming: false }],
+        windows: Vec::new(),
         can_add: true,
         notice: None,
     }
@@ -66,9 +67,11 @@ fn a_press_of_the_mac_does_what_the_menus_button_does() {
     assert_eq!(remote(&Request::run("headset.menu")), Some(Remote::OpenMenu));
     assert_eq!(remote(&Request::run("headset.exit")), Some(Remote::Exit));
     // A display that cannot exist, a panel that is no panel and a change of a setting are no presses
-    for wrong in [Request::run("headset.hand").of("9"), Request::run("headset.panel").of("display:0"), Request::run("headset.panel").of("sky"), Request::run("headset.format"), Request::set("headset.recenter", "on")] {
+    for wrong in [Request::run("headset.hand").of("9"), Request::run("headset.panel").of("display:0"), Request::run("headset.panel").of("window:abc"), Request::run("headset.drop_window").of("abc"), Request::run("headset.panel").of("sky"), Request::run("headset.format"), Request::set("headset.recenter", "on")] {
         assert_eq!(remote(&wrong), None, "{wrong:?}");
     }
+    assert_eq!(remote(&Request::run("headset.panel").of("window:42")), Some(Remote::Menu(MenuAction::TogglePanel(PanelId::Window(42)))));
+    assert_eq!(remote(&Request::run("headset.drop_window").of("42")), Some(Remote::Menu(MenuAction::DropWindow(42))));
 }
 
 #[test]

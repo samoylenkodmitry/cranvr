@@ -30,7 +30,7 @@ use cranvr_proto::{
     link::{AnyRoute, ClientLink, ClientSide, ConnectObserver, Incoming, Route},
     media::{FrameReceiver, Received},
     message::{
-        display_index, display_stream, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, HostDatagram, HostMsg, LossReport, Ping, Pong, RejectReason,
+        is_panel_stream, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, HostDatagram, HostMsg, LossReport, Ping, Pong, RejectReason,
         StreamParams, Views, UPDATE_HEADSET, UPDATE_MAC,
     },
     media::LostUnit,
@@ -702,13 +702,13 @@ fn session(hub: &'static Hub, id: u64, link: &Arc<ClientLink>, device: Device, h
             .expect("the tracking thread");
         named("cranvr-decode").spawn_scoped(scope, move || decode_loop(shared, &units_rx)).expect("the decoder thread");
         named("cranvr-stats").spawn_scoped(scope, move || stats_loop(shared)).expect("the stats thread");
-        // Each display has a decode thread of its own: a decoder that waits for an input buffer holds up
-        // no other display and not the eye stream. A display that is not shown gets no picture, so its
-        // thread only waits.
-        for (index, units) in display_units.into_iter().enumerate() {
-            named(&format!("cranvr-display-{}", index + 1))
-                .spawn_scoped(scope, move || crate::displays::decode_loop(display_stream(index as u8), &units, stop))
-                .expect("a display's decoder thread");
+        // Each display and standalone window crop stream has a decode thread of its own: a decoder
+        // that waits for an input buffer holds up no other surface and not the eye stream. Streams
+        // that are not shown receive no pictures, so their threads only wait.
+        for (stream, units) in display_units {
+            named(&format!("cranvr-stream-{stream}"))
+                .spawn_scoped(scope, move || crate::displays::decode_loop(stream, &units, stop))
+                .expect("a display or window decoder thread");
         }
         named("cranvr-displays-uplink").spawn_scoped(scope, move || crate::displays::uplink(link, stop)).expect("the displays' uplink thread");
         let reason = read_loop(shared, units_tx, false);
@@ -755,8 +755,12 @@ fn read_loop(s: &Shared<'_>, units: mpsc::Sender<Received>, udp: bool) -> Error 
             message @ (HostMsg::DisplayStream { .. }
             | HostMsg::Displays(_)
             | HostMsg::GameRuns(_)
-            | HostMsg::DecoderConfig { stream: 1..=4, .. }),
+            | HostMsg::Windows(_)
+            | HostMsg::WindowTarget(_)),
         ) => {
+            crate::displays::displays().on_message(&message);
+        }
+        Incoming::Control(message @ HostMsg::DecoderConfig { stream, .. }) if is_panel_stream(stream) => {
             crate::displays::displays().on_message(&message);
         }
         Incoming::Control(HostMsg::DecoderConfig { config, .. }) => {
@@ -797,7 +801,7 @@ fn on_media(s: &Shared<'_>, packet: &[u8], units: &mpsc::Sender<Received>) {
     match receiver.push(packet, now_ns()) {
         Ok(Some(unit)) => {
             drop(receiver);
-            if display_index(unit.meta.stream).is_some() {
+            if is_panel_stream(unit.meta.stream) {
                 crate::displays::displays().push_unit(unit);
             } else {
                 units.send(unit).ok();
@@ -821,7 +825,7 @@ fn on_lost(s: &Shared<'_>, lost: &[LostUnit]) {
         s.waiting_key.store(true, Ordering::Relaxed);
         s.request_key_frame(first.frame);
     }
-    for unit in lost.iter().filter(|unit| display_index(unit.stream).is_some()) {
+    for unit in lost.iter().filter(|unit| is_panel_stream(unit.stream)) {
         crate::displays::displays().on_lost(unit.stream, unit.frame);
     }
 }

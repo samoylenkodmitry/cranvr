@@ -31,7 +31,7 @@
 use crate::{
     display_wish::{wish_for, Measured},
     menu_model::place_of,
-    panel_layout::Layout,
+    panel_layout::{Layout, PanelId},
 };
 use crate::{controls::control_of, hub::hub};
 use cranpose::{AccessUnit, DecodedFrames, DecoderConfig, DecoderError, DecoderOutput, ExternalSurface, PointerEvent, PointerEventKind, VideoCodec, VideoDecoder};
@@ -40,8 +40,8 @@ use cranvr_proto::{
     link::ClientLink,
     media::Received,
     message::{
-        display_index, display_stream, ClientDatagram, ClientMsg, Cursor, DesktopParams, DesktopWish, DisplayInfo, DisplayList, DisplayRequest, HostMsg,
-        Mouse, DESKTOP_STREAM, MAX_DISPLAYS,
+        display_index, display_stream, window_index, window_stream, ClientDatagram, ClientMsg, Cursor, DesktopParams, DesktopWish, DisplayInfo,
+        DisplayList, DisplayRequest, HostMsg, LiftedWindow, Mouse, WindowRequest, WindowTarget, MAX_DISPLAYS, MAX_WINDOWS,
     },
     wire::Codec,
 };
@@ -56,6 +56,10 @@ use std::{
 
 /// The number of displays that fit.
 pub const SLOTS: usize = MAX_DISPLAYS as usize;
+/// The number of standalone lifted-window crop streams that fit.
+pub const WINDOW_SLOTS: usize = MAX_WINDOWS as usize;
+/// All panel video stream slots: displays (`0..SLOTS`) followed by lifted-window crop streams (`SLOTS..STREAM_SLOTS`).
+pub const STREAM_SLOTS: usize = SLOTS + WINDOW_SLOTS;
 
 /// How long the decoder waits for a free input buffer before it refuses a picture
 const INPUT_WAIT: Duration = Duration::from_millis(30);
@@ -70,6 +74,30 @@ const IDLE_TURN: Duration = Duration::from_millis(500);
 
 fn slot_of(stream: u8) -> Option<usize> {
     display_index(stream).map(usize::from)
+}
+
+fn stream_slot(stream: u8) -> Option<usize> {
+    display_index(stream)
+        .map(usize::from)
+        .or_else(|| window_index(stream).map(|i| SLOTS + usize::from(i)))
+}
+
+fn stream_of_slot(index: usize) -> u8 {
+    if index < SLOTS {
+        display_stream(index as u8)
+    } else {
+        window_stream((index - SLOTS) as u8)
+    }
+}
+
+fn stream_label(stream: u8) -> String {
+    if let Some(i) = display_index(stream) {
+        format!("display {}", i + 1)
+    } else if let Some(i) = window_index(stream) {
+        format!("window stream {}", i + 1)
+    } else {
+        format!("stream {stream}")
+    }
 }
 
 /// What the panel needs to know about one display's stream.
@@ -115,14 +143,15 @@ impl PointerNow {
 /// gives a button.
 const CLICK_INPUTS: [Control; 5] = [Control::Trigger, Control::Grip, Control::Primary, Control::Secondary, Control::StickClick];
 
-/// Which quad of a display delivered a pointer event: the display panel itself or its magnifying
-/// loupe floating in front of it. Tracking them apart prevents an `Exit` from one quad from
-/// cancelling an active hover on the other during the same frame.
+/// Which quad of a display delivered a pointer event: the display panel itself, its magnifying
+/// loupe floating in front of it, or a lifted window panel borrowing its coordinates. Tracking them
+/// apart prevents an `Exit` from one quad from cancelling an active hover on another in the same frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PointerSurface {
     #[default]
     Panel,
     Loupe,
+    Window(u32),
 }
 
 /// What one controller does at a display's panel.
@@ -320,26 +349,34 @@ impl Slot {
     }
 }
 
-/// What the client knows of the host's displays and wants of them.
+/// What the client knows of the host's displays and lifted windows, and wants of them.
 #[derive(Default)]
 struct State {
     /// The host's list, when it sent one
     list: Option<DisplayList>,
-    /// What the user wants of each display now: `None` for a display that is not shown
-    wanted: [Option<DesktopWish>; SLOTS],
+    /// What the user wants of each display or standalone window stream now: `None` when hidden
+    wanted: [Option<DesktopWish>; STREAM_SLOTS],
     /// What the host heard last: `None` before the first wish
-    sent: [Option<Option<DesktopWish>>; SLOTS],
+    sent: [Option<Option<DesktopWish>>; STREAM_SLOTS],
     /// Requests to add and to remove a display that the uplink thread has not sent yet
     adds: u8,
     removes: Vec<u8>,
+    /// Lifted windows currently tracked by the host
+    windows: Vec<LiftedWindow>,
+    /// Liftable window under the last probed display pointer, if any
+    window_target: Option<WindowTarget>,
+    /// Window requests waiting to be sent by the uplink thread
+    window_requests: Vec<WindowRequest>,
+    /// Last lifted window focused on the Mac, to avoid spamming Focus requests while hovering
+    focused_window: Option<u32>,
 }
 
-/// What the uplink thread sends: the keys that displays ask for.
+/// What the uplink thread sends: the keys that displays and crop streams ask for.
 #[derive(Default)]
 struct Uplink {
-    key: [bool; SLOTS],
-    /// The newest frame number of each display's stream, for the key frame request
-    frame: [u32; SLOTS],
+    key: [bool; STREAM_SLOTS],
+    /// The newest frame number of each stream, for the key frame request
+    frame: [u32; STREAM_SLOTS],
     /// What the controllers do at each display's panel
     pointers: [Pointers; SLOTS],
     /// What the host last heard of the pointer on each display, and whether it changed since the last send
@@ -354,7 +391,7 @@ const GAME_NO: u8 = 1;
 const GAME_YES: u8 = 2;
 
 pub struct Displays {
-    slots: [Slot; SLOTS],
+    slots: [Slot; STREAM_SLOTS],
     state: Mutex<State>,
     uplink: Mutex<Uplink>,
     wake: Condvar,
@@ -362,6 +399,8 @@ pub struct Displays {
     game_message: AtomicU8,
     /// The number of the session, which counts up at each start
     session: AtomicU64,
+    /// Counts up whenever any display's `ExternalSurface` is created or destroyed
+    surface_gen: AtomicU64,
 }
 
 /// The displays of the process. The activity may rebuild the composition. The link outlives it.
@@ -379,22 +418,36 @@ pub struct DisplayView {
     pub streaming: bool,
 }
 
-/// What the menu shows of all displays.
+/// What the menu shows of one lifted Mac window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowView {
+    pub info: LiftedWindow,
+    pub measured: Measured,
+    /// The host currently streams a standalone cropped video for this window (parent display hidden)
+    pub streaming: bool,
+}
+
+/// What the menu shows of all displays and lifted windows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplaysView {
     pub displays: Vec<DisplayView>,
+    pub windows: Vec<WindowView>,
     /// The host can add one more display now
     pub can_add: bool,
     pub notice: Option<String>,
 }
 
 impl DisplaysView {
-    /// The view without what changes every second: what each display costs and whether it streams.
-    /// The headset's page for the Mac shows no costs, so it reads only the rest.
+    /// The view without what changes every second: what each display or crop stream costs and
+    /// whether it streams. The headset's page for the Mac shows no costs, so it reads only the rest.
     pub fn without_costs(mut self) -> Self {
         for display in &mut self.displays {
             display.measured = Measured::default();
             display.streaming = false;
+        }
+        for window in &mut self.windows {
+            window.measured = Measured::default();
+            window.streaming = false;
         }
         self
     }
@@ -409,12 +462,13 @@ impl Displays {
             wake: Condvar::new(),
             game_message: AtomicU8::new(GAME_UNKNOWN),
             session: AtomicU64::new(0),
+            surface_gen: AtomicU64::new(0),
         }
     }
 
-    /// A session begins. A headset shows displays and asks the host for them. Returns the receiver of
-    /// each display's pictures, for its decode thread.
-    pub fn session_start(&self, in_headset: bool) -> Vec<mpsc::Receiver<Received>> {
+    /// A session begins. A headset shows displays and lifted windows and asks the host for them.
+    /// Returns `(stream, receiver)` pairs for each decode thread.
+    pub fn session_start(&self, in_headset: bool) -> Vec<(u8, mpsc::Receiver<Received>)> {
         self.game_message.store(GAME_UNKNOWN, Ordering::Relaxed);
         // The number changes under the state's lock, so a list never carries the number of another session
         let mut state = self.state.lock().unwrap();
@@ -424,7 +478,8 @@ impl Displays {
         *self.uplink.lock().unwrap() = Uplink::default();
         self.slots
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(index, slot)| {
                 let (sender, receiver) = mpsc::channel();
                 *slot.units.lock().unwrap() = Some(sender);
                 let mut inner = slot.inner.lock().unwrap();
@@ -432,7 +487,7 @@ impl Displays {
                 *inner = Inner { surface: inner.surface.take(), active: in_headset, waiting_key: true, ..Inner::default() };
                 *slot.quick.cursor.lock().unwrap() = None;
                 self.publish(slot, &inner);
-                receiver
+                (stream_of_slot(index), receiver)
             })
             .collect()
     }
@@ -469,13 +524,13 @@ impl Displays {
         }
     }
 
-    /// What the host says: the list of displays, the state of a stream, the parameter sets of a
-    /// stream and whether a game runs.
+    /// What the host says: the list of displays, lifted windows, the state of a stream, the
+    /// parameter sets of a stream and whether a game runs.
     pub fn on_message(&self, message: &HostMsg) {
         match message {
             HostMsg::DisplayStream { stream, params } => self.on_params(*stream, *params),
             HostMsg::DecoderConfig { stream, config, .. } => {
-                if let Some(slot) = slot_of(*stream).map(|i| &self.slots[i]) {
+                if let Some(slot) = stream_slot(*stream).map(|i| &self.slots[i]) {
                     let mut inner = slot.inner.lock().unwrap();
                     inner.config.clone_from(config);
                     // The decoder may wait for the parameter sets
@@ -491,7 +546,8 @@ impl Displays {
                 );
                 self.state.lock().unwrap().list = Some(list.clone());
                 // A display that left the list loses its stream
-                for (index, slot) in self.slots.iter().enumerate() {
+                for index in 0..SLOTS {
+                    let slot = &self.slots[index];
                     let stream = display_stream(index as u8);
                     if !list.displays.iter().any(|d| d.stream == stream) {
                         let mut inner = slot.inner.lock().unwrap();
@@ -502,6 +558,47 @@ impl Displays {
                     }
                 }
             }
+            HostMsg::Windows(windows) => {
+                log::info!(
+                    "windows: host tracks {} lifted window(s){}",
+                    windows.len(),
+                    if windows.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ": {}",
+                            windows
+                                .iter()
+                                .map(|w| format!("{} {:?} ({}x{} px, stream {})", w.window_id, w.title, w.size_px[0], w.size_px[1], w.crop_stream))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                );
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.windows.clone_from(windows);
+                    if let Some(focused) = state.focused_window {
+                        if !windows.iter().any(|w| w.window_id == focused) {
+                            state.focused_window = None;
+                        }
+                    }
+                }
+                for index in SLOTS..STREAM_SLOTS {
+                    let slot = &self.slots[index];
+                    let stream = stream_of_slot(index);
+                    if !windows.iter().any(|w| w.crop_stream == stream) {
+                        let mut inner = slot.inner.lock().unwrap();
+                        if inner.params.take().is_some() {
+                            inner.rebuild(self, stream);
+                            self.publish(slot, &inner);
+                        }
+                    }
+                }
+            }
+            HostMsg::WindowTarget(target) => {
+                self.state.lock().unwrap().window_target.clone_from(target);
+            }
             HostMsg::GameRuns(runs) => {
                 log::info!("displays: the host says that a game {}", if *runs { "runs" } else { "does not run" });
                 self.game_message.store(if *runs { GAME_YES } else { GAME_NO }, Ordering::Relaxed);
@@ -511,22 +608,22 @@ impl Displays {
     }
 
     fn on_params(&self, stream: u8, params: Option<DesktopParams>) {
-        let Some(index) = slot_of(stream) else { return };
+        let Some(index) = stream_slot(stream) else { return };
         let slot = &self.slots[index];
         let mut inner = slot.inner.lock().unwrap();
+        let label = stream_label(stream);
         match params {
             Some(p) => log::info!(
-                "displays: the host offers {}x{} pixels ({}x{} points) for display {}, up to {} a second, {:.0} Mbps, mirrored: {}",
+                "displays: the host offers {}x{} pixels ({}x{} points) for {label}, up to {} a second, {:.0} Mbps, mirrored: {}",
                 p.size[0],
                 p.size[1],
                 p.points[0],
                 p.points[1],
-                index + 1,
                 p.max_fps,
                 p.bitrate_bps as f64 / 1e6,
                 p.flipped
             ),
-            None => log::info!("displays: the host runs no video of display {} for this client", index + 1),
+            None => log::info!("displays: the host runs no video of {label} for this client"),
         }
         inner.params = params;
         inner.waiting_key = true;
@@ -534,25 +631,25 @@ impl Displays {
         self.publish(slot, &inner);
     }
 
-    /// The network thread hands over a whole picture. The decode thread of its display takes it.
+    /// The network thread hands over a whole picture. The decode thread of its stream takes it.
     pub fn push_unit(&self, unit: Received) {
-        if let Some(slot) = slot_of(unit.meta.stream).map(|i| &self.slots[i]) {
+        if let Some(slot) = stream_slot(unit.meta.stream).map(|i| &self.slots[i]) {
             if let Some(sender) = slot.units.lock().unwrap().as_ref() {
                 sender.send(unit).ok();
             }
         }
     }
 
-    /// A picture of a display's stream is lost: the next one waits for a key frame.
+    /// A picture of a display or crop stream is lost: the next one waits for a key frame.
     pub fn on_lost(&self, stream: u8, frame: u32) {
-        if let Some(slot) = slot_of(stream).map(|i| &self.slots[i]) {
+        if let Some(slot) = stream_slot(stream).map(|i| &self.slots[i]) {
             slot.inner.lock().unwrap().waiting_key = true;
             self.request_key_frame(stream, frame);
         }
     }
 
     fn request_key_frame(&self, stream: u8, frame: u32) {
-        let Some(index) = slot_of(stream) else { return };
+        let Some(index) = stream_slot(stream) else { return };
         let mut uplink = self.uplink.lock().unwrap();
         uplink.key[index] = true;
         uplink.frame[index] = frame;
@@ -581,25 +678,31 @@ impl Displays {
         }
     }
 
-    /// The composition makes the surface of a display: its decoder starts when the stream is ready.
+    /// The composition makes the surface of a display or standalone window stream: its decoder starts when the stream is ready.
     pub fn set_surface(&self, stream: u8, surface: Option<ExternalSurface>) {
-        let Some(index) = slot_of(stream) else { return };
+        let Some(index) = stream_slot(stream) else { return };
         *self.slots[index].quick.surface.lock().unwrap() = surface.clone();
+        self.surface_gen.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.slots[index].inner.lock().unwrap();
-        log::info!("displays: the surface of display {} {}", index + 1, if surface.is_some() { "is there" } else { "is gone" });
+        log::info!("displays: the surface of {} {}", stream_label(stream), if surface.is_some() { "is there" } else { "is gone" });
         inner.surface = surface;
         inner.rebuild(self, stream);
     }
 
-    /// The owning `ExternalSurface` of a display, for a borrowed view such as the magnifying loupe.
+    /// Counts up whenever any surface is created or destroyed, so borrowed views can react promptly.
+    pub fn surface_generation(&self) -> u64 {
+        self.surface_gen.load(Ordering::Relaxed)
+    }
+
+    /// The owning `ExternalSurface` of a display or crop stream, for a borrowed view such as the magnifying loupe or a lifted window.
     pub fn surface(&self, stream: u8) -> Option<ExternalSurface> {
-        let index = slot_of(stream)?;
+        let index = stream_slot(stream)?;
         self.slots[index].quick.surface.lock().unwrap().clone()
     }
 
     /// The stream's pixel width and height as reported by the host.
     pub fn picture_size(&self, stream: u8) -> [u32; 2] {
-        match slot_of(stream) {
+        match stream_slot(stream) {
             Some(index) => {
                 let quick = &self.slots[index].quick;
                 [quick.width.load(Ordering::Relaxed), quick.height.load(Ordering::Relaxed)]
@@ -608,9 +711,9 @@ impl Displays {
         }
     }
 
-    /// What the panel of a display needs. It never waits for the decoder.
+    /// What the panel of a display or crop stream needs. It never waits for the decoder.
     pub fn view(&self, stream: u8) -> View {
-        match slot_of(stream) {
+        match stream_slot(stream) {
             Some(index) => {
                 let quick = &self.slots[index].quick;
                 View { visible: quick.visible.load(Ordering::Relaxed), aspect: f32::from_bits(quick.aspect.load(Ordering::Relaxed)) }
@@ -651,34 +754,47 @@ impl Displays {
     pub fn menu_view(&self) -> DisplaysView {
         let state = self.state.lock().unwrap();
         let infos: Vec<DisplayInfo> = state.list.as_ref().map(|list| list.displays.clone()).unwrap_or_default();
+        let win_infos: Vec<LiftedWindow> = state.windows.clone();
+        let can_add = state.list.as_ref().is_some_and(|l| l.can_add);
+        let notice = state.list.as_ref().and_then(|l| l.notice.clone());
+        drop(state);
         let displays = infos
             .into_iter()
             .map(|info| {
-                let index = slot_of(info.stream);
+                let index = stream_slot(info.stream);
                 let measured = index.map(|i| *self.slots[i].quick.measured.lock().unwrap()).unwrap_or_default();
                 let streaming = index.is_some_and(|i| self.slots[i].quick.visible.load(Ordering::Relaxed));
                 DisplayView { info, measured, streaming }
             })
             .collect();
-        DisplaysView { displays, can_add: state.list.as_ref().is_some_and(|l| l.can_add), notice: state.list.as_ref().and_then(|l| l.notice.clone()) }
+        let windows = win_infos
+            .into_iter()
+            .map(|info| {
+                let index = stream_slot(info.crop_stream);
+                let measured = index.map(|i| *self.slots[i].quick.measured.lock().unwrap()).unwrap_or_default();
+                let streaming = index.is_some_and(|i| self.slots[i].quick.visible.load(Ordering::Relaxed));
+                WindowView { info, measured, streaming }
+            })
+            .collect();
+        DisplaysView { displays, windows, can_add, notice }
     }
 
-    /// Keeps the wishes for the displays that the host listed. A wish for a display that the host does
-    /// not have has no answer, and before the list no display exists.
-    pub fn existing(&self, mut wishes: [Option<DesktopWish>; SLOTS]) -> [Option<DesktopWish>; SLOTS] {
-        let state = self.state.lock().unwrap();
-        for (index, wish) in wishes.iter_mut().enumerate() {
-            let exists = state.list.as_ref().is_some_and(|list| list.displays.iter().any(|d| d.stream == display_stream(index as u8)));
-            if !exists {
-                *wish = None;
-            }
-        }
-        wishes
+    /// Computes wishes for all existing shown displays and all shown standalone lifted windows
+    /// (lifted windows whose parent display is hidden). Shared-swapchain lifted windows and hidden
+    /// panels get `None`.
+    pub fn existing_wishes(&self, layout: &Layout) -> [Option<DesktopWish>; STREAM_SLOTS] {
+        let (listed_displays, lifted_windows) = {
+            let state = self.state.lock().unwrap();
+            let displays: Vec<u8> = state.list.as_ref().map(|l| l.displays.iter().map(|d| d.stream).collect()).unwrap_or_default();
+            (displays, state.windows.clone())
+        };
+        let limit = [decoder_width(), launch_width()].into_iter().flatten().min();
+        stream_wishes_of(layout, &listed_displays, &lifted_windows, limit)
     }
 
-    /// The displays that the user wants shown now, with what each asks of the host: `None` for a
-    /// display that stays hidden. The uplink thread sends the changes.
-    pub fn set_wanted(&self, wanted: [Option<DesktopWish>; SLOTS]) {
+    /// The displays and standalone window streams that the user wants shown now: `None` for a
+    /// hidden panel or a shared-swapchain window. The uplink thread sends the changes.
+    pub fn set_wanted(&self, wanted: [Option<DesktopWish>; STREAM_SLOTS]) {
         let mut state = self.state.lock().unwrap();
         if state.wanted == wanted {
             return;
@@ -687,6 +803,85 @@ impl Displays {
         drop(state);
         self.uplink.lock().unwrap().dirty = true;
         self.wake.notify_all();
+    }
+
+    /// Asks the host whether the window under `[u, v]` on display `stream` can be lifted.
+    pub fn probe_window(&self, stream: u8, at: [f32; 2]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.window_target = None;
+            state.window_requests.push(WindowRequest::Probe { stream, at });
+        }
+        self.uplink.lock().unwrap().dirty = true;
+        self.wake.notify_all();
+    }
+
+    /// Asks the host to lift the window under `[u, v]` on display `stream` onto a panel of its own.
+    pub fn lift_window(&self, stream: u8, at: [f32; 2]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.window_target = None;
+            state.window_requests.push(WindowRequest::Lift { stream, at });
+        }
+        self.uplink.lock().unwrap().dirty = true;
+        self.wake.notify_all();
+    }
+
+    /// Asks the host to drop a lifted window and remove its panel.
+    pub fn drop_window(&self, window_id: u32) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.focused_window == Some(window_id) {
+                state.focused_window = None;
+            }
+            state.window_requests.push(WindowRequest::Drop { window_id });
+        }
+        self.uplink.lock().unwrap().dirty = true;
+        self.wake.notify_all();
+    }
+
+    /// Asks the host to raise and focus a lifted window when its panel gains focus.
+    pub fn focus_window(&self, window_id: u32) {
+        let should_send = {
+            let mut state = self.state.lock().unwrap();
+            if state.focused_window == Some(window_id) {
+                false
+            } else {
+                state.focused_window = Some(window_id);
+                state.window_requests.push(WindowRequest::Focus { window_id });
+                true
+            }
+        };
+        if should_send {
+            self.uplink.lock().unwrap().dirty = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Clears the last focused lifted window (for example after clicking on a display panel),
+    /// so returning focus to a lifted window raises it again.
+    pub fn clear_focused_window(&self) {
+        self.state.lock().unwrap().focused_window = None;
+    }
+
+    /// Latest liftable window target reported by the host for a pointer probe, if any.
+    pub fn window_target(&self) -> Option<WindowTarget> {
+        self.state.lock().unwrap().window_target.clone()
+    }
+
+    /// Clears the cached pointer probe target (when the display pointer menu closes).
+    pub fn clear_window_target(&self) {
+        self.state.lock().unwrap().window_target = None;
+    }
+
+    /// Current lifted windows tracked by the host.
+    pub fn lifted_windows(&self) -> Vec<LiftedWindow> {
+        self.state.lock().unwrap().windows.clone()
+    }
+
+    /// Latest metadata and bounds for one lifted window, if still open.
+    pub fn lifted_window(&self, window_id: u32) -> Option<LiftedWindow> {
+        self.state.lock().unwrap().windows.iter().find(|w| w.window_id == window_id).cloned()
     }
 
     /// Changes what the controllers do at a display's panel. What the host should hear then follows
@@ -764,7 +959,7 @@ impl Displays {
         state.list.as_ref().map(|list| (self.session.load(Ordering::Relaxed), list.displays.iter().map(|d| d.stream).collect()))
     }
 
-    /// The lines of the stats panel: a label and a value for each display that has a stream.
+    /// The lines of the stats panel: a label and a value for each display or crop stream that runs.
     pub fn stat_lines(&self) -> Vec<(&'static str, String)> {
         self.slots
             .iter()
@@ -774,7 +969,14 @@ impl Displays {
                 // the one last made
                 let inner = slot.inner.try_lock().ok()?;
                 let line = lines_of(index, &inner)?;
-                Some((if index == 0 { "Desktop" } else { "Display" }, line))
+                let label = if index == 0 {
+                    "Desktop"
+                } else if index < SLOTS {
+                    "Display"
+                } else {
+                    "Window"
+                };
+                Some((label, line))
             })
             .collect()
     }
@@ -807,7 +1009,7 @@ impl Inner {
         config.input_wait = INPUT_WAIT;
         match VideoDecoder::new(config) {
             Ok(decoder) => {
-                log::info!("displays: decoder of display {} started for {}x{}", stream - DESKTOP_STREAM + 1, size[0], size[1]);
+                log::info!("displays: decoder of {} started for {}x{}", stream_label(stream), size[0], size[1]);
                 self.frames = Some(decoder.frames());
                 self.decoder = Some(decoder);
                 self.built_for = Some((surface, size));
@@ -816,7 +1018,7 @@ impl Inner {
                 self.last_frame = None;
                 // The host sends a key frame when the wish comes and when it hears of a loss
                 self.counts.key_requests += 1;
-                if let Some(index) = slot_of(stream) {
+                if let Some(index) = stream_slot(stream) {
                     let mut uplink = owner.uplink.lock().unwrap();
                     uplink.key[index] = true;
                     uplink.dirty = true;
@@ -824,7 +1026,7 @@ impl Inner {
                 owner.wake.notify_all();
             }
             Err(e) => {
-                log::warn!("displays: no decoder for display {}: {e}", stream - DESKTOP_STREAM + 1);
+                log::warn!("displays: no decoder for {}: {e}", stream_label(stream));
                 self.decoder_error = Some(e.to_string());
             }
         }
@@ -837,7 +1039,7 @@ impl Inner {
         self.counts.key_units += u64::from(meta.key);
         let in_order = self.last_frame.is_none_or(|last| meta.frame == last.wrapping_add(1));
         self.last_frame = Some(meta.frame);
-        if let Some(index) = slot_of(stream) {
+        if let Some(index) = stream_slot(stream) {
             owner.uplink.lock().unwrap().frame[index] = meta.frame;
         }
         if meta.key {
@@ -873,7 +1075,7 @@ impl Inner {
             Err(e) => {
                 self.counts.refused += 1;
                 if !matches!(e, DecoderError::Full) {
-                    log::warn!("displays: the decoder of display {} refused picture {}: {e}", stream - DESKTOP_STREAM + 1, meta.frame);
+                    log::warn!("displays: the decoder of {} refused picture {}: {e}", stream_label(stream), meta.frame);
                 }
                 self.waiting_key = true;
                 self.counts.key_requests += 1;
@@ -962,7 +1164,13 @@ fn lines_of(index: usize, inner: &Inner) -> Option<String> {
     };
     Some(format!(
         "{}{state}; {}x{} pixels; {} pictures ({} key, {} skipped, {} refused), {:.1} MB; decoder {} decoded, {:.2} ms mean, {:.2} ms last, {:.2} ms longest, {} dropped",
-        if index == 0 { String::new() } else { format!("{}: ", index + 1) },
+        if index == 0 {
+            String::new()
+        } else if index < SLOTS {
+            format!("{}: ", index + 1)
+        } else {
+            format!("{}: ", index - SLOTS + 1)
+        },
         params.size[0],
         params.size[1],
         c.units,
@@ -978,16 +1186,17 @@ fn lines_of(index: usize, inner: &Inner) -> Option<String> {
     ))
 }
 
-/// Takes the pictures of one display from the network threads and feeds its decoder until the session
-/// ends. It also logs the display's numbers.
+/// Takes the pictures of one display or crop stream from the network threads and feeds its decoder
+/// until the session ends. It also logs the stream's numbers.
 pub fn decode_loop(stream: u8, units: &mpsc::Receiver<Received>, stop: &AtomicBool) {
-    let Some(index) = slot_of(stream) else { return };
+    let Some(index) = stream_slot(stream) else { return };
     let owner = displays();
     let slot = &owner.slots[index];
     let mut rates = Rates::new();
     let mut log_at = Instant::now();
+    let label = stream_label(stream);
     while !stop.load(Ordering::Relaxed) {
-        // A display that no client shows gets no picture: the thread only wakes to look at `stop`
+        // A display or crop stream that is not shown gets no picture: the thread only wakes to look at `stop`
         match units.recv_timeout(Duration::from_millis(250)) {
             Ok(unit) => slot.inner.lock().unwrap().on_unit(owner, stream, &unit),
             Err(RecvTimeoutError::Timeout) => {}
@@ -1005,8 +1214,7 @@ pub fn decode_loop(stream: u8, units: &mpsc::Receiver<Received>, stop: &AtomicBo
             };
             if s.size != [0, 0] && (s.received_fps > 0.0 || s.running) {
                 log::info!(
-                    "displays: display {}: {:.1} pictures/s received and {:.1}/s decoded of {}x{}, {:.1} Mbps, decoder {} (decode {:.2} ms mean, {:.2} ms last, {:.2} ms longest, {} dropped, {} late), {} skipped, {} refused, {} key requests{}",
-                    index + 1,
+                    "displays: {label}: {:.1} pictures/s received and {:.1}/s decoded of {}x{}, {:.1} Mbps, decoder {} (decode {:.2} ms mean, {:.2} ms last, {:.2} ms longest, {} dropped, {} late), {} skipped, {} refused, {} key requests{}",
                     s.received_fps,
                     s.decoded_fps,
                     s.size[0],
@@ -1049,6 +1257,39 @@ pub fn wishes_of(layout: &Layout) -> [Option<DesktopWish>; SLOTS] {
     wishes
 }
 
+/// Unified stream wishes across shown displays and shown standalone lifted windows (those whose
+/// parent display is hidden). Shared-swapchain lifted windows and hidden panels get `None`.
+/// Standalone lifted window streams share the same multi-stream and in-game caps as displays.
+pub fn stream_wishes_of(
+    layout: &Layout,
+    listed_displays: &[u8],
+    lifted_windows: &[LiftedWindow],
+    limit: Option<u32>,
+) -> [Option<DesktopWish>; STREAM_SLOTS] {
+    let shown_displays: Vec<u8> = layout
+        .displays_shown()
+        .into_iter()
+        .filter(|stream| listed_displays.contains(stream))
+        .collect();
+    let standalone_windows: Vec<&LiftedWindow> = lifted_windows
+        .iter()
+        .filter(|w| layout.shown(PanelId::Window(w.window_id)) && !shown_displays.contains(&w.parent_stream))
+        .collect();
+    let total_streams = shown_displays.len() + standalone_windows.len();
+    let mut wishes = [None; STREAM_SLOTS];
+    for &stream in &shown_displays {
+        if let Some(index) = slot_of(stream) {
+            wishes[index] = Some(wish_for(place_of(layout, stream), layout.in_game(), total_streams, limit));
+        }
+    }
+    for win in standalone_windows {
+        if let Some(index) = stream_slot(win.crop_stream) {
+            wishes[index] = Some(wish_for(crate::display_wish::Place::Room, layout.in_game(), total_streams, limit));
+        }
+    }
+    wishes
+}
+
 /// The widest picture that the launch extra `desktop_width` allows, for a test
 fn launch_width() -> Option<u32> {
     crate::launch::args().int("desktop_width").and_then(|width| u32::try_from(width).ok()).filter(|&width| width >= 640)
@@ -1065,23 +1306,26 @@ fn pointer_datagram(stream: u8, seq: u32, pointer: &PointerNow) -> ClientDatagra
 /// The wish that ends a display's video.
 const NO_WISH: DesktopWish = DesktopWish { enabled: false, max_width: 0, max_fps: 0 };
 
-/// Sends the wishes, the requests to add and remove a display and the requests for key frames, until
-/// the session ends. It also logs, every few seconds, what all displays cost: a game with no display
-/// shown logs zero pictures.
+/// Sends the wishes, the requests to add and remove a display, lifted-window requests and the
+/// requests for key frames, until the session ends. It also logs, every few seconds, what all
+/// displays and crop streams cost: a game with nothing shown logs zero pictures.
 pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
     let owner = displays();
     if !owner.slots[0].inner.lock().unwrap().active || crate::launch::args().boolean("desktop") == Some(false) {
         return;
     }
-    let mut last_key = [Instant::now() - KEY_REQUEST_GAP; SLOTS];
+    let mut last_key = [Instant::now() - KEY_REQUEST_GAP; STREAM_SLOTS];
     let mut last_send = [Instant::now(); SLOTS];
     let mut seq = [0u32; SLOTS];
     let mut pointers_sent = 0u64;
     let (mut summary_at, mut seen) = (Instant::now(), (0u64, 0u64));
     while !stop.load(Ordering::Relaxed) {
-        // With no display wished nothing needs the 20 ms turns (a key frame, a pointer's keep-alive): every
+        // With no stream wished nothing needs the 20 ms turns (a key frame, a pointer's keep-alive): every
         // change wakes the loop at once, so it sleeps longer then
-        let idle = owner.state.lock().unwrap().wanted.iter().all(Option::is_none);
+        let idle = {
+            let state = owner.state.lock().unwrap();
+            state.wanted.iter().all(Option::is_none) && state.window_requests.is_empty()
+        };
         let (keys, frames, pointers, pointer_dirty) = {
             let guard = owner.uplink.lock().unwrap();
             let (mut uplink, _) = owner.wake.wait_timeout_while(guard, if idle { IDLE_TURN } else { Duration::from_millis(20) }, |u| !u.dirty).unwrap();
@@ -1090,11 +1334,11 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
             uplink.dirty = false;
             (uplink.key, uplink.frame, uplink.pointer, std::mem::take(&mut uplink.pointer_dirty))
         };
-        // The wishes that changed, the displays to add and the displays to remove
-        let (changes, adds, removes) = {
+        // The wishes that changed, the displays to add/remove and any window requests
+        let (changes, adds, removes, window_requests) = {
             let mut state = owner.state.lock().unwrap();
             let mut changes = Vec::new();
-            for index in 0..SLOTS {
+            for index in 0..STREAM_SLOTS {
                 let wanted = state.wanted[index];
                 match state.sent[index] {
                     Some(sent) if sent == wanted => {}
@@ -1102,18 +1346,18 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
                     None if wanted.is_none() => state.sent[index] = Some(None),
                     _ => {
                         state.sent[index] = Some(wanted);
-                        changes.push((display_stream(index as u8), wanted));
+                        changes.push((stream_of_slot(index), wanted));
                     }
                 }
             }
-            (changes, std::mem::take(&mut state.adds), std::mem::take(&mut state.removes))
+            (changes, std::mem::take(&mut state.adds), std::mem::take(&mut state.removes), std::mem::take(&mut state.window_requests))
         };
         for (stream, wanted) in changes {
             let wish = wanted.unwrap_or(NO_WISH);
             log::info!(
-                "displays: {} the video of display {}{}",
+                "displays: {} the video of {}{}",
                 if wish.enabled { "asking for" } else { "ending" },
-                stream - DESKTOP_STREAM + 1,
+                stream_label(stream),
                 if wish.enabled { format!(" at up to {} pixels across and {} pictures a second", wish.max_width, wish.max_fps) } else { String::new() }
             );
             link.duplex.send_control(&ClientMsg::DisplayWish { stream, wish }).ok();
@@ -1124,10 +1368,13 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
         for stream in removes {
             link.duplex.send_control(&ClientMsg::Display(DisplayRequest::Remove { stream })).ok();
         }
-        for index in 0..SLOTS {
+        for request in window_requests {
+            link.duplex.send_control(&ClientMsg::Window(request)).ok();
+        }
+        for index in 0..STREAM_SLOTS {
             if keys[index] && last_key[index].elapsed() >= KEY_REQUEST_GAP {
                 last_key[index] = Instant::now();
-                link.duplex.send_control(&ClientMsg::RequestKeyFrame { stream: display_stream(index as u8), frame: frames[index] }).ok();
+                link.duplex.send_control(&ClientMsg::RequestKeyFrame { stream: stream_of_slot(index), frame: frames[index] }).ok();
                 owner.uplink.lock().unwrap().key[index] = false;
             }
         }
@@ -1173,7 +1420,7 @@ impl Displays {
 mod tests {
     use super::*;
     use cranpose::PointerButton;
-    use cranvr_proto::wire::Codec;
+    use cranvr_proto::{message::DESKTOP_STREAM, wire::Codec};
 
     fn params(stream: u8) -> DesktopParams {
         DesktopParams {
@@ -1238,12 +1485,17 @@ mod tests {
 
     #[test]
     fn only_the_displays_that_exist_are_asked_for() {
-        let wishes = [Some(wish(3840)), Some(wish(2560)), Some(wish(2560)), None];
+        let mut layout = Layout::default();
+        layout.follow_host(Some((1, vec![1, 2, 3])));
+        layout.set_shown(PanelId::Display(1), true);
+        layout.set_shown(PanelId::Display(2), true);
+        layout.set_shown(PanelId::Display(3), true);
         // Before the host's list no display exists
         let owner = fresh();
-        assert_eq!(owner.existing(wishes), [None; SLOTS]);
+        assert_eq!(owner.existing_wishes(&layout), [None; STREAM_SLOTS]);
         owner.on_message(&HostMsg::Displays(DisplayList { displays: vec![info(1, false), info(3, true)], can_add: false, notice: None }));
-        assert_eq!(owner.existing(wishes), [Some(wish(3840)), None, Some(wish(2560)), None]);
+        let wishes = owner.existing_wishes(&layout);
+        assert!(wishes[0].is_some() && wishes[1].is_none() && wishes[2].is_some() && wishes[3].is_none());
     }
 
     #[test]
@@ -1260,9 +1512,11 @@ mod tests {
     fn a_change_of_the_wish_and_a_request_to_add_wake_the_uplink() {
         let owner = fresh();
         owner.uplink.lock().unwrap().dirty = false;
-        owner.set_wanted([None; SLOTS]);
+        owner.set_wanted([None; STREAM_SLOTS]);
         assert!(!owner.uplink.lock().unwrap().dirty, "the same wish is nothing new");
-        owner.set_wanted([Some(wish(2560)), None, None, None]);
+        let mut wanted = [None; STREAM_SLOTS];
+        wanted[0] = Some(wish(2560));
+        owner.set_wanted(wanted);
         assert!(owner.uplink.lock().unwrap().dirty);
         owner.uplink.lock().unwrap().dirty = false;
         owner.request_add();
@@ -1270,6 +1524,43 @@ mod tests {
         let state = owner.state.lock().unwrap();
         assert_eq!((state.adds, state.removes.clone()), (1, vec![3]));
         assert!(owner.uplink.lock().unwrap().dirty);
+    }
+
+    #[test]
+    fn lifted_window_wishes_zero_stream_when_parent_shown_or_hidden_and_caps_in_game() {
+        let mut layout = Layout::default();
+        layout.follow_host(Some((1, vec![1])));
+        layout.follow_windows(&[42], true);
+        let win = LiftedWindow {
+            window_id: 42,
+            parent_stream: DESKTOP_STREAM,
+            crop_stream: window_stream(0),
+            title: "Terminal".into(),
+            bounds_uv: [0.25, 0.25, 0.75, 0.75],
+            size_px: [1600, 1000],
+            points: [800, 500],
+        };
+        // Parent display shown -> shared swapchain -> crop stream gets None!
+        let shared = stream_wishes_of(&layout, &[1], std::slice::from_ref(&win), None);
+        assert!(shared[0].is_some() && shared[SLOTS].is_none());
+
+        // Parent display hidden -> standalone crop stream wished at full room rate!
+        layout.set_shown(PanelId::Display(DESKTOP_STREAM), false);
+        let standalone = stream_wishes_of(&layout, &[1], std::slice::from_ref(&win), None);
+        assert!(standalone[0].is_none());
+        assert_eq!(standalone[SLOTS].map(|w| (w.max_width, w.max_fps)), Some((3840, 60)));
+
+        // Lifted window hidden -> 0 streams wished!
+        layout.set_shown(PanelId::Window(42), false);
+        let hidden = stream_wishes_of(&layout, &[1], std::slice::from_ref(&win), None);
+        assert!(hidden.iter().all(Option::is_none));
+
+        // During a game -> standalone crop stream follows the same cap as displays (2560 @ 30)!
+        layout.set_in_game(true);
+        layout.set_shown(PanelId::Window(42), true);
+        let in_game = stream_wishes_of(&layout, &[1], std::slice::from_ref(&win), None);
+        assert!(in_game[0].is_none());
+        assert_eq!(in_game[SLOTS].map(|w| (w.max_width, w.max_fps)), Some((2560, 30)));
     }
 
     #[test]
