@@ -23,6 +23,26 @@ mod vr_window;
 
 use cranpose::AppLauncher;
 
+/// Stops any running recording and the host once, on every exit path: window close, Cmd-Q and the
+/// Quit menu, SIGTERM/SIGINT/SIGHUP, and macOS logout or shutdown.
+fn stop_at_exit() {
+    static STOPPED: std::sync::Once = std::sync::Once::new();
+    STOPPED.call_once(|| {
+        recorder::stop_at_exit();
+        backend::stop_host();
+    });
+}
+
+/// Runs `stop_at_exit` when the event loop tears down the app closure, including on macOS logout or
+/// shutdown where AppKit terminates after notifying `NSApplicationWillTerminateNotification`.
+struct ExitCleanup;
+
+impl Drop for ExitCleanup {
+    fn drop(&mut self) {
+        stop_at_exit();
+    }
+}
+
 /// SIGTERM, SIGINT and SIGHUP end the app as a close of its window does: a recording that runs stops
 /// first (recorder.rs), then the host. An update of the app, `kill` and a logout send SIGTERM. Without
 /// this the app died at once and left the headset's recorder running (2026-11-27).
@@ -58,8 +78,7 @@ fn end_on_signals() {
             // SAFETY: read fills one byte; an interrupted read tries again
             while unsafe { libc::read(fds[0], (&mut byte as *mut u8).cast(), 1) } != 1 {}
             eprintln!("cranvr: a signal ends the app");
-            recorder::stop_at_exit();
-            backend::stop_host();
+            stop_at_exit();
             // The window's loop still runs on the main thread: no exit handler of AppKit or Metal
             // may wait for it
             // SAFETY: _exit ends the process at once, which is the purpose here
@@ -78,13 +97,15 @@ fn main() {
     // A test beside the user's app runs with no window (see run.rs)
     if std::env::args().any(|arg| arg == "--headless") {
         run::headless();
-        recorder::stop_at_exit();
-        backend::stop_host();
+        stop_at_exit();
         return;
     }
-    let result = AppLauncher::new().with_title("cranvr").with_size(820, 760).try_run(ui::CranvrApp);
-    recorder::stop_at_exit();
-    backend::stop_host();
+    let cleanup = ExitCleanup;
+    let result = AppLauncher::new().with_title("cranvr").with_size(820, 760).try_run(move || {
+        let _keep = &cleanup;
+        ui::CranvrApp();
+    });
+    stop_at_exit();
     if let Err(error) = result {
         eprintln!("cranvr: {error}");
         std::process::exit(1);

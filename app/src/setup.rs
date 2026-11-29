@@ -189,10 +189,21 @@ fn run_step(step: Step, index: usize) -> Result<(), String> {
 
 /// A failed script's complaint, in words for the window. The Log tab keeps the script's output.
 fn failure(complaint: &str) -> String {
-    let reason = if complaint.contains("Could not resolve host") || complaint.contains("Failed to connect") || complaint.contains("timed out") {
+    let reason = if backend::is_progress_line(complaint) {
+        "The step stopped without saying why".to_owned()
+    } else if !complaint.starts_with("FAIL:")
+        && (complaint.contains("Could not resolve host")
+            || complaint.contains("Failed to connect")
+            || complaint.contains("timed out"))
+    {
         "The download did not reach its server. Check this Mac's internet connection".to_owned()
     } else {
-        complaint.trim_start_matches("FAIL:").trim().trim_end_matches('.').replace("Run this script again", "Press Retry")
+        let cleaned = complaint.trim_start_matches("FAIL:").trim().trim_end_matches('.').replace("Run this script again", "Press Retry");
+        if cleaned.is_empty() {
+            "The step stopped without saying why".to_owned()
+        } else {
+            cleaned
+        }
     };
     format!("{reason}. The Log tab has the details.")
 }
@@ -202,6 +213,9 @@ fn failure(complaint: &str) -> String {
 pub fn plain_progress(line: &str) -> String {
     if let Some(percent) = backend::percent(line) {
         return format!("Downloading: {percent}%");
+    }
+    if backend::is_progress_line(line) {
+        return "Downloading".to_owned();
     }
     let rules: [(&str, &str); 11] = [
         ("Downloading the game support", "Downloading"),
@@ -268,6 +282,9 @@ mod tests {
     #[test]
     fn script_lines_become_plain_progress() {
         assert_eq!(plain_progress("###########            37.5%"), "Downloading: 37%");
+        assert_eq!(plain_progress("#=#=#"), "Downloading");
+        assert_eq!(plain_progress("##O#-#"), "Downloading");
+        assert_eq!(plain_progress("##O=# #"), "Downloading");
         assert_eq!(plain_progress("Downloading the game support (about 250 MB) from https://x/y"), "Downloading");
         assert_eq!(plain_progress("Creating the Wine prefix /Users/a/wine/prefix"), "Creating the Wine folder for games. This takes a minute.");
         assert_eq!(plain_progress("Steam folder: 812 MB"), "Steam downloads its client: 812 MB so far. This takes several minutes.");
@@ -282,5 +299,12 @@ mod tests {
         );
         assert!(failure("curl: (6) Could not resolve host: github.com").contains("internet connection"));
         assert!(failure("FAIL: Steam did not finish its update. Run this script again.").contains("Press Retry"));
+        assert_eq!(
+            failure("FAIL: creating the Wine prefix timed out after 120 seconds."),
+            "creating the Wine prefix timed out after 120 seconds. The Log tab has the details."
+        );
+        for fragment in ["#=#=#", "##O#-#", "##O=# #", "##0=# #", "######## 42.0%", ""] {
+            assert_eq!(failure(fragment), "The step stopped without saying why. The Log tab has the details.");
+        }
     }
 }
