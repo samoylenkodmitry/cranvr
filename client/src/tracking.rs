@@ -11,10 +11,14 @@
 //! The hands, body, face and eyes come from the same frames (`tracked.rs`). The reader copies only
 //! the features that the host wished, into a buffer that the feed trades with the sender's.
 //!
-//! [`Feed`] carries them from the frame loop to the sender thread. Each frame wakes the sender, so
-//! the host gets one tracking sample for each headset frame and no placeholder between them. The
-//! sender sends placeholder values only when no headset exists, as in a flat window on a desktop.
-//! There they keep the host's frame loop running with a still head.
+//! [`Feed`] carries each frame with its hands, body, face and eyes from the frame loop to the sender
+//! thread. One lock holds the pair on the way in and on the way out, so the sender never pairs a
+//! frame with the data of another frame. Each frame wakes the sender, so the host gets one tracking
+//! sample for each headset frame and no placeholder between them. A newer frame replaces a frame that
+//! the sender has not taken yet, together with its data: the host gets the newest poses. The sender
+//! decides a hand's loss from the hands that it sent before, so a loss in a replaced frame goes out
+//! with the newer frame. The sender sends placeholder values only when no headset exists, as in a
+//! flat window on a desktop. There they keep the host's frame loop running with a still head.
 //!
 //! All poses are in the app's room, the LOCAL space of OpenXR. Its origin lies where the head was
 //! when the app started, so the head's height above that point is about 0 and not the height above
@@ -138,19 +142,18 @@ impl FrameReader {
         Read { display, frame, views: views(xr), recenter, floor: xr.floor_height().filter(|height| height.is_finite()), hand_pointer }
     }
 
-    /// Hands the frame's hands, body, face and eyes to the feed: the features that the host wished,
-    /// and the features that the headset offers. `read` is the result of `read` for the same frame.
-    /// The call comes before `Feed::push` of that result, so the sender finds the tracked data when it
-    /// wakes for the frame.
-    pub fn push_tracked(&mut self, xr: &XrFrame, read: &Read, feed: &Feed) {
+    /// Reads the frame's hands, body, face and eyes: the features that the host wished. `read` is the
+    /// result of `read` for the same frame. The buffer goes to `Feed::push` with it. `None` when the
+    /// host wished nothing or the head is not tracked. The feed also learns the features that the
+    /// headset offers.
+    pub fn read_tracked(&mut self, xr: &XrFrame, read: &Read, feed: &Feed) -> Option<&mut Box<TrackedFrame>> {
         feed.set_offer(self.tracked.offer(xr));
-        let Some(frame) = read.frame else { return };
+        let frame = read.frame?;
         let wish = feed.wish();
         if wish.is_empty() {
-            return;
+            return None;
         }
-        let scratch = self.tracked.read(xr, frame.sample_time, frame.display_time, wish);
-        feed.swap_tracked(scratch);
+        Some(self.tracked.read(xr, frame.sample_time, frame.display_time, wish))
     }
 
     /// Logs the interaction profile of each hand when it changes. A Quest reports the hand
@@ -257,10 +260,19 @@ fn recenter(change: &XrRecenter, xr: &XrFrame, now: Nanos) -> Recenter {
     }
 }
 
+/// A frame of the headset in the feed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FedFrame {
+    pub frame: HeadsetFrame,
+    /// The frame brought its hands, body, face and eyes. The sender's buffer holds them once
+    /// `Feed::wait` gives the frame.
+    pub tracked: bool,
+}
+
 /// What the sender takes from the feed.
 #[derive(Default)]
 pub struct Wake {
-    pub frame: Option<HeadsetFrame>,
+    pub frame: Option<FedFrame>,
     pub recenters: Vec<Recenter>,
     /// The newest views of the headset
     pub views: Option<Views>,
@@ -281,7 +293,8 @@ pub struct Feed {
 
 #[derive(Default)]
 struct FeedInner {
-    pending: Option<HeadsetFrame>,
+    /// The newest frame, until the sender takes it
+    pending: Option<FedFrame>,
     recenters: Vec<Recenter>,
     views: Option<Views>,
     display: Option<Display>,
@@ -295,9 +308,9 @@ struct FeedInner {
     head: Option<Motion>,
     /// The floor's height in the room, from the newest frame that had it
     floor: Option<f32>,
-    /// The hands, body, face and eyes of the newest frame, until the sender takes them
+    /// The hands, body, face and eyes of the newest frame that brought them. The sender trades its
+    /// buffer for this one when it takes that frame.
     tracked: Option<Box<TrackedFrame>>,
-    tracked_fresh: bool,
     /// Set by `Feed::wake`, so the sender's wait ends at once and looks at the app's focus
     poked: bool,
     /// The last frame in which a tracked hand pointed at the panels
@@ -317,9 +330,11 @@ const LIVE_FOR: Duration = Duration::from_secs(1);
 const HAND_HOLD: Duration = Duration::from_millis(1500);
 
 impl Feed {
-    /// Hands one frame of the headset to the sender. A frame that the sender has not taken yet is
-    /// replaced. A recenter is never replaced.
-    pub fn push(&self, read: Read) {
+    /// Hands one frame of the headset to the sender, with the frame's hands, body, face and eyes in
+    /// `tracked` (see `FrameReader::read_tracked`). The buffer comes back in trade. The call allocates
+    /// only the first time. A frame that the sender has not taken yet is replaced with its data. A
+    /// recenter is never replaced.
+    pub fn push(&self, read: Read, tracked: Option<&mut Box<TrackedFrame>>) {
         let mut inner = self.inner.lock().unwrap();
         inner.display = Some(read.display);
         if let Some(views) = read.views {
@@ -332,9 +347,15 @@ impl Feed {
         if read.hand_pointer {
             inner.hand_pointer_at = Some(Instant::now());
         }
-        if read.frame.is_some() {
-            inner.pending = read.frame;
-            inner.head = read.frame.map(|frame| frame.head);
+        if let Some(frame) = read.frame {
+            let tracked = tracked
+                .map(|data| match &mut inner.tracked {
+                    Some(slot) => std::mem::swap(slot, data),
+                    none => *none = Some(std::mem::replace(data, Box::new(TrackedFrame::new()))),
+                })
+                .is_some();
+            inner.pending = Some(FedFrame { frame, tracked });
+            inner.head = Some(frame.head);
             let now = Instant::now();
             if let Some(last) = inner.last_push {
                 inner.rate.longest_gap = inner.rate.longest_gap.max(now - last);
@@ -366,31 +387,6 @@ impl Feed {
         self.offer.store(offer.0, Ordering::Relaxed);
     }
 
-    /// Trades the buffer of the frame that the reader filled for the one that the sender left. The
-    /// sender takes the data with [`Feed::take_tracked`]. The call allocates only the first time.
-    pub fn swap_tracked(&self, frame: &mut Box<TrackedFrame>) {
-        let mut inner = self.inner.lock().unwrap();
-        match &mut inner.tracked {
-            Some(slot) => std::mem::swap(slot, frame),
-            none => *none = Some(std::mem::replace(frame, Box::new(TrackedFrame::new()))),
-        }
-        inner.tracked_fresh = true;
-    }
-
-    /// Takes the newest hands, body, face and eyes, if a frame brought them since the last call. The
-    /// buffer `out` goes back to the feed in trade.
-    pub fn take_tracked(&self, out: &mut Box<TrackedFrame>) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let fresh = std::mem::take(&mut inner.tracked_fresh);
-        match &mut inner.tracked {
-            Some(slot) if fresh => {
-                std::mem::swap(slot, out);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Wakes the sender, so it looks at the app's focus now and not at its next turn.
     pub fn wake(&self) {
         self.inner.lock().unwrap().poked = true;
@@ -403,13 +399,18 @@ impl Feed {
         self.inner.lock().unwrap().hand_pointer_at.is_some_and(|at| at.elapsed() < HAND_HOLD)
     }
 
-    /// Waits up to `timeout` for a frame or a recenter.
-    pub fn wait(&self, timeout: Duration) -> Wake {
+    /// Waits up to `timeout` for a frame or a recenter. A frame that brought its hands, body, face and
+    /// eyes puts them into `tracked`. The buffer that `tracked` held goes to the feed in trade.
+    pub fn wait(&self, timeout: Duration, tracked: &mut Box<TrackedFrame>) -> Wake {
         let guard = self.inner.lock().unwrap();
         let (mut inner, _) =
             self.wake.wait_timeout_while(guard, timeout, |i| i.pending.is_none() && i.recenters.is_empty() && !i.poked).unwrap();
         inner.poked = false;
-        Wake { frame: inner.pending.take(), recenters: std::mem::take(&mut inner.recenters), views: inner.views, floor: inner.floor }
+        let frame = inner.pending.take();
+        if let (Some(FedFrame { tracked: true, .. }), Some(slot)) = (frame, &mut inner.tracked) {
+            std::mem::swap(slot, tracked);
+        }
+        Wake { frame, recenters: std::mem::take(&mut inner.recenters), views: inner.views, floor: inner.floor }
     }
 
     /// Waits up to `timeout` for the first views of the headset. The headset reports them once it
@@ -636,7 +637,7 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
     // A host takes a client that never says anything as focused
     let mut sent_focus = Focus::Focused;
     while !stop.load(Ordering::Relaxed) {
-        let wake = feed.wait(if tracked { STOP_CHECK } else { period.min(STOP_CHECK) });
+        let wake = feed.wait(if tracked { STOP_CHECK } else { period.min(STOP_CHECK) }, &mut buffer);
         let focus = if tracked { focus_now() } else { Focus::Focused };
         if focus != sent_focus {
             if focus.is_focused() {
@@ -671,8 +672,8 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
             continue;
         }
         let from_headset = wake.frame.is_some();
-        let frame = match wake.frame {
-            Some(frame) => frame,
+        let (frame, with_tracked) = match wake.frame {
+            Some(fed) => (fed.frame, fed.tracked),
             None if !tracked && Instant::now() >= deadline => {
                 // The wait may end early, so the loop reads the clock. A thread that fell far
                 // behind starts again from now and sends no burst of samples.
@@ -681,7 +682,7 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
                     deadline = Instant::now();
                 }
                 let now = now_ns();
-                placeholder_frame(now, feed.display_time_after(now, period.as_nanos() as u64))
+                (placeholder_frame(now, feed.display_time_after(now, period.as_nanos() as u64)), false)
             }
             None => continue,
         };
@@ -715,8 +716,7 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
         // hand reaches the game before the hold does
         link.duplex.send_datagram(&ClientDatagram::InputHold(InputHold { input: frame.input, held: frame.held })).ok();
         // The hands, the body, the face and the eyes that the host wished, of the same sample
-        let wish = feed.wish();
-        if from_headset && !wish.is_empty() && feed.take_tracked(&mut buffer) && buffer.sample_time == frame.sample_time && !send_tracked(link, &buffer, wish, &mut outgoing) {
+        if with_tracked && !send_tracked(link, &buffer, feed.wish(), &mut outgoing) {
             return;
         }
     }
@@ -772,7 +772,7 @@ mod tests {
     fn a_time_of_the_client_becomes_a_time_of_the_runtime() {
         let feed = Feed::default();
         assert_eq!(feed.to_runtime_time(5_000_000_000), None);
-        feed.push(FrameReader::default().read(&frame(), 5_000_000_000));
+        feed.push(FrameReader::default().read(&frame(), 5_000_000_000), None);
         // The frame's clock reading was 5 s on the client and 100 s on the runtime
         assert_eq!(feed.to_runtime_time(5_017_000_000), Some(Duration::from_millis(100_017)));
         assert_eq!(feed.to_runtime_time(4_990_000_000), Some(Duration::from_millis(99_990)));
@@ -895,7 +895,7 @@ mod tests {
         let mut reader = FrameReader::default();
         let mut xr = frame();
         xr.right_controller.primary = Button { pressed: true, touched: true };
-        feed.push(reader.read(&xr, 100));
+        feed.push(reader.read(&xr, 100), None);
         assert!(matches!(next("tracking"), Heard::Datagram(ClientDatagram::Tracking(t)) if t.sample_time == 100));
         assert!(matches!(next("input"), Heard::Datagram(ClientDatagram::InputHold(_))));
 
@@ -909,7 +909,7 @@ mod tests {
             }
         }
         for sample in 200..210 {
-            feed.push(reader.read(&xr, sample));
+            feed.push(reader.read(&xr, sample), None);
             thread::sleep(Duration::from_millis(5));
         }
         // The headset hides the app: one more message, and still nothing else
@@ -918,7 +918,7 @@ mod tests {
         let mut messages = Vec::new();
         let quiet_until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < quiet_until {
-            feed.push(reader.read(&xr, 300));
+            feed.push(reader.read(&xr, 300), None);
             if let Ok(heard) = inbox.recv_timeout(Duration::from_millis(20)) {
                 messages.push(heard);
             }
@@ -934,7 +934,7 @@ mod tests {
         feed.wake();
         let mut saw = (false, false);
         while saw != (true, true) {
-            feed.push(reader.read(&xr, 400));
+            feed.push(reader.read(&xr, 400), None);
             match inbox.recv_timeout(Duration::from_millis(50)) {
                 Ok(Heard::Control(ClientMsg::Focus(state))) => {
                     assert_eq!(state, Focus::Focused);
@@ -958,14 +958,15 @@ mod tests {
                 feed.wake();
             })
         };
+        let mut tracked = Box::new(TrackedFrame::new());
         let started = Instant::now();
-        let wake = feed.wait(Duration::from_secs(10));
+        let wake = feed.wait(Duration::from_secs(10), &mut tracked);
         assert!(started.elapsed() < Duration::from_secs(5), "the wait ran to its timeout");
         assert!(wake.frame.is_none() && wake.recenters.is_empty());
         waker.join().unwrap();
         // The poke is used up: the next wait runs to its timeout
         let started = Instant::now();
-        feed.wait(Duration::from_millis(100));
+        feed.wait(Duration::from_millis(100), &mut tracked);
         assert!(started.elapsed() >= Duration::from_millis(90));
     }
 
@@ -976,10 +977,10 @@ mod tests {
         let mut read = FrameReader::default().read(&frame(), 1);
         assert!(!read.hand_pointer);
         read.hand_pointer = true;
-        feed.push(read.clone());
+        feed.push(read.clone(), None);
         assert!(feed.hand_points());
         read.hand_pointer = false;
-        feed.push(read);
+        feed.push(read, None);
         assert!(feed.hand_points(), "a hand that the cameras lose for a moment keeps the answer");
     }
 
@@ -1027,20 +1028,21 @@ mod tests {
     #[test]
     fn the_feed_wakes_the_sender_at_each_push_and_keeps_every_recenter() {
         let feed = Feed::default();
-        assert!(feed.wait(Duration::from_millis(1)).frame.is_none());
+        let mut tracked = Box::new(TrackedFrame::new());
+        assert!(feed.wait(Duration::from_millis(1), &mut tracked).frame.is_none());
         let mut reader = FrameReader::default();
-        feed.push(reader.read(&frame(), 10));
+        feed.push(reader.read(&frame(), 10), None);
         let mut xr = frame();
         xr.recenter = Some(XrRecenter { change_time: xr.now, pose_in_previous_space: None });
-        feed.push(reader.read(&xr, 20));
-        feed.push(reader.read(&xr, 30));
-        let wake = feed.wait(Duration::from_millis(1));
+        feed.push(reader.read(&xr, 20), None);
+        feed.push(reader.read(&xr, 30), None);
+        let wake = feed.wait(Duration::from_millis(1), &mut tracked);
         // Only the newest frame is left. Both recenters are kept
-        assert_eq!(wake.frame.unwrap().sample_time, 30);
+        assert_eq!(wake.frame.unwrap().frame.sample_time, 30);
         assert_eq!(wake.recenters.len(), 2);
         assert!(wake.views.is_some());
         assert!(feed.is_live());
-        assert!(feed.wait(Duration::from_millis(1)).frame.is_none());
+        assert!(feed.wait(Duration::from_millis(1), &mut tracked).frame.is_none());
     }
 
     #[test]
@@ -1118,7 +1120,7 @@ mod tests {
         xr.right_controller.trigger = Trigger { value: 0.9, pressed: true, touched: true };
         let mut read = reader.read(&xr, 100);
         read.frame.as_mut().unwrap().held = [false, true];
-        feed.push(read);
+        feed.push(read, None);
         let held = loop {
             if let Heard::Datagram(ClientDatagram::InputHold(hold)) = inbox.recv_timeout(Duration::from_secs(10)).expect("no input") {
                 break hold;
@@ -1149,7 +1151,7 @@ mod tests {
         // The first frame carries a pressed button: tracking, then the input
         let mut xr = frame();
         xr.right_controller.primary = Button { pressed: true, touched: true };
-        feed.push(reader.read(&xr, 100));
+        feed.push(reader.read(&xr, 100), None);
         let Heard::Datagram(ClientDatagram::Tracking(tracking)) = next("tracking") else { panic!("not tracking") };
         assert_eq!((tracking.sample_time, tracking.head.pose.position), (100, [0.0, 1.6, 0.0]));
         let Heard::Datagram(ClientDatagram::InputHold(InputHold { input, held })) = next("input") else { panic!("not input") };
@@ -1158,14 +1160,14 @@ mod tests {
         assert_eq!(held, [false, false]);
 
         // The same input again sends tracking only: the next message is the next sample
-        feed.push(reader.read(&xr, 200));
+        feed.push(reader.read(&xr, 200), None);
         let Heard::Datagram(ClientDatagram::Tracking(tracking)) = next("tracking") else { panic!("not tracking") };
         assert_eq!(tracking.sample_time, 200);
 
         // A recenter goes over the control path, with the frame that follows it
         let mut xr = frame();
         xr.recenter = Some(XrRecenter { change_time: xr.now + Duration::from_millis(5), pose_in_previous_space: None });
-        feed.push(reader.read(&xr, 300));
+        feed.push(reader.read(&xr, 300), None);
         let mut saw = (false, false);
         while saw != (true, true) {
             match next("recenter") {
@@ -1181,7 +1183,7 @@ mod tests {
         // The floor goes once. It goes again when it moves by more than a centimeter
         let mut xr = frame();
         xr.stage_pose = Some(pose_at(0.0, -1.6, 0.0));
-        feed.push(reader.read(&xr, 350));
+        feed.push(reader.read(&xr, 350), None);
         loop {
             if let Heard::Control(ClientMsg::Floor(height)) = next("floor") {
                 assert_eq!(height, -1.6);
@@ -1189,9 +1191,9 @@ mod tests {
             }
         }
         xr.stage_pose = Some(pose_at(0.0, -1.605, 0.0));
-        feed.push(reader.read(&xr, 360));
+        feed.push(reader.read(&xr, 360), None);
         xr.stage_pose = Some(pose_at(0.0, -1.5, 0.0));
-        feed.push(reader.read(&xr, 370));
+        feed.push(reader.read(&xr, 370), None);
         loop {
             if let Heard::Control(ClientMsg::Floor(height)) = next("floor again") {
                 assert_eq!(height, -1.5, "the move of half a centimeter did not go out");
@@ -1202,7 +1204,7 @@ mod tests {
         // A change of the distance between the eyes goes to the host as new views
         let mut xr = frame();
         xr.right_eye = Some(eye(0.04));
-        feed.push(reader.read(&xr, 400));
+        feed.push(reader.read(&xr, 400), None);
         loop {
             if let Heard::Control(ClientMsg::Views(views)) = next("views") {
                 assert_eq!(views.eye_pose[1].position[0], 0.04);
@@ -1240,19 +1242,26 @@ mod tests {
     }
 
     #[test]
-    fn the_feed_trades_the_tracked_buffers_without_a_copy_and_gives_each_frame_once() {
+    fn the_feed_gives_the_newest_frame_once_with_its_own_tracked_data() {
         let feed = Feed::default();
+        let mut reader = FrameReader::default();
         let mut scratch = Box::new(TrackedFrame::new());
         let mut taken = Box::new(TrackedFrame::new());
-        assert!(!feed.take_tracked(&mut taken), "nothing came yet");
-        scratch.sample_time = 7;
-        feed.swap_tracked(&mut scratch);
-        scratch.sample_time = 8;
-        feed.swap_tracked(&mut scratch);
-        // The newest frame is the one that the sender gets, once
-        assert!(feed.take_tracked(&mut taken));
-        assert_eq!(taken.sample_time, 8);
-        assert!(!feed.take_tracked(&mut taken));
+        assert!(feed.wait(Duration::ZERO, &mut taken).frame.is_none(), "nothing came yet");
+        // The newer frame replaces the older one together with its data. It goes once
+        for at in [7, 8] {
+            scratch.sample_time = at;
+            feed.push(reader.read(&frame(), at), Some(&mut scratch));
+        }
+        let fed = feed.wait(Duration::ZERO, &mut taken).frame.unwrap();
+        assert_eq!((fed.frame.sample_time, fed.tracked, taken.sample_time), (8, true, 8));
+        assert!(feed.wait(Duration::ZERO, &mut taken).frame.is_none());
+        // A newer frame without data takes the place of a frame with data: no data goes with it
+        scratch.sample_time = 9;
+        feed.push(reader.read(&frame(), 9), Some(&mut scratch));
+        feed.push(reader.read(&frame(), 10), None);
+        let fed = feed.wait(Duration::ZERO, &mut taken).frame.unwrap();
+        assert_eq!((fed.frame.sample_time, fed.tracked), (10, false));
         // The wish and the offer keep only the bits that this version knows
         feed.set_wish(Features(0xff));
         assert_eq!(feed.wish(), Features::ALL);
@@ -1293,13 +1302,13 @@ mod tests {
             thread::spawn(move || send_loop(&link, &feed, true, 120.0, hello, &|| Focus::Focused, &stop))
         };
         let mut reader = FrameReader::default();
-        // A headset frame, as the frame loop hands it over: the tracked data first, then the frame
+        // A headset frame with its tracked data, as the frame loop hands it over
         let mut push = |xr: &XrFrame, at: Nanos, offer: Features| {
             let read = reader.read(xr, at);
-            reader.push_tracked(xr, &read, &feed);
+            let tracked = reader.read_tracked(xr, &read, &feed);
             // The test's capabilities cannot be Active: Cranpose builds them from a runtime
             feed.set_offer(offer);
-            feed.push(read);
+            feed.push(read, tracked);
         };
         let offered = Features::HANDS.union(Features::BODY).union(Features::FACE);
 
@@ -1382,6 +1391,56 @@ mod tests {
     }
 
     #[test]
+    fn frames_that_land_while_the_sender_works_keep_their_hands_and_the_loss_reaches_the_host() {
+        let (link, inbox) = loopback();
+        let link = std::sync::Arc::new(link);
+        let feed = std::sync::Arc::new(Feed::default());
+        feed.set_wish(Features::HANDS);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // The sender checks the focus right after its wait for a frame. There it tells the test that it
+        // stands. It goes on when the test lets it, so the test lands frames at that exact point.
+        let (stands, standing) = mpsc::channel::<()>();
+        let (go, gate) = mpsc::sync_channel::<()>(0);
+        let sender = {
+            let (link, feed, stop) = (link.clone(), feed.clone(), stop.clone());
+            let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
+            thread::spawn(move || {
+                let focus = || {
+                    stands.send(()).ok();
+                    gate.recv().ok();
+                    Focus::Focused
+                };
+                send_loop(&link, &feed, true, 120.0, hello, &focus, &stop)
+            })
+        };
+        let mut reader = FrameReader::default();
+        let mut push = |xr: &XrFrame, at: Nanos| {
+            let read = reader.read(xr, at);
+            let tracked = reader.read_tracked(xr, &read, &feed);
+            feed.push(read, tracked);
+        };
+        // The sender stands after a wait that found no frame. It takes the frame of 200 at its next wait.
+        standing.recv().unwrap();
+        let mut held = frame();
+        tracked_right_hand(&mut held, 0.25);
+        push(&held, 200);
+        go.send(()).unwrap();
+        standing.recv().unwrap();
+        // The sender holds the frame of 200. The hand goes at 300. The frame of 400 replaces that of 300.
+        push(&frame(), 300);
+        push(&frame(), 400);
+        drop(go);
+        let heard = heard_for_a_moment(&inbox);
+        let sent = datagrams(&heard);
+        let poses: Vec<Nanos> = sent.iter().filter_map(|d| if let ClientDatagram::Tracking(t) = d { Some(t.sample_time) } else { None }).collect();
+        assert_eq!(poses, [200, 400], "the newest frame wins for the poses");
+        let hands: Vec<(Nanos, bool)> = sent.iter().filter_map(|d| if let ClientDatagram::Hands(h) = d { Some((h.sample_time, h.right.is_some())) } else { None }).collect();
+        assert_eq!(hands, [(200, true), (400, false)], "the hand of 200 goes with its frame. The loss goes with the newest frame");
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn a_face_of_android_xr_reaches_the_host_as_the_70_weights_of_meta() {
         use cranpose_xr::{FaceBlendShapeType, FaceConfidenceRegion, FaceExpression, FaceState, FaceTrackingProvider};
         let (link, inbox) = loopback();
@@ -1413,35 +1472,31 @@ mod tests {
 
     #[test]
     fn a_frame_with_no_wish_reads_nothing_from_the_tracking() {
-        // The reader returns before it copies a joint: the feed keeps no tracked frame
+        // The reader returns before it copies a joint: the frame goes to the feed with no tracked data
         let feed = Feed::default();
         let mut reader = FrameReader::default();
         let mut xr = frame();
         tracked_right_hand(&mut xr, 0.25);
         let read = reader.read(&xr, 100);
-        reader.push_tracked(&xr, &read, &feed);
-        assert!(!feed.take_tracked(&mut Box::new(TrackedFrame::new())));
+        assert!(reader.read_tracked(&xr, &read, &feed).is_none());
         // A frame without a tracked head has no sample to pair the data with
         feed.set_wish(Features::HANDS);
         let mut headless = frame();
         headless.device_pose = None;
         headless.left_eye = None;
         let read = reader.read(&headless, 200);
-        reader.push_tracked(&headless, &read, &feed);
-        assert!(!feed.take_tracked(&mut Box::new(TrackedFrame::new())));
-        // With a wish and a head, the hand arrives with the frame's sample time
+        assert!(reader.read_tracked(&headless, &read, &feed).is_none());
+        // With a wish and a head, the hand comes with the frame's sample time
         let read = reader.read(&xr, 300);
-        reader.push_tracked(&xr, &read, &feed);
-        let mut taken = Box::new(TrackedFrame::new());
-        assert!(feed.take_tracked(&mut taken));
-        assert_eq!(taken.sample_time, 300);
-        assert!(taken.hands[1].tracked && !taken.hands[0].tracked);
+        let tracked = reader.read_tracked(&xr, &read, &feed).unwrap();
+        assert_eq!(tracked.sample_time, 300);
+        assert!(tracked.hands[1].tracked && !tracked.hands[0].tracked);
     }
 
     #[test]
     fn the_grid_starts_at_the_headsets_display_time() {
         let feed = Feed::default();
-        feed.push(FrameReader::default().read(&frame(), 1_000_000_000));
+        feed.push(FrameReader::default().read(&frame(), 1_000_000_000), None);
         let origin = 1_017_000_000;
         assert_eq!(feed.display_time_after(origin - 5, 8_000_000), origin);
         assert_eq!(feed.display_time_after(origin + 1, 8_000_000), origin + 8_000_000);

@@ -639,10 +639,11 @@ fn HeadsetFrames(hand: HandState) {
             let workers = if open { menu_place::workers(place.get_non_reactive(), placer.borrow().present()) } else { [false; 2] };
             sent.held = held_hands(&mut hold.borrow_mut(), frame, now, workers);
         }
-        // The hands, body, face and eyes go in before the frame, so the sender finds them when it wakes
-        reader.borrow_mut().push_tracked(frame, &read, &hub().feed);
         console_panel::on_frame(&read, now);
-        hub().feed.push(read);
+        // The hands, body, face and eyes go to the sender with their frame
+        let mut reader = reader.borrow_mut();
+        let tracked = reader.read_tracked(frame, &read, &hub().feed);
+        hub().feed.push(read, tracked);
     });
 }
 
