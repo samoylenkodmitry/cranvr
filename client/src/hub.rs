@@ -13,7 +13,7 @@ use crate::{
     displays::displays,
     discovery::FoundHost,
     settings,
-    tracking::{Display, Feed},
+    tracking::{Display, Feed, Replaced},
     usb::{Path, UsbMac},
 };
 use cranpose::{CropRect, DecodedFrames};
@@ -119,6 +119,8 @@ pub struct Stats {
     /// in a stats interval
     pub headset_fps: f32,
     pub headset_gap_ms: f32,
+    /// The headset frames that the sender took too late to send, since the app started
+    pub replaced: Replaced,
     /// The newest head pose that the headset reported: x, y, z in meters
     pub head_position: Option<[f32; 3]>,
     /// The newest head orientation that the client sent (x, y, z, w). `rendered_orientation` is the
@@ -170,6 +172,7 @@ impl Default for Stats {
             repeated_fps: 0.0,
             headset_fps: 0.0,
             headset_gap_ms: 0.0,
+            replaced: Replaced::default(),
             head_position: None,
             head_orientation: None,
             rendered_orientation: None,

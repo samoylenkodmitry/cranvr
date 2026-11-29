@@ -280,6 +280,19 @@ pub struct Wake {
     pub floor: Option<f32>,
 }
 
+/// How late the sender took the headset's frames, since the app started. A frame that the sender has
+/// not taken when the next one comes is replaced by it, so the host never gets that frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Replaced {
+    /// The frames that came from the headset
+    pub frames: u64,
+    /// The frames that a newer frame replaced before the sender took them
+    pub replaced: u64,
+    /// The most frames that newer frames replaced in a row: the sender took a frame this many
+    /// frames late
+    pub longest_run: u32,
+}
+
 /// The newest frame from the headset, the display clock and the views that follow from it.
 #[derive(Default)]
 pub struct Feed {
@@ -304,6 +317,9 @@ struct FeedInner {
     last_push: Option<Instant>,
     /// The frames and the longest gap between two frames since the last call of `frame_rate`
     rate: RateCount,
+    replaced: Replaced,
+    /// The frames that newer frames replaced since the sender last took one
+    run: u32,
     /// The head of the newest tracked frame
     head: Option<Motion>,
     /// The floor's height in the room, from the newest frame that had it
@@ -354,7 +370,12 @@ impl Feed {
                     none => *none = Some(std::mem::replace(data, Box::new(TrackedFrame::new()))),
                 })
                 .is_some();
-            inner.pending = Some(FedFrame { frame, tracked });
+            if inner.pending.replace(FedFrame { frame, tracked }).is_some() {
+                inner.run += 1;
+                inner.replaced.replaced += 1;
+                inner.replaced.longest_run = inner.replaced.longest_run.max(inner.run);
+            }
+            inner.replaced.frames += 1;
             inner.head = Some(frame.head);
             let now = Instant::now();
             if let Some(last) = inner.last_push {
@@ -407,6 +428,9 @@ impl Feed {
             self.wake.wait_timeout_while(guard, timeout, |i| i.pending.is_none() && i.recenters.is_empty() && !i.poked).unwrap();
         inner.poked = false;
         let frame = inner.pending.take();
+        if frame.is_some() {
+            inner.run = 0;
+        }
         if let (Some(FedFrame { tracked: true, .. }), Some(slot)) = (frame, &mut inner.tracked) {
             std::mem::swap(slot, tracked);
         }
@@ -450,6 +474,11 @@ impl Feed {
         let rate = std::mem::take(&mut inner.rate);
         let seconds = rate.since?.elapsed().as_secs_f32();
         (seconds > 0.0).then(|| (rate.frames as f32 / seconds, rate.longest_gap))
+    }
+
+    /// How late the sender took the frames, since the app started
+    pub fn replaced(&self) -> Replaced {
+        self.inner.lock().unwrap().replaced
     }
 
     /// The head of the newest tracked frame
