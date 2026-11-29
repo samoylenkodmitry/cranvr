@@ -443,6 +443,10 @@ impl Pointer {
         self.update_mouse(hit, trigger_buttons(self.held, trigger), [0.0, stick_y], 1.0);
     }
 
+    fn starts_press(&self, buttons: u8) -> bool {
+        buttons & (LEFT | RIGHT | MIDDLE) & !self.held != 0
+    }
+
     /// Call once per update of the client. `hit` is where the controller points on the screen, if
     /// anywhere. `buttons` holds the bits of the buttons that are down. `lean` is the thumbstick's
     /// lean across and forward, each from -1 to 1. The scroll of one call at full lean is 20
@@ -462,7 +466,7 @@ impl Pointer {
             return;
         }
         let bounds = unsafe { CGDisplayBounds(self.display_id) };
-        let cursor = mouse_location();
+        let cursor = (hit.is_some() && self.last.is_some() && self.starts_press(buttons)).then(mouse_location).flatten();
         let input = PointerInput { hit, buttons, lean, scroll_scale };
         for event in self.plan(bounds, input, std::time::Instant::now(), cursor) {
             post(event);
@@ -475,7 +479,7 @@ impl Pointer {
     fn plan(&mut self, bounds: CGRect, input: PointerInput, now: std::time::Instant, cursor: Option<CGPoint>) -> Vec<Out> {
         let PointerInput { hit, buttons, lean, scroll_scale } = input;
         let mut out = Vec::new();
-        let pressing = buttons & (LEFT | RIGHT | MIDDLE) & !self.held != 0;
+        let pressing = self.starts_press(buttons);
         if let Some([u, v]) = hit {
             let point = CGPoint { x: bounds.origin.x + u as f64 * bounds.size.x, y: bounds.origin.y + v as f64 * bounds.size.y };
             // A controller at rest shakes by a point or two: it moves the mouse only when it
