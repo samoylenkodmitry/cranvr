@@ -1,0 +1,56 @@
+--- a/OpenOVR/Reimpl/CVRSystem.cpp
++++ b/OpenOVR/Reimpl/CVRSystem.cpp
+@@ -20,18 +20,51 @@
+ 
+ #include "generated/GVRSystem.gen.h"
+ 
++// OpenVR 0.9.12 (IVRSystem_009) had a 32-byte VREvent_t with a 16-byte VREvent_Data_t before
++// eventAgeSeconds; later OpenVR versions moved eventAgeSeconds before data and grew VREvent_Data_t
++// to 48 bytes (64 bytes total). Passing sizeof(vr::VREvent_t) to BaseSystem::PollNextEvent overran
++// the caller's 32-byte stack buffer.
++struct VREvent_009_t {
++	uint32_t eventType;
++	vr::TrackedDeviceIndex_t trackedDeviceIndex;
++	uint64_t data[2];
++	float eventAgeSeconds;
++};
++static_assert(sizeof(VREvent_009_t) == 32, "OpenVR 0.9.12 VREvent_t is 32 bytes");
++
++static bool pack_event_009(vr::VREvent_t* pEvent, const vr::VREvent_t& ev, bool ok)
++{
++	VREvent_009_t out{};
++	if (ok) {
++		out.eventType = ev.eventType;
++		out.trackedDeviceIndex = ev.trackedDeviceIndex;
++		memcpy(out.data, &ev.data, sizeof(out.data));
++		out.eventAgeSeconds = ev.eventAgeSeconds;
++	}
++	memcpy(pEvent, &out, sizeof(out));
++	return ok;
++}
++
+ // Old methods that don't take size arguments
+ bool CVRSystem_009::PollNextEvent(vr::VREvent_t* pEvent)
+ {
++	if (!pEvent)
++		return false;
+ 	// cranvr: as the generated stubs do (see SessionWrapper in xrutil.h)
+ 	auto sessionLock = xr_session.lock_shared();
+-	return base->PollNextEvent(pEvent, sizeof(vr::VREvent_t));
++	vr::VREvent_t ev{};
++	bool ok = base->PollNextEvent(&ev, sizeof(ev));
++	return pack_event_009(pEvent, ev, ok);
+ }
+ 
+ bool CVRSystem_009::PollNextEventWithPose(vr::ETrackingUniverseOrigin eOrigin, vr::VREvent_t* pEvent, vr::TrackedDevicePose_t* pTrackedDevicePose)
+ {
++	if (!pEvent)
++		return false;
+ 	auto sessionLock = xr_session.lock_shared();
+-	return base->PollNextEventWithPose(eOrigin, pEvent, sizeof(vr::VREvent_t), pTrackedDevicePose);
++	vr::VREvent_t ev{};
++	bool ok = base->PollNextEventWithPose(eOrigin, &ev, sizeof(ev), pTrackedDevicePose);
++	return pack_event_009(pEvent, ev, ok);
+ }
+ 
+ bool CVRSystem_009::GetControllerState(vr::TrackedDeviceIndex_t unControllerDeviceIndex, vr::VRControllerState_t* pControllerState)
