@@ -71,6 +71,9 @@ fn usage() -> ! {
          \n                     first time at AT.\
          \n  --right-trigger AT:FOR  the same for the right trigger\
          \n  --menu AT          the left controller's menu button goes down at AT seconds for 0.3 s, once\
+         \n  --taps             once a second the left grip squeezes and lets go between two inputs, as in headset\
+         \n                     frames that the client did not send: the input shows the grip at rest and counts\
+         \n                     the press and the release. The script of the cycle is off then.\
          \n  --console AT:JSON  at AT seconds send one request of the console in VR, as a press on its button does,\
          \n                     such as 5:{{\"action\": \"set\", \"id\": \"fps\", \"value\": \"90\"}}. The host hands it to the cranvr app.\
          \n  --display-fps N    with --desktop: each display's wish asks for at most N pictures a second (1 to 60)\
@@ -131,6 +134,7 @@ fn main() {
         left_trigger: None,
         menu: None,
         right_trigger: None,
+        taps: false,
         console: None,
     };
     let mut args = env::args().skip(1);
@@ -160,6 +164,7 @@ fn main() {
             "--left-trigger" => options.left_trigger = Some(parse_pull(&value()).unwrap_or_else(|| usage())),
             "--menu" => options.menu = Some(value().parse().unwrap_or_else(|_| usage())),
             "--right-trigger" => options.right_trigger = Some(parse_pull(&value()).unwrap_or_else(|| usage())),
+            "--taps" => options.taps = true,
             "--console" => options.console = Some(parse_console(&value()).unwrap_or_else(|| usage())),
             "--pause" => options.pause = Some(parse_pause(&value()).unwrap_or_else(|| usage())),
             "--drop-percent" => options.drop_percent = value().parse().unwrap_or_else(|_| usage()),

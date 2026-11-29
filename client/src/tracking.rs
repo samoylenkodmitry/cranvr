@@ -17,7 +17,8 @@
 //! sample for each headset frame and no placeholder between them. A newer frame replaces a frame that
 //! the sender has not taken yet, together with its data: the host gets the newest poses. The sender
 //! decides a hand's loss from the hands that it sent before, so a loss in a replaced frame goes out
-//! with the newer frame. The sender sends placeholder values only when no headset exists, as in a
+//! with the newer frame. The feed counts the changes of each button from frame to frame, so a press
+//! and its release in replaced frames reach the host as counts of the newer frame. The sender sends placeholder values only when no headset exists, as in a
 //! flat window on a desktop. There they keep the host's frame loop running with a still head.
 //!
 //! All poses are in the app's room, the LOCAL space of OpenXR. Its origin lies where the head was
@@ -31,7 +32,7 @@ use cranpose_xr::{Controller, Hand as XrHand, InputSource, InteractionProfile, P
 use cranvr_proto::{
     clock::now_ns,
     link::ClientLink,
-    message::{buttons as bit, ClientDatagram, ClientMsg, Focus, HandInput, Input, InputHold, Recenter, Tracking, Views},
+    message::{buttons as bit, ClientDatagram, ClientMsg, Edges, Focus, HandInput, Input, InputHold, Recenter, Tracking, Views},
     motion::velocities,
     tracking::{Body, Eyes, Face, Features, Hand, Hands, Joint},
     wire::{Fov, Motion, Nanos, Pose},
@@ -239,6 +240,8 @@ fn hand_input(c: &Controller) -> HandInput {
         trigger: c.trigger.value,
         grip: c.squeeze.value,
         stick: [c.thumbstick.x, c.thumbstick.y],
+        // The feed counts them from frame to frame
+        edges: Edges::default(),
     }
 }
 
@@ -280,6 +283,28 @@ pub struct Wake {
     pub floor: Option<f32>,
 }
 
+/// How late the sender took the headset's frames, since the app started. A frame that the sender has
+/// not taken when the next one comes is replaced by it, so the host never gets that frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Replaced {
+    /// The frames that came from the headset
+    pub frames: u64,
+    /// The frames that a newer frame replaced before the sender took them
+    pub replaced: u64,
+    /// The most frames that newer frames replaced in a row: the sender took a frame this many
+    /// frames late
+    pub longest_run: u32,
+}
+
+/// A sender takes the frames of the feed while this lives (see [`Feed::sending`]).
+pub struct Sending<'a>(&'a Feed);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().sending = false;
+    }
+}
+
 /// The newest frame from the headset, the display clock and the views that follow from it.
 #[derive(Default)]
 pub struct Feed {
@@ -304,8 +329,17 @@ struct FeedInner {
     last_push: Option<Instant>,
     /// The frames and the longest gap between two frames since the last call of `frame_rate`
     rate: RateCount,
+    replaced: Replaced,
+    /// The frames that newer frames replaced since the sender last took one
+    run: u32,
+    /// A sender takes the frames (see `Feed::sending`)
+    sending: bool,
+    /// The pending frame came while a sender took the frames
+    pending_counts: bool,
     /// The head of the newest tracked frame
     head: Option<Motion>,
+    /// The input of the newest tracked frame, with the counts of its edges
+    input: Input,
     /// The floor's height in the room, from the newest frame that had it
     floor: Option<f32>,
     /// The hands, body, face and eyes of the newest frame that brought them. The sender trades its
@@ -347,14 +381,25 @@ impl Feed {
         if read.hand_pointer {
             inner.hand_pointer_at = Some(Instant::now());
         }
-        if let Some(frame) = read.frame {
+        if let Some(mut frame) = read.frame {
+            count_edges(&mut frame, &inner.input);
+            inner.input = frame.input;
             let tracked = tracked
                 .map(|data| match &mut inner.tracked {
                     Some(slot) => std::mem::swap(slot, data),
                     none => *none = Some(std::mem::replace(data, Box::new(TrackedFrame::new()))),
                 })
                 .is_some();
-            inner.pending = Some(FedFrame { frame, tracked });
+            let replaced = inner.pending.replace(FedFrame { frame, tracked }).is_some() && inner.pending_counts;
+            inner.pending_counts = inner.sending;
+            if inner.sending {
+                inner.replaced.frames += 1;
+                if replaced {
+                    inner.run += 1;
+                    inner.replaced.replaced += 1;
+                    inner.replaced.longest_run = inner.replaced.longest_run.max(inner.run);
+                }
+            }
             inner.head = Some(frame.head);
             let now = Instant::now();
             if let Some(last) = inner.last_push {
@@ -407,6 +452,9 @@ impl Feed {
             self.wake.wait_timeout_while(guard, timeout, |i| i.pending.is_none() && i.recenters.is_empty() && !i.poked).unwrap();
         inner.poked = false;
         let frame = inner.pending.take();
+        if frame.is_some() {
+            inner.run = 0;
+        }
         if let (Some(FedFrame { tracked: true, .. }), Some(slot)) = (frame, &mut inner.tracked) {
             std::mem::swap(slot, tracked);
         }
@@ -452,6 +500,21 @@ impl Feed {
         (seconds > 0.0).then(|| (rate.frames as f32 / seconds, rate.longest_gap))
     }
 
+    /// How late the sender took the frames, since the app started
+    pub fn replaced(&self) -> Replaced {
+        self.inner.lock().unwrap().replaced
+    }
+
+    /// Marks the time in which a sender takes the frames, until the guard drops. The frames that
+    /// come while no sender runs, as before a link, replace each other with no sender to be late:
+    /// the counts of `replaced` leave them out.
+    pub fn sending(&self) -> Sending<'_> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.sending = true;
+        inner.run = 0;
+        Sending(self)
+    }
+
     /// The head of the newest tracked frame
     pub fn head(&self) -> Option<Motion> {
         self.inner.lock().unwrap().head
@@ -472,6 +535,21 @@ impl Feed {
             origin
         } else {
             origin + (t - origin).div_ceil(period) * period
+        }
+    }
+}
+
+/// Counts the changes of each button and touch since the frame before, whose input is `before`. A
+/// newer frame may replace this one before the sender takes it, so the counts tell the host of a
+/// press and its release that it never saw (see `cranvr_proto::message::Edges`). A hand that the
+/// app holds back counts none: its presses belong to a panel of the app, and the host must not play
+/// them to the game.
+fn count_edges(frame: &mut HeadsetFrame, before: &Input) {
+    for ((hand, before), held) in frame.input.hands.iter_mut().zip(&before.hands).zip(frame.held) {
+        if held {
+            hand.edges = before.edges;
+        } else {
+            hand.count_edges(before);
         }
     }
 }
@@ -636,6 +714,7 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
     let mut buffer = Box::new(TrackedFrame::new());
     // A host takes a client that never says anything as focused
     let mut sent_focus = Focus::Focused;
+    let _sending = feed.sending();
     while !stop.load(Ordering::Relaxed) {
         let wake = feed.wait(if tracked { STOP_CHECK } else { period.min(STOP_CHECK) }, &mut buffer);
         let focus = if tracked { focus_now() } else { Focus::Focused };
@@ -710,8 +789,8 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
         if link.duplex.send_datagram(&ClientDatagram::Tracking(tracking)).is_err() {
             return;
         }
-        // The input goes out with every sample. A datagram may get lost, and the host takes the
-        // changes from the values that it sees, so a lost one leaves a button wrong for one frame.
+        // The input goes out with every sample. A datagram may get lost. The host takes the changes
+        // from the values and from the counts of the edges, so a lost datagram loses no press.
         // The hands that the app holds back from the game go in the same datagram, so no press of such a
         // hand reaches the game before the hold does
         link.duplex.send_datagram(&ClientDatagram::InputHold(InputHold { input: frame.input, held: frame.held })).ok();

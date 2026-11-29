@@ -469,6 +469,8 @@ pub mod buttons {
     pub const GRIP_CLICK: u32 = 1 << 5;
     /// For touches: the thumb rests on the stick, the rest, the trigger
     pub const THUMB_REST: u32 = 1 << 6;
+    /// The bits that a hand's buttons and touches use: 0 to 6
+    pub const BITS: usize = 7;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -479,6 +481,38 @@ pub struct HandInput {
     pub grip: f32,
     /// x then y, each from -1 to 1
     pub stick: [f32; 2],
+    /// How many times each bit of `buttons` and `touches` changed so far
+    pub edges: Edges,
+}
+
+/// How many times each bit of a hand's buttons and touches changed, counted from one headset frame to
+/// the next and wrapping at 256. Every frame counts, also one that never reaches the host: a newer
+/// frame replaces a frame that the client's sender has not taken, and a datagram may get lost. The
+/// host compares the counts with those of the input before. So it learns of a press and its release
+/// that both fell between two inputs that it got, and it plays them to the game in their order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edges {
+    /// For each bit of [`HandInput::buttons`]
+    pub buttons: [u8; buttons::BITS],
+    /// For each bit of [`HandInput::touches`]
+    pub touches: [u8; buttons::BITS],
+}
+
+impl HandInput {
+    /// Takes the counts of `before`, the hand's input in the frame before, and counts each bit of
+    /// the buttons and the touches that changed since.
+    pub fn count_edges(&mut self, before: &HandInput) {
+        self.edges = before.edges;
+        for bit in 0..buttons::BITS {
+            let mask = 1 << bit;
+            if (self.buttons ^ before.buttons) & mask != 0 {
+                self.edges.buttons[bit] = self.edges.buttons[bit].wrapping_add(1);
+            }
+            if (self.touches ^ before.touches) & mask != 0 {
+                self.edges.touches[bit] = self.edges.touches[bit].wrapping_add(1);
+            }
+        }
+    }
 }
 
 /// The buttons, triggers and sticks of both controllers.

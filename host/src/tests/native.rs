@@ -4,7 +4,7 @@ use cranvr_proto::{
     link::ClientLink,
     media::FrameReceiver,
     message::{ClientCaps, FrameTiming, Haptics, Recenter, Views},
-    wire::{Fov, Motion},
+    wire::{Fov, Motion, Nanos},
 };
 use std::{
     net::TcpListener,
@@ -134,18 +134,18 @@ fn input_changes_name_the_buttons_that_moved() {
     let mut state = InputState::default();
     let mut input = Input::default();
     // The first input reports everything: 2 hands, 6 clicks, 5 touches and 4 analog values
-    assert_eq!(state.changes(&input).len(), 2 * (6 + 5 + 4));
-    assert!(state.changes(&input).is_empty());
+    assert_eq!(state.changes_held(&input, [false; 2], Counts::Client).unwrap().len(), 2 * (6 + 5 + 4));
+    assert!(state.changes_held(&input, [false; 2], Counts::Client).unwrap().is_empty());
     input.hands[1].buttons = buttons::PRIMARY | buttons::STICK_CLICK;
     input.hands[1].trigger = 0.75;
-    let changes = state.changes(&input);
+    let changes = state.changes_held(&input, [false; 2], Counts::Client).unwrap();
     assert_eq!(changes.len(), 3);
     let id = |hand: usize, i: usize| hand_ids(hand).clicks[i].1;
     assert!(changes.iter().any(|b| b.path_id == id(1, 0) && !b.scalar && b.value == 1.0));
     assert!(changes.iter().any(|b| b.path_id == RIGHT_THUMBSTICK_CLICK_ID && b.value == 1.0));
     assert!(changes.iter().any(|b| b.path_id == RIGHT_TRIGGER_VALUE_ID && b.scalar && b.value == 0.75));
     input.hands[1].buttons = 0;
-    let changes = state.changes(&input);
+    let changes = state.changes_held(&input, [false; 2], Counts::Client).unwrap();
     assert_eq!(changes.len(), 2);
     assert!(changes.iter().all(|b| b.value == 0.0));
 }
@@ -156,17 +156,84 @@ fn a_release_lets_go_of_every_button_that_the_last_input_held() {
     // Before the first input nothing is held
     assert!(state.release().is_empty());
     let mut input = Input::default();
-    state.changes(&input);
+    state.changes_held(&input, [false; 2], Counts::Client).unwrap();
     input.hands[1].buttons = buttons::TRIGGER_CLICK;
     input.hands[1].trigger = 0.9;
     input.hands[0].stick = [0.0, -1.0];
-    state.changes(&input);
+    state.changes_held(&input, [false; 2], Counts::Client).unwrap();
     let released = state.release();
     assert_eq!(released.len(), 3);
     assert!(released.iter().all(|b| b.value == 0.0));
     // Everything is let go: the next release has nothing to do, and a new press is a change again
     assert!(state.release().is_empty());
-    assert_eq!(state.changes(&input).len(), 3);
+    assert_eq!(state.changes_held(&input, [false; 2], Counts::Client).unwrap().len(), 3);
+}
+
+/// The right hand's input with A and the trigger as given, and the counts of their edges
+fn right_hand(at: Nanos, a: bool, trigger: f32, a_edges: u8, trigger_edges: u8) -> Input {
+    let mut input = Input { sample_time: at, ..Default::default() };
+    let hand = &mut input.hands[1];
+    hand.buttons = (buttons::PRIMARY * u32::from(a)) | (buttons::TRIGGER_CLICK * u32::from(trigger > 0.5));
+    hand.trigger = trigger;
+    hand.edges.buttons[0] = a_edges;
+    hand.edges.buttons[4] = trigger_edges;
+    input
+}
+
+/// The changes as (path id, value), without the first input's report of everything
+fn played(state: &mut InputState, input: &Input) -> Vec<(u64, f32)> {
+    state.changes_held(input, [false; 2], Counts::Client).unwrap().iter().map(|b| (b.path_id, b.value)).collect()
+}
+
+#[test]
+fn a_press_and_its_release_between_two_inputs_reach_the_game_in_their_order() {
+    let mut state = InputState::default();
+    state.changes_held(&right_hand(100, false, 0.0, 0, 0), [false; 2], Counts::Client);
+    // A went down and up between the two inputs, and so did the trigger: the game gets each press,
+    // then each release. The trigger reaches a game as a value, so its value carries the press.
+    assert_eq!(
+        played(&mut state, &right_hand(200, false, 0.0, 2, 2)),
+        [(RIGHT_A_CLICK_ID, 1.0), (RIGHT_TRIGGER_CLICK_ID, 1.0), (RIGHT_TRIGGER_VALUE_ID, 1.0), (RIGHT_A_CLICK_ID, 0.0), (RIGHT_TRIGGER_CLICK_ID, 0.0), (RIGHT_TRIGGER_VALUE_ID, 0.0)]
+    );
+    // A held trigger that let go and came back between two inputs lets go for the game first
+    state.changes_held(&right_hand(300, false, 0.8, 2, 3), [false; 2], Counts::Client);
+    assert_eq!(
+        played(&mut state, &right_hand(400, false, 0.8, 2, 5)),
+        [(RIGHT_TRIGGER_CLICK_ID, 0.0), (RIGHT_TRIGGER_VALUE_ID, 0.0), (RIGHT_TRIGGER_CLICK_ID, 1.0), (RIGHT_TRIGGER_VALUE_ID, 0.8)]
+    );
+    // A press that the input shows plays once, with no state between
+    assert_eq!(played(&mut state, &right_hand(500, true, 0.8, 3, 5)), [(RIGHT_A_CLICK_ID, 1.0)]);
+    // An input older than the newest one changes nothing: its counts are behind
+    assert!(state.changes_held(&right_hand(450, false, 0.8, 2, 5), [false; 2], Counts::Client).is_none());
+    assert_eq!(played(&mut state, &right_hand(600, true, 0.8, 3, 5)), []);
+}
+
+#[test]
+fn the_first_input_after_a_release_plays_no_press_from_before() {
+    let mut state = InputState::default();
+    state.changes_held(&right_hand(100, false, 0.0, 0, 0), [false; 2], Counts::Client);
+    // The app loses the focus. The client sends nothing while A goes down and up.
+    state.release();
+    assert_eq!(played(&mut state, &right_hand(200, false, 0.0, 2, 0)), [], "A stays up for the game");
+    // A hand that the app holds back plays nothing: its presses are the panel's
+    assert!(state.changes_held(&right_hand(300, false, 0.0, 4, 0), [false, true], Counts::Client).unwrap().is_empty());
+    // A press that began on a panel and ended off it counts only its release, in frames that the
+    // host never got: the game gets no press
+    assert_eq!(played(&mut state, &right_hand(400, false, 0.0, 5, 1)), []);
+}
+
+#[test]
+fn the_test_hand_plays_only_its_states() {
+    let mut state = InputState::default();
+    state.changes_held(&right_hand(100, false, 0.0, 4, 4), [false; 2], Counts::Client);
+    // The file's hand replaces the client's with counts that do not follow from the client's, while
+    // it comes, while it stays and after it went
+    for (at, edges) in [(200, 0), (300, 2), (400, 6)] {
+        let counts = if at < 400 { Counts::Overridden } else { Counts::Client };
+        assert!(state.changes_held(&right_hand(at, false, 0.0, edges, edges), [false; 2], counts).unwrap().is_empty(), "{at}");
+    }
+    // The client's own counts work again from there
+    assert_eq!(played(&mut state, &right_hand(500, false, 0.0, 8, 6)), [(RIGHT_A_CLICK_ID, 1.0), (RIGHT_A_CLICK_ID, 0.0)]);
 }
 
 #[test]

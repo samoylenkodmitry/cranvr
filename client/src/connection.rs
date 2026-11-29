@@ -1219,6 +1219,7 @@ fn stats_loop(s: &Shared<'_>) {
             repeated_fps,
             headset_fps,
             headset_gap_ms: ms(headset_gap),
+            replaced: s.hub.feed.replaced(),
             head_position: s.hub.feed.head().map(|head| head.pose.position),
             head_orientation: s.hub.feed.head().map(|head| head.pose.orientation),
             rendered_orientation: *s.rendered.lock().unwrap(),
@@ -1246,7 +1247,7 @@ fn stats_loop(s: &Shared<'_>) {
                 );
             }
             log::info!(
-                "{:.1} fps received, {:.1} fps decoded, {:.1} fps shown, {:.1} skipped, {:.1} repeated of {:.1} headset frames (gap up to {:.1} ms), {:.0}% late at the take, {} dropped by the decoder, {:.1} Mbps, decode {:.2} ms mean, rtt {} ms, \
+                "{:.1} fps received, {:.1} fps decoded, {:.1} fps shown, {:.1} skipped, {:.1} repeated of {:.1} headset frames (gap up to {:.1} ms), {} of {} headset frames replaced before the send since the start (up to {} in a row), {:.0}% late at the take, {} dropped by the decoder, {:.1} Mbps, decode {:.2} ms mean, rtt {} ms, \
                  network {} ms, pose to decode {} ms, pose to display {} ms, tracking {} at {:?}, {} of {} packets lost, {} units recovered, {} units lost, \
                  {} pulses, opening {:.0} us a frame ({:.2} us a packet, {:.1}% of a core), {} packets refused",
                 stats.received_fps,
@@ -1256,6 +1257,9 @@ fn stats_loop(s: &Shared<'_>) {
                 stats.repeated_fps,
                 stats.headset_fps,
                 stats.headset_gap_ms,
+                stats.replaced.replaced,
+                stats.replaced.frames,
+                stats.replaced.longest_run,
                 stats.late_pct,
                 stats.decoder_dropped,
                 stats.received_mbps,

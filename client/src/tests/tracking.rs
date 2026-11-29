@@ -305,6 +305,12 @@ fn the_feed_wakes_the_sender_at_each_push_and_keeps_every_recenter() {
     let mut tracked = Box::new(TrackedFrame::new());
     assert!(feed.wait(Duration::from_millis(1), &mut tracked).frame.is_none());
     let mut reader = FrameReader::default();
+    // Frames that come while no sender runs replace each other, and no sender is late. The frame of
+    // 2 is still there when the sender starts, and the frame of 10 replaces it with no sender late.
+    feed.push(reader.read(&frame(), 1), None);
+    feed.push(reader.read(&frame(), 2), None);
+    assert_eq!(feed.replaced(), Replaced::default());
+    let _sending = feed.sending();
     feed.push(reader.read(&frame(), 10), None);
     let mut xr = frame();
     xr.recenter = Some(XrRecenter { change_time: xr.now, pose_in_previous_space: None });
@@ -317,6 +323,14 @@ fn the_feed_wakes_the_sender_at_each_push_and_keeps_every_recenter() {
     assert!(wake.views.is_some());
     assert!(feed.is_live());
     assert!(feed.wait(Duration::from_millis(1), &mut tracked).frame.is_none());
+    // The counters say how late the sender took the frames: two of three frames were replaced in a
+    // row. A frame that the sender takes in time starts the count of a run again.
+    assert_eq!(feed.replaced(), Replaced { frames: 3, replaced: 2, longest_run: 2 });
+    for at in [40, 50] {
+        feed.push(reader.read(&frame(), at), None);
+    }
+    feed.wait(Duration::ZERO, &mut tracked);
+    assert_eq!(feed.replaced(), Replaced { frames: 5, replaced: 3, longest_run: 2 });
 }
 
 #[test]
@@ -664,54 +678,151 @@ fn the_sender_offers_what_the_headset_has_and_sends_only_what_the_host_wished() 
     sender.join().unwrap();
 }
 
+/// A sender over a loopback link that stands at its focus check, right after its wait for a frame,
+/// until the test lets it go on. The test lands frames at that exact point.
+struct StandingSender {
+    feed: std::sync::Arc<Feed>,
+    inbox: mpsc::Receiver<Heard>,
+    standing: mpsc::Receiver<()>,
+    go: Option<mpsc::SyncSender<()>>,
+    stop: std::sync::Arc<AtomicBool>,
+    sender: Option<thread::JoinHandle<()>>,
+}
+
+impl StandingSender {
+    fn start(wish: Features) -> Self {
+        let (link, inbox) = loopback();
+        let link = std::sync::Arc::new(link);
+        let feed = std::sync::Arc::new(Feed::default());
+        feed.set_wish(wish);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (stands, standing) = mpsc::channel::<()>();
+        let (go, gate) = mpsc::sync_channel::<()>(0);
+        let sender = {
+            let (feed, stop) = (feed.clone(), stop.clone());
+            let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
+            thread::spawn(move || {
+                let focus = || {
+                    stands.send(()).ok();
+                    gate.recv().ok();
+                    Focus::Focused
+                };
+                send_loop(&link, &feed, true, 120.0, hello, &focus, &stop)
+            })
+        };
+        Self { feed, inbox, standing, go: Some(go), stop, sender: Some(sender) }
+    }
+
+    /// Waits until the sender stands at its focus check
+    fn stands(&self) {
+        self.standing.recv().unwrap();
+    }
+
+    /// Lets the sender go on to its next focus check
+    fn step(&self) {
+        self.go.as_ref().unwrap().send(()).unwrap();
+    }
+
+    /// Lets the sender run freely and returns all that the host heard
+    fn finish(mut self) -> Vec<Heard> {
+        drop(self.go.take());
+        let heard = heard_for_a_moment(&self.inbox);
+        self.stop.store(true, Ordering::Relaxed);
+        self.sender.take().unwrap().join().unwrap();
+        heard
+    }
+}
+
 #[test]
 fn frames_that_land_while_the_sender_works_keep_their_hands_and_the_loss_reaches_the_host() {
-    let (link, inbox) = loopback();
-    let link = std::sync::Arc::new(link);
-    let feed = std::sync::Arc::new(Feed::default());
-    feed.set_wish(Features::HANDS);
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
-    // The sender checks the focus right after its wait for a frame. There it tells the test that it
-    // stands. It goes on when the test lets it, so the test lands frames at that exact point.
-    let (stands, standing) = mpsc::channel::<()>();
-    let (go, gate) = mpsc::sync_channel::<()>(0);
-    let sender = {
-        let (link, feed, stop) = (link.clone(), feed.clone(), stop.clone());
-        let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
-        thread::spawn(move || {
-            let focus = || {
-                stands.send(()).ok();
-                gate.recv().ok();
-                Focus::Focused
-            };
-            send_loop(&link, &feed, true, 120.0, hello, &focus, &stop)
-        })
-    };
+    let sender = StandingSender::start(Features::HANDS);
     let mut reader = FrameReader::default();
     let mut push = |xr: &XrFrame, at: Nanos| {
         let read = reader.read(xr, at);
-        let tracked = reader.read_tracked(xr, &read, &feed);
-        feed.push(read, tracked);
+        let tracked = reader.read_tracked(xr, &read, &sender.feed);
+        sender.feed.push(read, tracked);
     };
     // The sender stands after a wait that found no frame. It takes the frame of 200 at its next wait.
-    standing.recv().unwrap();
+    sender.stands();
     let mut held = frame();
     tracked_right_hand(&mut held, 0.25);
     push(&held, 200);
-    go.send(()).unwrap();
-    standing.recv().unwrap();
+    sender.step();
+    sender.stands();
     // The sender holds the frame of 200. The hand goes at 300. The frame of 400 replaces that of 300.
     push(&frame(), 300);
     push(&frame(), 400);
-    drop(go);
-    let heard = heard_for_a_moment(&inbox);
+    let heard = sender.finish();
     let sent = datagrams(&heard);
     let poses: Vec<Nanos> = sent.iter().filter_map(|d| if let ClientDatagram::Tracking(t) = d { Some(t.sample_time) } else { None }).collect();
     assert_eq!(poses, [200, 400], "the newest frame wins for the poses");
     let hands: Vec<(Nanos, bool)> = sent.iter().filter_map(|d| if let ClientDatagram::Hands(h) = d { Some((h.sample_time, h.right.is_some())) } else { None }).collect();
     assert_eq!(hands, [(200, true), (400, false)], "the hand of 200 goes with its frame. The loss goes with the newest frame");
-    stop.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
+}
+
+/// A frame in which the right controller's A is down or up
+fn with_a(down: bool) -> XrFrame {
+    let mut xr = frame();
+    xr.right_controller.primary = Button { pressed: down, touched: down };
+    xr
+}
+
+#[test]
+fn a_press_and_its_release_in_frames_that_the_sender_missed_reach_the_host() {
+    let sender = StandingSender::start(Features::NONE);
+    let mut reader = FrameReader::default();
+    sender.stands();
+    sender.feed.push(reader.read(&with_a(false), 200), None);
+    sender.step();
+    sender.stands();
+    // The sender holds the frame of 200. A goes down at 300 and up at 400, and the frame of 400
+    // replaces that of 300.
+    sender.feed.push(reader.read(&with_a(true), 300), None);
+    sender.feed.push(reader.read(&with_a(false), 400), None);
+    let heard = sender.finish();
+    let inputs: Vec<(Nanos, u32, u8, u8)> = datagrams(&heard)
+        .iter()
+        .filter_map(|d| match d {
+            ClientDatagram::InputHold(h) => {
+                let right = h.input.hands[1];
+                Some((h.input.sample_time, right.buttons & bit::PRIMARY, right.edges.buttons[0], right.edges.touches[0]))
+            }
+            _ => None,
+        })
+        .collect();
+    // The newest frame wins for the state: A is up. Its counts say that A went down and up again
+    // since the frame of 200, as did the touch of A.
+    assert_eq!(inputs, [(200, 0, 0, 0), (400, 0, 2, 2)]);
+}
+
+#[test]
+fn a_hand_that_the_app_holds_back_counts_no_edges() {
+    let feed = Feed::default();
+    let mut reader = FrameReader::default();
+    let mut taken = Box::new(TrackedFrame::new());
+    let mut push = |xr: &XrFrame, at: Nanos, held: bool| {
+        let mut read = reader.read(xr, at);
+        read.frame.as_mut().unwrap().held = [false, held];
+        feed.push(read, None);
+    };
+    // A press and a release of A on a panel of the app, then the ray leaves the panel
+    push(&with_a(false), 100, true);
+    push(&with_a(true), 200, true);
+    push(&with_a(false), 300, true);
+    push(&with_a(false), 400, false);
+    let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
+    assert_eq!(input.edges, Edges::default(), "the panel's press is not the game's");
+    // A press after the hold counts
+    push(&with_a(true), 500, false);
+    let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
+    assert_eq!((input.edges.buttons[0], input.edges.touches[0]), (1, 1));
+    // A press that begins on a panel and ends after the ray left it counts only its release. The
+    // count is odd while A is up as before, which the host takes for no press of the game.
+    push(&with_a(false), 600, false);
+    push(&with_a(true), 700, true);
+    push(&with_a(false), 800, false);
+    let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
+    assert_eq!(input.edges.buttons[0], 3);
 }
 
 #[test]

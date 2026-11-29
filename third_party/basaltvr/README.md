@@ -292,6 +292,26 @@ applies these patches and builds both parts.
 - A message is dropped with a note when no host is connected or when it does not fit into
   `BASALT_CONTROL_MAX_MESSAGE_LENGTH` (4096 bytes with its type). The longest message of Half-Life: Alyx has 412 bytes.
 
+`0024-a-press-between-two-frames.patch`
+
+- A game sees a button only at `xrSyncActions`. cranvr-host sends each change of a button as it comes, and a quick
+  press and its release can both arrive between two of the game's frames. Before the patch the runtime kept only the
+  newest value, so the game never saw such a press.
+- Each button keeps the newest value that crossed away from the click that the last sync showed: a digital button
+  that went down or up, a value that crossed 0.5. A sync whose newest value is back at that click shows the kept value
+  instead, with its change time. It shows it in every sync of the same frame, which is the time between two calls of
+  `xrWaitFrame`. The first sync of the next frame shows the newest value. A release that comes and goes while a button
+  is held shows in the same way. Every other value is the newest one.
+- Before the game's first sync no click counts, so a game sees no press from before its input began. A button that
+  cranvr-host names for the first time after that sync counts as released before.
+- The buttons of a snapshot now come from `controlSyncButtons`, which only `xrSyncActions` calls. The other readers of
+  `controlInputSnapshot` read no button.
+- `d3d11_runtime_smoke.exe --expect-taps` reads the left squeeze once a frame in its render loop. With
+  `cranvr-probe --taps` each squeeze comes and goes between two of the probe's inputs, once a second. The program fails
+  unless it sees a squeeze for each whole second of the loop and each of them for exactly one frame (`scripts/e2e.sh --wine
+  'C:\basalt\runtime\d3d11_runtime_smoke.exe' --wine-arg --render-frames --wine-arg 600 --wine-arg --expect-taps
+  --probe-arg --taps`).
+
 ## patches/dxmt
 
 `0005-public-atomic-for-new-metal-compiler.patch`: DXMT 0.80 calls a private Metal builtin

@@ -305,10 +305,10 @@ pub fn tracking(tracking: &mut Tracking) {
 }
 
 /// Replaces the right hand of an input sample when a test hand is on.
-pub fn input(input: &mut Input) {
-    if let Some(hand) = current() {
-        hand.apply_input(input);
-    }
+/// Replaces the right hand's input with the file's. `true` when the file did: the input's counts
+/// of edges are then not the client's (see `missed_edges.rs`).
+pub fn input(input: &mut Input) -> bool {
+    current().inspect(|hand| hand.apply_input(input)).is_some()
 }
 
 /// Whether the test hand is a tracked hand: the client's own hands are then left out, so that the runtime hears one
