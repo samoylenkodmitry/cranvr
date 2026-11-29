@@ -466,9 +466,6 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--display-helper") {
         virtual_display::helper_main(&args[2..]);
     }
-    if args.get(1).map(String::as_str) == Some("--display-mode") {
-        virtual_display::mode_helper_main(&args[2..]);
-    }
     if args.get(1).map(String::as_str) == Some("--unscale-displays") {
         display_modes::helper_main();
     }

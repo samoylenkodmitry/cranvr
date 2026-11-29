@@ -43,21 +43,12 @@ extern "C" {
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
-    fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *const c_void;
     fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
-    fn CGDisplayModeRetain(mode: *const c_void) -> *const c_void;
     fn CGDisplayModeRelease(mode: *const c_void);
     fn CGConfigureDisplayWithDisplayMode(config: *mut c_void, display: u32, mode: *const c_void, options: *const c_void) -> i32;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFArrayGetCount(array: *const c_void) -> isize;
-    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
-    fn CFRelease(object: *mut c_void);
 }
 
 /// A display's mode as macOS gave it.
@@ -67,28 +58,6 @@ impl DisplayMode {
     fn current(display: u32) -> Option<Self> {
         let mode = unsafe { CGDisplayCopyDisplayMode(display) };
         (!mode.is_null()).then_some(Self(mode))
-    }
-
-    /// Finds a mode on `display` matching `points` and backing `pixels`.
-    fn find(display: u32, points: (usize, usize), pixels: (usize, usize)) -> Option<Self> {
-        unsafe {
-            let all = CGDisplayCopyAllDisplayModes(display, std::ptr::null());
-            if all.is_null() {
-                return None;
-            }
-            let mut matched = None;
-            for i in 0..CFArrayGetCount(all) {
-                let mode = CFArrayGetValueAtIndex(all, i);
-                if (CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode)) == points
-                    && (CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode)) == pixels
-                {
-                    matched = Some(Self(CGDisplayModeRetain(mode)));
-                    break;
-                }
-            }
-            CFRelease(all.cast_mut());
-            matched
-        }
     }
 
     /// Points and pixels
@@ -126,37 +95,17 @@ fn requested_modes(width: u32, height: u32) -> Result<[(u32, u32); 2], String> {
     Ok([(pixels_wide, pixels_high), (width, height)])
 }
 
-/// Formats a display's logical points, origin, backing pixels and scale factor for the host log.
-fn format_description(points_w: usize, points_h: usize, origin_x: f64, origin_y: f64, pixels_w: usize, pixels_h: usize) -> String {
-    let scale = if points_w > 0 { pixels_w as f64 / points_w as f64 } else { 1.0 };
-    let scale_text = if (scale - scale.round()).abs() < 0.01 {
-        format!("{}x", scale.round() as u32)
-    } else {
-        format!("{scale:.2}x")
-    };
-    format!("{points_w} x {points_h} points at ({origin_x}, {origin_y}), {pixels_w} x {pixels_h} pixels ({scale_text})")
-}
-
-/// True when `mode` (`[points_w, points_h, pixels_w, pixels_h]`) matches the requested logical
-/// size at 2x HiDPI backing resolution.
-fn is_hidpi_mode(mode: [usize; 4], (width, height): (u32, u32)) -> bool {
-    mode == [width as usize, height as usize, width as usize * 2, height as usize * 2]
-}
-
-/// Parses the `mode PW PH PXW PXH` line from `--display-mode`.
-fn parse_mode_line(line: &str) -> Option<[usize; 4]> {
-    let mut parts = line.trim().strip_prefix("mode ")?.split_whitespace();
-    let mode = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
-    parts.next().is_none().then_some(mode)
+/// Formats a virtual display's bounds and requested HiDPI backing size for the host log.
+fn format_description(points_w: f64, points_h: f64, origin_x: f64, origin_y: f64, (pixels_w, pixels_h): (u32, u32)) -> String {
+    format!("{points_w} x {points_h} points at ({origin_x}, {origin_y}), requested {pixels_w} x {pixels_h} pixels (2x HiDPI)")
 }
 
 pub struct VirtualDisplay {
     _display: Retained<AnyObject>,
     _queue: DispatchRetained<DispatchQueue>,
     pub id: u32,
-    /// Actual macOS `[points_w, points_h, pixels_w, pixels_h]` verified in a fresh process after
-    /// display creation (the RunLoop-less host's own CoreGraphics cache stays stale for new displays).
-    mode: Option<[usize; 4]>,
+    /// Backing pixel size requested for HiDPI (2x the logical point size)
+    requested_pixels: (u32, u32),
     /// Where each display sat before this one became the main display
     saved_origins: Option<Vec<(u32, i32, i32)>>,
 }
@@ -177,7 +126,7 @@ impl VirtualDisplay {
     fn create_numbered(width: u32, height: u32, refresh_rate: f64, serial: u32, option: u32) -> Result<Self, String> {
         let before: Vec<(u32, CGRect)> = active_displays().into_iter().map(|d| (d, unsafe { CGDisplayBounds(d) })).collect();
         let modes: Vec<(u32, DisplayMode)> = before.iter().filter_map(|&(d, _)| DisplayMode::current(d).map(|m| (d, m))).collect();
-        let mut display = Self::create_display(width, height, refresh_rate, serial)?;
+        let display = Self::create_display(width, height, refresh_rate, serial)?;
         // The display comes online a moment after its settings
         for _ in 0..40 {
             if active_displays().contains(&display.id) {
@@ -210,7 +159,6 @@ impl VirtualDisplay {
         // display then drops to the virtual display's size: the display goes again
         // A mode that macOS refuses must not cost the new display
         apply(&layout, true, &restore, option).or_else(|_| apply(&layout, true, &[], option))?;
-        display.mode = query_and_ensure_mode(display.id, width, height);
         Ok(display)
     }
 
@@ -267,17 +215,14 @@ impl VirtualDisplay {
             if id == 0 {
                 return Err("the virtual display has no ID".into());
             }
-            Ok(Self { _display: display, _queue: queue, id, mode: None, saved_origins: None })
+            Ok(Self { _display: display, _queue: queue, id, requested_pixels: (pixels_wide, pixels_high), saved_origins: None })
         }
     }
 
-    /// The display's size in points, backing pixels and scale, as macOS set it up.
+    /// The display's bounds in points and the HiDPI backing size requested for it.
     pub fn describe(&self) -> String {
         let bounds = unsafe { CGDisplayBounds(self.id) };
-        if let Some([pw, ph, pxw, pxh]) = self.mode.or_else(|| DisplayMode::current(self.id).map(|m| m.size())) {
-            return format_description(pw, ph, bounds.origin.x, bounds.origin.y, pxw, pxh);
-        }
-        format!("{} x {} points at ({}, {}), mode unavailable", bounds.size.x, bounds.size.y, bounds.origin.x, bounds.origin.y)
+        format_description(bounds.size.x, bounds.size.y, bounds.origin.x, bounds.origin.y, self.requested_pixels)
     }
 
     /// Whether `make_main` moved the displays and `restore` has not put them back yet.
@@ -462,54 +407,6 @@ pub fn helper_main(args: &[String]) -> ! {
     }
 }
 
-/// Queries a newly created virtual display's real mode in a fresh process (the RunLoop-less host's
-/// own CoreGraphics cache stays stale for displays added after startup) and switches it to the
-/// requested `width` x `height` 2x HiDPI mode if macOS defaulted to another mode.
-fn query_and_ensure_mode(id: u32, width: u32, height: u32) -> Option<[usize; 4]> {
-    let exe = std::env::current_exe().ok()?;
-    let out = std::process::Command::new(exe)
-        .args(["--display-mode", &id.to_string(), &width.to_string(), &height.to_string()])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().find_map(parse_mode_line)
-}
-
-/// Helper entry for `--display-mode ID WIDTH HEIGHT`: verifies the virtual display runs at
-/// `WIDTH x HEIGHT` points with `2x` backing pixels, switching to that mode if needed, and prints
-/// `mode PW PH PXW PXH` on stdout.
-pub fn mode_helper_main(args: &[String]) -> ! {
-    let number = |i: usize| args.get(i).and_then(|a| a.parse::<u32>().ok());
-    let (Some(id), Some(width), Some(height)) = (number(0), number(1), number(2)) else {
-        eprintln!("usage: --display-mode ID WIDTH HEIGHT");
-        std::process::exit(2);
-    };
-    let mut current = None;
-    for _ in 0..10 {
-        current = DisplayMode::current(id).map(|m| m.size());
-        if current.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if !current.is_some_and(|m| is_hidpi_mode(m, (width, height))) {
-        let desired_points = (width as usize, height as usize);
-        let desired_pixels = (width as usize * 2, height as usize * 2);
-        if let Some(target) = DisplayMode::find(id, desired_points, desired_pixels) {
-            let _ = apply(&[], false, &[(id, target.0)], CONFIGURE_FOR_SESSION);
-            current = DisplayMode::current(id).map(|m| m.size());
-        }
-    }
-    if let Some([pw, ph, pxw, pxh]) = current {
-        println!("mode {pw} {ph} {pxw} {pxh}");
-        std::process::exit(0);
-    }
-    std::process::exit(1);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,47 +421,14 @@ mod tests {
     }
 
     #[test]
-    fn hidpi_mode_check_rejects_1x_and_accepts_2x() {
-        assert!(is_hidpi_mode([1920, 1080, 3840, 2160], (1920, 1080)));
-        assert!(is_hidpi_mode([2560, 1440, 5120, 2880], (2560, 1440)));
-        assert!(!is_hidpi_mode([1920, 1080, 1920, 1080], (1920, 1080)));
-        assert!(!is_hidpi_mode([2560, 1440, 2560, 1440], (2560, 1440)));
-        assert_eq!(parse_mode_line("mode 1920 1080 3840 2160\n"), Some([1920, 1080, 3840, 2160]));
-        assert_eq!(parse_mode_line("garbage"), None);
-    }
-
-    #[test]
-    fn description_reports_backing_pixels_and_scale() {
+    fn description_reports_points_and_requested_2x_hidpi_pixels() {
         assert_eq!(
-            format_description(1920, 1080, 3840.0, 0.0, 3840, 2160),
-            "1920 x 1080 points at (3840, 0), 3840 x 2160 pixels (2x)"
+            format_description(1920.0, 1080.0, 3840.0, 0.0, (3840, 2160)),
+            "1920 x 1080 points at (3840, 0), requested 3840 x 2160 pixels (2x HiDPI)"
         );
         assert_eq!(
-            format_description(2560, 1440, 3840.0, 0.0, 5120, 2880),
-            "2560 x 1440 points at (3840, 0), 5120 x 2880 pixels (2x)"
+            format_description(2560.0, 1440.0, 3840.0, 0.0, (5120, 2880)),
+            "2560 x 1440 points at (3840, 0), requested 5120 x 2880 pixels (2x HiDPI)"
         );
-        assert_eq!(
-            format_description(3840, 2160, 0.0, 0.0, 3840, 2160),
-            "3840 x 2160 points at (0, 0), 3840 x 2160 pixels (1x)"
-        );
-    }
-
-    /// Creates real virtual displays on this Mac for a moment and verifies each reports 2x HiDPI
-    /// backing pixels (fails on 1x). Run by hand when no game runs:
-    /// `cargo test -p cranvr-host virtual_display::tests::virtual_display_reports_2x_hidpi -- --ignored`
-    #[test]
-    #[ignore]
-    fn virtual_display_reports_2x_hidpi() {
-        let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/release/cranvr-host");
-        for (width, height) in [(1920u32, 1080u32), (2560, 1440)] {
-            let display = VirtualDisplay::create(width, height, 60.0).expect("creates virtual display");
-            let out = std::process::Command::new(&host)
-                .args(["--display-mode", &display.id.to_string(), &width.to_string(), &height.to_string()])
-                .output()
-                .expect("runs --display-mode");
-            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-            let mode = String::from_utf8_lossy(&out.stdout).lines().find_map(parse_mode_line).expect("mode line");
-            assert!(is_hidpi_mode(mode, (width, height)), "expected {width}x{height} at 2x, got {mode:?}");
-        }
     }
 }
