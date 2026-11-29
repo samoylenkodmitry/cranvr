@@ -241,6 +241,10 @@ pub trait Headset: Send + Sync {
         false
     }
 
+    /// Whether the Mac's window shows the Headset card and wants the headset's counters. The link
+    /// tells the headset on changes and on each new connection while on.
+    fn set_headset_counters(&self, _on: bool) {}
+
     /// Asks the headset to open its hand menu, when a headset is connected and its link has one.
     /// Returns whether a headset took the request.
     fn open_menu(&self) -> bool {

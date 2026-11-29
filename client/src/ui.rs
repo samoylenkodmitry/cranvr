@@ -23,7 +23,7 @@ use crate::{
     hover,
     menu_place::{self, PlaceFrame, Placer},
     palm::{PalmFrame, PalmWatch},
-    hub::{hub, DecoderView, Device, LinkState, Snapshot, Stats},
+    hub::{hub, LinkState, Snapshot},
     panel_layout::{layers, Layout, PanelId},
     phone::{self, PhoneFrames},
     place, settings,
@@ -167,6 +167,7 @@ fn Client() {
         // made only when what it shows changed, or for a new link.
         let mut turns = 0u32;
         let mut page_read = None;
+        let mut counters_now = false;
         loop {
             console.set(hub().console());
             let now = hub().backdrop();
@@ -201,6 +202,10 @@ fn Client() {
                         hub().disconnect();
                         cranpose::request_exit();
                     }
+                    Some(Remote::Counters(on)) => {
+                        hub().set_counters_wanted(on);
+                        counters_now = on;
+                    }
                     None => log::warn!("the Mac asked the headset for {}, which it does not know", request.to_json()),
                 }
             }
@@ -213,6 +218,14 @@ fn Client() {
                     hub().send_headset_page(&crate::headset_page::page(&menu_model::rows(&input)));
                 }
                 page_read = Some(read);
+            }
+            if (counters_now || turns.is_multiple_of(20)) && hub().counters_due() {
+                counters_now = false;
+                let extra: Vec<(&'static str, String)> = displays().stat_lines().into_iter().chain(crate::audio::stat_lines()).collect();
+                let page = crate::headset_page::counters_page(&hub().snapshot(), hub().device(), &extra);
+                hub().send_headset_counters(&page);
+            } else {
+                counters_now = false;
             }
             if let Some(pointer) = &pointer_settings {
                 let streaming = snapshot.get_non_reactive().state == LinkState::Streaming;
@@ -1148,133 +1161,46 @@ fn StatLine(label: &'static str, value: String, color: Color) {
     );
 }
 
+fn level_color(level: crate::stats_lines::Level) -> Color {
+    match level {
+        crate::stats_lines::Level::Normal => TEXT_COLOR,
+        crate::stats_lines::Level::Muted => MUTED_COLOR,
+        crate::stats_lines::Level::Good => GOOD_COLOR,
+        crate::stats_lines::Level::Warn => WARN_COLOR,
+        crate::stats_lines::Level::Bad => BAD_COLOR,
+    }
+}
+
 /// The lines of the stats panel: a label, a value and the value's color.
 fn stat_lines(snap: &Snapshot) -> Vec<(&'static str, String, Color)> {
-    let stats = &snap.stats;
     let (link, link_color) = state_text(&snap.state, "the host", snap.path);
     let mut lines = vec![("Link", link, link_color)];
-    // While the app has no input focus the host sends no pictures. The panel says why the numbers stop.
-    if !snap.focus.is_focused() {
-        lines.push(("Focus", format!("{}. The stream pauses and goes on when the focus returns.", crate::focus::describe(snap.focus)), WARN_COLOR));
+    let extra: Vec<(&'static str, String)> = displays().stat_lines().into_iter().chain(crate::audio::stat_lines()).collect();
+    let counter_lines = crate::stats_lines::counter_lines(snap, hub().device(), &extra);
+    // Keep Focus right below Link (before Stream), matching the existing panel layout.
+    let mut counter_iter = counter_lines.into_iter().peekable();
+    if counter_iter.peek().is_some_and(|(label, _, _)| *label == "Focus") {
+        let (label, value, level) = counter_iter.next().unwrap();
+        lines.push((label, value, level_color(level)));
     }
-    let Some(stream) = &snap.stream else {
-        return lines;
-    };
-    lines.push((
-        "Stream",
-        format!(
-            "{}x{} per eye{}, {} at {} Hz, {} media, {:.0} Mbps target",
-            stream.eye[0],
-            stream.eye[1],
-            if stream.foveated { format!(", foveated into frames of {}x{}", stream.picture[0], stream.picture[1]) } else { String::new() },
-            stream.codec,
-            stream.refresh_hz,
-            if stream.udp { "UDP" } else { "TCP" },
-            stream.target_mbps
-        ),
-        TEXT_COLOR,
-    ));
-    lines.push(("Frames", frames_text(stats, stream.refresh_hz), fps_color(stats.decoded_fps, stream.refresh_hz)));
-    let (decoder, decoder_color) = decoder_text(stats);
-    lines.push(("Decoder", decoder, decoder_color));
-    lines.push(("Loss", loss_text(stats), if stats.units_lost > 0 { BAD_COLOR } else { TEXT_COLOR }));
-    lines.push((
-        "FEC",
-        format!("{} units recovered, {} packets restored", stats.units_recovered, stats.packets_recovered),
-        TEXT_COLOR,
-    ));
-    lines.push(("Latency", latency_text(stats), TEXT_COLOR));
-    lines.push(("Key frames", format!("{} requested", stats.key_requests), TEXT_COLOR));
-    lines.push(("Sealing", crypto_text(stats), if stats.packets_rejected > 0 { WARN_COLOR } else { TEXT_COLOR }));
-    lines.push(tracking_line(stats));
-    if hub().device() == Device::Phone {
+    if let Some(stream) = &snap.stream {
         lines.push((
-            "Host's pose",
-            stats.rendered_orientation.map_or("no frame yet".to_string(), |q| format!("the newest frame was rendered for looking {:.2?}", phone::forward(q))),
+            "Stream",
+            format!(
+                "{}x{} per eye{}, {} at {} Hz, {} media, {:.0} Mbps target",
+                stream.eye[0],
+                stream.eye[1],
+                if stream.foveated { format!(", foveated into frames of {}x{}", stream.picture[0], stream.picture[1]) } else { String::new() },
+                stream.codec,
+                stream.refresh_hz,
+                if stream.udp { "UDP" } else { "TCP" },
+                stream.target_mbps
+            ),
             TEXT_COLOR,
         ));
     }
-    lines.push(("Haptics", format!("{} pulses received", stats.haptic_pulses), TEXT_COLOR));
-    for (label, value) in displays().stat_lines().into_iter().chain(crate::audio::stat_lines()) {
-        lines.push((label, value, TEXT_COLOR));
+    for (label, value, level) in counter_iter {
+        lines.push((label, value, level_color(level)));
     }
     lines
-}
-
-/// How the head's poses arise: from the headset, from the phone's motion sensors or as placeholders.
-fn tracking_line(stats: &Stats) -> (&'static str, String, Color) {
-    let (text, color) = match (hub().device(), stats.tracking_live) {
-        (Device::Phone, true) => (
-            format!(
-                "from the phone's motion sensors, looking {}",
-                stats.head_orientation.map_or("nowhere".to_string(), |q| format!("{:.2?}", phone::forward(q)))
-            ),
-            GOOD_COLOR,
-        ),
-        (Device::Phone, false) => ("no frames from the screen".to_string(), WARN_COLOR),
-        (_, true) => ("from the headset".to_string(), GOOD_COLOR),
-        (_, false) => ("placeholder values: no frames from a headset".to_string(), WARN_COLOR),
-    };
-    ("Tracking", text, color)
-}
-
-fn crypto_text(stats: &Stats) -> String {
-    format!(
-        "opening took {:.0} us a frame ({:.2} us a packet, {:.1}% of a core), {} packets refused",
-        stats.open_us_per_frame, stats.open_us_per_packet, stats.open_core_pct, stats.packets_rejected
-    )
-}
-
-fn fps_color(fps: f32, target: f32) -> Color {
-    if fps >= target * 0.9 {
-        GOOD_COLOR
-    } else if fps >= target * 0.6 {
-        WARN_COLOR
-    } else {
-        BAD_COLOR
-    }
-}
-
-fn frames_text(stats: &Stats, target_hz: f32) -> String {
-    let received = format!("{:.1} fps decoded of {:.0}, {:.1} received, {:.1} Mbps", stats.decoded_fps, target_hz, stats.received_fps, stats.received_mbps);
-    if hub().device() == Device::Phone {
-        // The picture of a phone draws the newest frame. Cranpose counts nothing for it.
-        return format!("{received}. The screen runs at {:.1} frames a second", stats.headset_fps);
-    }
-    format!(
-        "{received}. The scene showed {:.1} a second, skipped {:.1} and repeated {:.1} of {:.1} headset frames",
-        stats.shown_fps, stats.skipped_fps, stats.repeated_fps, stats.headset_fps
-    )
-}
-
-fn decoder_text(stats: &Stats) -> (String, Color) {
-    match &stats.decoder {
-        DecoderView::Idle => ("waiting for the stream".into(), MUTED_COLOR),
-        DecoderView::NoHeadset => ("none: this window is not a headset, so nothing decodes".into(), WARN_COLOR),
-        DecoderView::Failed(message) => (message.clone(), BAD_COLOR),
-        DecoderView::Running => (
-            format!(
-                "{:.2} ms mean, {:.2} ms last, {:.2} ms longest, {} dropped",
-                stats.decode_mean_ms, stats.decode_last_ms, stats.decode_max_ms, stats.decoder_dropped
-            ),
-            TEXT_COLOR,
-        ),
-    }
-}
-
-fn loss_text(stats: &Stats) -> String {
-    let lost = stats.packets_expected.saturating_sub(stats.packets_received);
-    let percent = 100.0 * lost as f64 / stats.packets_expected.max(1) as f64;
-    format!("{percent:.2}% of {} packets, {} frames lost", stats.packets_expected, stats.units_lost)
-}
-
-fn latency_text(stats: &Stats) -> String {
-    let ms = |value: Option<f32>| value.map_or("-".to_string(), |v| format!("{v:.1}"));
-    format!(
-        "round trip {} ms, network {} ms, pose to decode {} ms, pose to display {} ms",
-        ms(stats.rtt_ms),
-        ms(stats.network_ms),
-        ms(stats.sample_to_decode_ms),
-        ms(stats.sample_to_display_ms)
-    )
 }

@@ -1137,6 +1137,8 @@ pub enum Effect {
     ToggleRecording,
     /// Forgets the paired headset with this key in the running host
     ForgetPairing(String),
+    /// Tells the host whether the Mac window shows the Headset card and wants the headset's counters
+    SetHeadsetCounters(bool),
 }
 
 /// What a request did.
@@ -1164,6 +1166,16 @@ impl Outcome {
 /// effects.
 pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outcome {
     let games = &model.games;
+    // Whether the Mac window shows the Headset card and wants the headset's own counters
+    if let Request::Set { id, subject: None, value } = request {
+        if id == "headset.counters" {
+            return match value.as_str() {
+                ON => Outcome { effects: vec![Effect::SetHeadsetCounters(true)], ..Default::default() },
+                OFF => Outcome { effects: vec![Effect::SetHeadsetCounters(false)], ..Default::default() },
+                _ => Outcome::refused(format!("headset.counters has no choice {value}")),
+            };
+        }
+    }
     // The headset's own page belongs to the headset: the press goes there
     if request.id().starts_with("headset.") {
         return Outcome { effects: vec![Effect::ToHeadset(request.clone())], ..Default::default() };

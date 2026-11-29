@@ -54,6 +54,7 @@ mod scripted;
 mod settings;
 mod spatial_ui;
 mod sizing;
+mod stats_lines;
 mod tracked;
 mod tracking;
 mod ui;

@@ -96,6 +96,12 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
             Effect::WatchLog => model.log_until = Some(Instant::now() + crate::pages::LOG_TIME),
             Effect::ToggleRecording => crate::recorder::toggle(settings.recording_microphone),
             Effect::ForgetPairing(key) => backend::forget_pairing(&key),
+            Effect::SetHeadsetCounters(on) => {
+                backend::set_headset_counters(on);
+                if !on {
+                    model.headset_stats = None;
+                }
+            }
             Effect::PermissionSettings(permission) => permission.open_settings(),
             Effect::OpenSteam => {
                 // Steam may need seconds to start: keep the window responsive
