@@ -59,6 +59,8 @@ fn request_of(action: MenuAction) -> Option<(&'static str, Option<String>)> {
         MenuAction::AddDisplay => Some(("headset.add_display", None)),
         MenuAction::Recenter => Some(("headset.recenter", None)),
         MenuAction::OpenControls => Some(("headset.controls", None)),
+        MenuAction::ToggleLoupe => Some(("headset.loupe", None)),
+        MenuAction::ToggleZoom => Some(("headset.zoom", None)),
         // The Mac's window has its own Record button
         MenuAction::OpenPage(_) | MenuAction::ToggleRecording => None,
     }
@@ -141,6 +143,8 @@ pub fn remote(request: &Request) -> Option<Remote> {
         "headset.add_display" => Remote::Menu(MenuAction::AddDisplay),
         "headset.recenter" => Remote::Menu(MenuAction::Recenter),
         "headset.controls" => Remote::Menu(MenuAction::OpenControls),
+        "headset.loupe" => Remote::Menu(MenuAction::ToggleLoupe),
+        "headset.zoom" => Remote::Menu(MenuAction::ToggleZoom),
         "headset.menu" => Remote::OpenMenu,
         "headset.disconnect" => Remote::Disconnect,
         "headset.exit" => Remote::Exit,

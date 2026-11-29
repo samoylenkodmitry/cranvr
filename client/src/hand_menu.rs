@@ -260,6 +260,8 @@ pub struct HandState {
     pub looking: MutableState<bool>,
     /// Counts up at each press on Recenter: the room's panels compose again around the head
     pub recenter: MutableState<u32>,
+    /// Display magnification mode (Off, Loupe, or Zoom)
+    pub loupe: MutableState<crate::loupe::LoupeMode>,
 }
 
 /// How the hand's panels draw: the interface, whether the ball is a 3D crystal (see `menu_tray.rs`),
@@ -533,7 +535,7 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
     let listed = pages.get();
     let recorded = recording.get();
-    let input = MenuInput { layout: &layout, console_open, displays: &displays_view, wishes, place: state.place.get(), adding: busy, pages: &listed, costs: true, recording: recorded.as_ref() };
+    let input = MenuInput { layout: &layout, console_open, displays: &displays_view, wishes, place: state.place.get(), adding: busy, pages: &listed, costs: true, recording: recorded.as_ref(), loupe: state.loupe.get() };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::Flat);
     // The place that the user carried the menu to is read once for each opening. Cranpose keeps the
@@ -693,6 +695,16 @@ pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<Mutab
                 hub().open_page(id);
                 state.menu_open.set(false);
             }
+        }
+        MenuAction::ToggleLoupe => {
+            let next = state.loupe.get_non_reactive().toggle_loupe();
+            log::info!("the hand menu sets display magnification to {next:?}");
+            state.loupe.set(next);
+        }
+        MenuAction::ToggleZoom => {
+            let next = state.loupe.get_non_reactive().toggle_zoom();
+            log::info!("the hand menu sets display magnification to {next:?}");
+            state.loupe.set(next);
         }
     }
 }
