@@ -106,6 +106,10 @@ pub struct Options {
     pub menu: Option<f32>,
     /// Pulls the right trigger once, in the same way
     pub right_trigger: Option<(f32, f32)>,
+    /// Once a second the left grip squeezes and lets go between two inputs, as in headset frames
+    /// that the client's sender took too late: the input shows the grip at rest, and its counts show
+    /// the press and the release. The script of the cycle is off then.
+    pub taps: bool,
     /// Sends one request of the console at this many seconds, as a press on a button of the headset's console
     /// does: a JSON object such as `{"action": "set", "id": "fps", "value": "90"}`
     pub console: Option<(f32, String)>,
@@ -215,6 +219,7 @@ struct Shared {
     left_trigger: Option<(f32, f32)>,
     menu: Option<f32>,
     right_trigger: Option<(f32, f32)>,
+    taps: bool,
     console: Option<(f32, String)>,
     /// Frames of the eye stream that arrived, for the pause test
     units_seen: AtomicU64,
@@ -344,6 +349,7 @@ pub fn run(o: Options) -> i32 {
         left_trigger: o.left_trigger,
         menu: o.menu,
         right_trigger: o.right_trigger,
+        taps: o.taps,
         console: o.console.clone(),
         units_seen: AtomicU64::new(0),
         pause_result: Mutex::new(None),
@@ -757,6 +763,10 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
     let (mut paused, mut counts): (bool, Vec<(f32, u64)>) = (false, Vec::new());
     let mut before = (0.0f32, 0u64);
     let mut console = shared.console.clone();
+    // The input that went out last, whose counts of edges the next input carries on
+    let mut sent_input = Input::default();
+    // The second of the last tap of --taps
+    let mut tapped = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
         let t = origin.elapsed().as_secs_f32();
         if let Some((_, request)) = console.take_if(|(at, _)| t >= *at) {
@@ -833,7 +843,7 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
             // stick leans to 0.5, as a game test may ask. A game answers the squeeze with a haptic pulse.
             // A test that pulls a trigger once plays only the pulls: the cycle would press the other
             // trigger at times of its own
-            let held = t % 3.0 > 2.5 && shared.left_trigger.is_none() && shared.right_trigger.is_none();
+            let held = t % 3.0 > 2.5 && shared.left_trigger.is_none() && shared.right_trigger.is_none() && !shared.taps;
             let on = |v: f32| if held { v } else { 0.0 };
             let mut input = Input { sample_time, ..Default::default() };
             // With --hold-script the right hand points at a panel in every other window of the
@@ -876,6 +886,22 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
             }
             // The input goes with the hands that the app holds back
             let held_hands = if shared.hold_hands { [true, true] } else { [false, in_window] };
+            // The client counts the changes of each button and touch from frame to frame, except for
+            // a hand that the app holds back
+            for ((hand, before), held) in input.hands.iter_mut().zip(&sent_input.hands).zip(held_hands) {
+                if held {
+                    hand.edges = before.edges;
+                } else {
+                    hand.count_edges(before);
+                }
+            }
+            if shared.taps && t as u32 > tapped {
+                tapped = t as u32;
+                let squeeze = &mut input.hands[0].edges.buttons[buttons::GRIP_CLICK.trailing_zeros() as usize];
+                *squeeze = squeeze.wrapping_add(2);
+                println!("probe: {t:.2} s: the left grip squeezes and lets go between two inputs");
+            }
+            sent_input = input;
             shared.link.duplex.send_datagram(&ClientDatagram::InputHold(InputHold { input, held: held_hands })).ok();
         }
         if last_ping.elapsed() >= PING_EVERY {

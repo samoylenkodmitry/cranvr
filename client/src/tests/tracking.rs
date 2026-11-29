@@ -305,6 +305,12 @@ fn the_feed_wakes_the_sender_at_each_push_and_keeps_every_recenter() {
     let mut tracked = Box::new(TrackedFrame::new());
     assert!(feed.wait(Duration::from_millis(1), &mut tracked).frame.is_none());
     let mut reader = FrameReader::default();
+    // Frames that come while no sender runs replace each other, and no sender is late. The frame of
+    // 2 is still there when the sender starts, and the frame of 10 replaces it with no sender late.
+    feed.push(reader.read(&frame(), 1), None);
+    feed.push(reader.read(&frame(), 2), None);
+    assert_eq!(feed.replaced(), Replaced::default());
+    let _sending = feed.sending();
     feed.push(reader.read(&frame(), 10), None);
     let mut xr = frame();
     xr.recenter = Some(XrRecenter { change_time: xr.now, pose_in_previous_space: None });
@@ -752,6 +758,64 @@ fn frames_that_land_while_the_sender_works_keep_their_hands_and_the_loss_reaches
     assert_eq!(poses, [200, 400], "the newest frame wins for the poses");
     let hands: Vec<(Nanos, bool)> = sent.iter().filter_map(|d| if let ClientDatagram::Hands(h) = d { Some((h.sample_time, h.right.is_some())) } else { None }).collect();
     assert_eq!(hands, [(200, true), (400, false)], "the hand of 200 goes with its frame. The loss goes with the newest frame");
+}
+
+/// A frame in which the right controller's A is down or up
+fn with_a(down: bool) -> XrFrame {
+    let mut xr = frame();
+    xr.right_controller.primary = Button { pressed: down, touched: down };
+    xr
+}
+
+#[test]
+fn a_press_and_its_release_in_frames_that_the_sender_missed_reach_the_host() {
+    let sender = StandingSender::start(Features::NONE);
+    let mut reader = FrameReader::default();
+    sender.stands();
+    sender.feed.push(reader.read(&with_a(false), 200), None);
+    sender.step();
+    sender.stands();
+    // The sender holds the frame of 200. A goes down at 300 and up at 400, and the frame of 400
+    // replaces that of 300.
+    sender.feed.push(reader.read(&with_a(true), 300), None);
+    sender.feed.push(reader.read(&with_a(false), 400), None);
+    let heard = sender.finish();
+    let inputs: Vec<(Nanos, u32, u8, u8)> = datagrams(&heard)
+        .iter()
+        .filter_map(|d| match d {
+            ClientDatagram::InputHold(h) => {
+                let right = h.input.hands[1];
+                Some((h.input.sample_time, right.buttons & bit::PRIMARY, right.edges.buttons[0], right.edges.touches[0]))
+            }
+            _ => None,
+        })
+        .collect();
+    // The newest frame wins for the state: A is up. Its counts say that A went down and up again
+    // since the frame of 200, as did the touch of A.
+    assert_eq!(inputs, [(200, 0, 0, 0), (400, 0, 2, 2)]);
+}
+
+#[test]
+fn a_hand_that_the_app_holds_back_counts_no_edges() {
+    let feed = Feed::default();
+    let mut reader = FrameReader::default();
+    let mut taken = Box::new(TrackedFrame::new());
+    let mut push = |xr: &XrFrame, at: Nanos, held: bool| {
+        let mut read = reader.read(xr, at);
+        read.frame.as_mut().unwrap().held = [false, held];
+        feed.push(read, None);
+    };
+    // A press and a release of A on a panel of the app, then the ray leaves the panel
+    push(&with_a(false), 100, true);
+    push(&with_a(true), 200, true);
+    push(&with_a(false), 300, true);
+    push(&with_a(false), 400, false);
+    let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
+    assert_eq!(input.edges, Edges::default(), "the panel's press is not the game's");
+    // A press after the hold counts
+    push(&with_a(true), 500, false);
+    let input = feed.wait(Duration::ZERO, &mut taken).frame.unwrap().frame.input.hands[1];
+    assert_eq!((input.edges.buttons[0], input.edges.touches[0]), (1, 1));
 }
 
 #[test]

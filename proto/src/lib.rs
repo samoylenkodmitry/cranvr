@@ -80,7 +80,10 @@ pub use wire::{Error, Nanos};
 ///
 /// Version 18 adds [`message::HostMsg::GameScreen`]: a game's loading screen and its message to the
 /// user, which the headset shows as text.
-pub const PROTOCOL_VERSION: u16 = 18;
+///
+/// Version 19 counts the changes of each button and touch in the input ([`message::Edges`]), so the
+/// host learns of a press and its release that fell into headset frames that never reached it.
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

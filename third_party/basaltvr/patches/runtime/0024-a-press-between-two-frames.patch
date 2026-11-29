@@ -1,0 +1,266 @@
+diff --git i/runtime/pe/control.cpp w/runtime/pe/control.cpp
+index 3b8cad3..06385fa 100644
+--- i/runtime/pe/control.cpp
++++ w/runtime/pe/control.cpp
+@@ -103,6 +103,18 @@ struct ButtonInputRecord {
+     uint32_t valueType = 0;
+     float value = 0.0f;
+     XrTime lastChangeTime = 0;
++    // cranvr: a game sees a click only at xrSyncActions, and a press and its release can both
++    // arrive between two of its frames. The record keeps the newest value that crossed away from
++    // the click that the last sync showed. A sync whose newest value is back at that click shows the
++    // kept value instead, in every sync of that frame. The frame after shows the newest value.
++    bool syncPressed = false;
++    bool awayValid = false;
++    float awayValue = 0.0f;
++    XrTime awayChangeTime = 0;
++    bool holding = false;
++    XrTime holdFrame = 0;
++    float holdValue = 0.0f;
++    XrTime holdChangeTime = 0;
+ };
+ 
+ // cranvr: hands, body, face and eyes as the daemon last sent them. The poses lie in
+@@ -222,6 +234,8 @@ XrTime gSystemButtonPressTime = 0;
+ bool gSystemButtonRecentered = false;
+ ControllerInputRecord gControllerInputs[2]{};
+ ButtonInputRecord gButtonInputs[basalt::kControlButtonCapacity]{};
++// cranvr: a sync of the game took the buttons since the inputs were reset
++bool gButtonsSynced = false;
+ HandRecord gHands[2]{};
+ BodyRecord gBody{};
+ FaceRecord gFace{};
+@@ -271,6 +285,7 @@ void resetInputsLocked() {
+     for (ButtonInputRecord& record : gButtonInputs) {
+         record = {};
+     }
++    gButtonsSynced = false;
+     resetSystemButtonLocked();
+ }
+ 
+@@ -674,6 +689,15 @@ bool parseButtonState(const uint8_t* payload, size_t payloadLength) {
+     available->pathId = pathId;
+     available->valueType = valueType;
+     available->value = value;
++    // cranvr: a click that a game has not seen yet. Before the first sync no click counts, so a
++    // game sees no press from before its input began. A button that the host names for the first
++    // time after that was released for the game.
++    if (gButtonsSynced &&
++        basalt::controlButtonPressed(valueType, value) != available->syncPressed) {
++        available->awayValid = true;
++        available->awayValue = value;
++        available->awayChangeTime = available->lastChangeTime;
++    }
+     return true;
+ }
+ 
+@@ -1910,22 +1934,48 @@ bool controlInputSnapshot(
+         fillHandInteractionsLocked(snapshot, localFromQuest, locateTime, now);
+         snapshot->eyeGaze.active = trackedFresh(gEyeGaze.active, gEyeGaze.arrival, now);
+         snapshot->eyeGaze.poseInLocal = poseCompose(localFromQuest, gEyeGaze.pose);
+-        for (const ButtonInputRecord& source : gButtonInputs) {
+-            if (!source.valid || snapshot->buttonCount >= kControlButtonCapacity) {
+-                continue;
+-            }
+-            ControlButtonState& destination =
+-                snapshot->buttons[snapshot->buttonCount++];
+-            destination.pathId = source.pathId;
+-            destination.valueType = source.valueType;
+-            destination.value = source.value;
+-            destination.lastChangeTime = source.lastChangeTime;
+-        }
+     }
+     ReleaseSRWLockShared(&gControlLock);
+     return connected;
+ }
+ 
++void controlSyncButtons(XrSession session, ControlInputSnapshot* snapshot) {
++    if (snapshot == nullptr) {
++        return;
++    }
++    snapshot->buttonCount = 0;
++    AcquireSRWLockExclusive(&gControlLock);
++    const bool connected = session != XR_NULL_HANDLE && gControlSession == session &&
++                           gSocket != INVALID_SOCKET && !gReceiverFailed;
++    // The predicted display time of the newest xrWaitFrame names the game's frame
++    const XrTime frame = gLatestPredictedDisplayTime;
++    for (ButtonInputRecord& source : gButtonInputs) {
++        if (!connected || !source.valid || snapshot->buttonCount >= kControlButtonCapacity) {
++            continue;
++        }
++        if (source.holding && source.holdFrame != frame) {
++            source.holding = false;
++        }
++        if (!source.holding && source.awayValid &&
++            basalt::controlButtonPressed(source.valueType, source.value) == source.syncPressed) {
++            source.holding = true;
++            source.holdFrame = frame;
++            source.holdValue = source.awayValue;
++            source.holdChangeTime = source.awayChangeTime;
++        }
++        const float shown = source.holding ? source.holdValue : source.value;
++        source.awayValid = false;
++        source.syncPressed = basalt::controlButtonPressed(source.valueType, shown);
++        ControlButtonState& destination = snapshot->buttons[snapshot->buttonCount++];
++        destination.pathId = source.pathId;
++        destination.valueType = source.valueType;
++        destination.value = shown;
++        destination.lastChangeTime = source.holding ? source.holdChangeTime : source.lastChangeTime;
++    }
++    gButtonsSynced = gButtonsSynced || connected;
++    ReleaseSRWLockExclusive(&gControlLock);
++}
++
+ bool controlViewConfig(
+     XrSession session,
+     float* ipdMeters,
+diff --git i/runtime/pe/control.hpp w/runtime/pe/control.hpp
+index bef74d5..3fcf7e7 100644
+--- i/runtime/pe/control.hpp
++++ w/runtime/pe/control.hpp
+@@ -216,14 +216,20 @@ bool controlViewConfig(
+     float* ipdMeters,
+     XrFovf fov[2]);
+ 
+-// Atomically copies the live controller/profile/button state used by one
+-// xrSyncActions call. Controller pose activity includes the freshness gate;
+-// sparse button values persist until the control connection is replaced.
++// Atomically copies the live controller/profile state used by one
++// xrSyncActions call. Controller pose activity includes the freshness gate.
++// cranvr: the buttons come from controlSyncButtons.
+ bool controlInputSnapshot(
+     XrSession session,
+     ControlInputSnapshot* snapshot,
+     XrTime locateTime = 0);
+ 
++// cranvr: fills the snapshot's buttons for one xrSyncActions call. Sparse button
++// values persist until the control connection is replaced. A click that came and
++// went since the last sync shows for the frame of this sync (see
++// ButtonInputRecord in control.cpp).
++void controlSyncButtons(XrSession session, ControlInputSnapshot* snapshot);
++
+ // Sends one resolved OpenXR haptic command to the streamer. A zero duration
+ // and amplitude is the stop representation.
+ bool controlSendHaptic(
+diff --git i/runtime/pe/input.cpp w/runtime/pe/input.cpp
+index 06c5d53..1d4b9fe 100644
+--- i/runtime/pe/input.cpp
++++ w/runtime/pe/input.cpp
+@@ -1600,6 +1600,7 @@ XrResult XRAPI_CALL syncActions(
+ 
+     basalt::ControlInputSnapshot snapshot{};
+     controlInputSnapshot(session, &snapshot);
++    controlSyncButtons(session, &snapshot);
+     const bool focused = isSessionFocused(session);
+ 
+     AcquireSRWLockExclusive(&gInputLock);
+diff --git i/runtime/tests/d3d11_runtime_smoke.cpp w/runtime/tests/d3d11_runtime_smoke.cpp
+index 377374a..59fb132 100644
+--- i/runtime/tests/d3d11_runtime_smoke.cpp
++++ w/runtime/tests/d3d11_runtime_smoke.cpp
+@@ -88,6 +88,8 @@ bool nearlyEqual(float a, float b, float tolerance = 0.0001f) {
+ struct SmokeOptions {
+     uint64_t renderFrames = 20;
+     bool visual = false;
++    // cranvr: --expect-taps reads the left squeeze in every frame of the render loop
++    bool expectTaps = false;
+ };
+ 
+ struct VisualControllerMarker {
+@@ -186,6 +188,10 @@ bool parseOptions(int argc, char** argv, SmokeOptions& options) {
+             options.visual = true;
+             continue;
+         }
++        if (std::strcmp(argv[index], "--expect-taps") == 0) {
++            options.expectTaps = true;
++            continue;
++        }
+         if (std::strcmp(argv[index], "--render-frames") == 0 && index + 1 < argc) {
+             errno = 0;
+             char* end = nullptr;
+@@ -202,7 +208,7 @@ bool parseOptions(int argc, char** argv, SmokeOptions& options) {
+         }
+         std::fprintf(
+             stderr,
+-            "usage: d3d11_runtime_smoke.exe [--render-frames N] [--visual]\n");
++            "usage: d3d11_runtime_smoke.exe [--render-frames N] [--visual] [--expect-taps]\n");
+         return false;
+     }
+     return true;
+@@ -2593,6 +2599,12 @@ int main(int argc, char** argv) {
+     }
+     bool visualHapticTriggered = false;
+     bool squeezeReadyForPulse = true;
++    // cranvr: the squeezes that the frames of --expect-taps saw, and the frames of the longest one
++    uint32_t taps = 0;
++    uint32_t tapRun = 0;
++    uint32_t longestTap = 0;
++    uint32_t inactiveFrames = 0;
++    const ULONGLONG loopStart = GetTickCount64();
+     for (uint64_t loopFrame = 0; loopFrame < options.renderFrames; ++loopFrame) {
+         ++submittedFrames;
+         VisualControllerMarker visualMarkers[2]{};
+@@ -2628,6 +2640,37 @@ int main(int argc, char** argv) {
+                 }
+             }
+         }
++        if (XR_SUCCEEDED(result) && options.expectTaps) {
++            // cranvr: one sync a frame, as a game does. cranvr-probe --taps squeezes the left grip
++            // and lets it go between two of its inputs, so both reach the runtime between two
++            // frames. The runtime must show the squeeze for one frame.
++            result = xrSyncActions(session, &syncInfo);
++            XrActionStateGetInfo tapInfo{};
++            tapInfo.type = XR_TYPE_ACTION_STATE_GET_INFO;
++            tapInfo.action = grabAction;
++            tapInfo.subactionPath = leftHandPath;
++            XrActionStateFloat squeeze{};
++            squeeze.type = XR_TYPE_ACTION_STATE_FLOAT;
++            if (XR_SUCCEEDED(result)) {
++                result = xrGetActionStateFloat(session, &tapInfo, &squeeze);
++            }
++            if (XR_SUCCEEDED(result)) {
++                if (squeeze.isActive != XR_TRUE) {
++                    ++inactiveFrames;
++                }
++                if (squeeze.isActive == XR_TRUE && squeeze.currentState >= 0.5f) {
++                    if (tapRun == 0) {
++                        std::printf("INFO: a squeeze at %.3f s of the render loop\n",
++                                    static_cast<double>(GetTickCount64() - loopStart) / 1000.0);
++                    }
++                    taps += tapRun == 0 ? 1 : 0;
++                    ++tapRun;
++                    longestTap = (std::max)(longestTap, tapRun);
++                } else {
++                    tapRun = 0;
++                }
++            }
++        }
+         if (XR_SUCCEEDED(result) && options.visual) {
+             // Keep exercising the public action path during the visual loop.
+             // The cursor follows the live controller in LOCAL x/z; squeeze
+@@ -2749,6 +2792,25 @@ int main(int argc, char** argv) {
+         xrDestroyInstance(instance);
+         return fail("visual squeeze haptic was not triggered", XR_ERROR_RUNTIME_FAILURE);
+     }
++    if (options.expectTaps) {
++        std::printf("INFO: the frames of %.3f s saw %u squeezes of the left grip, the longest for %u frames; "
++                    "the squeeze was inactive in %u frames\n",
++                    static_cast<double>(GetTickCount64() - loopStart) / 1000.0, taps, longestTap,
++                    inactiveFrames);
++        // The probe squeezes once a second, so a loop of N seconds holds at least N whole squeezes
++        const uint32_t expected = static_cast<uint32_t>((GetTickCount64() - loopStart) / 1000);
++        if (taps < expected || expected < 2 || longestTap != 1) {
++            xrDestroySwapchain(secondSwapchain);
++            xrDestroySwapchain(swapchain);
++            xrDestroySession(session);
++            release(context);
++            release(device);
++            xrDestroyInstance(instance);
++            return fail("squeezes between two inputs: one each second, each for one frame",
++                        XR_ERROR_RUNTIME_FAILURE);
++        }
++        std::puts("PASS: each squeeze that came and went between two frames showed for one frame");
++    }
+     std::printf("PASS: %llu-frame stereo render loop submitted%s\n",
+                 static_cast<unsigned long long>(options.renderFrames),
+                 expectConnected() ? " and delivered to the control daemon" : "");

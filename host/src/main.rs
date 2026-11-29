@@ -17,6 +17,7 @@ mod hand_interaction;
 mod hand_mask;
 mod headset;
 mod logger;
+mod missed_edges;
 mod network;
 mod pacer;
 mod pairing;

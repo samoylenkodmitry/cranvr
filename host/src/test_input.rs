@@ -236,6 +236,9 @@ impl Hand {
         hand.touches = (buttons::TRIGGER_CLICK * u32::from(self.trigger > 0.0))
             | (buttons::PRIMARY * u32::from(self.primary))
             | (buttons::STICK_CLICK * u32::from(self.stick_click));
+        // The client counted the changes of its own controller. The file's buttons change as the
+        // host reads them, so the host takes their changes from the states alone.
+        hand.edges = Default::default();
     }
 }
 

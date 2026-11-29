@@ -23,6 +23,7 @@ pub(crate) mod microphone;
 
 use super::{display_lock::{DisplayLock, Report}, Button, Device, Event, EventSource, FramePlan, Headset, LinkWindow, OutFrame};
 use crate::{
+    missed_edges,
     pairing::{display_name, Pairings},
     runtime_link::Haptic,
     session::Negotiated,
@@ -1005,6 +1006,9 @@ impl History {
 struct InputState {
     /// What the game saw last, after the mask
     last: Option<Input>,
+    /// The newest input of the client as it came, with the counts of its edges. `None` before the
+    /// first input and after a release: the next input then plays no press from before.
+    heard: Option<Input>,
     /// The hands that the app holds back from the game (see `hand_mask.rs`)
     mask: HandMask,
     /// The hands that were held at the last input
@@ -1075,25 +1079,40 @@ impl InputState {
     fn release(&mut self) -> Vec<Button> {
         self.mask.reset();
         self.held = [false; 2];
+        self.heard = None;
         if self.last.is_none() {
             return Vec::new();
         }
-        self.changes(&Input::default())
+        let mut out = Vec::new();
+        self.changes(&Input::default(), &mut out);
+        out
     }
 
     /// The buttons that the game sees change when the client sends `input` with the hands that it
-    /// holds back.
-    fn changes_held(&mut self, input: &Input, held: [bool; 2]) -> Vec<Button> {
+    /// holds back, in their order. A press and its release that fell between this input and the one
+    /// before come first (see `missed_edges.rs`). `None` for an input older than the newest one:
+    /// UDP may deliver datagrams out of their order.
+    fn changes_held(&mut self, input: &Input, held: [bool; 2]) -> Option<Vec<Button>> {
+        if self.heard.is_some_and(|heard| input.sample_time < heard.sample_time) {
+            return None;
+        }
         self.held = held;
+        let mut out = Vec::new();
+        if let Some(between) = self.heard.and_then(|heard| missed_edges::between(&heard, input)) {
+            let masked = self.mask.apply(&between, held);
+            self.changes(&masked, &mut out);
+        }
         let masked = self.mask.apply(input, held);
-        self.changes(&masked)
+        self.changes(&masked, &mut out);
+        self.heard = Some(*input);
+        Some(out)
     }
 
-    /// The buttons whose value differs from the last input. The first input reports all of them.
-    fn changes(&mut self, now: &Input) -> Vec<Button> {
+    /// Adds the buttons whose value differs from the last input to `out`. The first input reports
+    /// all of them.
+    fn changes(&mut self, now: &Input, out: &mut Vec<Button>) {
         let before = self.last.unwrap_or_default();
         let first = self.last.is_none();
-        let mut out = Vec::new();
         for (hand, (old, new)) in before.hands.iter().zip(&now.hands).enumerate() {
             let ids = hand_ids(hand);
             let mut binary = |id: u64, was: bool, is: bool| {
@@ -1118,7 +1137,6 @@ impl InputState {
             analog(ids.stick[1], old.stick[1], new.stick[1]);
         }
         self.last = Some(*now);
-        out
     }
 }
 
@@ -1306,7 +1324,10 @@ impl Session {
         let (buttons, held_before) = {
             let mut state = self.input.lock().unwrap();
             let before = state.held;
-            (state.changes_held(input, held), before)
+            let Some(buttons) = state.changes_held(input, held) else {
+                return;
+            };
+            (buttons, before)
         };
         if held != held_before {
             info!(

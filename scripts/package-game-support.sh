@@ -372,6 +372,8 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
     print "images on Metal textures of IOSurfaces, so cranvr-host encodes the game's picture without a copy through the CPU."
     print "Patch 0023 offers XR_CRANVR_mailbox: OpenComposite hands it the messages that a game sends through OpenVR's mailbox,"
     print "such as its loading screen, and the runtime passes them to cranvr-host."
+    print "Patch 0024 keeps a press that comes and goes between two of the game's frames: the game's next frame shows it,"
+    print "and the frame after shows the newest value."
 } > "${root}/SOURCES.md"
 
 print -r -- "${version}" > "${root}/VERSION"
