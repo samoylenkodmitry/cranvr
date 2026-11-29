@@ -11,10 +11,14 @@
 //! The hands, body, face and eyes come from the same frames (`tracked.rs`). The reader copies only
 //! the features that the host wished, into a buffer that the feed trades with the sender's.
 //!
-//! [`Feed`] carries them from the frame loop to the sender thread. Each frame wakes the sender, so
-//! the host gets one tracking sample for each headset frame and no placeholder between them. The
-//! sender sends placeholder values only when no headset exists, as in a flat window on a desktop.
-//! There they keep the host's frame loop running with a still head.
+//! [`Feed`] carries each frame with its hands, body, face and eyes from the frame loop to the sender
+//! thread. One lock holds the pair on the way in and on the way out, so the sender never pairs a
+//! frame with the data of another frame. Each frame wakes the sender, so the host gets one tracking
+//! sample for each headset frame and no placeholder between them. A newer frame replaces a frame that
+//! the sender has not taken yet, together with its data: the host gets the newest poses. The sender
+//! decides a hand's loss from the hands that it sent before, so a loss in a replaced frame goes out
+//! with the newer frame. The sender sends placeholder values only when no headset exists, as in a
+//! flat window on a desktop. There they keep the host's frame loop running with a still head.
 //!
 //! All poses are in the app's room, the LOCAL space of OpenXR. Its origin lies where the head was
 //! when the app started, so the head's height above that point is about 0 and not the height above
@@ -138,19 +142,18 @@ impl FrameReader {
         Read { display, frame, views: views(xr), recenter, floor: xr.floor_height().filter(|height| height.is_finite()), hand_pointer }
     }
 
-    /// Hands the frame's hands, body, face and eyes to the feed: the features that the host wished,
-    /// and the features that the headset offers. `read` is the result of `read` for the same frame.
-    /// The call comes before `Feed::push` of that result, so the sender finds the tracked data when it
-    /// wakes for the frame.
-    pub fn push_tracked(&mut self, xr: &XrFrame, read: &Read, feed: &Feed) {
+    /// Reads the frame's hands, body, face and eyes: the features that the host wished. `read` is the
+    /// result of `read` for the same frame. The buffer goes to `Feed::push` with it. `None` when the
+    /// host wished nothing or the head is not tracked. The feed also learns the features that the
+    /// headset offers.
+    pub fn read_tracked(&mut self, xr: &XrFrame, read: &Read, feed: &Feed) -> Option<&mut Box<TrackedFrame>> {
         feed.set_offer(self.tracked.offer(xr));
-        let Some(frame) = read.frame else { return };
+        let frame = read.frame?;
         let wish = feed.wish();
         if wish.is_empty() {
-            return;
+            return None;
         }
-        let scratch = self.tracked.read(xr, frame.sample_time, frame.display_time, wish);
-        feed.swap_tracked(scratch);
+        Some(self.tracked.read(xr, frame.sample_time, frame.display_time, wish))
     }
 
     /// Logs the interaction profile of each hand when it changes. A Quest reports the hand
@@ -257,10 +260,19 @@ fn recenter(change: &XrRecenter, xr: &XrFrame, now: Nanos) -> Recenter {
     }
 }
 
+/// A frame of the headset in the feed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FedFrame {
+    pub frame: HeadsetFrame,
+    /// The frame brought its hands, body, face and eyes. The sender's buffer holds them once
+    /// `Feed::wait` gives the frame.
+    pub tracked: bool,
+}
+
 /// What the sender takes from the feed.
 #[derive(Default)]
 pub struct Wake {
-    pub frame: Option<HeadsetFrame>,
+    pub frame: Option<FedFrame>,
     pub recenters: Vec<Recenter>,
     /// The newest views of the headset
     pub views: Option<Views>,
@@ -281,7 +293,8 @@ pub struct Feed {
 
 #[derive(Default)]
 struct FeedInner {
-    pending: Option<HeadsetFrame>,
+    /// The newest frame, until the sender takes it
+    pending: Option<FedFrame>,
     recenters: Vec<Recenter>,
     views: Option<Views>,
     display: Option<Display>,
@@ -295,9 +308,9 @@ struct FeedInner {
     head: Option<Motion>,
     /// The floor's height in the room, from the newest frame that had it
     floor: Option<f32>,
-    /// The hands, body, face and eyes of the newest frame, until the sender takes them
+    /// The hands, body, face and eyes of the newest frame that brought them. The sender trades its
+    /// buffer for this one when it takes that frame.
     tracked: Option<Box<TrackedFrame>>,
-    tracked_fresh: bool,
     /// Set by `Feed::wake`, so the sender's wait ends at once and looks at the app's focus
     poked: bool,
     /// The last frame in which a tracked hand pointed at the panels
@@ -317,9 +330,11 @@ const LIVE_FOR: Duration = Duration::from_secs(1);
 const HAND_HOLD: Duration = Duration::from_millis(1500);
 
 impl Feed {
-    /// Hands one frame of the headset to the sender. A frame that the sender has not taken yet is
-    /// replaced. A recenter is never replaced.
-    pub fn push(&self, read: Read) {
+    /// Hands one frame of the headset to the sender, with the frame's hands, body, face and eyes in
+    /// `tracked` (see `FrameReader::read_tracked`). The buffer comes back in trade. The call allocates
+    /// only the first time. A frame that the sender has not taken yet is replaced with its data. A
+    /// recenter is never replaced.
+    pub fn push(&self, read: Read, tracked: Option<&mut Box<TrackedFrame>>) {
         let mut inner = self.inner.lock().unwrap();
         inner.display = Some(read.display);
         if let Some(views) = read.views {
@@ -332,9 +347,15 @@ impl Feed {
         if read.hand_pointer {
             inner.hand_pointer_at = Some(Instant::now());
         }
-        if read.frame.is_some() {
-            inner.pending = read.frame;
-            inner.head = read.frame.map(|frame| frame.head);
+        if let Some(frame) = read.frame {
+            let tracked = tracked
+                .map(|data| match &mut inner.tracked {
+                    Some(slot) => std::mem::swap(slot, data),
+                    none => *none = Some(std::mem::replace(data, Box::new(TrackedFrame::new()))),
+                })
+                .is_some();
+            inner.pending = Some(FedFrame { frame, tracked });
+            inner.head = Some(frame.head);
             let now = Instant::now();
             if let Some(last) = inner.last_push {
                 inner.rate.longest_gap = inner.rate.longest_gap.max(now - last);
@@ -366,31 +387,6 @@ impl Feed {
         self.offer.store(offer.0, Ordering::Relaxed);
     }
 
-    /// Trades the buffer of the frame that the reader filled for the one that the sender left. The
-    /// sender takes the data with [`Feed::take_tracked`]. The call allocates only the first time.
-    pub fn swap_tracked(&self, frame: &mut Box<TrackedFrame>) {
-        let mut inner = self.inner.lock().unwrap();
-        match &mut inner.tracked {
-            Some(slot) => std::mem::swap(slot, frame),
-            none => *none = Some(std::mem::replace(frame, Box::new(TrackedFrame::new()))),
-        }
-        inner.tracked_fresh = true;
-    }
-
-    /// Takes the newest hands, body, face and eyes, if a frame brought them since the last call. The
-    /// buffer `out` goes back to the feed in trade.
-    pub fn take_tracked(&self, out: &mut Box<TrackedFrame>) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let fresh = std::mem::take(&mut inner.tracked_fresh);
-        match &mut inner.tracked {
-            Some(slot) if fresh => {
-                std::mem::swap(slot, out);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Wakes the sender, so it looks at the app's focus now and not at its next turn.
     pub fn wake(&self) {
         self.inner.lock().unwrap().poked = true;
@@ -403,13 +399,18 @@ impl Feed {
         self.inner.lock().unwrap().hand_pointer_at.is_some_and(|at| at.elapsed() < HAND_HOLD)
     }
 
-    /// Waits up to `timeout` for a frame or a recenter.
-    pub fn wait(&self, timeout: Duration) -> Wake {
+    /// Waits up to `timeout` for a frame or a recenter. A frame that brought its hands, body, face and
+    /// eyes puts them into `tracked`. The buffer that `tracked` held goes to the feed in trade.
+    pub fn wait(&self, timeout: Duration, tracked: &mut Box<TrackedFrame>) -> Wake {
         let guard = self.inner.lock().unwrap();
         let (mut inner, _) =
             self.wake.wait_timeout_while(guard, timeout, |i| i.pending.is_none() && i.recenters.is_empty() && !i.poked).unwrap();
         inner.poked = false;
-        Wake { frame: inner.pending.take(), recenters: std::mem::take(&mut inner.recenters), views: inner.views, floor: inner.floor }
+        let frame = inner.pending.take();
+        if let (Some(FedFrame { tracked: true, .. }), Some(slot)) = (frame, &mut inner.tracked) {
+            std::mem::swap(slot, tracked);
+        }
+        Wake { frame, recenters: std::mem::take(&mut inner.recenters), views: inner.views, floor: inner.floor }
     }
 
     /// Waits up to `timeout` for the first views of the headset. The headset reports them once it
@@ -636,7 +637,7 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
     // A host takes a client that never says anything as focused
     let mut sent_focus = Focus::Focused;
     while !stop.load(Ordering::Relaxed) {
-        let wake = feed.wait(if tracked { STOP_CHECK } else { period.min(STOP_CHECK) });
+        let wake = feed.wait(if tracked { STOP_CHECK } else { period.min(STOP_CHECK) }, &mut buffer);
         let focus = if tracked { focus_now() } else { Focus::Focused };
         if focus != sent_focus {
             if focus.is_focused() {
@@ -671,8 +672,8 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
             continue;
         }
         let from_headset = wake.frame.is_some();
-        let frame = match wake.frame {
-            Some(frame) => frame,
+        let (frame, with_tracked) = match wake.frame {
+            Some(fed) => (fed.frame, fed.tracked),
             None if !tracked && Instant::now() >= deadline => {
                 // The wait may end early, so the loop reads the clock. A thread that fell far
                 // behind starts again from now and sends no burst of samples.
@@ -681,7 +682,7 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
                     deadline = Instant::now();
                 }
                 let now = now_ns();
-                placeholder_frame(now, feed.display_time_after(now, period.as_nanos() as u64))
+                (placeholder_frame(now, feed.display_time_after(now, period.as_nanos() as u64)), false)
             }
             None => continue,
         };
@@ -715,735 +716,12 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
         // hand reaches the game before the hold does
         link.duplex.send_datagram(&ClientDatagram::InputHold(InputHold { input: frame.input, held: frame.held })).ok();
         // The hands, the body, the face and the eyes that the host wished, of the same sample
-        let wish = feed.wish();
-        if from_headset && !wish.is_empty() && feed.take_tracked(&mut buffer) && buffer.sample_time == frame.sample_time && !send_tracked(link, &buffer, wish, &mut outgoing) {
+        if with_tracked && !send_tracked(link, &buffer, feed.wish(), &mut outgoing) {
             return;
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cranpose_xr::{Button, FieldOfView, Squeeze, Thumbstick, Trigger};
-    /// The wrist's place among the hand's joints
-    const HAND_WRIST: usize = cranpose_xr::HandJointType::Wrist.index();
-    use cranvr_proto::{
-        identity::Identity,
-        link::{HostListener, Incoming, MediaMode},
-        message::{negotiate, ClientCaps, HostWishes},
-        wire::Codec,
-    };
-    use std::{sync::mpsc, thread};
-
-    fn pose_at(x: f32, y: f32, z: f32) -> XrPose {
-        XrPose::at([x, y, z])
-    }
-
-    fn eye(x: f32) -> RenderViewpoint {
-        RenderViewpoint {
-            pose: pose_at(x, 1.6, 0.0),
-            local_pose: pose_at(x, 0.0, 0.0),
-            field_of_view: FieldOfView { angle_left: -0.8, angle_right: 0.7, angle_up: 0.75, angle_down: -0.9 },
-        }
-    }
-
-    fn frame() -> XrFrame {
-        let mut xr = XrFrame::default();
-        xr.now = Duration::from_secs(100);
-        xr.predicted_display_time = Duration::from_secs(100) + Duration::from_millis(17);
-        xr.period = Duration::from_micros(8333);
-        xr.device_pose = Some(pose_at(0.0, 1.6, 0.0));
-        xr.left_eye = Some(eye(-0.032));
-        xr.right_eye = Some(eye(0.032));
-        xr
-    }
-
-    #[test]
-    fn the_display_time_is_the_clock_reading_plus_the_runtimes_lead() {
-        let read = FrameReader::default().read(&frame(), 5_000_000_000);
-        // The runtime's clock reads 100 s while the client's reads 5 s
-        assert_eq!(read.display, Display { time: 5_017_000_000, period: 8_333_000, offset: -95_000_000_000 });
-        let sent = read.frame.unwrap();
-        assert_eq!((sent.sample_time, sent.display_time), (5_000_000_000, 5_017_000_000));
-    }
-
-    #[test]
-    fn a_time_of_the_client_becomes_a_time_of_the_runtime() {
-        let feed = Feed::default();
-        assert_eq!(feed.to_runtime_time(5_000_000_000), None);
-        feed.push(FrameReader::default().read(&frame(), 5_000_000_000));
-        // The frame's clock reading was 5 s on the client and 100 s on the runtime
-        assert_eq!(feed.to_runtime_time(5_017_000_000), Some(Duration::from_millis(100_017)));
-        assert_eq!(feed.to_runtime_time(4_990_000_000), Some(Duration::from_millis(99_990)));
-    }
-
-    #[test]
-    fn the_views_carry_the_angles_and_the_eyes_place_in_the_head() {
-        let views = FrameReader::default().read(&frame(), 1).views.unwrap();
-        assert_eq!(views.fov[0], Fov { left: -0.8, right: 0.7, up: 0.75, down: -0.9 });
-        assert_eq!(views.eye_pose[0].position, [-0.032, 0.0, 0.0]);
-        assert_eq!(views.eye_pose[1].position, [0.032, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn a_head_that_is_not_tracked_sends_no_frame() {
-        let mut xr = frame();
-        xr.device_pose = None;
-        xr.left_eye = None;
-        let read = FrameReader::default().read(&xr, 1);
-        assert!(read.frame.is_none() && read.views.is_none());
-        assert_eq!(read.display.period, 8_333_000);
-    }
-
-    #[test]
-    fn the_head_velocity_follows_two_frames() {
-        let mut reader = FrameReader::default();
-        let mut xr = frame();
-        reader.read(&xr, 1);
-        xr.predicted_display_time += Duration::from_millis(10);
-        xr.device_pose = Some(pose_at(0.01, 1.6, -0.02));
-        let head = reader.read(&xr, 2).frame.unwrap().head;
-        assert!((head.linear_velocity[0] - 1.0).abs() < 1e-3 && (head.linear_velocity[2] + 2.0).abs() < 1e-3);
-        assert_eq!(head.angular_velocity, [0.0; 3]);
-    }
-
-    #[test]
-    fn the_runtimes_velocities_of_the_head_count_and_the_estimate_fills_the_gaps() {
-        let mut reader = FrameReader::default();
-        let mut xr = frame();
-        xr.device_linear_velocity = Some([0.5, 0.0, -0.25]);
-        xr.device_angular_velocity = Some([0.0, 1.5, 0.0]);
-        let head = reader.read(&xr, 1).frame.unwrap().head;
-        assert_eq!((head.linear_velocity, head.angular_velocity), ([0.5, 0.0, -0.25], [0.0, 1.5, 0.0]));
-        // A runtime that gives only the linear velocity leaves the angular one to the estimate
-        xr.predicted_display_time += Duration::from_millis(10);
-        xr.device_pose = Some(pose_at(0.01, 1.6, 0.0));
-        xr.device_linear_velocity = Some([2.0, 0.0, 0.0]);
-        xr.device_angular_velocity = None;
-        let head = reader.read(&xr, 2).frame.unwrap().head;
-        assert_eq!(head.linear_velocity, [2.0, 0.0, 0.0]);
-        assert_eq!(head.angular_velocity, [0.0; 3]);
-        // A velocity that is not a number does not reach the host
-        xr.device_linear_velocity = Some([f32::NAN, 0.0, 0.0]);
-        assert!(reader.read(&xr, 3).frame.unwrap().head.linear_velocity.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn the_floor_comes_from_the_stage() {
-        let mut xr = frame();
-        assert_eq!(FrameReader::default().read(&xr, 1).floor, None);
-        xr.stage_pose = Some(pose_at(0.3, -1.62, 0.1));
-        assert_eq!(FrameReader::default().read(&xr, 1).floor, Some(-1.62));
-    }
-
-    #[test]
-    fn a_gap_between_frames_gives_no_velocity() {
-        let mut reader = FrameReader::default();
-        let mut xr = frame();
-        reader.read(&xr, 1);
-        xr.predicted_display_time += Duration::from_millis(200);
-        xr.device_pose = Some(pose_at(1.0, 1.6, 0.0));
-        assert_eq!(reader.read(&xr, 2).frame.unwrap().head.linear_velocity, [0.0; 3]);
-    }
-
-    #[test]
-    fn a_controller_gives_its_grip_pose_and_buttons() {
-        let mut xr = frame();
-        xr.right_controller = Controller {
-            grip: Some(TrackedPose { pose: pose_at(0.2, 1.1, -0.3), linear_velocity: Some([1.0, 0.0, 0.0]), angular_velocity: None }),
-            aim: Some(TrackedPose { pose: XrPose { orientation: [0.0, 0.382_683_43, 0.0, 0.923_879_5], position: [0.2, 1.05, -0.4] }, linear_velocity: Some([1.0, 0.1, 0.0]), angular_velocity: Some([0.0, 0.5, 0.0]) }),
-            trigger: Trigger { value: 0.75, pressed: true, touched: true },
-            squeeze: Squeeze { value: 0.25, pressed: false },
-            thumbstick: Thumbstick { x: 0.5, y: -1.0, pressed: true, touched: true },
-            primary: Button { pressed: true, touched: true },
-            secondary: Button { pressed: false, touched: true },
-            menu: false,
-            thumbrest_touched: true,
-            ..Controller::default()
-        };
-        let read = FrameReader::default().read(&xr, 1).frame.unwrap();
-        assert!(read.left_grip.is_none() && read.left_aim.is_none());
-        let grip = read.right_grip.unwrap();
-        assert_eq!((grip.pose.position, grip.linear_velocity, grip.angular_velocity), ([0.2, 1.1, -0.3], [1.0, 0.0, 0.0], [0.0; 3]));
-        // The aim pose has its own place and velocities: the client adds no offset to either pose
-        let aim = read.right_aim.unwrap();
-        assert_eq!((aim.pose.position, aim.linear_velocity, aim.angular_velocity), ([0.2, 1.05, -0.4], [1.0, 0.1, 0.0], [0.0, 0.5, 0.0]));
-        assert_eq!((grip.pose.orientation, aim.pose.orientation), ([0.0, 0.0, 0.0, 1.0], [0.0, 0.382_683_43, 0.0, 0.923_879_5]));
-        let input = read.input.hands[1];
-        assert_eq!(input.buttons, bit::PRIMARY | bit::STICK_CLICK | bit::TRIGGER_CLICK);
-        assert_eq!(input.touches, bit::PRIMARY | bit::SECONDARY | bit::STICK_CLICK | bit::TRIGGER_CLICK | bit::THUMB_REST);
-        assert_eq!((input.trigger, input.grip, input.stick), (0.75, 0.25, [0.5, -1.0]));
-        assert_eq!(read.input.hands[0], HandInput::default());
-    }
-
-    #[test]
-    fn an_app_without_the_focus_sends_no_tracking_and_no_input_and_tells_the_host_once() {
-        use std::sync::atomic::AtomicU8;
-        let (link, inbox) = loopback();
-        let link = std::sync::Arc::new(link);
-        let feed = std::sync::Arc::new(Feed::default());
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let focus = std::sync::Arc::new(AtomicU8::new(0));
-        let sender = {
-            let (link, feed, stop, focus) = (link.clone(), feed.clone(), stop.clone(), focus.clone());
-            let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
-            let now = move || [Focus::Focused, Focus::Visible, Focus::Hidden][usize::from(focus.load(Ordering::Relaxed))];
-            thread::spawn(move || send_loop(&link, &feed, true, 120.0, hello, &now, &stop))
-        };
-        let next = |what: &str| inbox.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no {what}"));
-        let mut reader = FrameReader::default();
-        let mut xr = frame();
-        xr.right_controller.primary = Button { pressed: true, touched: true };
-        feed.push(reader.read(&xr, 100));
-        assert!(matches!(next("tracking"), Heard::Datagram(ClientDatagram::Tracking(t)) if t.sample_time == 100));
-        assert!(matches!(next("input"), Heard::Datagram(ClientDatagram::InputHold(_))));
-
-        // The system's menu takes the focus: the host hears it once, and the frames after it go nowhere
-        focus.store(1, Ordering::Relaxed);
-        feed.wake();
-        loop {
-            if let Heard::Control(ClientMsg::Focus(state)) = next("the focus") {
-                assert_eq!(state, Focus::Visible);
-                break;
-            }
-        }
-        for sample in 200..210 {
-            feed.push(reader.read(&xr, sample));
-            thread::sleep(Duration::from_millis(5));
-        }
-        // The headset hides the app: one more message, and still nothing else
-        focus.store(2, Ordering::Relaxed);
-        feed.wake();
-        let mut messages = Vec::new();
-        let quiet_until = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < quiet_until {
-            feed.push(reader.read(&xr, 300));
-            if let Ok(heard) = inbox.recv_timeout(Duration::from_millis(20)) {
-                messages.push(heard);
-            }
-        }
-        assert!(
-            messages.iter().all(|heard| matches!(heard, Heard::Control(ClientMsg::Focus(Focus::Hidden)) | Heard::Datagram(ClientDatagram::Ping(_)))),
-            "only the focus and pings go out while the app is not focused"
-        );
-        assert_eq!(messages.iter().filter(|heard| matches!(heard, Heard::Control(ClientMsg::Focus(_)))).count(), 1);
-
-        // The focus returns: the host hears it, and the next frame goes out
-        focus.store(0, Ordering::Relaxed);
-        feed.wake();
-        let mut saw = (false, false);
-        while saw != (true, true) {
-            feed.push(reader.read(&xr, 400));
-            match inbox.recv_timeout(Duration::from_millis(50)) {
-                Ok(Heard::Control(ClientMsg::Focus(state))) => {
-                    assert_eq!(state, Focus::Focused);
-                    saw.0 = true;
-                }
-                Ok(Heard::Datagram(ClientDatagram::Tracking(t))) if t.sample_time == 400 => saw.1 = true,
-                _ => {}
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        sender.join().unwrap();
-    }
-
-    #[test]
-    fn a_wake_ends_the_senders_wait_at_once() {
-        let feed = std::sync::Arc::new(Feed::default());
-        let waker = {
-            let feed = feed.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                feed.wake();
-            })
-        };
-        let started = Instant::now();
-        let wake = feed.wait(Duration::from_secs(10));
-        assert!(started.elapsed() < Duration::from_secs(5), "the wait ran to its timeout");
-        assert!(wake.frame.is_none() && wake.recenters.is_empty());
-        waker.join().unwrap();
-        // The poke is used up: the next wait runs to its timeout
-        let started = Instant::now();
-        feed.wait(Duration::from_millis(100));
-        assert!(started.elapsed() >= Duration::from_millis(90));
-    }
-
-    #[test]
-    fn a_hand_pointer_counts_for_a_moment_after_the_last_frame_that_had_one() {
-        let feed = Feed::default();
-        assert!(!feed.hand_points());
-        let mut read = FrameReader::default().read(&frame(), 1);
-        assert!(!read.hand_pointer);
-        read.hand_pointer = true;
-        feed.push(read.clone());
-        assert!(feed.hand_points());
-        read.hand_pointer = false;
-        feed.push(read);
-        assert!(feed.hand_points(), "a hand that the cameras lose for a moment keeps the answer");
-    }
-
-    #[test]
-    fn a_hand_that_the_cameras_track_is_no_controller() {
-        let mut xr = frame();
-        let pointing = |profile| Controller {
-            profile: Some(profile),
-            aim: Some(TrackedPose { pose: pose_at(0.2, 1.1, -0.4), linear_velocity: None, angular_velocity: None }),
-            grip: Some(TrackedPose { pose: pose_at(0.2, 1.1, -0.3), linear_velocity: None, angular_velocity: None }),
-            trigger: Trigger { value: 0.9, pressed: true, touched: true },
-            squeeze: Squeeze { value: 0.8, pressed: true },
-            ..Controller::default()
-        };
-        // The left hand holds a Touch controller. The right hand is a hand that the cameras track, and its pinch
-        // is the trigger of the hand interaction profile.
-        xr.left_controller = pointing(InteractionProfile::MetaTouchPlus);
-        xr.right_controller = pointing(InteractionProfile::ExtHand);
-        let read = FrameReader::default().read(&xr, 1).frame.unwrap();
-        assert!(read.left_grip.is_some() && read.left_aim.is_some());
-        assert_eq!(read.input.hands[0].trigger, 0.9);
-        assert!(read.right_grip.is_none() && read.right_aim.is_none());
-        assert_eq!(read.input.hands[1], HandInput::default());
-        // Microsoft's hand interaction is a hand too
-        xr.right_controller = pointing(InteractionProfile::MicrosoftHand);
-        assert!(FrameReader::default().read(&xr, 1).frame.unwrap().right_grip.is_none());
-    }
-
-    #[test]
-    fn a_recenter_keeps_its_distance_from_the_frames_clock() {
-        let mut xr = frame();
-        xr.recenter = Some(XrRecenter {
-            change_time: xr.now + Duration::from_millis(20),
-            pose_in_previous_space: Some(pose_at(0.5, 0.0, 0.25)),
-        });
-        let mut reader = FrameReader::default();
-        let read = reader.read(&xr, 9_000_000_000);
-        let recenter = read.recenter.unwrap();
-        assert_eq!(recenter.change_time, 9_020_000_000);
-        assert_eq!(recenter.origin.unwrap().position, [0.5, 0.0, 0.25]);
-        // The velocity restarts, since the two spaces differ
-        assert_eq!(reader.read(&frame(), 9_010_000_000).frame.unwrap().head.linear_velocity, [0.0; 3]);
-    }
-
-    #[test]
-    fn the_feed_wakes_the_sender_at_each_push_and_keeps_every_recenter() {
-        let feed = Feed::default();
-        assert!(feed.wait(Duration::from_millis(1)).frame.is_none());
-        let mut reader = FrameReader::default();
-        feed.push(reader.read(&frame(), 10));
-        let mut xr = frame();
-        xr.recenter = Some(XrRecenter { change_time: xr.now, pose_in_previous_space: None });
-        feed.push(reader.read(&xr, 20));
-        feed.push(reader.read(&xr, 30));
-        let wake = feed.wait(Duration::from_millis(1));
-        // Only the newest frame is left. Both recenters are kept
-        assert_eq!(wake.frame.unwrap().sample_time, 30);
-        assert_eq!(wake.recenters.len(), 2);
-        assert!(wake.views.is_some());
-        assert!(feed.is_live());
-        assert!(feed.wait(Duration::from_millis(1)).frame.is_none());
-    }
-
-    #[test]
-    fn views_differ_when_the_eyes_move_apart() {
-        let views = placeholder_views();
-        assert!(!views_differ(&views, &views));
-        let mut wider = views;
-        wider.eye_pose[1].position[0] += 0.002;
-        assert!(views_differ(&views, &wider));
-        let mut rounded = views;
-        rounded.eye_pose[1].position[0] += 0.0001;
-        assert!(!views_differ(&views, &rounded));
-    }
-
-    /// A host and a client on loopback with the media over TCP. The host's messages go to a channel.
-    fn loopback() -> (ClientLink, mpsc::Receiver<Heard>) {
-        let listener = HostListener::bind("127.0.0.1:0", Identity::from_seed([4; 32])).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (heard, inbox) = mpsc::channel();
-        thread::spawn(move || {
-            let pending = listener.accept().unwrap();
-            let wishes = HostWishes {
-                eye_width: 1248,
-                eye_width_unfoveated: 0,
-                refresh_hz: 120.0,
-                bitrate_bps: 100_000_000,
-                codecs: vec![Codec::Hevc],
-                foveation: None,
-                full_range: true,
-                slices: 1,
-            };
-            let stream = negotiate(&wishes, &pending.caps).unwrap();
-            let host = pending.accept(stream, MediaMode::Tcp, 60_000).unwrap();
-            host.duplex.read_tcp(|incoming| match incoming {
-                Incoming::Control(message) => drop(heard.send(Heard::Control(message))),
-                Incoming::Datagram(datagram) => drop(heard.send(Heard::Datagram(datagram))),
-                Incoming::Media(_) => {}
-            });
-        });
-        let identity = Identity::from_seed([3; 32]);
-        let caps = ClientCaps {
-            name: "test".into(),
-            eye_size: [1680, 1760],
-            views: placeholder_views(),
-            refresh_rates: vec![120.0],
-            codecs: vec![Codec::Hevc],
-            decoders: 1,
-            foveation: false,
-            tcp_only: true,
-            cable: true,
-            microphone: false,
-        };
-        (ClientLink::connect(addr, &caps, &identity, None, Duration::from_secs(10)).unwrap(), inbox)
-    }
-
-    enum Heard {
-        Control(ClientMsg),
-        Datagram(ClientDatagram),
-    }
-
-    #[test]
-    fn a_hand_that_the_app_holds_back_travels_in_the_datagram_of_its_input() {
-        let (link, inbox) = loopback();
-        let link = std::sync::Arc::new(link);
-        let feed = std::sync::Arc::new(Feed::default());
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let sender = {
-            let (link, feed, stop) = (link.clone(), feed.clone(), stop.clone());
-            let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
-            thread::spawn(move || send_loop(&link, &feed, true, 120.0, hello, &|| Focus::Focused, &stop))
-        };
-        let mut reader = FrameReader::default();
-        // The right trigger is pulled and a panel holds the right hand
-        let mut xr = frame();
-        xr.right_controller.trigger = Trigger { value: 0.9, pressed: true, touched: true };
-        let mut read = reader.read(&xr, 100);
-        read.frame.as_mut().unwrap().held = [false, true];
-        feed.push(read);
-        let held = loop {
-            if let Heard::Datagram(ClientDatagram::InputHold(hold)) = inbox.recv_timeout(Duration::from_secs(10)).expect("no input") {
-                break hold;
-            }
-        };
-        // The input is the real one: the host does the holding back
-        assert_eq!(held.held, [false, true]);
-        assert!(held.input.hands[1].trigger > 0.8);
-        stop.store(true, Ordering::Relaxed);
-        feed.wake();
-        sender.join().unwrap();
-    }
-
-    #[test]
-    fn the_sender_sends_each_frame_the_input_when_it_changes_and_every_recenter() {
-        let (link, inbox) = loopback();
-        let link = std::sync::Arc::new(link);
-        let feed = std::sync::Arc::new(Feed::default());
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let sender = {
-            let (link, feed, stop) = (link.clone(), feed.clone(), stop.clone());
-            let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
-            thread::spawn(move || send_loop(&link, &feed, true, 120.0, hello, &|| Focus::Focused, &stop))
-        };
-        let next = |what: &str| inbox.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no {what}"));
-        let mut reader = FrameReader::default();
-
-        // The first frame carries a pressed button: tracking, then the input
-        let mut xr = frame();
-        xr.right_controller.primary = Button { pressed: true, touched: true };
-        feed.push(reader.read(&xr, 100));
-        let Heard::Datagram(ClientDatagram::Tracking(tracking)) = next("tracking") else { panic!("not tracking") };
-        assert_eq!((tracking.sample_time, tracking.head.pose.position), (100, [0.0, 1.6, 0.0]));
-        let Heard::Datagram(ClientDatagram::InputHold(InputHold { input, held })) = next("input") else { panic!("not input") };
-        assert_eq!(input.hands[1].buttons, bit::PRIMARY);
-        // No panel holds a hand back in this frame
-        assert_eq!(held, [false, false]);
-
-        // The same input again sends tracking only: the next message is the next sample
-        feed.push(reader.read(&xr, 200));
-        let Heard::Datagram(ClientDatagram::Tracking(tracking)) = next("tracking") else { panic!("not tracking") };
-        assert_eq!(tracking.sample_time, 200);
-
-        // A recenter goes over the control path, with the frame that follows it
-        let mut xr = frame();
-        xr.recenter = Some(XrRecenter { change_time: xr.now + Duration::from_millis(5), pose_in_previous_space: None });
-        feed.push(reader.read(&xr, 300));
-        let mut saw = (false, false);
-        while saw != (true, true) {
-            match next("recenter") {
-                Heard::Control(ClientMsg::Recenter(recenter)) => {
-                    assert_eq!(recenter.change_time, 300 + 5_000_000);
-                    saw.0 = true;
-                }
-                Heard::Datagram(ClientDatagram::Tracking(tracking)) if tracking.sample_time == 300 => saw.1 = true,
-                _ => {}
-            }
-        }
-
-        // The floor goes once. It goes again when it moves by more than a centimeter
-        let mut xr = frame();
-        xr.stage_pose = Some(pose_at(0.0, -1.6, 0.0));
-        feed.push(reader.read(&xr, 350));
-        loop {
-            if let Heard::Control(ClientMsg::Floor(height)) = next("floor") {
-                assert_eq!(height, -1.6);
-                break;
-            }
-        }
-        xr.stage_pose = Some(pose_at(0.0, -1.605, 0.0));
-        feed.push(reader.read(&xr, 360));
-        xr.stage_pose = Some(pose_at(0.0, -1.5, 0.0));
-        feed.push(reader.read(&xr, 370));
-        loop {
-            if let Heard::Control(ClientMsg::Floor(height)) = next("floor again") {
-                assert_eq!(height, -1.5, "the move of half a centimeter did not go out");
-                break;
-            }
-        }
-
-        // A change of the distance between the eyes goes to the host as new views
-        let mut xr = frame();
-        xr.right_eye = Some(eye(0.04));
-        feed.push(reader.read(&xr, 400));
-        loop {
-            if let Heard::Control(ClientMsg::Views(views)) = next("views") {
-                assert_eq!(views.eye_pose[1].position[0], 0.04);
-                break;
-            }
-        }
-        assert_eq!(feed.host_views().unwrap().eye_pose[1].position[0], 0.04);
-
-        stop.store(true, Ordering::Relaxed);
-        sender.join().unwrap();
-    }
-
-    #[test]
-    fn a_window_without_a_headset_sends_placeholder_frames_on_its_own() {
-        let (link, inbox) = loopback();
-        let link = std::sync::Arc::new(link);
-        let feed = std::sync::Arc::new(Feed::default());
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let sender = {
-            let (link, feed, stop) = (link.clone(), feed.clone(), stop.clone());
-            thread::spawn(move || send_loop(&link, &feed, false, 120.0, placeholder_views(), &|| Focus::Focused, &stop))
-        };
-        let mut heard = 0;
-        while heard < 3 {
-            if let Heard::Datagram(ClientDatagram::Tracking(tracking)) = inbox.recv_timeout(Duration::from_secs(10)).unwrap() {
-                assert_eq!(tracking.head.pose.position, [0.0, 1.6, 0.0]);
-                // Both hands have a grip pose and no aim pose
-                assert!(tracking.left_grip.is_some() && tracking.right_grip.is_some());
-                assert!(tracking.left_aim.is_none() && tracking.right_aim.is_none());
-                heard += 1;
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        sender.join().unwrap();
-    }
-
-    #[test]
-    fn the_feed_trades_the_tracked_buffers_without_a_copy_and_gives_each_frame_once() {
-        let feed = Feed::default();
-        let mut scratch = Box::new(TrackedFrame::new());
-        let mut taken = Box::new(TrackedFrame::new());
-        assert!(!feed.take_tracked(&mut taken), "nothing came yet");
-        scratch.sample_time = 7;
-        feed.swap_tracked(&mut scratch);
-        scratch.sample_time = 8;
-        feed.swap_tracked(&mut scratch);
-        // The newest frame is the one that the sender gets, once
-        assert!(feed.take_tracked(&mut taken));
-        assert_eq!(taken.sample_time, 8);
-        assert!(!feed.take_tracked(&mut taken));
-        // The wish and the offer keep only the bits that this version knows
-        feed.set_wish(Features(0xff));
-        assert_eq!(feed.wish(), Features::ALL);
-        feed.set_offer(Features::HANDS);
-        assert_eq!(feed.offer(), Features::HANDS);
-    }
-
-    fn tracked_right_hand(xr: &mut XrFrame, x: f32) {
-        let mut hand = cranpose_xr::HandState { tracking_state: cranpose_xr::TrackingState::Tracking, ..Default::default() };
-        for (i, joint) in hand.joints.iter_mut().enumerate() {
-            *joint = cranpose_xr::HandJoint { pose: pose_at(x + 0.005 * i as f32, 1.2, -0.4), radius: 0.01, valid: true, tracked: true };
-        }
-        xr.right_hand = hand;
-    }
-
-    /// Everything that the host hears for about a third of a second
-    fn heard_for_a_moment(inbox: &mpsc::Receiver<Heard>) -> Vec<Heard> {
-        let mut all = Vec::new();
-        while let Ok(heard) = inbox.recv_timeout(Duration::from_millis(400)) {
-            all.push(heard);
-        }
-        all
-    }
-
-    fn datagrams(heard: &[Heard]) -> Vec<&ClientDatagram> {
-        heard.iter().filter_map(|h| if let Heard::Datagram(d) = h { Some(d) } else { None }).collect()
-    }
-
-    #[test]
-    fn the_sender_offers_what_the_headset_has_and_sends_only_what_the_host_wished() {
-        let (link, inbox) = loopback();
-        let link = std::sync::Arc::new(link);
-        let feed = std::sync::Arc::new(Feed::default());
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let sender = {
-            let (link, feed, stop) = (link.clone(), feed.clone(), stop.clone());
-            let hello = FrameReader::default().read(&frame(), 1).views.unwrap();
-            thread::spawn(move || send_loop(&link, &feed, true, 120.0, hello, &|| Focus::Focused, &stop))
-        };
-        let mut reader = FrameReader::default();
-        // A headset frame, as the frame loop hands it over: the tracked data first, then the frame
-        let mut push = |xr: &XrFrame, at: Nanos, offer: Features| {
-            let read = reader.read(xr, at);
-            reader.push_tracked(xr, &read, &feed);
-            // The test's capabilities cannot be Active: Cranpose builds them from a runtime
-            feed.set_offer(offer);
-            feed.push(read);
-        };
-        let offered = Features::HANDS.union(Features::BODY).union(Features::FACE);
-
-        // The host wished nothing: the offer goes once, and no tracking datagram besides the head's
-        let mut xr = frame();
-        tracked_right_hand(&mut xr, 0.25);
-        push(&xr, 100, offered);
-        let heard = heard_for_a_moment(&inbox);
-        let offers: Vec<Features> = heard.iter().filter_map(|h| if let Heard::Control(ClientMsg::TrackingOffer(f)) = h { Some(*f) } else { None }).collect();
-        assert_eq!(offers, [offered]);
-        assert!(datagrams(&heard).iter().all(|d| matches!(d, ClientDatagram::Tracking(_) | ClientDatagram::InputHold(_))), "nothing was wished");
-
-        // The same offer again goes no more. The host wishes the hands: the right one arrives with its joints.
-        feed.set_wish(Features::HANDS);
-        push(&xr, 200, offered);
-        let heard = heard_for_a_moment(&inbox);
-        assert!(!heard.iter().any(|h| matches!(h, Heard::Control(ClientMsg::TrackingOffer(_)))));
-        let hands: Vec<&Hands> = datagrams(&heard).into_iter().filter_map(|d| if let ClientDatagram::Hands(h) = d { Some(h) } else { None }).collect();
-        assert_eq!(hands.len(), 1);
-        assert_eq!(hands[0].sample_time, 200);
-        assert!(hands[0].left.is_none());
-        let joints = hands[0].right.as_ref().unwrap().joints().unwrap();
-        assert!((joints[HAND_WRIST].pose.position[0] - (0.25 + 0.005)).abs() < 2e-4 && (joints[25].pose.position[0] - (0.25 + 0.125)).abs() < 2e-4);
-        assert_eq!(hands[0].right.as_ref().unwrap().root.pose.position, [0.25 + 0.005, 1.2, -0.4]);
-
-        // A lost hand goes once, as no hand at all. Then the sender sends no hands.
-        let lost = frame();
-        push(&lost, 300, offered);
-        push(&lost, 400, offered);
-        let heard = heard_for_a_moment(&inbox);
-        let hands: Vec<&Hands> = datagrams(&heard).into_iter().filter_map(|d| if let ClientDatagram::Hands(h) = d { Some(h) } else { None }).collect();
-        assert_eq!(hands.len(), 1, "the loss goes once");
-        assert!(hands[0].left.is_none() && hands[0].right.is_none());
-
-        // The host wishes the full body and the face. The face is valid, the body has 84 joints.
-        feed.set_wish(Features::FULL_BODY.union(Features::FACE));
-        let mut xr = frame();
-        xr.body.active = true;
-        xr.body.joint_count = 84;
-        xr.body.confidence = 0.5;
-        for (i, joint) in xr.body.joints.iter_mut().enumerate() {
-            *joint = cranpose_xr::BodyJoint { pose: pose_at(0.0, 0.02 * i as f32, 0.0), valid: true, tracked: true };
-        }
-        xr.meta_face.is_valid = true;
-        xr.meta_face.weights[3] = 1.0;
-        push(&xr, 500, offered);
-        let heard = heard_for_a_moment(&inbox);
-        let sent = datagrams(&heard);
-        let body = sent.iter().find_map(|d| if let ClientDatagram::Body(b) = d { Some(b) } else { None }).expect("a body");
-        assert_eq!((body.set, body.sample_time, body.confidence), (cranvr_proto::tracking::BodySet::Full, 500, 0.5));
-        assert!((body.joints().unwrap()[83].pose.position[1] - 0.02 * 83.0).abs() < 2e-4);
-        let face = sent.iter().find_map(|d| if let ClientDatagram::Face(f) = d { Some(f) } else { None }).expect("a face");
-        assert_eq!(face.weights().unwrap()[3], 1.0);
-        assert!(!sent.iter().any(|d| matches!(d, ClientDatagram::Hands(_) | ClientDatagram::Eyes(_))), "the hands and the eyes were not wished");
-        assert_eq!(face.flags, cranvr_proto::tracking::face::VALID, "no source was named");
-
-        // The headset learns that its face comes from the microphone, as a Quest 3's does. The offer
-        // goes again with the source, and each sample says it too.
-        xr.meta_face.data_source = Some(cranpose_xr::FaceDataSource::Audio);
-        let with_source = offered.union(Features::FACE_AUDIO);
-        push(&xr, 550, with_source);
-        let heard = heard_for_a_moment(&inbox);
-        let offers: Vec<Features> = heard.iter().filter_map(|h| if let Heard::Control(ClientMsg::TrackingOffer(f)) = h { Some(*f) } else { None }).collect();
-        assert_eq!(offers, [with_source]);
-        assert!(with_source.offers_face_audio() && !with_source.offers_face_visual());
-        let face = datagrams(&heard).into_iter().find_map(|d| if let ClientDatagram::Face(f) = d { Some(f.clone()) } else { None }).expect("a face");
-        assert_eq!(face.flags, cranvr_proto::tracking::face::VALID | cranvr_proto::tracking::face::FROM_AUDIO);
-
-        // The host wishes the eyes only
-        feed.set_wish(Features::EYES);
-        let mut xr = frame();
-        xr.eyes.gaze = Some(XrPose { position: [0.0, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] });
-        push(&xr, 600, Features::EYES);
-        let heard = heard_for_a_moment(&inbox);
-        assert!(heard.iter().any(|h| matches!(h, Heard::Control(ClientMsg::TrackingOffer(f)) if *f == Features::EYES)), "a changed offer goes again");
-        assert!(datagrams(&heard).iter().any(|d| matches!(d, ClientDatagram::Eyes(e) if e.sample_time == 600 && e.gaze.is_some())));
-
-        stop.store(true, Ordering::Relaxed);
-        sender.join().unwrap();
-    }
-
-    #[test]
-    fn a_face_of_android_xr_reaches_the_host_as_the_70_weights_of_meta() {
-        use cranpose_xr::{FaceBlendShapeType, FaceConfidenceRegion, FaceExpression, FaceState, FaceTrackingProvider};
-        let (link, inbox) = loopback();
-        let mut xr = frame();
-        xr.face = FaceState { tracking_state: cranpose_xr::TrackingState::Tracking, is_valid: true, ..FaceState::default() };
-        xr.face.blend_shapes[FaceBlendShapeType::JawDrop.index()] = 0.5;
-        xr.face.blend_shapes[FaceBlendShapeType::TongueOut.index()] = 1.0;
-        // Android XR has tongue shapes that Meta lacks: they reach no slot
-        xr.face.blend_shapes[FaceBlendShapeType::TongueLeft.index()] = 1.0;
-        xr.face.confidence_regions[FaceConfidenceRegion::Lower.index()] = 0.25;
-        xr.face.confidence_regions[FaceConfidenceRegion::LeftUpper.index()] = 0.5;
-        xr.face.confidence_regions[FaceConfidenceRegion::RightUpper.index()] = 1.0;
-        let mut reader = TrackedReader::default();
-        let tracked = reader.read_face_of(&xr, 10, 20, Features::FACE, Some(FaceTrackingProvider::Android)).clone();
-        assert!(send_tracked(&link, &tracked, Features::FACE, &mut Outgoing::default()));
-        let heard = heard_for_a_moment(&inbox);
-        let sent = datagrams(&heard);
-        let face = sent.iter().find_map(|d| if let ClientDatagram::Face(f) = d { Some(f) } else { None }).expect("a face datagram");
-        assert_eq!((face.sample_time, face.display_time), (10, 20));
-        assert_eq!(face.flags, cranvr_proto::tracking::face::VALID | cranvr_proto::tracking::face::EYES_FOLLOWING_VALID);
-        let weights = face.weights().unwrap();
-        // A weight crosses the wire as a byte: within half a step of 1/255
-        assert!((weights[FaceExpression::JawDrop.index()] - 0.5).abs() < 0.003);
-        assert_eq!(weights[FaceExpression::TongueOut.index()], 1.0);
-        assert_eq!(weights.iter().filter(|w| **w > 0.0).count(), 2, "nothing else is set");
-        let confidences = face.confidences();
-        assert!((confidences[0] - 0.25).abs() < 0.003 && (confidences[1] - 0.75).abs() < 0.003, "{confidences:?}");
-    }
-
-    #[test]
-    fn a_frame_with_no_wish_reads_nothing_from_the_tracking() {
-        // The reader returns before it copies a joint: the feed keeps no tracked frame
-        let feed = Feed::default();
-        let mut reader = FrameReader::default();
-        let mut xr = frame();
-        tracked_right_hand(&mut xr, 0.25);
-        let read = reader.read(&xr, 100);
-        reader.push_tracked(&xr, &read, &feed);
-        assert!(!feed.take_tracked(&mut Box::new(TrackedFrame::new())));
-        // A frame without a tracked head has no sample to pair the data with
-        feed.set_wish(Features::HANDS);
-        let mut headless = frame();
-        headless.device_pose = None;
-        headless.left_eye = None;
-        let read = reader.read(&headless, 200);
-        reader.push_tracked(&headless, &read, &feed);
-        assert!(!feed.take_tracked(&mut Box::new(TrackedFrame::new())));
-        // With a wish and a head, the hand arrives with the frame's sample time
-        let read = reader.read(&xr, 300);
-        reader.push_tracked(&xr, &read, &feed);
-        let mut taken = Box::new(TrackedFrame::new());
-        assert!(feed.take_tracked(&mut taken));
-        assert_eq!(taken.sample_time, 300);
-        assert!(taken.hands[1].tracked && !taken.hands[0].tracked);
-    }
-
-    #[test]
-    fn the_grid_starts_at_the_headsets_display_time() {
-        let feed = Feed::default();
-        feed.push(FrameReader::default().read(&frame(), 1_000_000_000));
-        let origin = 1_017_000_000;
-        assert_eq!(feed.display_time_after(origin - 5, 8_000_000), origin);
-        assert_eq!(feed.display_time_after(origin + 1, 8_000_000), origin + 8_000_000);
-    }
-}
+#[path = "tests/tracking.rs"]
+mod tests;

@@ -419,7 +419,8 @@ pub fn PhoneFrames() {
                     hub().set_phone_info(info);
                 }
             }
-            hub().feed.push(read);
+            // A phone tracks no hands, body, face or eyes
+            hub().feed.push(read, None);
         }
     });
 }
