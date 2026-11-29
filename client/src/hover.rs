@@ -31,6 +31,8 @@ pub const STRIP: u32 = 4;
 pub const PALM: u32 = 5;
 /// The gem that records what the headset shows (`record_gem.rs`)
 pub const GEM: u32 = 6;
+/// The Mac keyboard panel (`keyboard_panel.rs`)
+pub const KEYBOARD: u32 = 7;
 /// The first bit of the displays: the display of stream `s` has bit `DISPLAY + s`
 pub const DISPLAY: u32 = 8;
 

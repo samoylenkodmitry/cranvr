@@ -223,6 +223,20 @@ impl Connection {
         self.link.lock().unwrap().as_ref().is_some_and(|link| link.duplex.send_control(&ClientMsg::HeadsetPage(page)).is_ok())
     }
 
+    /// Sends Unicode text to type into the focused Mac window. Ignored without a link.
+    pub fn send_key_text(&self, text: String) {
+        if let Some(link) = self.link.lock().unwrap().as_ref() {
+            link.duplex.send_control(&ClientMsg::KeyText(text)).ok();
+        }
+    }
+
+    /// Sends a physical key press with modifiers to the focused Mac window. Ignored without a link.
+    pub fn send_key(&self, code: cranvr_proto::message::KeyCode, modifiers: cranvr_proto::message::KeyModifiers) {
+        if let Some(link) = self.link.lock().unwrap().as_ref() {
+            link.duplex.send_control(&ClientMsg::Key { code, modifiers }).ok();
+        }
+    }
+
     /// Tells the host goodbye and ends the threads. A handshake that still runs ends within its
     /// timeout.
     pub fn stop(&self) {

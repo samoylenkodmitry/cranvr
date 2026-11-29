@@ -64,6 +64,8 @@ pub enum PanelId {
     Console,
     Connection,
     Stats,
+    /// Movable Mac keyboard panel (`keyboard_panel.rs`). Hidden by default.
+    Keyboard,
     /// The display that carries this stream
     Display(u8),
 }
@@ -95,7 +97,7 @@ const PINNED_KEY: &str = "panels:pinned";
 
 fn name_of(id: PanelId) -> Option<String> {
     match id {
-        PanelId::Console => None,
+        PanelId::Console | PanelId::Keyboard => None,
         PanelId::Connection => Some("connection".to_string()),
         PanelId::Stats => Some("stats".to_string()),
         PanelId::Display(stream) => Some(format!("display{stream}")),
@@ -106,6 +108,7 @@ fn from_name(name: &str) -> Option<PanelId> {
     match name.trim() {
         "connection" => Some(PanelId::Connection),
         "stats" => Some(PanelId::Stats),
+        "keyboard" => Some(PanelId::Keyboard),
         other => other.strip_prefix("display").and_then(|n| n.parse().ok()).map(PanelId::Display),
     }
 }
@@ -307,7 +310,9 @@ pub struct Layers {
 pub fn layers(layout: &Layout, connected: bool, console_open: bool, menu_open: bool, room_free: bool, with_video: &[u8]) -> Layers {
     let mut out = Layers::default();
     if room_free {
-        out.panels += usize::from(layout.shown(PanelId::Connection) || !connected) + usize::from(layout.shown(PanelId::Stats));
+        out.panels += usize::from(layout.shown(PanelId::Connection) || !connected)
+            + usize::from(layout.shown(PanelId::Stats))
+            + usize::from(layout.shown(PanelId::Keyboard));
     }
     out.panels += usize::from(console_open);
     let shown: Vec<u8> = layout.displays_shown().into_iter().filter(|stream| with_video.contains(stream)).collect();
@@ -529,5 +534,19 @@ mod tests {
         assert_eq!(layout.pinned(), Some(1));
         layout.toggle_pinned(1);
         assert_eq!(layout.pinned(), None);
+    }
+
+    #[test]
+    fn the_keyboard_is_hidden_by_default_and_adds_one_layer_only_when_shown() {
+        let mut layout = offering(&[1]);
+        assert!(!layout.shown(PanelId::Keyboard));
+        let hidden = layers(&layout, true, false, false, true, &[1]);
+        layout.set_shown(PanelId::Keyboard, true);
+        let shown = layers(&layout, true, false, false, true, &[1]);
+        assert_eq!(shown.panels, hidden.panels + 1);
+        assert_eq!(shown.surfaces, hidden.surfaces);
+        // The keyboard stays out of saved room layouts so restarts begin with it hidden.
+        let restored = Layout::from_saved(Some(&layout.room_text()), None);
+        assert!(!restored.shown(PanelId::Keyboard));
     }
 }

@@ -32,15 +32,17 @@ fn the_headsets_page_has_its_panels_its_displays_with_their_place_and_its_action
     let rows: Vec<&Buttons> = page.items.iter().filter_map(|item| if let Item::Buttons(row) = item { Some(row) } else { None }).collect();
     let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
     // The pages of the Mac are the Mac's own, so their row stays out
-    assert_eq!(titles, ["Console", "Connection", "Stream numbers", "Mac display", "Display 2", "", ""]);
+    assert_eq!(titles, ["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "Display 2", "", ""]);
     // A display says where it stands and whether it shows, not its cost, which changes every second
-    assert_eq!(rows[3].detail, "In the room. Shown");
-    assert_eq!(rows[4].detail, "In the room. Hidden");
+    assert_eq!(rows[4].detail, "In the room. Shown");
+    assert_eq!(rows[5].detail, "In the room. Hidden");
     assert!(rows[0].buttons[0].runs("headset.panel", Some("console")));
     assert_eq!(rows[0].buttons[0].label, "Hide", "the console is open");
-    assert!(rows[4].buttons[2].runs("headset.remove", Some("2")));
-    assert!(rows[5].buttons[0].runs("headset.add_display", None));
-    assert!(rows[6].buttons.iter().any(|button| button.runs("headset.exit", None)));
+    assert!(rows[3].buttons[0].runs("headset.panel", Some("keyboard")));
+    assert_eq!(rows[3].buttons[0].label, "Show", "the keyboard starts hidden");
+    assert!(rows[5].buttons[2].runs("headset.remove", Some("2")));
+    assert!(rows[6].buttons[0].runs("headset.add_display", None));
+    assert!(rows[7].buttons.iter().any(|button| button.runs("headset.exit", None)));
 }
 
 #[test]

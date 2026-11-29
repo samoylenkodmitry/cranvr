@@ -33,8 +33,7 @@ pub enum Action {
     /// Brings the panels back in front of the user. The front of a game's room is the system's:
     /// the Meta button's hold recenters it, and the headset passes that on to the game.
     Recenter,
-    /// Opens or closes the address field with its keyboard, in the connect panel. The field shows
-    /// while no link runs.
+    /// Opens or closes the Mac keyboard while streaming, or the address field while no link runs.
     Keyboard,
     Nothing,
 }
@@ -100,7 +99,7 @@ impl Action {
             Action::Panels => "Shows or hides the connect and stats panels.",
             Action::Console => "Opens or closes the console.",
             Action::Recenter => "Brings the panels in front of you.",
-            Action::Keyboard => "Opens or closes the address field and its keyboard while no link runs.",
+            Action::Keyboard => "Opens or closes the Mac keyboard while streaming, or the address field while no link runs.",
             Action::Nothing => "Does nothing.",
         }
     }

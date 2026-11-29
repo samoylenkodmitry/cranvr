@@ -35,6 +35,7 @@ fn panel_key(id: PanelId) -> String {
         PanelId::Console => "console".into(),
         PanelId::Connection => "connection".into(),
         PanelId::Stats => "stats".into(),
+        PanelId::Keyboard => "keyboard".into(),
         PanelId::Display(stream) => format!("display:{}", stream - DESKTOP_STREAM + 1),
     }
 }
@@ -102,6 +103,7 @@ pub fn remote(request: &Request) -> Option<Remote> {
             "console" => PanelId::Console,
             "connection" => PanelId::Connection,
             "stats" => PanelId::Stats,
+            "keyboard" => PanelId::Keyboard,
             other => PanelId::Display(DESKTOP_STREAM + other.strip_prefix("display:")?.parse::<u8>().ok().filter(|n| (1..=crate::displays::SLOTS as u8).contains(n))? - 1),
         })),
         "headset.hand" => Remote::Menu(MenuAction::ToggleHand(display()?)),

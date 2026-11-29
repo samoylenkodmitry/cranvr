@@ -111,6 +111,7 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         panel("Console", PanelId::Console, input.console_open),
         panel("Connection", PanelId::Connection, layout.shown(PanelId::Connection)),
         panel("Stream numbers", PanelId::Stats, layout.shown(PanelId::Stats)),
+        panel("Keyboard", PanelId::Keyboard, layout.shown(PanelId::Keyboard)),
     ];
     for display in &input.displays.displays {
         let stream = display.info.stream;
@@ -275,13 +276,13 @@ mod tests {
         let displays = view(vec![info(1, "Mac display", false), info(2, "Display 2", true)], true);
         let rows = rows(&input(&layout, &displays));
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Mac display", "Display 2", ""]);
+        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "Display 2", ""]);
         // The first display cannot be removed, an added one can
-        assert_eq!(rows[3].buttons.len(), 2);
-        assert_eq!(rows[4].buttons.len(), 3);
-        assert_eq!(rows[4].buttons[2].action, MenuAction::RemoveDisplay(2));
+        assert_eq!(rows[4].buttons.len(), 2);
+        assert_eq!(rows[5].buttons.len(), 3);
+        assert_eq!(rows[5].buttons[2].action, MenuAction::RemoveDisplay(2));
         // The last row adds a display, puts the panels back and opens the controls
-        let actions: Vec<MenuAction> = rows[5].buttons.iter().map(|b| b.action).collect();
+        let actions: Vec<MenuAction> = rows[6].buttons.iter().map(|b| b.action).collect();
         assert_eq!(actions, vec![MenuAction::AddDisplay, MenuAction::Recenter, MenuAction::OpenControls]);
     }
 
@@ -294,12 +295,12 @@ mod tests {
         input.pages = &pages;
         let rows = rows(&input);
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Mac display", "", "", ""]);
+        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "", ""]);
         let words = |row: &MenuRow| row.buttons.iter().map(|b| b.label.clone()).collect::<Vec<_>>();
-        assert_eq!(words(&rows[4]), ["Stream", "Steam", "Connection"]);
-        assert_eq!(words(&rows[5]), ["Desktop"]);
-        assert_eq!(rows[5].buttons[0].action, MenuAction::OpenPage(3));
-        assert_eq!(rows[6].buttons.last().unwrap().action, MenuAction::OpenControls);
+        assert_eq!(words(&rows[5]), ["Stream", "Steam", "Connection"]);
+        assert_eq!(words(&rows[6]), ["Desktop"]);
+        assert_eq!(rows[6].buttons[0].action, MenuAction::OpenPage(3));
+        assert_eq!(rows[7].buttons.last().unwrap().action, MenuAction::OpenControls);
     }
 
     #[test]
@@ -316,13 +317,13 @@ mod tests {
         let displays = view(vec![info(1, "Mac display", false), info(2, "Display 2", true)], true);
         let rows_before = rows(&input(&layout, &displays));
         // Display 1 shows in the room: Hide and Hand. Display 2 is hidden: Show and Hand.
-        assert_eq!((rows_before[3].buttons[0].label.as_str(), rows_before[3].buttons[1].label.as_str()), ("Hide", "Hand"));
-        assert_eq!((rows_before[4].buttons[0].label.as_str(), rows_before[4].buttons[1].label.as_str()), ("Show", "Hand"));
+        assert_eq!((rows_before[4].buttons[0].label.as_str(), rows_before[4].buttons[1].label.as_str()), ("Hide", "Hand"));
+        assert_eq!((rows_before[5].buttons[0].label.as_str(), rows_before[5].buttons[1].label.as_str()), ("Show", "Hand"));
         layout.toggle_pinned(2);
         layout.set_shown(PanelId::Display(2), true);
         let rows_after = rows(&input(&layout, &displays));
-        assert_eq!((rows_after[4].buttons[0].label.as_str(), rows_after[4].buttons[1].label.as_str()), ("Hide", "Room"));
-        assert_eq!(rows_after[4].buttons[1].kind, ButtonKind::On);
+        assert_eq!((rows_after[5].buttons[0].label.as_str(), rows_after[5].buttons[1].label.as_str()), ("Hide", "Room"));
+        assert_eq!(rows_after[5].buttons[1].kind, ButtonKind::On);
     }
 
     #[test]
@@ -331,14 +332,14 @@ mod tests {
         let mut displays = view(vec![info(1, "Mac display", false), info(2, "Display 2", true)], true);
         displays.displays[0].measured = Measured { size: Some([3840, 2160]), received_fps: 58.0, decoded_fps: 58.0, mbps: 1.2, decode_ms: 2.0 };
         let rows = rows(&input(&layout, &displays));
-        assert_eq!(rows[4].details, vec!["In the room. Hidden: it costs nothing"]);
-        assert_eq!(rows[3].details[0], "In the room. 3840 x 2160 at 58 a second");
-        assert!(rows[3].details[1].starts_with("1.2 Mbps, decode 2.0 ms"));
+        assert_eq!(rows[5].details, vec!["In the room. Hidden: it costs nothing"]);
+        assert_eq!(rows[4].details[0], "In the room. 3840 x 2160 at 58 a second");
+        assert!(rows[4].details[1].starts_with("1.2 Mbps, decode 2.0 ms"));
         layout.toggle_pinned(1);
         // The longer place no longer fits in front of the size: it has a line of its own
         let on_hand = self::rows(&input(&layout, &displays));
-        assert_eq!(on_hand[3].details[0], "On the left hand");
-        assert_eq!(on_hand[3].details[1], "3840 x 2160 at 58 a second");
+        assert_eq!(on_hand[4].details[0], "On the left hand");
+        assert_eq!(on_hand[4].details[1], "3840 x 2160 at 58 a second");
     }
 
     #[test]

@@ -664,6 +664,7 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     if screen.is_some() {
         session.link.duplex.send_control(&HostMsg::GameScreen(screen)).ok();
     }
+    let keys_before = crate::keyboard::injected_counts();
     thread::scope(|scope| {
         scope.spawn(|| ping_loop(session));
         if session.link.duplex.has_udp() {
@@ -675,6 +676,13 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
         info!("Native protocol: the headset link ended: {reason}");
         session.stop();
     });
+    let keys_after = crate::keyboard::injected_counts();
+    let texts = keys_after.texts - keys_before.texts;
+    let code_units = keys_after.code_units - keys_before.code_units;
+    let keys = keys_after.keys - keys_before.keys;
+    if texts > 0 || keys > 0 {
+        info!("Native protocol: keyboard events in this session: {texts} text chunks ({code_units} UTF-16 units), {keys} keys");
+    }
     if let Some(displays) = session.displays.get() {
         displays.stop();
     }
@@ -821,6 +829,9 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
                 warn!("Native protocol: the headset sent a page that is no JSON object");
             }
         }
+        Incoming::Control(ClientMsg::KeyText(text)) if !session.paused() => crate::keyboard::type_text(&text),
+        Incoming::Control(ClientMsg::Key { code, modifiers }) if !session.paused() => crate::keyboard::press_key(code, modifiers),
+        Incoming::Control(ClientMsg::KeyText(_) | ClientMsg::Key { .. }) => {}
         Incoming::Control(ClientMsg::Recenter(recenter)) => {
             let ahead_ms = session.clock.lock().unwrap().to_local(recenter.change_time).map(|at| (at as i64 - now as i64) as f64 / 1e6);
             info!(
