@@ -45,12 +45,21 @@ extern "C" {
     fn CGDisplayPixelsWide(display: u32) -> usize;
     fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *const c_void;
     fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+    fn CGDisplayModeRetain(mode: *const c_void) -> *const c_void;
     fn CGDisplayModeRelease(mode: *const c_void);
     fn CGConfigureDisplayWithDisplayMode(config: *mut c_void, display: u32, mode: *const c_void, options: *const c_void) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+    fn CFRelease(object: *mut c_void);
 }
 
 /// A display's mode as macOS gave it.
@@ -60,6 +69,28 @@ impl DisplayMode {
     fn current(display: u32) -> Option<Self> {
         let mode = unsafe { CGDisplayCopyDisplayMode(display) };
         (!mode.is_null()).then_some(Self(mode))
+    }
+
+    /// Finds a mode on `display` matching `points` and backing `pixels`.
+    fn find(display: u32, points: (usize, usize), pixels: (usize, usize)) -> Option<Self> {
+        unsafe {
+            let all = CGDisplayCopyAllDisplayModes(display, std::ptr::null());
+            if all.is_null() {
+                return None;
+            }
+            let mut matched = None;
+            for i in 0..CFArrayGetCount(all) {
+                let mode = CFArrayGetValueAtIndex(all, i);
+                if (CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode)) == points
+                    && (CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode)) == pixels
+                {
+                    matched = Some(Self(CGDisplayModeRetain(mode)));
+                    break;
+                }
+            }
+            CFRelease(all.cast_mut());
+            matched
+        }
     }
 
     /// Points and pixels
@@ -87,9 +118,26 @@ const CONFIGURE_FOR_APP_ONLY: u32 = 0;
 /// mirrored the main display onto it, at the virtual display's size.
 const CONFIGURE_FOR_SESSION: u32 = 1;
 
-/// The display's modes, in pixels. With HiDPI macOS also offers each one at half the size in
-/// points, so 3840 x 2160 can look like 1920 x 1080 with sharp text.
-const MODES: [(u32, u32); 4] = [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)];
+/// Modes for a HiDPI virtual display of `width` x `height` points (`2*width` x `2*height` pixels).
+fn requested_modes(width: u32, height: u32) -> Result<[(u32, u32); 2], String> {
+    if width == 0 || height == 0 {
+        return Err("the virtual display's size must be positive".into());
+    }
+    let pixels_wide = width.checked_mul(2).ok_or("the virtual display's width overflows")?;
+    let pixels_high = height.checked_mul(2).ok_or("the virtual display's height overflows")?;
+    Ok([(pixels_wide, pixels_high), (width, height)])
+}
+
+/// Formats a display's logical points, origin, backing pixels and scale factor for the host log.
+fn format_description(points_w: usize, points_h: usize, origin_x: f64, origin_y: f64, pixels_w: usize, pixels_h: usize) -> String {
+    let scale = if points_w > 0 { pixels_w as f64 / points_w as f64 } else { 1.0 };
+    let scale_text = if (scale - scale.round()).abs() < 0.01 {
+        format!("{}x", scale.round() as u32)
+    } else {
+        format!("{scale:.2}x")
+    };
+    format!("{points_w} x {points_h} points at ({origin_x}, {origin_y}), {pixels_w} x {pixels_h} pixels ({scale_text})")
+}
 
 pub struct VirtualDisplay {
     _display: Retained<AnyObject>,
@@ -140,25 +188,37 @@ impl VirtualDisplay {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let restore = changed(&modes);
+        let mut restore = changed(&modes);
+        let desired_points = (width as usize, height as usize);
+        let desired_pixels = (width as usize * 2, height as usize * 2);
+        let target_mode = if DisplayMode::current(display.id).is_some_and(|m| m.size() == [desired_points.0, desired_points.1, desired_pixels.0, desired_pixels.1]) {
+            None
+        } else {
+            DisplayMode::find(display.id, desired_points, desired_pixels)
+        };
+        let target_only: Vec<(u32, *const c_void)> = target_mode.iter().map(|m| (display.id, m.0)).collect();
+        restore.extend(&target_only);
         let right = before.iter().map(|(_, b)| (b.origin.x + b.size.x) as i32).max().unwrap_or(0);
         let mut layout: Vec<(u32, i32, i32)> = before.iter().map(|(d, b)| (*d, b.origin.x as i32, b.origin.y as i32)).collect();
         layout.push((display.id, right, 0));
         // A display that macOS does not let us arrange may mirror the main display, and the main
         // display then drops to the virtual display's size: the display goes again
         // A mode that macOS refuses must not cost the new display
-        apply(&layout, true, &restore, option).or_else(|_| apply(&layout, true, &[], option))?;
+        apply(&layout, true, &restore, option)
+            .or_else(|_| apply(&layout, true, &target_only, option))
+            .or_else(|_| apply(&layout, true, &[], option))?;
         Ok(display)
     }
 
     fn create_display(width: u32, height: u32, refresh_rate: f64, serial: u32) -> Result<Self, String> {
+        let mode_sizes = requested_modes(width, height)?;
+        let (pixels_wide, pixels_high) = mode_sizes[0];
         let class = |name: &CStr| AnyClass::get(name).ok_or_else(|| format!("this macOS has no {}", name.to_string_lossy()));
         let descriptor_class = class(c"CGVirtualDisplayDescriptor")?;
         let display_class = class(c"CGVirtualDisplay")?;
         let settings_class = class(c"CGVirtualDisplaySettings")?;
         let mode_class = class(c"CGVirtualDisplayMode")?;
         let queue = DispatchQueue::new("cranvr.virtual-display", None);
-        let (pixels_wide, pixels_high) = (width * 2, height * 2);
         unsafe {
             let descriptor: Retained<AnyObject> = msg_send![descriptor_class, new];
             let queue_object = DispatchRetained::as_ptr(&queue).as_ptr() as *mut AnyObject;
@@ -183,9 +243,7 @@ impl VirtualDisplay {
             let display: *mut AnyObject = msg_send![allocated, initWithDescriptor: &*descriptor];
             let display = Retained::from_raw(display).ok_or("macOS did not create the virtual display")?;
 
-            let mut modes = vec![(pixels_wide, pixels_high)];
-            modes.extend(MODES.iter().copied().filter(|&(w, h)| w <= pixels_wide && h <= pixels_high && (w, h) != (pixels_wide, pixels_high)));
-            let modes: Vec<Retained<AnyObject>> = modes
+            let modes: Vec<Retained<AnyObject>> = mode_sizes
                 .into_iter()
                 .filter_map(|(w, h)| {
                     let allocated: *mut AnyObject = msg_send![mode_class, alloc];
@@ -209,11 +267,22 @@ impl VirtualDisplay {
         }
     }
 
-    /// The display's size in points and in pixels, as macOS set it up.
+    /// The display's size in points, backing pixels and scale, as macOS set it up.
     pub fn describe(&self) -> String {
         let bounds = unsafe { CGDisplayBounds(self.id) };
-        let (w, h) = unsafe { (CGDisplayPixelsWide(self.id), CGDisplayPixelsHigh(self.id)) };
-        format!("{} x {} points at ({}, {}), {w} x {h} pixels", bounds.size.x, bounds.size.y, bounds.origin.x, bounds.origin.y)
+        let (points_w, points_h, pixels_w, pixels_h) = match DisplayMode::current(self.id) {
+            Some(mode) => {
+                let [pw, ph, pxw, pxh] = mode.size();
+                (pw, ph, pxw, pxh)
+            }
+            None => (
+                bounds.size.x.round() as usize,
+                bounds.size.y.round() as usize,
+                unsafe { CGDisplayPixelsWide(self.id) },
+                unsafe { CGDisplayPixelsHigh(self.id) },
+            ),
+        };
+        format_description(points_w, points_h, bounds.origin.x, bounds.origin.y, pixels_w, pixels_h)
     }
 
     /// Whether `make_main` moved the displays and `restore` has not put them back yet.
@@ -395,5 +464,35 @@ pub fn helper_main(args: &[String]) -> ! {
             println!("error {e}");
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_modes_build_requested_hidpi_size_without_hardcoded_list() {
+        assert_eq!(requested_modes(1920, 1080).unwrap(), [(3840, 2160), (1920, 1080)]);
+        assert_eq!(requested_modes(2560, 1440).unwrap(), [(5120, 2880), (2560, 1440)]);
+        assert_eq!(requested_modes(1600, 900).unwrap(), [(3200, 1800), (1600, 900)]);
+        assert!(requested_modes(0, 1080).is_err());
+        assert!(requested_modes(1920, 0).is_err());
+    }
+
+    #[test]
+    fn description_reports_backing_pixels_and_scale() {
+        assert_eq!(
+            format_description(1920, 1080, 3840.0, 0.0, 3840, 2160),
+            "1920 x 1080 points at (3840, 0), 3840 x 2160 pixels (2x)"
+        );
+        assert_eq!(
+            format_description(2560, 1440, 3840.0, 0.0, 5120, 2880),
+            "2560 x 1440 points at (3840, 0), 5120 x 2880 pixels (2x)"
+        );
+        assert_eq!(
+            format_description(3840, 2160, 0.0, 0.0, 3840, 2160),
+            "3840 x 2160 points at (0, 0), 3840 x 2160 pixels (1x)"
+        );
     }
 }

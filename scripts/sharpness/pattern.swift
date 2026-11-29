@@ -7,8 +7,9 @@
 // square stands at each corner of the two blocks, so a script finds the pattern in any picture of it
 // (scripts/sharpness/measure.swift). The rest is mid grey.
 //
-// Usage: swift scripts/sharpness/pattern.swift OUT_DIR
+// Usage: swift scripts/sharpness/pattern.swift OUT_DIR [--scale N]
 //   writes OUT_DIR/pattern.png and OUT_DIR/pattern.json (the place of each element in pixels)
+//   --scale N  draws text and line gratings at N times scale (default 1; 2 matches macOS HiDPI 2x)
 import AppKit
 import CoreGraphics
 import CoreText
@@ -18,8 +19,11 @@ import UniformTypeIdentifiers
 
 let width = 3840, height = 2160
 let args = CommandLine.arguments
-guard args.count == 2 else {
-    print("usage: swift scripts/sharpness/pattern.swift OUT_DIR")
+var scale = 1
+if args.count == 4 && args[2] == "--scale", let parsed = Int(args[3]), (1...2).contains(parsed) {
+    scale = parsed
+} else if args.count != 2 {
+    print("usage: swift scripts/sharpness/pattern.swift OUT_DIR [--scale 1|2]")
     exit(2)
 }
 let out = URL(fileURLWithPath: args[1], isDirectory: true)
@@ -87,9 +91,10 @@ for (index, left) in lefts.enumerated() {
     elements.append(["kind": "level", "polarity": polarity, "level": "paper", "rect": [left + 20, top + 20, 120, 60]])
     fill(left + 160, top + 20, 120, 60, ink)
     elements.append(["kind": "level", "polarity": polarity, "level": "ink", "rect": [left + 170, top + 30, 100, 40]])
-    // Gratings: lines across (they vary along x) of 1 and 2 pixels, then lines along of 1 pixel
+    // Gratings: lines across (they vary along x) of 1 and 2 points, then lines along of 1 point
     let gy = top + 100
-    for (n, (period, axis)) in [(2, "x"), (4, "x"), (2, "y")].enumerated() {
+    for (n, (basePeriod, axis)) in [(2, "x"), (4, "x"), (2, "y")].enumerated() {
+        let period = basePeriod * scale
         let gx = left + 20 + n * 260
         let (gw, gh) = (240, 160)
         for i in 0..<(axis == "x" ? gw : gh) where i % period < period / 2 {
@@ -98,27 +103,32 @@ for (index, left) in lefts.enumerated() {
         elements.append(["kind": "grating", "polarity": polarity, "period": period, "axis": axis, "rect": [gx, gy, gw, gh]])
     }
     // Rows of text, each a word whose letters are all stems and gaps
-    var baseline = gy + 160 + 40
+    let pxScale = CGFloat(scale)
+    var baseline = gy + 160 + (scale == 1 ? 40 : 24)
     for size in sizes {
-        baseline += Int(size * 1.9)
-        let w = draw(row(size: size, room: blockW - 40), size: size, x: left + 20, baseline: baseline, rgb: ink)
-        let xh = xHeight(size)
+        let pxSize = size * pxScale
+        baseline += Int(pxSize * 1.9)
+        let w = draw(row(size: pxSize, room: blockW - 40), size: pxSize, x: left + 20, baseline: baseline, rgb: ink)
+        let xh = xHeight(pxSize)
         // The band through the middle of the x-height, where m, i, n and u are only stems
         let bandTop = Double(baseline) - xh * 0.7, bandH = max(1.0, xh * 0.4)
         elements.append(["kind": "text", "polarity": polarity, "size": Double(size), "color": dark ? "white" : "black",
                          "rect": [Double(left + 20), bandTop, w, bandH]])
     }
     // A colored row: blue on white, yellow on black, the colors that 4:2:0 blurs most
-    baseline += 40
+    let colorPx = 12 * pxScale
+    baseline += scale == 1 ? 40 : 48
     let colored: (CGFloat, CGFloat, CGFloat) = dark ? (1, 1, 0) : (0, 0, 1)
-    let w = draw(row(size: 12, room: blockW - 40), size: 12, x: left + 20, baseline: baseline, rgb: colored)
+    let w = draw(row(size: colorPx, room: blockW - 40), size: colorPx, x: left + 20, baseline: baseline, rgb: colored)
     elements.append(["kind": "text", "polarity": polarity, "size": 12.0, "color": dark ? "yellow" : "blue",
-                     "rect": [Double(left + 20), Double(baseline) - xHeight(12) * 0.7, w, max(1.0, xHeight(12) * 0.4)]])
+                     "rect": [Double(left + 20), Double(baseline) - xHeight(colorPx) * 0.7, w, max(1.0, xHeight(colorPx) * 0.4)]])
     // A line for a person's eye: the words of a call's toolbar at 12 points
-    baseline += 40
-    _ = draw("Zoom  Share  Chat  Participants  Record  Reactions", size: 12, x: left + 20, baseline: baseline, rgb: ink)
-    baseline += 30
-    _ = draw("Zoom  Share  Chat  Participants  Record  Reactions", size: 16, x: left + 20, baseline: baseline, rgb: ink)
+    let sample12 = scale == 1 ? "Zoom  Share  Chat  Participants  Record  Reactions" : "Zoom  Share  Chat  Participants  Record"
+    let sample16 = scale == 1 ? "Zoom  Share  Chat  Participants  Record  Reactions" : "Zoom  Share  Chat  Participants"
+    baseline += scale == 1 ? 40 : 48
+    _ = draw(sample12, size: 12 * pxScale, x: left + 20, baseline: baseline, rgb: ink)
+    baseline += scale == 1 ? 30 : 48
+    _ = draw(sample16, size: 16 * pxScale, x: left + 20, baseline: baseline, rgb: ink)
 }
 
 let image = ctx.makeImage()!
@@ -126,7 +136,8 @@ let png = out.appendingPathComponent("pattern.png")
 let dest = CGImageDestinationCreateWithURL(png as CFURL, UTType.png.identifier as CFString, 1, nil)!
 CGImageDestinationAddImage(dest, image, nil)
 guard CGImageDestinationFinalize(dest) else { print("pattern.png not written"); exit(1) }
-let layout: [String: Any] = ["size": [width, height], "elements": elements]
+var layout: [String: Any] = ["size": [width, height], "elements": elements]
+if scale != 1 { layout["scale"] = scale }
 let json = try JSONSerialization.data(withJSONObject: layout, options: [.prettyPrinted, .sortedKeys])
 try json.write(to: out.appendingPathComponent("pattern.json"))
 print("wrote \(png.path) and pattern.json: \(elements.count) elements")

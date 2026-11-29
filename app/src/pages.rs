@@ -255,9 +255,18 @@ fn connection_key(connection: Connection) -> &'static str {
 /// the display that the host adds, or none for the main display
 type VirtualDisplay = (&'static str, &'static str, Option<(u32, u32)>);
 
-/// The sizes of the display that the host adds for the desktop view
-const VIRTUAL_DISPLAYS: [VirtualDisplay; 3] =
-    [("main", "The main display", None), ("1920x1080", "Add a display 1920 x 1080", Some((1920, 1080))), ("2560x1440", "Add a display 2560 x 1440", Some((2560, 1440)))];
+/// The sizes of the 2x HiDPI display that the host adds for the desktop view, in points. This list
+/// is the single source of virtual display sizes in the app.
+const VIRTUAL_DISPLAYS: [VirtualDisplay; 3] = [
+    ("main", "The main display", None),
+    ("1920x1080", "1920 x 1080 at 2x", Some((1920, 1080))),
+    ("2560x1440", "2560 x 1440 at 2x", Some((2560, 1440))),
+];
+
+/// First 2x size in [`VIRTUAL_DISPLAYS`], used when turning on the main-display switch from `"main"`.
+fn default_virtual_display() -> Option<(u32, u32)> {
+    VIRTUAL_DISPLAYS.iter().find_map(|(_, _, size)| *size)
+}
 
 /// The desktop view. Each one restarts the host but the window's move into VR, which the window does.
 const DESKTOP_SETTINGS: &[Setting] = &[
@@ -272,19 +281,32 @@ const DESKTOP_SETTINGS: &[Setting] = &[
         id: "virtual_display",
         label: "Screen in VR",
         restarts: true,
-        hint: |_| "The headset shows your main display as it is. An added display is one more monitor that only the headset shows: drag windows onto it.",
+        hint: |_| "The headset shows your main display as it is. An added display draws macOS at 2x scale, so small text is twice as large in pixels and sharper in VR. Drag windows onto it, or use the switch below to move windows there while the headset is on.",
         kind: Kind::Choice {
             options: |_, _| VIRTUAL_DISPLAYS.iter().map(|(value, label, _)| Opt::new(*value, *label)).collect(),
             get: |s| VIRTUAL_DISPLAYS.iter().find(|(_, _, size)| *size == s.virtual_display).map_or("main", |(value, _, _)| value).into(),
-            set: |s, _, v| s.virtual_display = VIRTUAL_DISPLAYS.iter().find(|(value, _, _)| *value == v).and_then(|(_, _, size)| *size),
+            set: |s, _, v| {
+                s.virtual_display = VIRTUAL_DISPLAYS.iter().find(|(value, _, _)| *value == v).and_then(|(_, _, size)| *size);
+                if s.virtual_display.is_none() {
+                    s.vr_main_display = false;
+                }
+            },
         },
     },
     Setting {
         id: "vr_main_display",
         label: "Main display while the headset is on",
         restarts: true,
-        hint: |_| "As the main display it gets the menu bar, the Dock and new windows, Steam's too. Your other displays go back when the headset leaves.",
-        kind: Kind::Toggle { get: |s| s.vr_main_display, set: |s, on| s.vr_main_display = on },
+        hint: |_| "Moves the menu bar, the Dock and your windows onto the added 2x display while the headset is on. New windows open there too. Your displays and windows return when the headset leaves.",
+        kind: Kind::Toggle {
+            get: |s| s.virtual_display.is_some() && s.vr_main_display,
+            set: |s, on| {
+                s.vr_main_display = on;
+                if on && s.virtual_display.is_none() {
+                    s.virtual_display = default_virtual_display();
+                }
+            },
+        },
     },
     Setting {
         id: "window_in_vr",
@@ -838,8 +860,8 @@ fn connection_page(settings: &Settings, model: &Model) -> Page {
 fn desktop_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Mac desktop in VR".into() }];
     for setting in DESKTOP_SETTINGS {
-        // The added display's own settings show while there is one
-        if matches!(setting.id, "vr_main_display" | "window_in_vr") && settings.virtual_display.is_none() {
+        // Moving the cranvr window into VR applies only while an added display exists
+        if setting.id == "window_in_vr" && settings.virtual_display.is_none() {
             continue;
         }
         items.push(setting.item(settings, model));
