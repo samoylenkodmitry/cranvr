@@ -400,17 +400,47 @@ fn the_connection_page_offers_the_cables_tool_when_the_mac_lacks_it() {
 }
 
 #[test]
-fn the_desktop_page_shows_the_added_displays_settings_while_there_is_one() {
+fn the_desktop_page_shows_the_2x_display_and_main_display_choices_together() {
     let mut settings = Settings::default();
     let model = Model::default();
     let has = |settings: &Settings, id: &str| page(&pages(settings, &model), DESKTOP).find(id, None).is_some();
-    assert!(!has(&settings, "vr_main_display") && !has(&settings, "window_in_vr"));
+    // Both settings start off by default; main-display switch shows beside Screen in VR right away.
+    assert!(has(&settings, "virtual_display") && has(&settings, "vr_main_display") && !has(&settings, "window_in_vr"));
+    assert_eq!(settings.virtual_display, None);
+    assert!(!settings.vr_main_display);
+    let desktop = page(&pages(&settings, &model), DESKTOP).clone();
+    if let Some(Item::Choice(choice)) = desktop.find("virtual_display", None) {
+        assert!(choice.hint.contains("2x") && choice.hint.contains("sharper"), "{}", choice.hint);
+        assert!(choice.options.iter().any(|opt| opt.label.contains("2x")), "{:?}", choice.options);
+    } else {
+        panic!("missing virtual_display choice");
+    }
+    if let Some(Item::Toggle(toggle)) = desktop.find("vr_main_display", None) {
+        assert!(!toggle.on && toggle.hint.contains("new windows"), "{toggle:?}");
+    } else {
+        panic!("missing vr_main_display toggle");
+    }
+    // Turning on Main display from main picks the default 2x size automatically.
+    let out = apply(&mut settings, &model, &Request::set("vr_main_display", "on"));
+    assert!(out.changed && out.restart);
+    assert_eq!(settings.virtual_display, Some((1920, 1080)));
+    assert!(settings.vr_main_display);
+    assert!(has(&settings, "window_in_vr"));
+    // Choosing another 2x size keeps the main-display switch on.
     let out = apply(&mut settings, &model, &Request::set("virtual_display", "2560x1440"));
     assert!(out.changed && out.restart);
     assert_eq!(settings.virtual_display, Some((2560, 1440)));
-    assert!(has(&settings, "vr_main_display") && has(&settings, "window_in_vr"));
+    assert!(settings.vr_main_display);
     assert_eq!(page(&pages(&settings, &model), DESKTOP).find("virtual_display", None).and_then(Item::value), Some("2560x1440"));
-    // The window's move into VR is the window's own: the host keeps running
+    // Returning to the main display turns the main-display switch off.
+    let out = apply(&mut settings, &model, &Request::set("virtual_display", "main"));
+    assert!(out.changed && out.restart);
+    assert_eq!(settings.virtual_display, None);
+    assert!(!settings.vr_main_display);
+    assert!(!has(&settings, "window_in_vr"));
+    // Re-pick 2560x1440 without main-display switch; window_in_vr does not restart the host.
+    assert!(apply(&mut settings, &model, &Request::set("virtual_display", "2560x1440")).restart);
+    assert!(!settings.vr_main_display);
     assert!(!apply(&mut settings, &model, &Request::set("window_in_vr", "on")).restart);
     assert!(apply(&mut settings, &model, &Request::set("desktop_fps", "60")).restart);
 }

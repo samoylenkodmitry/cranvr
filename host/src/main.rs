@@ -361,7 +361,8 @@ fn start_game_audio() {
 /// "1920x1080" as (1920, 1080).
 fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.split_once('x')?;
-    Some((w.parse().ok()?, h.parse().ok()?))
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// Lets the host keep more files open than the 256 that macOS allows by default. A leak of pipes

@@ -42,8 +42,6 @@ extern "C" {
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGMainDisplayID() -> u32;
-    fn CGDisplayPixelsWide(display: u32) -> usize;
-    fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
     fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
@@ -87,14 +85,27 @@ const CONFIGURE_FOR_APP_ONLY: u32 = 0;
 /// mirrored the main display onto it, at the virtual display's size.
 const CONFIGURE_FOR_SESSION: u32 = 1;
 
-/// The display's modes, in pixels. With HiDPI macOS also offers each one at half the size in
-/// points, so 3840 x 2160 can look like 1920 x 1080 with sharp text.
-const MODES: [(u32, u32); 4] = [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)];
+/// Modes for a HiDPI virtual display of `width` x `height` points (`2*width` x `2*height` pixels).
+fn requested_modes(width: u32, height: u32) -> Result<[(u32, u32); 2], String> {
+    if width == 0 || height == 0 {
+        return Err("the virtual display's size must be positive".into());
+    }
+    let pixels_wide = width.checked_mul(2).ok_or("the virtual display's width overflows")?;
+    let pixels_high = height.checked_mul(2).ok_or("the virtual display's height overflows")?;
+    Ok([(pixels_wide, pixels_high), (width, height)])
+}
+
+/// Formats a virtual display's bounds and requested HiDPI backing size for the host log.
+fn format_description(points_w: f64, points_h: f64, origin_x: f64, origin_y: f64, (pixels_w, pixels_h): (u32, u32)) -> String {
+    format!("{points_w} x {points_h} points at ({origin_x}, {origin_y}), requested {pixels_w} x {pixels_h} pixels (2x HiDPI)")
+}
 
 pub struct VirtualDisplay {
     _display: Retained<AnyObject>,
     _queue: DispatchRetained<DispatchQueue>,
     pub id: u32,
+    /// Backing pixel size requested for HiDPI (2x the logical point size)
+    requested_pixels: (u32, u32),
     /// Where each display sat before this one became the main display
     saved_origins: Option<Vec<(u32, i32, i32)>>,
 }
@@ -152,13 +163,14 @@ impl VirtualDisplay {
     }
 
     fn create_display(width: u32, height: u32, refresh_rate: f64, serial: u32) -> Result<Self, String> {
+        let mode_sizes = requested_modes(width, height)?;
+        let (pixels_wide, pixels_high) = mode_sizes[0];
         let class = |name: &CStr| AnyClass::get(name).ok_or_else(|| format!("this macOS has no {}", name.to_string_lossy()));
         let descriptor_class = class(c"CGVirtualDisplayDescriptor")?;
         let display_class = class(c"CGVirtualDisplay")?;
         let settings_class = class(c"CGVirtualDisplaySettings")?;
         let mode_class = class(c"CGVirtualDisplayMode")?;
         let queue = DispatchQueue::new("cranvr.virtual-display", None);
-        let (pixels_wide, pixels_high) = (width * 2, height * 2);
         unsafe {
             let descriptor: Retained<AnyObject> = msg_send![descriptor_class, new];
             let queue_object = DispatchRetained::as_ptr(&queue).as_ptr() as *mut AnyObject;
@@ -183,9 +195,7 @@ impl VirtualDisplay {
             let display: *mut AnyObject = msg_send![allocated, initWithDescriptor: &*descriptor];
             let display = Retained::from_raw(display).ok_or("macOS did not create the virtual display")?;
 
-            let mut modes = vec![(pixels_wide, pixels_high)];
-            modes.extend(MODES.iter().copied().filter(|&(w, h)| w <= pixels_wide && h <= pixels_high && (w, h) != (pixels_wide, pixels_high)));
-            let modes: Vec<Retained<AnyObject>> = modes
+            let modes: Vec<Retained<AnyObject>> = mode_sizes
                 .into_iter()
                 .filter_map(|(w, h)| {
                     let allocated: *mut AnyObject = msg_send![mode_class, alloc];
@@ -205,15 +215,14 @@ impl VirtualDisplay {
             if id == 0 {
                 return Err("the virtual display has no ID".into());
             }
-            Ok(Self { _display: display, _queue: queue, id, saved_origins: None })
+            Ok(Self { _display: display, _queue: queue, id, requested_pixels: (pixels_wide, pixels_high), saved_origins: None })
         }
     }
 
-    /// The display's size in points and in pixels, as macOS set it up.
+    /// The display's bounds in points and the HiDPI backing size requested for it.
     pub fn describe(&self) -> String {
         let bounds = unsafe { CGDisplayBounds(self.id) };
-        let (w, h) = unsafe { (CGDisplayPixelsWide(self.id), CGDisplayPixelsHigh(self.id)) };
-        format!("{} x {} points at ({}, {}), {w} x {h} pixels", bounds.size.x, bounds.size.y, bounds.origin.x, bounds.origin.y)
+        format_description(bounds.size.x, bounds.size.y, bounds.origin.x, bounds.origin.y, self.requested_pixels)
     }
 
     /// Whether `make_main` moved the displays and `restore` has not put them back yet.
@@ -395,5 +404,31 @@ pub fn helper_main(args: &[String]) -> ! {
             println!("error {e}");
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_modes_build_requested_hidpi_size_without_hardcoded_list() {
+        assert_eq!(requested_modes(1920, 1080).unwrap(), [(3840, 2160), (1920, 1080)]);
+        assert_eq!(requested_modes(2560, 1440).unwrap(), [(5120, 2880), (2560, 1440)]);
+        assert_eq!(requested_modes(1600, 900).unwrap(), [(3200, 1800), (1600, 900)]);
+        assert!(requested_modes(0, 1080).is_err());
+        assert!(requested_modes(1920, 0).is_err());
+    }
+
+    #[test]
+    fn description_reports_points_and_requested_2x_hidpi_pixels() {
+        assert_eq!(
+            format_description(1920.0, 1080.0, 3840.0, 0.0, (3840, 2160)),
+            "1920 x 1080 points at (3840, 0), requested 3840 x 2160 pixels (2x HiDPI)"
+        );
+        assert_eq!(
+            format_description(2560.0, 1440.0, 3840.0, 0.0, (5120, 2880)),
+            "2560 x 1440 points at (3840, 0), requested 5120 x 2880 pixels (2x HiDPI)"
+        );
     }
 }

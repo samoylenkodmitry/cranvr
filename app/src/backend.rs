@@ -1488,6 +1488,29 @@ mod tests {
         for wanted in ["off", "--no-game-audio", "--no-hand-controllers", "--virtual-display", "1920x1080", "--no-cable"] {
             assert!(args.contains(&wanted.to_string()), "{wanted} in {args:?}");
         }
+        assert!(!args.contains(&"--vr-main-display".to_string()));
+    }
+
+    #[test]
+    fn the_2x_headset_desktop_setting_round_trips_and_reaches_the_host() {
+        let default = Settings::default();
+        assert_eq!(default.virtual_display, None);
+        assert!(!default.vr_main_display);
+        let default_args = host_options(&default);
+        assert!(!default_args.contains(&"--virtual-display".to_string()));
+        assert!(!default_args.contains(&"--vr-main-display".to_string()));
+
+        for (size, flag) in [((1920, 1080), "1920x1080"), ((2560, 1440), "2560x1440")] {
+            let saved = Settings { virtual_display: Some(size), vr_main_display: true, ..Settings::default() };
+            let text = saved.file_text(None).expect("serializes");
+            let read = Settings::read(&text);
+            assert!(read.broken.is_none() && read.unreadable.is_empty());
+            assert_eq!(read.settings.virtual_display, Some(size));
+            assert!(read.settings.vr_main_display);
+            let args = host_options(&read.settings);
+            assert!(args.windows(2).any(|pair| pair == ["--virtual-display", flag]), "{args:?}");
+            assert!(args.contains(&"--vr-main-display".to_string()), "{args:?}");
+        }
     }
 
     // The cable is on for Automatic and USB cable, off for Wi-Fi: on the command line and in a change

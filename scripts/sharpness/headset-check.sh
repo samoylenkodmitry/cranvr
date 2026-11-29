@@ -13,12 +13,14 @@
 #
 # Usage: scripts/sharpness/headset-check.sh SERIAL WORKDIR CAPTURES CASE...
 #   CAPTURES  a folder for the captures that pass capture-check.py, or `-` to delete every capture
-#   CASE      WIDTH,DISTANCE in meters, then `:PIXELS` for the widest picture to ask for, then `@` and
-#             the compositor's filters of the panel (`display_filters`, client/src/display_filter.rs),
-#             such as 1.6,1.5 (the panel's default size and distance), 3.0,1.5:2560 or
-#             1.6,1.5@pentagon. A filter is `none` or the words `pentagon`, `normal` and `quality`
-#             joined by `+`. Several filters joined by `/` show in turn in one start of the client, 6 s
-#             each after a first step of the first filter, such as 1.6,1.5@none/normal/quality/none.
+#   CASE      WIDTH,DISTANCE in meters, then `:PIXELS` for the widest picture to ask for, then
+#             optional `+2x` to draw the pattern at macOS 2x HiDPI scale (`pattern.swift --scale 2`),
+#             then `@` and the compositor's filters of the panel (`display_filters`,
+#             client/src/display_filter.rs), such as 1.6,1.5 (the panel's default size and distance),
+#             1.6,1.5+2x, 3.0,1.5:2560 or 1.6,1.5@pentagon. A filter is `none` or the words
+#             `pentagon`, `normal` and `quality` joined by `+`. Several filters joined by `/` show in
+#             turn in one start of the client, 6 s each after a first step of the first filter, such
+#             as 1.6,1.5@none/normal/quality/none.
 #             The first step gives the decoder and the compositor their first pictures while the
 #             script waits for the client's start to hold. Each capture of the case then has the same
 #             head pose. A list that starts and ends with the same filter gives the noise of the
@@ -48,6 +50,7 @@ mkdir -p ${work}/host ${work}/bin
 host_log=${work}/host.out
 host="" show=""
 finish() {
+    (( ZSH_SUBSHELL == 0 )) || return 0
     ${adb_cmd} shell am force-stop ${CLIENT_PACKAGE}
     [[ -n ${show} ]] && kill ${show} 2> /dev/null
     [[ -n ${host} ]] && kill ${host} 2> /dev/null
@@ -60,6 +63,13 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 swift ${here}/pattern.swift ${work}/pattern > /dev/null || exit 1
+need_2x_pattern=0
+for case in ${cases}; do
+    [[ +${case%%@*}+ == *+2x+* ]] && need_2x_pattern=1
+done
+if (( need_2x_pattern )); then
+    swift ${here}/pattern.swift ${work}/pattern-2x --scale 2 > /dev/null || exit 1
+fi
 for tool in show measure crop; do
     swiftc -O ${here}/${tool}.swift -o ${work}/bin/${tool} || exit 1
 done
@@ -74,8 +84,22 @@ for i in {1..40}; do
     sleep 0.25
 done
 [[ -n ${display} ]] || { print -u2 "the host made no virtual display"; exit 1 }
-${work}/bin/show ${CRANVR_SHARPNESS_SHOW:-${work}/pattern/pattern.png} ${display} > ${work}/show.out 2>&1 &
-show=$!
+grep -E "Virtual display [0-9]+:" ${host_log} | head -1 | sed -E 's/.*Virtual display/virtual display/'
+shown_pattern=""
+show_for() {
+    local want=${1}
+    [[ ${shown_pattern} == ${want} ]] && return
+    if [[ -n ${show} ]]; then
+        kill ${show} 2> /dev/null
+        wait ${show} 2> /dev/null
+        show=""
+    fi
+    ${work}/bin/show ${CRANVR_SHARPNESS_SHOW:-${want}/pattern.png} ${display} > ${work}/show.out 2>&1 &
+    show=$!
+    shown_pattern=${want}
+    sleep 0.5
+}
+show_for ${work}/pattern
 
 # The headset changes its USB functions about 25 s after the client's first start, which ends the
 # test port's link and drops its `adb reverse` (#227): the measured starts wait until 32 s after it
@@ -107,11 +131,12 @@ shoot() {
     # The compositor's layers of the frame and how many ask for its filters
     ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "the frame has [0-9]+ layers" | tail -1 | sed -E 's/.*cranpose xr: /  client: /'
 }
-# Prints the numbers of the capture $1 and keeps or deletes it
+# Prints the numbers of the capture $1 against pattern $2 and keeps or deletes it
 measure() {
+    local pat=${2:-${work}/pattern}
     [[ -f ${work}/$1.png ]] || return
     print "$1:"
-    ${work}/bin/measure ${work}/$1.png ${work}/pattern --eye left --json ${work}/$1.json | sed 's/^/  /'
+    ${work}/bin/measure ${work}/$1.png ${pat} --eye left --json ${work}/$1.json | sed 's/^/  /'
     # The status of the measure, not of sed: a capture with no pattern writes no JSON
     if (( pipestatus[1] )); then
         print "  void: the capture holds no pattern"
@@ -126,9 +151,17 @@ measure() {
 for case in ${cases}; do
     spec=${case%%@*}
     filters=(); [[ ${case} == *@* ]] && filters=(${(s:/:)${case##*@}})
+    hidpi=""
+    if [[ ${spec} == *+2x ]]; then
+        hidpi=2x
+        spec=${spec%+2x}
+    fi
     place=${spec%%:*}
     limit=(); [[ ${spec} == *:* ]] && limit=(--ei desktop_width ${spec##*:})
-    name=${${spec//,/x}//:/-}
+    name=${${spec//,/x}//:/-}${hidpi:+-${hidpi}}
+    pat_dir=${work}/pattern
+    [[ -n ${hidpi} ]] && pat_dir=${work}/pattern-2x
+    show_for ${pat_dir}
     extras=()
     if (( ${#filters} > 1 )); then
         extras=(--es display_filters ${filters[1]},${(j:,:)filters} --ei display_filter_seconds 6)
@@ -157,7 +190,7 @@ for case in ${cases}; do
             shoot ${shot} || { void=1; continue }
             if ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep "display filter step" | tail -1 | grep -q "step $(( i + 1 )) of"; then
                 shots+=(${shot})
-                measure ${shot} > ${work}/${shot}.txt 2>&1 &
+                measure ${shot} ${pat_dir} > ${work}/${shot}.txt 2>&1 &
                 measures+=($!)
             else
                 print "  void: the next step began during the capture"
@@ -188,7 +221,7 @@ for case in ${cases}; do
     sleep 1
     shot=${name}${filters:+-${filters[1]}}
     shoot ${shot} || void=1
-    measure ${shot}
+    measure ${shot} ${pat_dir}
     grep -E "Native display 1: capturing" ${host_log} | tail -1 | sed -E 's/.*capturing/  host: capturing/'
 done
 exit $(( void ? 2 : 0 ))

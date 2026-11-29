@@ -597,8 +597,9 @@ for polarity in ["black_on_white", "white_on_black"] {
         let profile = parts.flatMap { view.rowProfile($0.rect, step: step, dx: $0.dx, dy: $0.dy) }
         let lightProfile = parts.flatMap { light.rowProfile($0.rect, step: step, dx: $0.dx, dy: $0.dy) }
         let ink = color == "black" || color == "blue" ? true : color == "white" || color == "yellow" ? false : darkInk
-        let found = gaps(ref, darkInk: ink, space: Int(0.3 * size / step))
-        let window = Int(0.75 / step)
+        let pixelScale = layout["scale"] as? Double ?? 1.0
+        let found = gaps(ref, darkInk: ink, space: Int(0.3 * size * pixelScale / step))
+        let window = Int(0.75 * pixelScale / step)
         func share(_ d: [Double]) -> Double { d.isEmpty ? 0 : Double(d.filter { $0 >= 0.25 }.count) / Double(d.count) }
         let d = dips(lightProfile, at: found, darkInk: ink, range: lightRange, window: window)
         let refD = dips(refLight.rowProfile(rect, step: step), at: found, darkInk: ink, range: refLightRange, window: window)
