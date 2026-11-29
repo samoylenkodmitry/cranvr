@@ -45,6 +45,46 @@
 
 set -euo pipefail
 
+fail() {
+    print -u2 "FAIL: $1"
+    exit 1
+}
+
+# Runs a command with a timeout in seconds, writing stdout and stderr to `log`.
+# Returns 124 on timeout, otherwise the command's exit status.
+run_with_timeout() {
+    local limit=$1 log=$2
+    shift 2
+    "$@" >"${log}" 2>&1 &
+    local pid=$!
+    local elapsed=0
+    while kill -0 "${pid}" 2>/dev/null; do
+        if (( elapsed >= limit )); then
+            kill -TERM "${pid}" 2>/dev/null || true
+            sleep 1
+            kill -KILL "${pid}" 2>/dev/null || true
+            wait "${pid}" 2>/dev/null || true
+            return 124
+        fi
+        sleep 1
+        (( elapsed += 1 ))
+    done
+    local rc=0
+    wait "${pid}" || rc=$?
+    return ${rc}
+}
+
+# Prints non-empty log output to stdout so the app's Log tab keeps it.
+log_file_output() {
+    if [[ -s $1 ]]; then
+        cat "$1"
+    fi
+}
+
+# Another Wine install or tool may export these; keep cranvr's setup isolated.
+unset WINE WINELOADER WINESERVER WINEDLLPATH WINEDLLOVERRIDES WINEESYNC WINEFSYNC \
+      DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
+
 if (( $# != 1 )); then
     print -u2 "usage: scripts/setup-wine.sh BASALTVR_DIR|GAME_SUPPORT_DIR"
     exit 2
@@ -74,39 +114,77 @@ fi
 for f in "${source_wine}/bin/wine" "${fork}/x86_64-windows/d3d11.dll" "${fork}/x86_64-unix/winemetal.so" \
          "${runtime_bin}/basalt_openxr.dll" "${runtime_bin}/loader_smoke.exe"; do
     if [[ ! -e ${f} ]]; then
-        print -u2 "Missing ${f}. Build BasaltVR first (see the top of this script)."
-        exit 1
+        fail "Missing ${f}. Build BasaltVR first (see the top of this script)."
     fi
 done
 if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-    print -u2 "Rosetta 2 is missing: softwareupdate --install-rosetta"
-    exit 1
+    fail "Rosetta 2 is missing: softwareupdate --install-rosetta"
 fi
 
-mkdir -p "${stack}"
+mkdir -p "${stack}" || fail "could not create ${stack}."
 # An update that stops halfway leaves no stamp, so the app offers the update again
 rm -f "${stack}/game-support-version.txt"
 wine_root=${stack}/engine
 prefix=${stack}/prefix
 
-# The engine: an APFS clone of the pinned Wine, so it costs no disk space until changed
+# The engine: an APFS clone of the pinned Wine when possible, falling back to a plain copy on non-APFS or cross-volume destinations.
 if [[ ! -x ${wine_root}/bin/wine ]]; then
     print "Cloning Wine 11.10 into ${wine_root}"
-    cp -cR "${source_wine}" "${wine_root}"
+    rm -rf "${wine_root}"
+    if ! cp -cR "${source_wine}" "${wine_root}" 2>/dev/null; then
+        rm -rf "${wine_root}"
+        cp -R "${source_wine}" "${wine_root}" || fail "could not copy Wine 11.10 into ${wine_root}."
+    fi
 fi
 for dll in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
-    cp "${fork}/x86_64-windows/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}"
+    cp "${fork}/x86_64-windows/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy ${dll} into Wine."
 done
-cp "${fork}/x86_64-unix/winemetal.so" "${wine_root}/lib/wine/x86_64-unix/winemetal.so"
+cp "${fork}/x86_64-unix/winemetal.so" "${wine_root}/lib/wine/x86_64-unix/winemetal.so" || fail "could not copy winemetal.so into Wine."
 
-export WINEPREFIX=${prefix} WINEARCH=win64 WINEDEBUG=-all
-if [[ ! -d ${prefix}/drive_c/windows/system32 ]]; then
+export WINEPREFIX=${prefix} WINEARCH=win64 WINEDEBUG=-all MVK_CONFIG_LOG_LEVEL=0
+if [[ ! -d ${prefix}/drive_c/windows/system32 || ! -f ${prefix}/system.reg ]]; then
     print "Creating the Wine prefix ${prefix}"
-    "${wine_root}/bin/wineboot" -u >/dev/null 2>&1
+    boot_timeout=${CRANVR_WINEBOOT_TIMEOUT:-120}
+    wait_timeout=${CRANVR_WINESERVER_WAIT_TIMEOUT:-60}
+    boot_log=$(mktemp)
+    boot_rc=0
+    # Disable Wine Mono and Gecko hooks during prefix creation so wineboot opens no installer dialogs.
+    run_with_timeout "${boot_timeout}" "${boot_log}" env WINEDLLOVERRIDES="mscoree,mshtml=" "${wine_root}/bin/wineboot" -u || boot_rc=$?
+    log_file_output "${boot_log}"
+    rm -f "${boot_log}"
+    if (( boot_rc == 124 )); then
+        "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+        fail "creating the Wine prefix timed out after ${boot_timeout} seconds."
+    fi
+    if (( boot_rc != 0 )); then
+        "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+        fail "creating the Wine prefix failed (wineboot exited with ${boot_rc})."
+    fi
+    # wineboot -u can return while wineserver still flushes system.reg to disk; wait only while
+    # system32 or system.reg is still missing and wineserver is still running.
+    wait_elapsed=0
+    while [[ ! -d ${prefix}/drive_c/windows/system32 || ! -f ${prefix}/system.reg ]]; do
+        wait_log=$(mktemp)
+        wait_rc=0
+        run_with_timeout 1 "${wait_log}" "${wine_root}/bin/wineserver" -w || wait_rc=$?
+        log_file_output "${wait_log}"
+        rm -f "${wait_log}"
+        if [[ -d ${prefix}/drive_c/windows/system32 && -f ${prefix}/system.reg ]]; then
+            break
+        fi
+        if (( wait_rc != 124 )); then
+            fail "the Wine prefix is incomplete: system32 or system.reg is missing after wineboot."
+        fi
+        (( wait_elapsed += 1 ))
+        if (( wait_elapsed >= wait_timeout )); then
+            "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+            fail "Wine's background service did not finish creating the prefix in ${wait_timeout} seconds."
+        fi
+    done
 fi
 # wineboot copies DLLs into system32 only when it creates the prefix; refresh them every run
 for dll in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
-    cp "${fork}/x86_64-windows/${dll}" "${prefix}/drive_c/windows/system32/${dll}"
+    cp "${fork}/x86_64-windows/${dll}" "${prefix}/drive_c/windows/system32/${dll}" || fail "could not install ${dll} into the Wine prefix."
 done
 
 # Wine's files with cranvr's patches (third_party/wine). The prefix keeps its own copy of each Windows DLL in
@@ -114,39 +192,48 @@ done
 # is copied in by name.
 if [[ -f ${wine_bin}/wined3d.dll ]]; then
     for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll; do
-        cp "${wine_bin}/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}"
-        cp "${wine_bin}/${dll}" "${prefix}/drive_c/windows/system32/${dll}"
+        cp "${wine_bin}/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy patched ${dll} into Wine."
+        cp "${wine_bin}/${dll}" "${prefix}/drive_c/windows/system32/${dll}" || fail "could not install patched ${dll} into the Wine prefix."
     done
     for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
-        cp "${wine_bin}/${lib}" "${wine_root}/lib/wine/x86_64-unix/${lib}"
+        cp "${wine_bin}/${lib}" "${wine_root}/lib/wine/x86_64-unix/${lib}" || fail "could not copy patched ${lib} into Wine."
     done
-    mkdir -p "${prefix}/drive_c/wine-patched"
+    mkdir -p "${prefix}/drive_c/wine-patched" || fail "could not create ${prefix}/drive_c/wine-patched."
     cp "${wine_bin}/hlsl_compile.exe" "${wine_bin}/isnan.hlsl" "${wine_bin}/gl_compat_check.exe" \
         "${wine_bin}/far_jump_check.exe" "${wine_bin}/stack_sample_check.exe" "${wine_bin}/session_check.exe" \
-        "${wine_bin}/microphone_check.exe" "${wine_bin}/metal_texture_check.exe" "${prefix}/drive_c/wine-patched/"
+        "${wine_bin}/microphone_check.exe" "${wine_bin}/metal_texture_check.exe" "${prefix}/drive_c/wine-patched/" \
+        || fail "could not copy Wine check programs into the prefix."
 else
     print "No patched Wine files in ${wine_bin}: Wine's HLSL compiler lacks isnan, OpenGL games get no compatibility profile, and MonoMod's far detours can miss."
 fi
 
 runtime_dir=${prefix}/drive_c/basalt/runtime
-mkdir -p "${runtime_dir}"
-cp "${runtime_bin}/basalt_openxr.dll" "${runtime_bin}/basalt_openxr.json" "${runtime_bin}/loader_smoke.exe" "${runtime_dir}/"
+mkdir -p "${runtime_dir}" || fail "could not create ${runtime_dir}."
+cp "${runtime_bin}/basalt_openxr.dll" "${runtime_bin}/basalt_openxr.json" "${runtime_bin}/loader_smoke.exe" "${runtime_dir}/" \
+    || fail "could not install the OpenXR runtime into the Wine prefix."
 for extra in d3d11_runtime_smoke.exe tracking_smoke.exe hand_interaction_smoke.exe vulkan_runtime_smoke.exe swapchain_churn.exe \
     shared_churn.exe steamwebhelper_compat.exe; do
     if [[ -e ${runtime_bin}/${extra} ]]; then
-        cp "${runtime_bin}/${extra}" "${runtime_dir}/"
+        cp "${runtime_bin}/${extra}" "${runtime_dir}/" || fail "could not install ${extra} into the Wine prefix."
     fi
 done
-"${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Khronos\OpenXR\1' \
-    /v ActiveRuntime /t REG_SZ /d 'C:\basalt\runtime\basalt_openxr.json' /f >/dev/null
+reg_rc=0
+reg_out=$("${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Khronos\OpenXR\1' \
+    /v ActiveRuntime /t REG_SZ /d 'C:\basalt\runtime\basalt_openxr.json' /f 2>&1) || reg_rc=$?
+if (( reg_rc != 0 )); then
+    [[ -n ${reg_out} ]] && print -r -- "${reg_out}"
+    fail "could not register the OpenXR runtime in the Wine registry (reg.exe exited with ${reg_rc})."
+fi
 
 # OpenComposite: vrclient_x64.dll in bin, where an OpenVR loader looks for it, and its test next to it.
 # bin/version.txt keeps Steam from rewriting the OpenVR path file of a runtime that has none.
 oc_dir=${prefix}/drive_c/opencomposite
 if [[ -f ${opencomposite_bin}/vrclient_x64.dll ]]; then
-    mkdir -p "${oc_dir}/bin"
-    cp "${opencomposite_bin}/vrclient_x64.dll" "${opencomposite_bin}/version.txt" "${oc_dir}/bin/"
-    cp "${opencomposite_bin}/openvr_smoke.exe" "${oc_dir}/"
+    mkdir -p "${oc_dir}/bin" || fail "could not create ${oc_dir}/bin."
+    cp "${opencomposite_bin}/vrclient_x64.dll" "${opencomposite_bin}/version.txt" "${oc_dir}/bin/" \
+        || fail "could not install OpenComposite into the Wine prefix."
+    cp "${opencomposite_bin}/openvr_smoke.exe" "${oc_dir}/" \
+        || fail "could not install openvr_smoke.exe into the Wine prefix."
 else
     print "No OpenComposite in ${opencomposite_bin}: this stack runs OpenXR games only."
 fi
@@ -156,75 +243,89 @@ fi
 driver_dir=${prefix}/drive_c/cranvr/steamvr
 if [[ -f ${steamvr_driver}/bin/win64/driver_cranvr.dll ]]; then
     rm -rf "${driver_dir}"
-    mkdir -p "${driver_dir:h}"
-    cp -R "${steamvr_driver}" "${driver_dir}"
+    mkdir -p "${driver_dir:h}" || fail "could not create ${driver_dir:h}."
+    cp -R "${steamvr_driver}" "${driver_dir}" || fail "could not install the SteamVR driver into the Wine prefix."
 else
     print "No SteamVR driver in ${steamvr_driver}: games run without SteamVR (scripts/build-steamvr-driver.sh builds it)."
 fi
 
 # A crash should end the program, not wait in Wine's debugger
-"${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' \
-    /v Debugger /t REG_SZ /d '' /f >/dev/null
+aedebug_rc=0
+aedebug_out=$("${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' \
+    /v Debugger /t REG_SZ /d '' /f 2>&1) || aedebug_rc=$?
+if (( aedebug_rc != 0 )); then
+    [[ -n ${aedebug_out} ]] && print -r -- "${aedebug_out}"
+    fail "could not configure Wine crash handling in the registry (reg.exe exited with ${aedebug_rc})."
+fi
 
 print "Checking the OpenXR runtime through the Khronos loader"
-(cd "${runtime_dir}" && DXMT_BASALT_IOSURFACE=1 BASALT_EXPECT_D3D11_EXTENSION=1 "${wine_root}/bin/wine" ./loader_smoke.exe >/dev/null 2>&1) || { print -u2 "FAIL: loader_smoke.exe (run it by hand for details)"; exit 1; }
+loader_rc=0
+loader_out=$(cd "${runtime_dir}" && DXMT_BASALT_IOSURFACE=1 BASALT_EXPECT_D3D11_EXTENSION=1 "${wine_root}/bin/wine" ./loader_smoke.exe 2>&1) || loader_rc=$?
+if (( loader_rc != 0 )); then
+    [[ -n ${loader_out} ]] && print -r -- "${loader_out}"
+    fail "OpenXR runtime check (loader_smoke.exe) failed with exit ${loader_rc}."
+fi
 if [[ -f ${oc_dir}/bin/vrclient_x64.dll ]]; then
     print "Checking that OpenComposite loads"
-    (cd "${oc_dir}" && DXMT_BASALT_IOSURFACE=1 "${wine_root}/bin/wine" ./openvr_smoke.exe --load-only --runtime 'C:\opencomposite' >/dev/null 2>&1) || { print -u2 "FAIL: openvr_smoke.exe --load-only (run it by hand for details)"; exit 1; }
+    oc_rc=0
+    oc_out=$(cd "${oc_dir}" && DXMT_BASALT_IOSURFACE=1 "${wine_root}/bin/wine" ./openvr_smoke.exe --load-only --runtime 'C:\opencomposite' 2>&1) || oc_rc=$?
+    if (( oc_rc != 0 )); then
+        [[ -n ${oc_out} ]] && print -r -- "${oc_out}"
+        fail "OpenComposite load check (openvr_smoke.exe --load-only) failed with exit ${oc_rc}."
+    fi
     # Steam starts OpenVR as its watchdog when SteamVR is installed. A message box of OpenComposite for that type
     # stopped Steam (OpenComposite patch 0011). The program ends itself 10 s after a call that does not return.
     print "Checking that OpenComposite refuses Steam's watchdog with an error and no message box"
-    (cd "${oc_dir}" && "${wine_root}/bin/wine" ./openvr_smoke.exe --app-type watchdog --runtime 'C:\opencomposite' >/dev/null 2>&1) || { print -u2 "FAIL: openvr_smoke.exe --app-type watchdog (run it by hand for details)"; exit 1; }
+    watchdog_rc=0
+    watchdog_out=$(cd "${oc_dir}" && "${wine_root}/bin/wine" ./openvr_smoke.exe --app-type watchdog --runtime 'C:\opencomposite' 2>&1) || watchdog_rc=$?
+    if (( watchdog_rc != 0 )); then
+        [[ -n ${watchdog_out} ]] && print -r -- "${watchdog_out}"
+        fail "OpenComposite watchdog check (openvr_smoke.exe --app-type watchdog) failed with exit ${watchdog_rc}."
+    fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/hlsl_compile.exe ]]; then
     print "Checking that Wine's HLSL compiler knows isnan"
     hlsl_out=$(cd "${prefix}/drive_c/wine-patched" && "${wine_root}/bin/wine" ./hlsl_compile.exe isnan.hlsl 2>&1 || true)
     if [[ ${hlsl_out} != *"hlsl_compile: PASS"* ]]; then
-        print -u2 "FAIL: hlsl_compile.exe isnan.hlsl (run it by hand for details):"
-        print -u2 -r -- "${hlsl_out}"
-        exit 1
+        [[ -n ${hlsl_out} ]] && print -r -- "${hlsl_out}"
+        fail "Wine HLSL check (hlsl_compile.exe isnan.hlsl) failed."
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/gl_compat_check.exe ]]; then
     print "Checking that OpenGL uses core 4.1 by default and keeps legacy 2.1 when CRANVR_GL_LEGACY=1 is set"
     gl_out=$(cd "${prefix}/drive_c/wine-patched" && MVK_CONFIG_LOG_LEVEL=0 "${wine_root}/bin/wine" ./gl_compat_check.exe 2>&1 || true)
     if [[ ${gl_out} != *"gl_compat_check: PASS"* ]] || [[ ${gl_out} != *"Legacy OpenGL (2.1)"* ]]; then
-        print -u2 "FAIL: gl_compat_check.exe (run it by hand for details):"
-        print -u2 -r -- "${gl_out}"
-        exit 1
+        [[ -n ${gl_out} ]] && print -r -- "${gl_out}"
+        fail "Wine OpenGL check (gl_compat_check.exe) failed."
     fi
     gl_legacy_out=$(cd "${prefix}/drive_c/wine-patched" && CRANVR_GL_LEGACY=1 MVK_CONFIG_LOG_LEVEL=0 "${wine_root}/bin/wine" ./gl_compat_check.exe --legacy 2>&1 || true)
     if [[ ${gl_legacy_out} != *"gl_compat_check: PASS"* ]]; then
-        print -u2 "FAIL: gl_compat_check.exe --legacy (run it by hand for details):"
-        print -u2 -r -- "${gl_legacy_out}"
-        exit 1
+        [[ -n ${gl_legacy_out} ]] && print -r -- "${gl_legacy_out}"
+        fail "Wine legacy OpenGL check (gl_compat_check.exe --legacy) failed."
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/far_jump_check.exe ]]; then
     print "Checking that a program with high-entropy addresses gets them above 4 GB (MonoMod's far jump)"
     far_out=$(cd "${prefix}/drive_c/wine-patched" && "${wine_root}/bin/wine" ./far_jump_check.exe 2>&1 || true)
     if [[ ${far_out} != *"far_jump_check: PASS"* ]]; then
-        print -u2 "FAIL: far_jump_check.exe (run it by hand for details):"
-        print -u2 -r -- "${far_out}"
-        exit 1
+        [[ -n ${far_out} ]] && print -r -- "${far_out}"
+        fail "Wine high-entropy address check (far_jump_check.exe) failed."
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/stack_sample_check.exe ]]; then
     print "Checking that a profiler's copy of a suspended thread's stack stays readable"
     sample_out=$(cd "${prefix}/drive_c/wine-patched" && "${wine_root}/bin/wine" ./stack_sample_check.exe 2>&1 || true)
     if [[ ${sample_out} != *"stack_sample_check: PASS"* ]]; then
-        print -u2 "FAIL: stack_sample_check.exe (run it by hand for details):"
-        print -u2 -r -- "${sample_out}"
-        exit 1
+        [[ -n ${sample_out} ]] && print -r -- "${sample_out}"
+        fail "Wine stack check (stack_sample_check.exe) failed."
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/session_check.exe ]]; then
     print "Checking that the session counts as unlocked, as SteamVR asks"
     session_out=$(cd "${prefix}/drive_c/wine-patched" && "${wine_root}/bin/wine" ./session_check.exe 2>&1 || true)
     if [[ ${session_out} != *"session_check: PASS"* ]]; then
-        print -u2 "FAIL: session_check.exe (run it by hand for details):"
-        print -u2 -r -- "${session_out}"
-        exit 1
+        [[ -n ${session_out} ]] && print -r -- "${session_out}"
+        fail "Wine session check (session_check.exe) failed."
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/microphone_check.exe ]]; then
@@ -234,23 +335,22 @@ if [[ -f ${prefix}/drive_c/wine-patched/microphone_check.exe ]]; then
     mic_out=$(cd "${prefix}/drive_c/wine-patched" && CRANVR_HOME=${mic_home} "${wine_root}/bin/wine" ./microphone_check.exe --list 2>&1 || true)
     rm -rf "${mic_home}"
     if [[ ${mic_out} != *"default capture device: Microphone (cranvr microphone)"* ]]; then
-        print -u2 "FAIL: microphone_check.exe --list (run it by hand for details):"
-        print -u2 -r -- "${mic_out}"
-        exit 1
+        [[ -n ${mic_out} ]] && print -r -- "${mic_out}"
+        fail "Wine microphone check (microphone_check.exe --list) failed."
     fi
 fi
 if [[ -f ${prefix}/drive_c/wine-patched/metal_texture_check.exe ]]; then
     print "Checking that a Vulkan image can lie on a Metal texture of an IOSurface"
     metal_out=$(cd "${prefix}/drive_c/wine-patched" && MVK_CONFIG_LOG_LEVEL=0 "${wine_root}/bin/wine" ./metal_texture_check.exe 2>&1 || true)
     if [[ ${metal_out} != *"metal_texture_check: PASS"* ]]; then
-        print -u2 "FAIL: metal_texture_check.exe (run it by hand for details):"
-        print -u2 -r -- "${metal_out}"
-        exit 1
+        [[ -n ${metal_out} ]] && print -r -- "${metal_out}"
+        fail "Wine Vulkan-Metal check (metal_texture_check.exe) failed."
     fi
 fi
 # The stamp comes last: a stack that failed a step above has none
 if [[ -f ${version_file} ]]; then
-    tr -d '[:space:]' < "${version_file}" > "${stack}/game-support-version.txt"
+    tr -d '[:space:]' < "${version_file}" > "${stack}/game-support-version.txt" \
+        || fail "could not write ${stack}/game-support-version.txt."
     print "Game support version $(<"${stack}/game-support-version.txt")"
 fi
 print "Wine stack ready: ${stack}"

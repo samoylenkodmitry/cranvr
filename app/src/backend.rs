@@ -1141,7 +1141,7 @@ pub fn log(line: String) {
 /// Runs a setup script and waits for it. Its output goes to the Log tab. `progress` sees each
 /// line, and each update of curl's progress bar, as they come. The error holds the script's last
 /// complaint on stderr, or the exit code when it said nothing.
-pub fn run_script(script: &str, args: &[&str], mut progress: impl FnMut(&str)) -> Result<(), String> {
+pub fn run_script(script: &str, args: &[&str], progress: impl FnMut(&str)) -> Result<(), String> {
     let path = scripts_dir().join(script);
     let mut child = Command::new("/bin/zsh")
         .arg(&path)
@@ -1157,17 +1157,7 @@ pub fn run_script(script: &str, args: &[&str], mut progress: impl FnMut(&str)) -
         thread::spawn(move || split_lines(stream, |line| drop(sender.send((is_stderr, line)))));
     }
     drop(sender);
-    let mut complaint = None;
-    for (is_stderr, line) in receiver {
-        progress(&line);
-        // A progress bar redraws one line hundreds of times: the log keeps the lines that say something
-        if percent(&line).is_none() {
-            log(line.clone());
-            if is_stderr {
-                complaint = Some(line);
-            }
-        }
-    }
+    let complaint = collect_script_lines(receiver, progress, log);
     let status = child.wait().map_err(|e| e.to_string())?;
     if status.success() {
         return Ok(());
@@ -1176,6 +1166,32 @@ pub fn run_script(script: &str, args: &[&str], mut progress: impl FnMut(&str)) -
         log(format!("{script} stopped with {status}"));
         "The step stopped without saying why".into()
     }))
+}
+
+/// Forwards every script line to `progress`, logs non-progress lines through `on_log`, and keeps
+/// the failure reason from stderr: an explicit `FAIL:` line wins over earlier or trailing stderr
+/// lines, and curl progress lines are never kept.
+fn collect_script_lines(
+    lines: impl IntoIterator<Item = (bool, String)>,
+    mut progress: impl FnMut(&str),
+    mut on_log: impl FnMut(String),
+) -> Option<String> {
+    let (mut complaint, mut explicit_failure) = (None, None);
+    for (is_stderr, line) in lines {
+        progress(&line);
+        // A progress bar redraws one line hundreds of times: the log keeps the lines that say something
+        if !is_progress_line(&line) {
+            on_log(line.clone());
+            if is_stderr {
+                if line.starts_with("FAIL:") {
+                    explicit_failure = Some(line);
+                } else {
+                    complaint = Some(line);
+                }
+            }
+        }
+    }
+    explicit_failure.or(complaint)
 }
 
 /// Calls `line` for each text that ends in a line feed or a carriage return: curl's progress bar
@@ -1199,6 +1215,16 @@ fn split_lines(mut stream: impl Read, mut line: impl FnMut(String)) {
     if !text.is_empty() {
         line(text);
     }
+}
+
+/// Whether `line` is a redraw of curl's progress bar: a percentage bar ("###### 37.5%") or its
+/// indeterminate spinner while following a redirect ("#=#=#", "##O#-#", "##O=# #").
+pub fn is_progress_line(line: &str) -> bool {
+    if percent(line).is_some() {
+        return true;
+    }
+    let trimmed = line.trim();
+    trimmed.contains('#') && trimmed.chars().all(|c| matches!(c, '#' | '=' | '-' | 'O' | '0' | ' ' | '\t'))
 }
 
 /// The percentage that curl's progress bar shows ("######   37.5%"), whole.
@@ -1601,9 +1627,47 @@ mod tests {
         assert_eq!(percent("100.0%"), Some(100));
         assert_eq!(percent("Steam folder: 50%"), None);
         assert_eq!(percent("Unpacking"), None);
+        for spinner in ["#=#=#", "##O#-#", "##O#- #", "##O=# #", "##O=#  #", "##0=# #"] {
+            assert!(is_progress_line(spinner), "{spinner:?} is a curl spinner line");
+        }
+        assert!(!is_progress_line("FAIL: creating the Wine prefix failed (wineboot exited with 1)."));
+        assert!(!is_progress_line("Unpacking"));
         let mut lines = vec![];
         split_lines(&b"#   2.0%\r##  5.0%\rUnpacking\n\nlast"[..], |line| lines.push(line));
         assert_eq!(lines, ["#   2.0%", "##  5.0%", "Unpacking", "last"]);
+    }
+
+    #[test]
+    fn script_failure_ignores_curl_spinners_and_prefers_fail_lines() {
+        let mut logged = vec![];
+        let mut seen = vec![];
+        let complaint = collect_script_lines(
+            [
+                (true, "#=#=#".into()),
+                (true, "##O#-#".into()),
+                (true, "##O=# #".into()),
+                (true, "####### 42.0%".into()),
+                (false, "Unpacking".into()),
+            ],
+            |line| seen.push(line.to_owned()),
+            |line| logged.push(line),
+        );
+        assert_eq!(complaint, None);
+        assert_eq!(logged, ["Unpacking"]);
+        assert_eq!(seen.len(), 5);
+
+        let mut logged = vec![];
+        let complaint = collect_script_lines(
+            [
+                (true, "##O=# #".into()),
+                (true, "FAIL: creating the Wine prefix failed (wineboot exited with 1).".into()),
+                (true, "wine: trailing detail".into()),
+            ],
+            |_| {},
+            |line| logged.push(line),
+        );
+        assert_eq!(complaint.as_deref(), Some("FAIL: creating the Wine prefix failed (wineboot exited with 1)."));
+        assert_eq!(logged, ["FAIL: creating the Wine prefix failed (wineboot exited with 1).", "wine: trailing detail"]);
     }
 
     #[test]

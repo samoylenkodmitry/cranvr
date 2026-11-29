@@ -15,22 +15,26 @@
 
 set -euo pipefail
 
+fail() {
+    print -u2 "FAIL: $1"
+    exit 1
+}
+
 scripts=${0:A:h}
 home=${CRANVR_HOME:-$HOME/Library/Application Support/cranvr}
-version=$(tr -d '[:space:]' < "${scripts}/game-support-version.txt")
-pinned=$(tr -d '[:space:]' < "${scripts}/game-support-sha256.txt")
+version=$(tr -d '[:space:]' < "${scripts}/game-support-version.txt") || fail "could not read game-support-version.txt."
+pinned=$(tr -d '[:space:]' < "${scripts}/game-support-sha256.txt") || fail "could not read game-support-sha256.txt."
 release=https://github.com/samoylenkodmitry/cranvr-game-support/releases/download/v${version}/cranvr-game-support-macos.tar.xz
 
 if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-    print -u2 "Rosetta 2 is missing. Install it first: softwareupdate --install-rosetta --agree-to-license"
-    exit 1
+    fail "Rosetta 2 is missing. Install it first: softwareupdate --install-rosetta --agree-to-license"
 fi
 
 work=${home}/game-support-download
-mkdir -p "${work}"
+mkdir -p "${work}" || fail "could not create ${work}."
 archive=${work}/cranvr-game-support-macos.tar.xz
 if (( $# )); then
-    cp "$1" "${archive}"
+    cp "$1" "${archive}" || fail "could not copy the game support archive $1."
     if [[ -f $1.sha256 ]]; then
         expected=$(awk '{print $1}' "$1.sha256")
     else
@@ -39,15 +43,21 @@ if (( $# )); then
 else
     print "Downloading the game support ${version} (about 320 MB) from ${release%/*}"
     # HTTPS alone, also after a redirect, so nobody on the way can swap the archive's address
-    curl --proto '=https' --tlsv1.2 -fL --retry 3 --progress-bar -o "${archive}" "${release}"
+    curl_rc=0
+    curl --proto '=https' --tlsv1.2 -fL --retry 3 --progress-bar -o "${archive}" "${release}" || curl_rc=$?
+    if (( curl_rc != 0 )); then
+        case ${curl_rc} in
+            6|7|28) fail "The download did not reach its server. Check this Mac's internet connection." ;;
+            *) fail "Downloading the game support archive failed (curl exit ${curl_rc})." ;;
+        esac
+    fi
     expected=${pinned}
 fi
 
 if [[ -n ${expected} ]]; then
-    actual=$(shasum -a 256 "${archive}" | awk '{print $1}')
+    actual=$(shasum -a 256 "${archive}" | awk '{print $1}') || fail "could not check the archive's SHA-256."
     if [[ ${expected} != "${actual}" ]]; then
-        print -u2 "FAIL: the archive's SHA-256 is ${actual}, cranvr expects ${expected}."
-        exit 1
+        fail "the archive's SHA-256 is ${actual}, cranvr expects ${expected}."
     fi
     print "Checked the archive's SHA-256"
 fi
@@ -55,8 +65,11 @@ fi
 print "Unpacking"
 unpacked=${work}/unpacked
 rm -rf "${unpacked}"
-mkdir -p "${unpacked}"
-tar -xf "${archive}" -C "${unpacked}"
+mkdir -p "${unpacked}" || fail "could not create ${unpacked}."
+tar -xf "${archive}" -C "${unpacked}" || fail "could not unpack the game support archive."
+if [[ ! -d ${unpacked}/cranvr-game-support ]]; then
+    fail "the game support archive did not contain cranvr-game-support."
+fi
 
 "${scripts}/setup-wine.sh" "${unpacked}/cranvr-game-support"
 
