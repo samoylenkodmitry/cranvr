@@ -504,3 +504,10 @@ into the module as `source_filename` and `air.source_file_name`, and no option o
 `tools/metal-air.sh` compiles a shader, names the module by the shader's file name in the text form (`air-opt -S`) and
 assembles it again (`air-as`). meson.build maps the source folder to `dxmt` (`-ffile-prefix-map`) for C and C++ on
 both machines, as `scripts/build-wine.sh` does for Wine and `scripts/build-opencomposite.sh` for OpenComposite.
+
+`0025-dxmt-shaders-metal-3.1-target.patch`: `src/dxmt/meson.build` compiled `dxmt_command.metal` with no Metal version
+or macOS target flags. The Metal compiler on a newer macOS host emitted a Metal library for that host's language version
+(Metal 4.1 for macOS 27). macOS 15 rejected that library at `D3D11CreateDevice` with `MTLLibraryErrorDomain` code 1
+(cranvr issue #213). `src/dxmt/meson.build` now passes `-std=metal3.1` and `--target=air64-apple-macos14.0`. Those flags
+match `src/airconv/meson.build`. `scripts/metallib-check.py` verifies embedded Metal library versions after DXMT builds
+and during game support packaging.

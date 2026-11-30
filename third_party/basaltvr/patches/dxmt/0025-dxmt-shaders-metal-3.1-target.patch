@@ -1,0 +1,29 @@
+Subject: [PATCH] dxmt: compile internal command shaders for Metal 3.1 on macOS 14 (cranvr)
+
+DXMT compiles `src/dxmt/dxmt_command.metal` with `metalir_generator` without target flags. The Metal compiler on a
+newer macOS host then writes a Metal library for that host's language version (for example Metal 4.1 for macOS 27).
+Older macOS releases reject that library at `D3D11CreateDevice` with `MTLLibraryErrorDomain` code 1 ("This library is
+using language version 4.1 which is not supported on this OS", cranvr issue #213).
+
+`src/airconv/meson.build` already passes `-std=metal3.1` and `--target=air64-apple-macos14.0` to `metalir_generator`.
+Pass the same flags in `src/dxmt/meson.build` so `dxmt_command.metallib` targets Metal 3.1 on macOS 14.0 on every
+build host.
+
+---
+diff --git a/src/dxmt/meson.build b/src/dxmt/meson.build
+index 0a498b7..b7a1f34 100644
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -27,7 +27,11 @@ dxmt_shaders = [
+   'dxmt_command.metal'
+ ]
+ 
+-dxmt_shaders_ir = metalir_generator.process(dxmt_shaders)
++# cranvr: target Metal 3.1 on macOS 14.0 (matching src/airconv/meson.build) so builds on newer macOS run on macOS 14+
++dxmt_shaders_ir = metalir_generator.process(
++  dxmt_shaders,
++  extra_args: ['-std=metal3.1', '--target=air64-apple-macos14.0'],
++)
+ 
+ dxmt_shaders_lib = metallib_generator.process(dxmt_shaders_ir)
+ 

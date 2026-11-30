@@ -148,6 +148,8 @@ for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
         print -u2 "FAIL: ${lib} is built for macOS ${minos}, not ${MACOSX_DEPLOYMENT_TARGET}"
         exit 1
     fi
+    # Drop N_OSO debug-map entries that embed the build host's .o paths before ad-hoc signing.
+    strip -S "${build}/bin/${lib}"
     codesign --force --sign - "${build}/bin/${lib}" >/dev/null
     # Reject any weak external symbol not known to be runtime-guarded by Wine (prevents shipping
     # unguarded calls to newer macOS SDK additions like pipe2 that segfault on older macOS).
