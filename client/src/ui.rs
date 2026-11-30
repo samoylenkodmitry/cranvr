@@ -19,6 +19,7 @@ use crate::{
     hand_menu::{self, HandPanels, HandState},
     hands,
     headset_page::Remote,
+    hologram_ui::{GlassButton, Label, PanelStyle, TitleBand},
     keyboard_panel::{FieldPreview, KeySink, KeyboardBody, KEYBOARD_SIZE},
     menu_model::{self, MenuInput},
     hold::{HoldFrame, PanelHold},
@@ -29,6 +30,7 @@ use crate::{
     panel_layout::{layers, Layout, PanelId},
     phone::{self, PhoneFrames},
     place, settings,
+    spatial_ui::KEY_DANGER,
     usb::{self, Line, Path, UsbMac, CABLE_NAME},
 };
 use crate::tracking::FrameReader;
@@ -36,8 +38,9 @@ use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
 use cranpose::DecodedFrames;
 use cranpose_xr::{
-    local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, FollowMode, FollowTarget, TrackedDimensions,
-    FollowingSubspace, Hand as XrHand, InputSource, Pose, SpatialFrameEffect, SpatialPanel, StreamedScene, SubspaceModifier,
+    local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, ButtonShape, FollowMode, FollowTarget,
+    FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel, SpatialRibbon, StreamedScene, SubspaceModifier,
+    TrackedDimensions,
 };
 use cranvr_common::controls::Action as ControlAction;
 use cranvr_proto::{clock::now_ns, message::GameScreen};
@@ -364,6 +367,8 @@ fn Client() {
         // them to compare.
         let streaming = snapshot.get().state == LinkState::Streaming;
         let room_for_panels = !hands_in_game.get();
+        let console_view = console.get();
+        let panel_style = PanelStyle { interface: console_view.interface, theme: console_view.theme, room: console_view.room };
         let layout_state = layout;
         let layout = layout.get();
         // The panels stand in a subspace of their own, which leaves the composition at a recenter
@@ -372,10 +377,10 @@ fn Client() {
         key(recenters.get(), move || {
             FollowingSubspace(FollowTarget::View(FollowMode::Snap(TrackedDimensions::TranslationAndYaw)), move || {
                 if room_for_panels && (layout.shown(PanelId::Connection) || !streaming) {
-                    ConnectPanel(snapshot, address, typing);
+                    ConnectPanel(snapshot, address, typing, panel_style);
                 }
                 if room_for_panels && layout.shown(PanelId::Stats) {
-                    StatsPanel(snapshot);
+                    StatsPanel(snapshot, panel_style);
                 }
                 if room_for_panels && layout.shown(PanelId::Keyboard) {
                     crate::keyboard_panel::KeyboardPanel(layout_state);
@@ -384,7 +389,7 @@ fn Client() {
                 // own slot of the composition: hiding one must not hand its place, its pose and its
                 // surface to another.
                 for stream in layout.displays_shown().into_iter().filter(|stream| layout.pinned() != Some(*stream)) {
-                    key(stream, move || RoomDisplay(stream, shapes));
+                    key(stream, move || RoomDisplay(stream, shapes, panel_style));
                 }
                 // Lifted Mac windows stand in front of their parent display. Hidden lifted windows
                 // are not in `windows_shown()` and compose nothing (zero layers, zero streams).
@@ -877,14 +882,137 @@ fn address_field() -> TextFieldState {
 /// The connect panel: the Macs that the search found, and the address field with its keypad behind a
 /// button. The app owns the address field (`address_field`).
 #[composable]
-fn ConnectPanel(snapshot: MutableState<Snapshot>, address: TextFieldState, typing: MutableState<bool>) {
-    let pose = remember(|| place::start_pose("connect", side_pose(-1.0))).with(|pose| *pose);
+pub(crate) fn ConnectPanel(snapshot: MutableState<Snapshot>, address: TextFieldState, typing: MutableState<bool>, style: PanelStyle) {
+    let pose = rememberMutableStateOf(|| place::start_pose("connect", side_pose(-1.0)));
     let size = rememberMutableStateOf(|| place::start_size("connect", CONNECT_SIZE));
     let modifier = place::resizable("connect", size, CONNECT_SIZE).layer_priority(crate::panel_layout::layer_rank::TEXT);
-    SpatialPanel(place::movable("connect", modifier, pose, |_| {}), move || {
-        // The pointer over the panel holds the pointing hand back from the game (see `hold.rs`)
-        let hovered = hover::hover_modifier(hover::CONNECTION);
-        ConnectBody(snapshot, address, Modifier::empty().fill_max_size().then(hovered), true, typing);
+    // Keep the flat panel while typing an address so the shared headset keyboard keeps its fixed layout.
+    let use_hologram = style.is_3d() && !typing.get();
+    key(use_hologram, move || {
+        let placed = place::movable("connect", modifier.clone(), pose.get_non_reactive(), move |event| pose.set(event.pose));
+        if use_hologram {
+            SpatialHologram(placed, true, style.colors(), HologramStage::NONE, move || {
+                let hovered = hover::hover_modifier(hover::CONNECTION);
+                ConnectHologramBody(snapshot, address, Modifier::empty().fill_max_size().then(hovered), typing, style);
+            });
+        } else {
+            SpatialPanel(placed, move || {
+                // The pointer over the panel holds the pointing hand back from the game (see `hold.rs`)
+                let hovered = hover::hover_modifier(hover::CONNECTION);
+                ConnectBody(snapshot, address, Modifier::empty().fill_max_size().then(hovered), true, typing);
+            });
+        }
+    });
+}
+
+/// The hologram form of the connect panel while the address keyboard is closed (#111).
+#[composable]
+fn ConnectHologramBody(snapshot: MutableState<Snapshot>, address: TextFieldState, modifier: Modifier, typing: MutableState<bool>, style: PanelStyle) {
+    let snap = snapshot.get();
+    let state = snap.state.clone();
+    let found = usb::entries(&snap.found, snap.usb.as_ref());
+    let path = snap.path;
+    let colors = style.colors();
+    let words = style.words();
+    Column(
+        modifier.padding(CONNECT_PADDING),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(CONNECT_GAP)),
+        move || {
+            TitleBand("cranvr".into(), 64.0, words);
+            match state.clone() {
+                LinkState::Idle | LinkState::Failed(_) => {
+                    HostListHologram(found.clone(), address, style);
+                    let (status, color) = state_text(&state, &address.text(), path);
+                    Label(words, status, text_style(24.0, color, None));
+                    Row(
+                        Modifier::empty().fill_max_width().height(56.0),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(12.0)),
+                        move || {
+                            GlassButton("Enter an address".into(), Modifier::empty().weight(1.0).fill_max_height(), colors.glass, 21.0, move || typing.set(true));
+                            GlassButton("Forget host key".into(), Modifier::empty().weight(1.0).fill_max_height(), colors.glass, 21.0, move || {
+                                settings::forget_host_key(&crate::connection::host_name(&address.text()));
+                            });
+                        },
+                    );
+                }
+                LinkState::Waiting { code, host } => {
+                    Label(words, "Allow it on the Mac".into(), text_style(36.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+                    SpatialRibbon(Modifier::empty().fill_max_width().height(132.0), move || {
+                        let code = code.clone();
+                        Box(Modifier::empty().fill_max_size(), BoxSpec::default().content_alignment(Alignment::CENTER), move || {
+                            Text(code.clone(), Modifier::empty(), text_style(92.0, GOOD_COLOR, Some(FontWeight::BOLD)));
+                        });
+                    });
+                    Label(
+                        words,
+                        format!("{host} shows the same code. Press Allow on the Mac only if the two codes match."),
+                        text_style(23.0, MUTED_COLOR, None),
+                    );
+                    GlassButton("Cancel".into(), Modifier::empty().width(240.0).height(64.0), KEY_DANGER, 28.0, move || hub().disconnect());
+                }
+                LinkState::Connecting | LinkState::Streaming => {
+                    let (status, color) = state_text(&state, &address.text(), path);
+                    Label(words, status, text_style(26.0, color, None));
+                    let label = if state == LinkState::Streaming { "Disconnect" } else { "Cancel" };
+                    GlassButton(label.into(), Modifier::empty().width(260.0).height(64.0), KEY_DANGER, 28.0, move || hub().disconnect());
+                }
+            }
+        },
+    );
+}
+
+#[composable]
+fn HostListHologram(found: Vec<Line>, address: TextFieldState, style: PanelStyle) {
+    let colors = style.colors();
+    let words = style.words();
+    if found.is_empty() {
+        Label(words, "Looking for a Mac that runs cranvr...".into(), text_style(28.0, TEXT_COLOR, None));
+        Label(words, "Open cranvr on the Mac. Put the Mac and this headset on the same Wi-Fi.".into(), text_style(22.0, MUTED_COLOR, None));
+        return;
+    }
+    Label(words, "Press your Mac to connect.".into(), text_style(26.0, MUTED_COLOR, None));
+    for entry in found {
+        match entry {
+            Line::Cable(mac) => {
+                let host = mac.as_found();
+                let detail = if mac.needs_code() { "The Mac shows a code the first time" } else { "No code needed" };
+                HostEntryHologram(CABLE_NAME.into(), detail.into(), host.update_advice(), colors, words, move || connect_cable(&mac));
+            }
+            Line::WiFi(host) => {
+                let detail = format!("{}{}", host.address.ip(), if host.paired { ", paired" } else { "" });
+                let name = host.name.clone();
+                let advice = host.update_advice();
+                HostEntryHologram(name, detail, advice, colors, words, move || connect_found(&host, address));
+            }
+        }
+    }
+}
+
+#[composable]
+fn HostEntryHologram(
+    name: String,
+    detail: String,
+    advice: Option<&'static str>,
+    colors: cranpose_xr::HologramColors,
+    words: crate::hologram_ui::Words,
+    on_click: impl Fn() + 'static,
+) {
+    if let Some(advice) = advice {
+        SpatialRibbon(Modifier::empty().fill_max_width().height(92.0).padding_symmetric(24.0, 10.0), move || {
+            let name = name.clone();
+            Column(Modifier::empty().fill_max_size(), ColumnSpec::default().vertical_arrangement(LinearArrangement::Center), move || {
+                Label(words, name.clone(), text_style(28.0, MUTED_COLOR, Some(FontWeight::BOLD)));
+                Label(words, advice.into(), text_style(21.0, WARN_COLOR, None));
+            });
+        });
+        return;
+    }
+    SpatialButton(on_click, Modifier::empty().fill_max_width().height(92.0), true, ButtonShape::Key, colors.chosen, move || {
+        let (name, detail) = (name.clone(), detail.clone());
+        Column(Modifier::empty(), ColumnSpec::default(), move || {
+            Text(name.clone(), Modifier::empty(), text_style(30.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+            Text(detail.clone(), Modifier::empty(), text_style(20.0, TEXT_COLOR, None));
+        });
     });
 }
 
@@ -1205,13 +1333,54 @@ fn state_text(state: &LinkState, address: &str, path: Option<Path>) -> (String, 
 
 /// The numbers of the link: rates, decoder times, loss and latency.
 #[composable]
-fn StatsPanel(snapshot: MutableState<Snapshot>) {
-    let pose = remember(|| place::start_pose("stats", side_pose(1.0))).with(|pose| *pose);
+pub(crate) fn StatsPanel(snapshot: MutableState<Snapshot>, style: PanelStyle) {
+    let pose = rememberMutableStateOf(|| place::start_pose("stats", side_pose(1.0)));
     let size = rememberMutableStateOf(|| place::start_size("stats", STATS_SIZE));
-    SpatialPanel(place::movable("stats", place::resizable("stats", size, STATS_SIZE), pose, |_| {}), move || {
-        let hovered = hover::hover_modifier(hover::STATS);
-        StatsBody(snapshot, Modifier::empty().fill_max_size().then(hovered));
+    let modifier = place::resizable("stats", size, STATS_SIZE);
+    key(style.is_3d(), move || {
+        let placed = place::movable("stats", modifier.clone(), pose.get_non_reactive(), move |event| pose.set(event.pose));
+        if style.is_3d() {
+            SpatialHologram(placed, true, style.colors(), HologramStage::NONE, move || {
+                let hovered = hover::hover_modifier(hover::STATS);
+                StatsHologramBody(snapshot, Modifier::empty().fill_max_size().then(hovered), style);
+            });
+        } else {
+            SpatialPanel(placed, move || {
+                let hovered = hover::hover_modifier(hover::STATS);
+                StatsBody(snapshot, Modifier::empty().fill_max_size().then(hovered));
+            });
+        }
     });
+}
+
+/// The hologram form of the stats panel (#111).
+#[composable]
+fn StatsHologramBody(snapshot: MutableState<Snapshot>, modifier: Modifier, style: PanelStyle) {
+    let snap = snapshot.get();
+    let lines = stat_lines(&snap);
+    let words = style.words();
+    Column(
+        modifier.padding(36.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(14.0)),
+        move || {
+            TitleBand("Stream".into(), 64.0, words);
+            for (label, value, color) in lines.clone() {
+                Row(
+                    Modifier::empty().fill_max_width(),
+                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(16.0)),
+                    move || {
+                        let value = value.clone();
+                        Box(Modifier::empty().width(170.0), BoxSpec::default(), move || {
+                            Label(words, label.into(), text_style(22.0, MUTED_COLOR, None));
+                        });
+                        Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
+                            Label(words, value.clone(), text_style(22.0, color, None));
+                        });
+                    },
+                );
+            }
+        },
+    );
 }
 
 /// The content of the stats panel. `modifier` gives its size.

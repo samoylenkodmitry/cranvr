@@ -19,6 +19,7 @@ use crate::{
     display_filter::{self, DisplayFilter},
     displays::{displays, PointerNow, PointerSurface},
     hand_menu::{self, HandFrame},
+    hologram_ui::PanelStyle,
     hover,
     hub::hub,
     panel_layout::layer_rank,
@@ -337,7 +338,7 @@ fn watch(stream: u8) -> MutableState<crate::displays::View> {
 /// A display's panel in the room and the Mac's cursor over it. It composes nothing while the host
 /// has no video of the display for this client.
 #[composable]
-pub fn RoomDisplay(stream: u8, shapes: MutableState<[DisplayShape; crate::displays::SLOTS]>) {
+pub fn RoomDisplay(stream: u8, shapes: MutableState<[DisplayShape; crate::displays::SLOTS]>, style: PanelStyle) {
     let view = watch(stream);
     let name = panel_name(stream);
     let slot_index = usize::from(stream - DESKTOP_STREAM);
@@ -407,8 +408,8 @@ pub fn RoomDisplay(stream: u8, shapes: MutableState<[DisplayShape; crate::displa
     let panel_pose = pose.get();
     let panel_size_m = surface_size(shape.width, view.aspect).map(|dp| dp * METERS_PER_DP);
     let curve_radius = radius_for(&panel_pose, shape.width, shape.curved);
-    DisplayPointerMenu(stream, panel_pose, panel_size_m, curve_radius, pointer_menu);
-    crate::cutout_panel::CutoutOverlay(stream, panel_pose, panel_size_m, curve_radius, cutout_active.get());
+    DisplayPointerMenu(stream, panel_pose, panel_size_m, curve_radius, pointer_menu, style);
+    crate::cutout_panel::CutoutOverlay(stream, panel_pose, panel_size_m, curve_radius, cutout_active.get(), style);
     if !displays().cursor_in_video(stream) && launch::args().string("cursor") != Some("none") {
         CursorRing(pose, shapes, slot_index, cursor, view.aspect);
     }

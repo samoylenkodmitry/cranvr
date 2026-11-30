@@ -46,6 +46,28 @@ pub fn colors(theme: Theme) -> HologramColors {
     }
 }
 
+/// Shared look settings for headset panels that draw as 3D holograms (#111).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelStyle {
+    pub interface: crate::console::Interface,
+    pub theme: Theme,
+    pub room: Room,
+}
+
+impl PanelStyle {
+    pub fn is_3d(self) -> bool {
+        self.interface.is_3d()
+    }
+
+    pub fn colors(self) -> HologramColors {
+        colors(self.theme)
+    }
+
+    pub fn words(self) -> Words {
+        Words::of(self.room)
+    }
+}
+
 /// How the words of a hologram draw: with a dark glass behind them in passthrough.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Words {
@@ -63,6 +85,32 @@ impl Words {
 pub fn Label(words: Words, text: String, style: TextStyle) {
     let modifier = if words.backed { Modifier::empty().background(BACKING).rounded_corners(8.0).padding_symmetric(8.0, 2.0) } else { Modifier::empty() };
     Text(text, modifier, style);
+}
+
+/// A panel title on a band of glass with no frame animation.
+#[composable]
+pub fn TitleBand(text: String, height: f32, words: Words) {
+    SpatialRibbon(Modifier::empty().fill_max_width().height(height).padding_symmetric(18.0, 0.0), move || {
+        let text = text.clone();
+        Box(Modifier::empty().fill_max_size(), BoxSpec::default().content_alignment(Alignment::CENTER_START), move || {
+            Label(words, text.clone(), text_style((height * 0.56).clamp(24.0, 38.0), TEXT_COLOR, Some(FontWeight::BOLD)));
+        });
+    });
+}
+
+/// A pill of glowing glass with bold text inside it.
+#[composable]
+pub fn GlassButton(label: String, modifier: Modifier, color: Color, font_size: f32, on_click: impl Fn() + 'static) {
+    SpatialButton(
+        on_click,
+        modifier,
+        true,
+        ButtonShape::Key,
+        color,
+        move || {
+            Text(label.clone(), Modifier::empty(), text_style(font_size, TEXT_COLOR, Some(FontWeight::BOLD)));
+        },
+    );
 }
 
 /// The console's page as a hologram, at the place and size that `modifier` gives.
@@ -298,15 +346,9 @@ fn GlassKey(key: Key, width: Option<f32>, colors: HologramColors, page: MutableS
     }
     .height(size::BUTTON);
     let press = key.press.clone();
-    let label = key.label.clone();
-    SpatialButton(
-        move || run(&press, page, pending, notice.clone()),
-        modifier,
-        true,
-        ButtonShape::Key,
-        key_color(key.look, colors),
-        move || {
-            Text(label.clone(), Modifier::empty(), text_style(19.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-        },
-    );
+    GlassButton(key.label, modifier, key_color(key.look, colors), 19.0, move || run(&press, page, pending, notice.clone()));
 }
+
+#[cfg(test)]
+#[path = "tests/hologram_ui.rs"]
+mod tests;
