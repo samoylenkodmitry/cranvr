@@ -84,10 +84,12 @@ pub enum SteamState {
     #[default]
     NoWine,
     NotInstalled,
-    /// Installed, but the web helper is missing, or it is neither Valve's helper nor a shim with a
-    /// backup of Valve's helper beside it. Only the setup can repair it.
+    /// Installed, but still on the 32-bit Steam client, or the 64-bit web helper is missing, or it
+    /// is neither Valve's helper nor a shim with a backup of Valve's helper beside it. Only the
+    /// setup can repair it.
     NeedsSetup,
-    /// Installed with the web helper shim, or with a helper that [`start`] replaces by the shim
+    /// Installed with the 64-bit client and web helper shim, or with a helper that [`start`]
+    /// replaces by the shim
     Ready,
 }
 
@@ -96,8 +98,12 @@ pub fn state() -> SteamState {
         return SteamState::NoWine;
     }
     let dir = steam_dir();
-    if !dir.join("steam.exe").exists() {
+    let exe = dir.join("steam.exe");
+    if !exe.exists() {
         return SteamState::NotInstalled;
+    }
+    if !is_pe64(&exe) {
+        return SteamState::NeedsSetup;
     }
     let Some(helper) = web_helper(&dir) else {
         return SteamState::NeedsSetup;
@@ -106,6 +112,29 @@ pub fn state() -> SteamState {
         Helper::Broken => SteamState::NeedsSetup,
         Helper::Shim | Helper::Valve | Helper::OldShim => SteamState::Ready,
     }
+}
+
+/// Whether `path` is a 64-bit Windows PE binary (PE32+, optional header magic `0x020b`).
+/// Steam's 32-bit client (`steam_client_win32`) crashes under Wine 11.10 WoW64, so setup upgrades
+/// it to the 64-bit client (`steam_client_win64`).
+fn is_pe64(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
+    if file.seek(SeekFrom::Start(u64::from(pe_off))).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 26];
+    if file.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"PE\0\0" {
+        return false;
+    }
+    u16::from_le_bytes([hdr[24], hdr[25]]) == 0x020b
 }
 
 /// BasaltVR's web helper shim, which the game support installs into the prefix
@@ -178,12 +207,11 @@ fn repair_helper(helper: &Path, shim: &Path) -> Result<Option<String>, String> {
     }))
 }
 
-/// Steam's 64-bit web helper: in cef.win64 in newer clients, in cef.win7x64 in older ones.
+/// Steam's 64-bit web helper from the 64-bit client (`steam_client_win64`).
+/// The legacy `cef.win7x64` folder belongs to the 32-bit client, which crashes under Wine WoW64.
 fn web_helper(steam: &Path) -> Option<PathBuf> {
-    ["cef.win64", "cef.win7x64"]
-        .iter()
-        .map(|d| steam.join("bin/cef").join(d).join("steamwebhelper.exe"))
-        .find(|p| p.exists())
+    let path = steam.join("bin/cef/cef.win64/steamwebhelper.exe");
+    path.exists().then_some(path)
 }
 
 /// Steam signed in: its config holds a remembered account after the first login.
@@ -1060,6 +1088,47 @@ mod tests {
         fs::write(helper_backup(&helper), b"MZ helper of Valve Corporation").unwrap();
         assert_eq!(helper_state(&helper, &shim), Helper::Broken);
         assert_eq!(helper_state(&dir.join("missing.exe"), &shim), Helper::Broken);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn minimal_pe(opt_magic: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x80 + 26];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&(0x80u32).to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x80 + 24..0x80 + 26].copy_from_slice(&opt_magic.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn distinguishes_64_bit_pe32_plus_steam_from_32_bit_pe32() {
+        let dir = std::env::temp_dir().join(format!("cranvr-pe64-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let pe64 = dir.join("steam64.exe");
+        let pe32 = dir.join("steam32.exe");
+        let junk = dir.join("junk.exe");
+        fs::write(&pe64, minimal_pe(0x020b)).unwrap();
+        fs::write(&pe32, minimal_pe(0x010b)).unwrap();
+        fs::write(&junk, b"not a PE").unwrap();
+        assert!(is_pe64(&pe64));
+        assert!(!is_pe64(&pe32));
+        assert!(!is_pe64(&junk));
+        assert!(!is_pe64(&dir.join("missing.exe")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn web_helper_requires_cef_win64_and_rejects_legacy_win7x64_only() {
+        let dir = std::env::temp_dir().join(format!("cranvr-cef64-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(dir.join("bin/cef/cef.win7x64")).unwrap();
+        fs::write(dir.join("bin/cef/cef.win7x64/steamwebhelper.exe"), b"MZ").unwrap();
+        assert_eq!(web_helper(&dir), None);
+        fs::create_dir_all(dir.join("bin/cef/cef.win64")).unwrap();
+        let win64 = dir.join("bin/cef/cef.win64/steamwebhelper.exe");
+        fs::write(&win64, b"MZ").unwrap();
+        assert_eq!(web_helper(&dir), Some(win64));
         fs::remove_dir_all(&dir).ok();
     }
 
