@@ -106,10 +106,12 @@ configure_args=(--enable-win64 --with-mingw --without-x --without-freetype --wit
     --disable-tests)
 # Source paths in assert and log strings start at the source folder: the game support is public and holds no path of
 # the Mac that built it. Wine compiles its Mac files with CFLAGS and its Windows files with CROSSCFLAGS, both "-g -O2"
-# by default.
-prefix_map="-ffile-prefix-map=${dir}=wine -ffile-prefix-map=${build}/wine=build"
-compile_flags="-g -O2 ${prefix_map}"
-configure_line="MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET} ${configure_args[*]} CFLAGS=${compile_flags} CROSSCFLAGS=${compile_flags}"
+# by default. Force configure not to detect newer SDK-only POSIX functions (such as macOS 27's pipe2/dup3) that
+# autoconf otherwise links as weak imports and Wine calls unconditionally; the nm -m check below enforces that no
+# unguarded weak imports slip into the built .so files.
+cflags="-g -O2 -ffile-prefix-map=${dir}=wine -ffile-prefix-map=${build}/wine=build"
+configure_env=(ac_cv_func_pipe2=no ac_cv_func_dup3=no)
+configure_line="MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET} ${configure_env[*]} ${configure_args[*]} CFLAGS=${cflags}"
 if [[ ! -f ${build}/wine/Makefile || $(cat "${build}/wine/configure-line.txt" 2>/dev/null) != "${configure_line}" ]]; then
     # Objects of another configuration would stay: start from an empty folder
     rm -rf "${build}/wine"
@@ -118,8 +120,8 @@ if [[ ! -f ${build}/wine/Makefile || $(cat "${build}/wine/configure-line.txt" 2>
     # Only the nine files of this build are used: the game support keeps the rest of Gcenx's Wine. So every
     # optional library is off. winemac.so and opengl32.so need none of them. ntdll.so unwinds with the system's
     # unwinder, as Gcenx's does, so configure keeps it.
-    (cd "${build}/wine" && CC="clang -arch x86_64" CXX="clang++ -arch x86_64" CFLAGS=${compile_flags} \
-        CROSSCFLAGS=${compile_flags} arch -x86_64 "${dir}/configure" "${configure_args[@]}" > configure.log 2>&1) \
+    (cd "${build}/wine" && env "${configure_env[@]}" CC="clang -arch x86_64" CXX="clang++ -arch x86_64" CFLAGS=${cflags} \
+        CROSSCFLAGS=${cflags} arch -x86_64 "${dir}/configure" "${configure_args[@]}" > configure.log 2>&1) \
         || { tail -20 "${build}/wine/configure.log" >&2; exit 1; }
     print -r -- "${configure_line}" > "${build}/wine/configure-line.txt"
 fi
@@ -144,6 +146,15 @@ for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
     minos=$(otool -l "${build}/bin/${lib}" | awk '/LC_BUILD_VERSION/ { found = 1 } found && /minos/ { print $2; exit }')
     if [[ ${minos} != ${MACOSX_DEPLOYMENT_TARGET} ]]; then
         print -u2 "FAIL: ${lib} is built for macOS ${minos}, not ${MACOSX_DEPLOYMENT_TARGET}"
+        exit 1
+    fi
+    codesign --force --sign - "${build}/bin/${lib}" >/dev/null
+    # Reject any weak external symbol not known to be runtime-guarded by Wine (prevents shipping
+    # unguarded calls to newer macOS SDK additions like pipe2 that segfault on older macOS).
+    bad_weaks=$(nm -m "${build}/bin/${lib}" | awk '/\(undefined\) weak external/ { print $4 }' | grep -Ev '^(__availability_version_check|_os_sync_wait_on_address|_os_sync_wait_on_address_with_timeout|_os_sync_wake_by_address_any|_pthread_cpu_number_np)$' || true)
+    if [[ -n ${bad_weaks} ]]; then
+        print -u2 "FAIL: ${lib} has unexpected weak external symbol(s) that may crash on macOS < newest SDK:"
+        print -u2 "${bad_weaks}"
         exit 1
     fi
 done

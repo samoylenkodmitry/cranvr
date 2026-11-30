@@ -167,6 +167,14 @@ done
 print "Copying Wine's patched files and packing their source"
 cp "${wine_files[@]/#/${wine_build}/bin/}" "${root}/wine-patched/"
 # The engine's own copies: the prefix takes its copies of the Windows DLLs from wine-patched/ at setup
+for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
+    bad_weaks=$(nm -m "${wine_build}/bin/${lib}" | awk '/\(undefined\) weak external/ { print $4 }' | grep -Ev '^(__availability_version_check|_os_sync_wait_on_address|_os_sync_wait_on_address_with_timeout|_os_sync_wake_by_address_any|_pthread_cpu_number_np)$' || true)
+    if [[ -n ${bad_weaks} ]]; then
+        print -u2 "FAIL: ${lib} has unexpected weak external symbol(s); rebuild with scripts/build-wine.sh:"
+        print -u2 "${bad_weaks}"
+        exit 1
+    fi
+done
 cp "${wine_build}/bin/wined3d.dll" "${wine_build}/bin/wininet.dll" "${wine_build}/bin/wtsapi32.dll" "${wine_build}/bin/user32.dll" \
     "${root}/engine/lib/wine/x86_64-windows/"
 cp "${wine_build}/bin/winemac.so" "${wine_build}/bin/opengl32.so" "${wine_build}/bin/ntdll.so" "${wine_build}/bin/winecoreaudio.so" \
