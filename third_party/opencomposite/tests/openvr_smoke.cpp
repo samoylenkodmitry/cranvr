@@ -1287,39 +1287,51 @@ int main(int argc, char** argv)
 	}
 	say("initialised, runtime %s", g_runtime_path.c_str());
 	// Patch 0018: IVRSystem_009 (OpenVR 0.9.12) uses a 32-byte VREvent_t without a size parameter.
-	// Verify PollNextEvent and PollNextEventWithPose do not write past byte 32.
+	// Verify PollNextEvent and PollNextEventWithPose do not write past byte 32. SteamVR 2.x no longer
+	// exposes IVRSystem_009, so require it only for non-SteamVR runtimes (OpenComposite) and still
+	// run the canary check whenever a runtime provides it.
 	{
+		std::string lower_runtime = g_runtime_path;
+		for (char& ch : lower_runtime) {
+			if (ch >= 'A' && ch <= 'Z') {
+				ch = static_cast<char>(ch - 'A' + 'a');
+			}
+		}
+		const bool is_steamvr = lower_runtime.find("steamvr") != std::string::npos;
 		vr::EVRInitError sys009_err = vr::VRInitError_None;
 		void** fn009 = static_cast<void**>(VR_GetGenericInterface("FnTable:IVRSystem_009", &sys009_err));
 		if (!fn009 || sys009_err != vr::VRInitError_None) {
-			return fail("runtime lacks FnTable:IVRSystem_009");
-		}
-		typedef bool (*PFN_PollNextEvent_009)(void*);
-		typedef bool (*PFN_PollNextEventWithPose_009)(vr::ETrackingUniverseOrigin, void*, vr::TrackedDevicePose_t*);
-		auto poll009 = reinterpret_cast<PFN_PollNextEvent_009>(fn009[26]);
-		auto poll_pose009 = reinterpret_cast<PFN_PollNextEventWithPose_009>(fn009[27]);
-		struct GuardedEvent009 {
-			uint8_t event[32];
-			uint64_t canary[4];
-		};
-		const uint64_t magic = 0xDEADBEEFCAFEBABEULL;
-		GuardedEvent009 box;
-		std::memset(box.event, 0xAA, sizeof(box.event));
-		for (uint64_t& c : box.canary) {
-			c = magic;
-		}
-		poll009(box.event);
-		for (uint64_t c : box.canary) {
-			if (c != magic) {
-				return fail("IVRSystem_009::PollNextEvent overwrote past the 32-byte OpenVR 0.9.12 VREvent_t");
+			if (!is_steamvr) {
+				return fail("runtime lacks FnTable:IVRSystem_009");
 			}
-		}
-		std::memset(box.event, 0xAA, sizeof(box.event));
-		vr::TrackedDevicePose_t pose009{};
-		poll_pose009(vr::TrackingUniverseStanding, box.event, &pose009);
-		for (uint64_t c : box.canary) {
-			if (c != magic) {
-				return fail("IVRSystem_009::PollNextEventWithPose overwrote past the 32-byte OpenVR 0.9.12 VREvent_t");
+		} else {
+			typedef bool (*PFN_PollNextEvent_009)(void*);
+			typedef bool (*PFN_PollNextEventWithPose_009)(vr::ETrackingUniverseOrigin, void*, vr::TrackedDevicePose_t*);
+			auto poll009 = reinterpret_cast<PFN_PollNextEvent_009>(fn009[26]);
+			auto poll_pose009 = reinterpret_cast<PFN_PollNextEventWithPose_009>(fn009[27]);
+			struct GuardedEvent009 {
+				uint8_t event[32];
+				uint64_t canary[4];
+			};
+			const uint64_t magic = 0xDEADBEEFCAFEBABEULL;
+			GuardedEvent009 box;
+			std::memset(box.event, 0xAA, sizeof(box.event));
+			for (uint64_t& c : box.canary) {
+				c = magic;
+			}
+			poll009(box.event);
+			for (uint64_t c : box.canary) {
+				if (c != magic) {
+					return fail("IVRSystem_009::PollNextEvent overwrote past the 32-byte OpenVR 0.9.12 VREvent_t");
+				}
+			}
+			std::memset(box.event, 0xAA, sizeof(box.event));
+			vr::TrackedDevicePose_t pose009{};
+			poll_pose009(vr::TrackingUniverseStanding, box.event, &pose009);
+			for (uint64_t c : box.canary) {
+				if (c != magic) {
+					return fail("IVRSystem_009::PollNextEventWithPose overwrote past the 32-byte OpenVR 0.9.12 VREvent_t");
+				}
 			}
 		}
 	}

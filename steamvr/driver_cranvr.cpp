@@ -148,6 +148,53 @@ void Log(const char *format, ...) {
     }
 }
 
+// ---- high-resolution wait ----
+// MinGW's std::this_thread::sleep_until uses Wine's coarse sleep, which overshoots by 1 to 5 ms at
+// 72 and 120 Hz. High-resolution waitable timers wake within ~0.1 ms, matching BasaltVR's frame loop.
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+HANDLE MakeWaitTimer() {
+    using CreateEx = HANDLE(WINAPI *)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+    HANDLE timer = nullptr;
+    if (HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll")) {
+        FARPROC addr = GetProcAddress(kernel32, "CreateWaitableTimerExW");
+        CreateEx createEx = nullptr;
+        std::memcpy(&createEx, &addr, sizeof createEx);
+        if (createEx) {
+            timer = createEx(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
+    }
+    if (!timer) {
+        timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+    return timer;
+}
+
+void WaitUntil(HANDLE timer, std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return;
+        }
+        int64_t remainingNs = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+        if (timer) {
+            LARGE_INTEGER due = {};
+            due.QuadPart = -std::max<LONGLONG>(1, static_cast<LONGLONG>(remainingNs / 100));
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(timer, 1000) == WAIT_OBJECT_0) {
+                continue;
+            }
+        }
+        if (remainingNs > 2000000) {
+            Sleep(static_cast<DWORD>(std::max<int64_t>(1, remainingNs / 1000000 - 1)));
+        } else {
+            Sleep(0);
+        }
+    }
+}
+
 // ---- math ----
 
 struct Vec3 {
@@ -716,6 +763,10 @@ public:
             CloseHandle(doneEvent_);
             doneEvent_ = nullptr;
         }
+        if (waitTimer_) {
+            CloseHandle(waitTimer_);
+            waitTimer_ = nullptr;
+        }
         release(context_);
         release(device_);
     }
@@ -948,6 +999,7 @@ private:
 
     std::atomic<double> period_{1.0 / 72};
     std::chrono::steady_clock::time_point lastPresent_ = std::chrono::steady_clock::now();
+    HANDLE waitTimer_ = nullptr;
 
     // Counts for the log line every 5 seconds
     uint32_t presents_ = 0, sent_ = 0, dropped_ = 0, layerCount_ = 0, unknown_ = 0;
@@ -1032,6 +1084,8 @@ private:
     uint32_t gamePid_ = 0;
     HANDLE game_ = nullptr;
     bool quitAsked_ = false;
+    std::atomic<bool> stopVsync_{false};
+    std::thread vsyncThread_;
 };
 
 class Display : public DisplayComponentAbi {
@@ -1546,26 +1600,52 @@ EVRInitError Driver::Init(IVRDriverContext *context) {
     VRServerDriverHost()->TrackedDeviceAdded("cranvr_right_controller", TrackedDeviceClass_Controller,
                                              reinterpret_cast<ITrackedDeviceServerDriver *>(controllers_[1]));
 
-    // SteamVR's vsync events pace its compositor
-    std::thread([this] {
-        auto next = std::chrono::steady_clock::now();
-        while (g_driver) {
-            next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(frames.Period()));
-            std::this_thread::sleep_until(next);
-            auto now = std::chrono::steady_clock::now();
-            if (now - next > std::chrono::milliseconds(50)) {
-                next = now;
+    // SteamVR's vsync events pace its compositor. High-resolution waits and a negative time offset for
+    // wakeup lateness keep SteamVR's vsync clock locked to the display period instead of absorbing jitter.
+    stopVsync_.store(false, std::memory_order_relaxed);
+    vsyncThread_ = std::thread([this] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        HANDLE timer = MakeWaitTimer();
+        auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(frames.Period()));
+        auto origin = std::chrono::steady_clock::now();
+        int64_t tick = 0;
+        while (!stopVsync_.load(std::memory_order_acquire)) {
+            auto currentPeriod =
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(frames.Period()));
+            if (currentPeriod != period) {
+                period = currentPeriod;
+                origin = std::chrono::steady_clock::now();
+                tick = 0;
             }
-            if (g_driver && hmd_->Id() != k_unTrackedDeviceIndexInvalid) {
-                VRServerDriverHost()->VsyncEvent(0.0);
+            tick++;
+            auto next = origin + period * tick;
+            WaitUntil(timer, next);
+            if (stopVsync_.load(std::memory_order_acquire)) {
+                break;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now - next >= period) {
+                tick += (now - next) / period;
+                next = origin + period * tick;
+            }
+            double offset = now > next ? -std::chrono::duration<double>(now - next).count() : 0.0;
+            if (hmd_ && hmd_->Id() != k_unTrackedDeviceIndexInvalid) {
+                VRServerDriverHost()->VsyncEvent(offset);
             }
         }
-    }).detach();
+        if (timer) {
+            CloseHandle(timer);
+        }
+    });
     return VRInitError_None;
 }
 
 void Driver::Cleanup() {
     Log("driver stops");
+    stopVsync_.store(true, std::memory_order_release);
+    if (vsyncThread_.joinable()) {
+        vsyncThread_.join();
+    }
     link.Stop();
     frames.Shutdown();
     VR_CLEANUP_SERVER_DRIVER_CONTEXT();
@@ -2289,13 +2369,21 @@ void Frames::Send() {
 void Frames::PostPresent(const Throttling_t *) {
     // The compositor's next frame starts at the next vsync of the headset's rate
     auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(period_.load()));
+    auto grace = std::min(period / 4, std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(2)));
     auto next = lastPresent_ + period;
     auto now = std::chrono::steady_clock::now();
-    if (next < now || next > now + period) {
-        next = now;
+    if (now < next && next <= now + period) {
+        if (!waitTimer_) {
+            waitTimer_ = MakeWaitTimer();
+        }
+        WaitUntil(waitTimer_, next);
+        lastPresent_ = next;
+    } else if (now >= next && now < next + grace) {
+        // Brief overrun: return at once without slipping the phase forward so the next frame catches up
+        lastPresent_ = next;
+    } else {
+        lastPresent_ = now;
     }
-    std::this_thread::sleep_until(next);
-    lastPresent_ = next;
     postPresentEnd_ = std::chrono::steady_clock::now();
     vsyncWaitMs_ += std::chrono::duration<double, std::milli>(postPresentEnd_ - now).count();
 }
