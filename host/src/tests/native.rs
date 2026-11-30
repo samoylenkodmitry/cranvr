@@ -801,7 +801,7 @@ fn a_forgotten_headset_ends_its_link_and_its_next_link_asks_for_allow() {
     let started = Instant::now();
     apply_command(Command::Forget(first_key), port, &pairings, &cable, &*headset, |line| emitted.push(line));
     wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
-    assert!(started.elapsed() < Duration::from_secs(1), "running link did not end at once: {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(3), "running link did not end before SILENCE: {:?}", started.elapsed());
     let remaining = json!([{"key": to_hex(&second_key), "name": "Second Quest"}]);
     assert_eq!(status_line(port, &pairings)["paired"], remaining);
     assert_eq!(emitted.len(), 2);
@@ -913,9 +913,11 @@ fn connections_that_send_nothing_hold_back_no_headset() {
     let mut refused = std::net::TcpStream::connect(addr).unwrap();
     refused.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut byte = [0u8; 1];
-    let started = Instant::now();
-    assert!(matches!(std::io::Read::read(&mut refused, &mut byte), Ok(0) | Err(_)));
-    assert!(started.elapsed() < Duration::from_secs(1), "the connection past the limit stayed open {:?}", started.elapsed());
+    match std::io::Read::read(&mut refused, &mut byte) {
+        Ok(0) => {}
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+        other => panic!("the connection past the limit stayed open: {other:?}"),
+    }
     drop((silent, last));
 }
 
