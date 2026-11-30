@@ -347,13 +347,36 @@ impl Volume {
     }
 }
 
-/// What a key of the console does: ask the host, open a page, or work the console and the link.
+/// A text field of a host page that the console edits with its keyboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldEdit {
+    /// The host page to return to (`None` for the main page).
+    pub return_page: Option<String>,
+    pub id: String,
+    pub subject: Option<String>,
+    pub label: String,
+    pub value: String,
+}
+
+impl FieldEdit {
+    pub fn return_shown(&self) -> Shown {
+        match &self.return_page {
+            Some(id) => Shown::Host(id.clone()),
+            None => Shown::Main,
+        }
+    }
+}
+
+/// What a key of the console does: ask the host, open a page, edit a field, or work the console
+/// and the link.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Press {
     /// A request to the Mac: a change of a setting or an action
     Host(Request),
     /// Opens a page of the host, by its id
     Open(String),
+    /// Opens the keyboard editor for a text field of a host page
+    Edit(FieldEdit),
     /// Back to the main page
     Back,
     Close,
@@ -414,6 +437,22 @@ pub fn controls_height() -> f32 {
 /// the console. A menu with other controls that comes later wins.
 const ECHO_WAIT: Duration = Duration::from_secs(3);
 
+/// Layout constants for the console's field editor (`Shown::Edit`), in dp.
+/// Shared by `console_panel.rs` and `scripted.rs` so scripted key aims match the rendered panel.
+pub mod edit_layout {
+    use crate::keyboard_panel::KEYBOARD_SIZE;
+
+    pub const PADDING: f32 = 20.0;
+    pub const GAP: f32 = super::size::GAP;
+    pub const TITLE: f32 = 36.0;
+    pub const PREVIEW: f32 = 56.0;
+    pub const ACTIONS: f32 = super::size::BUTTON;
+    pub const KEYBOARD: [f32; 2] = KEYBOARD_SIZE;
+    pub const WIDTH: f32 = KEYBOARD[0] + 2.0 * PADDING;
+    pub const KEYBOARD_TOP: f32 = PADDING + TITLE + GAP + PREVIEW + GAP + ACTIONS + GAP;
+    pub const HEIGHT: f32 = KEYBOARD_TOP + KEYBOARD[1] + PADDING;
+}
+
 /// The page of the console that shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Shown {
@@ -424,6 +463,8 @@ pub enum Shown {
     Host(String),
     /// The buttons of one controller
     Controls(Hand),
+    /// The keyboard editor for one typed field of a host page
+    Edit(FieldEdit),
 }
 
 /// What the UI draws of the console.

@@ -3,7 +3,6 @@ use crate::{
     pages,
     pending::{self, Pending, Request},
     run::{self, PERMISSIONS},
-    launch::GameOptions,
     setup::Setup,
     steam::{self, SteamState},
     system,
@@ -263,6 +262,45 @@ fn ItemView(item: Item, settings: MutableState<Settings>, model: MutableState<Mo
                 let value = if toggle.on { menu::OFF } else { menu::ON };
                 let request = menu::Request::Set { id: toggle.id.clone(), subject: toggle.subject.clone(), value: value.into() };
                 Choice(toggle.label.clone(), toggle.on, move || press(settings, model, request.clone()));
+            });
+            if !hint.is_empty() {
+                Hint(hint);
+            }
+        }
+        Item::Field(field) => {
+            let key = (field.id.clone(), field.subject.clone(), field.value.clone());
+            let state = cranpose_core::remember(|| TextFieldState::new(&field.value)).with(|state| *state);
+            let synced = rememberMutableStateOf(|| key.clone());
+            if synced.get_non_reactive() != key {
+                let value = field.value.clone();
+                state.edit(|buffer| {
+                    buffer.clear();
+                    buffer.insert(&value);
+                });
+                synced.set(key);
+            }
+            let hint = field.hint.clone();
+            let label = field.label.clone();
+            let id = field.id.clone();
+            let subject = field.subject.clone();
+            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+                Text(label.clone(), Modifier::empty().width(170.0).padding(8.0), TextStyle::default());
+                BasicTextField(
+                    state,
+                    Modifier::empty()
+                        .width(420.0)
+                        .rounded_corners(8.0)
+                        .background(Color::from_rgb_u8(BUTTON.0, BUTTON.1, BUTTON.2))
+                        .padding(8.0)
+                        .content_description(label.clone()),
+                    TextStyle::default(),
+                );
+                let (id, subject) = (id.clone(), subject.clone());
+                Primary("Save".into(), move || {
+                    let value = state.text().trim().to_owned();
+                    synced.set((id.clone(), subject.clone(), value.clone()));
+                    press(settings, model, menu::Request::Set { id: id.clone(), subject: subject.clone(), value });
+                });
             });
             if !hint.is_empty() {
                 Hint(hint);
@@ -741,9 +779,9 @@ fn GameRow(settings: MutableState<Settings>, model: MutableState<Model>, game: s
 }
 
 /// The launch options of one program, under its row: what cranvr adds when the program starts.
-/// The model's page of the game gives the choices (see pages.rs), which the headset shows too. The
-/// raw fields sit behind "Advanced", which starts open for a program that already has values in
-/// them: the headset shows no text field.
+/// The model's page of the game gives every setting (see pages.rs), which the headset shows too.
+/// The typed fields sit behind "Advanced", which starts open for a program that already has values
+/// in them.
 #[composable]
 fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, program: String) {
     let options = settings.with(|s| s.launch.get(&program).cloned().unwrap_or_default());
@@ -754,12 +792,6 @@ fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, p
         && options.vulkan_args.is_empty()
         && options.direct3d_args.is_empty());
     let advanced = rememberMutableStateOf(move || raw_fields_set);
-    let dll = cranpose_core::remember(|| TextFieldState::new(&options.dll_overrides)).with(|state| *state);
-    let steam_id = cranpose_core::remember(|| TextFieldState::new(&options.steam_app_id)).with(|state| *state);
-    let env = cranpose_core::remember(|| TextFieldState::new(&options.env)).with(|state| *state);
-    let args = cranpose_core::remember(|| TextFieldState::new(&options.args)).with(|state| *state);
-    let vulkan_args = cranpose_core::remember(|| TextFieldState::new(&options.vulkan_args)).with(|state| *state);
-    let direct3d_args = cranpose_core::remember(|| TextFieldState::new(&options.direct3d_args)).with(|state| *state);
     // The game's page without the buttons that its row in the list has already
     let items: Vec<Item> = settings
         .with(|s| model.with(|m| pages::options_page(s, m, &program)))
@@ -773,121 +805,63 @@ fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, p
             other => Some(other),
         })
         .collect();
+    let mut basic = Vec::new();
+    let mut advanced_items = Vec::new();
+    let mut after_field = false;
+    for item in items {
+        match &item {
+            Item::Field(_) => {
+                after_field = true;
+                advanced_items.push(item);
+            }
+            Item::Text { text, .. } if after_field && !text.starts_with("The game starts with") => {
+                advanced_items.push(item);
+                after_field = false;
+            }
+            _ => {
+                after_field = false;
+                basic.push(item);
+            }
+        }
+    }
     Column(
         Modifier::empty().fill_max_width().padding_symmetric(16.0, 0.0),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(6.0)),
         move || {
-            PageItems(items.clone(), settings, model);
+            PageItems(basic.clone(), settings, model);
             let shown = advanced.get();
             FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
                 Choice("Advanced".into(), shown, move || advanced.set(!shown));
             });
             if shown {
-                OptionField("Wine DLL overrides", dll);
-                Hint("As WINEDLLOVERRIDES takes them, such as winhttp=n,b. The program then loads a winhttp.dll from its own folder before Wine's. Use it only for a mod loader that does not start without it: a loader that patched the game's files already starts twice with it.".into());
-                OptionField("Steam app ID", steam_id);
-                if !options.steam_app_id.is_empty() && !options.steam_app_id_reason.is_empty() {
-                    Hint(options.steam_app_id_reason.clone());
-                }
-                Hint("The ID that the program's Steam check asks for. A copy of a Steam game needs the ID of the original. Empty: a program in a Steam library gets the ID of its folder's manifest, and any other program gets none. A program with an ID starts Steam first.".into());
-                OptionField("Environment", env);
-                Hint("NAME=value entries, separated by spaces.".into());
-                OptionField("Arguments", args);
-                OptionField("Vulkan arguments", vulkan_args);
-                OptionField("Direct3D 11 arguments", direct3d_args);
-                Hint("What the Graphics choice adds for this game, such as +gfx_strAPI VLK. Empty: the argument of the game's engine, when cranvr knows the engine.".into());
-                let key = program.clone();
-                FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
-                    let key = key.clone();
-                    Primary("Save options".into(), move || {
-                        edit_launch(settings, &key, |o| {
-                            // A value that the user changed has no reason of cranvr's any more
-                            let steam_text = steam_id.text().trim().to_owned();
-                            if steam_text != o.steam_app_id {
-                                o.steam_app_id_reason.clear();
-                            }
-                            o.dll_overrides = dll.text().trim().to_owned();
-                            o.steam_app_id = steam_text;
-                            o.env = env.text().trim().to_owned();
-                            o.args = args.text().trim().to_owned();
-                            o.vulkan_args = vulkan_args.text().trim().to_owned();
-                            o.direct3d_args = direct3d_args.text().trim().to_owned();
-                        })
-                    });
-                });
+                PageItems(advanced_items.clone(), settings, model);
             }
         },
     );
 }
 
-/// A labeled text field of the launch options.
-#[composable]
-fn OptionField(label: &'static str, state: TextFieldState) {
-    FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
-        Text(label.to_string(), Modifier::empty().width(170.0).padding(8.0), TextStyle::default());
-        BasicTextField(
-            state,
-            Modifier::empty()
-                .width(420.0)
-                .rounded_corners(8.0)
-                .background(Color::from_rgb_u8(BUTTON.0, BUTTON.1, BUTTON.2))
-                .padding(8.0)
-                .content_description(label),
-            TextStyle::default(),
-        );
-    });
-}
-
-/// Saves a change of the launch options of `program`. They apply when the program starts next, so
-/// the host keeps running. Options equal to the defaults leave no entry.
-fn edit_launch(settings: MutableState<Settings>, program: &str, edit: impl FnOnce(&mut GameOptions)) {
-    settings.update(|s| {
-        let options = s.launch.entry(program.to_owned()).or_default();
-        edit(options);
-        if options.is_default() {
-            s.launch.remove(program);
-        }
-    });
-    settings.with(Settings::save);
-}
-
 /// The Wine that runs the games and the options of every program that cranvr starts: the model's
-/// page (see pages.rs), which the headset shows too, and the raw fields behind "Advanced", which
-/// starts open when they hold values. The headset shows no text field.
+/// page (see pages.rs), which the headset shows too, with the typed fields behind "Advanced", which
+/// starts open when they hold values.
 #[composable]
 fn WineCard(settings: MutableState<Settings>, model: MutableState<Model>) {
     let wine = settings.with(|s| s.wine.clone());
     let raw_fields_set = !(wine.dll_overrides.is_empty() && wine.env.is_empty());
     let advanced = rememberMutableStateOf(move || raw_fields_set);
-    let dll = cranpose_core::remember(|| TextFieldState::new(&wine.dll_overrides)).with(|state| *state);
-    let env = cranpose_core::remember(|| TextFieldState::new(&wine.env)).with(|state| *state);
-    // The page's lines of the raw fields stand in the fields here
-    let items: Vec<Item> = page_of(settings, model, pages::WINE)
+    let (fields, basic): (Vec<Item>, Vec<Item>) = page_of(settings, model, pages::WINE)
         .map(|page| page.items)
         .unwrap_or_default()
         .into_iter()
-        .filter(|item| !matches!(item, Item::Text { text, .. } if text.contains("for every program:")))
-        .collect();
+        .partition(|item| matches!(item, Item::Field(_)));
     Card(move || {
-        PageItems(items.clone(), settings, model);
+        PageItems(basic.clone(), settings, model);
         Hint("The game support step installs this Wine with DXMT and cranvr's OpenXR runtime into this prefix. Another Wine or prefix lacks them, so cranvr uses these.".into());
         let shown = advanced.get();
         FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
             Choice("Advanced".into(), shown, move || advanced.set(!shown));
         });
         if shown {
-            OptionField("DLL overrides", dll);
-            OptionField("Environment", env);
-            Hint("For every program that cranvr starts, before its own options. Steam does not get them.".into());
-            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
-                Primary("Save Wine options".into(), move || {
-                    settings.update(|s| {
-                        s.wine.dll_overrides = dll.text().trim().to_owned();
-                        s.wine.env = env.text().trim().to_owned();
-                    });
-                    settings.with(Settings::save);
-                });
-            });
+            PageItems(fields.clone(), settings, model);
             Hint(format!(
                 "cranvr also always sets WINEPREFIX, WINEARCH=win64, WINEDEBUG=-all, DXMT_BASALT_IOSURFACE=1 and BASALT_CONTROL, which its runtime needs, and DXMT_MAX_SAMPLE_COUNT from the anti-aliasing setting. Steam starts with {}.",
                 steam::STEAM_FLAGS.join(" ")

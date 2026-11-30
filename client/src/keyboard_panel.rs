@@ -9,7 +9,7 @@ use crate::{
     mac_keyboard::{KeyOutput, KeyRole, KeySpec, KeyboardState, Sticky},
     panel_layout::{layer_rank, Layout, PanelId},
     place,
-    ui::{text_style, ACCENT_COLOR, GOOD_COLOR, KEY_COLOR, PANEL_COLOR, STOP_COLOR, TEXT_COLOR},
+    ui::{text_style, ACCENT_COLOR, FIELD_COLOR, GOOD_COLOR, KEY_COLOR, PANEL_COLOR, STOP_COLOR, TEXT_COLOR},
 };
 use cranpose::prelude::*;
 use cranpose::text::FontWeight;
@@ -47,12 +47,46 @@ fn key_fill(state: &KeyboardState, spec: &KeySpec) -> Color {
 }
 
 #[derive(Clone)]
-struct KeySink(Rc<dyn Fn(KeyOutput)>);
+pub(crate) struct KeySink(pub(crate) Rc<dyn Fn(KeyOutput)>);
 
 impl PartialEq for KeySink {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+}
+
+/// Center of key `(row, col)` in dp relative to the top-left corner of a `KeyboardBody` of `size`.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub(crate) fn key_center(rows: [&[KeySpec]; 5], row: usize, col: usize, size: [f32; 2]) -> Option<[f32; 2]> {
+    let specs = *rows.get(row)?;
+    let target = specs.get(col)?;
+    let inner_w = size[0] - 2.0 * PANEL_PADDING;
+    let inner_h = size[1] - 2.0 * PANEL_PADDING;
+    let row_count = rows.len() as f32;
+    let row_h = (inner_h - (row_count - 1.0) * KEY_GAP) / row_count;
+    let y = PANEL_PADDING + row as f32 * (row_h + KEY_GAP) + row_h / 2.0;
+
+    let total_weight: f32 = specs.iter().map(|spec| spec.weight()).sum();
+    let total_gaps = (specs.len().saturating_sub(1)) as f32 * KEY_GAP;
+    let usable_w = inner_w - total_gaps;
+    let before_weight: f32 = specs[..col].iter().map(|spec| spec.weight()).sum();
+    let x = PANEL_PADDING
+        + col as f32 * KEY_GAP
+        + usable_w * (before_weight + target.weight() / 2.0) / total_weight;
+    Some([x, y])
+}
+
+/// Single-line rounded preview box shared by headset field editors (console fields and connect
+/// panel address entry).
+#[composable]
+pub(crate) fn FieldPreview(text: String, modifier: Modifier) {
+    Box(
+        modifier.background(FIELD_COLOR).rounded_corners(14.0).padding_symmetric(16.0, 10.0),
+        BoxSpec::default().content_alignment(Alignment::CENTER_START),
+        move || {
+            Text(text.clone(), Modifier::empty(), text_style(26.0, TEXT_COLOR, None));
+        },
+    );
 }
 
 /// The headset's movable Mac keyboard panel. Composed only while `PanelId::Keyboard` is shown.
@@ -80,7 +114,7 @@ pub fn KeyboardPanel(layout: MutableState<Layout>) {
 }
 
 #[composable]
-fn KeyboardBody(modifier: Modifier, on_output: KeySink) {
+pub(crate) fn KeyboardBody(modifier: Modifier, on_output: KeySink) {
     let state = rememberMutableStateOf(KeyboardState::default);
     let current = state.get();
     let rows = current.rows();

@@ -20,7 +20,7 @@ use crate::{
 };
 use cranvr_common::{
     foveation::FoveationLevel,
-    menu::{Button, Buttons, Choice, ChoiceShape, Item, Opt, Page, Request, Style, Toggle, Tone, OFF, ON},
+    menu::{Button, Buttons, Choice, ChoiceShape, Field, Item, Opt, Page, Request, Style, Toggle, Tone, OFF, ON},
 };
 use std::time::Instant;
 
@@ -64,6 +64,7 @@ enum Kind {
     /// The options can depend on the Mac, such as its input devices
     Choice { options: fn(&Settings, &Model) -> Vec<Opt>, get: fn(&Settings) -> String, set: fn(&mut Settings, &Model, &str) },
     Toggle { get: fn(&Settings) -> bool, set: fn(&mut Settings, bool) },
+    Field { get: fn(&Settings) -> String, set: fn(&mut Settings, &str) },
 }
 
 impl Setting {
@@ -75,6 +76,7 @@ impl Setting {
                 Item::Choice(Choice { id: self.id.into(), subject: None, label: self.label.into(), options: options(settings, model), value: get(settings), hint, restarts: self.restarts, shape })
             }
             Kind::Toggle { get, .. } => Item::Toggle(Toggle { id: self.id.into(), subject: None, label: self.label.into(), on: get(settings), hint, restarts: self.restarts }),
+            Kind::Field { get, .. } => Item::Field(Field { id: self.id.into(), subject: None, label: self.label.into(), value: get(settings), hint }),
         }
     }
 
@@ -95,6 +97,10 @@ impl Setting {
                 }
                 _ => false,
             },
+            Kind::Field { set, .. } => {
+                set(settings, value.trim());
+                true
+            }
         }
     }
 }
@@ -407,6 +413,20 @@ const WINE_SETTINGS: &[Setting] = &[
             set: |s, _, v| s.wine.openvr = OpenVr::from_key(v).unwrap_or(s.wine.openvr),
         },
     },
+    Setting {
+        id: "wine.dll_overrides",
+        label: "DLL overrides",
+        restarts: false,
+        hint: no_hint,
+        kind: Kind::Field { get: |s| s.wine.dll_overrides.clone(), set: |s, v| s.wine.dll_overrides = v.to_owned() },
+    },
+    Setting {
+        id: "wine.env",
+        label: "Environment",
+        restarts: false,
+        hint: |_| "For every program that cranvr starts, before its own options. Steam does not get them.",
+        kind: Kind::Field { get: |s| s.wine.env.clone(), set: |s, v| s.wine.env = v.to_owned() },
+    },
 ];
 
 /// The headset's own settings. The headset applies them, the Mac keeps them. A value that the
@@ -490,6 +510,7 @@ struct GameSetting {
 enum GameKind {
     Choice { options: fn(&Settings) -> Vec<Opt>, get: fn(&GameOptions) -> String, set: fn(&mut GameOptions, &str) },
     Toggle { get: fn(&GameOptions) -> bool, set: fn(&mut GameOptions, bool) },
+    Field { get: fn(&GameOptions) -> String, set: fn(&mut GameOptions, &str) },
 }
 
 /// The value of a game's VR system that follows the choice for every program
@@ -582,7 +603,66 @@ const GAME_SETTINGS: &[GameSetting] = &[
             set: |o, on| o.legacy_opengl = on,
         },
     },
+    GameSetting {
+        id: "game.dll_overrides",
+        label: "Wine DLL overrides",
+        kind: GameKind::Field {
+            get: |o| o.dll_overrides.clone(),
+            set: |o, v| o.dll_overrides = v.to_owned(),
+        },
+    },
+    GameSetting {
+        id: "game.steam_app_id",
+        label: "Steam app ID",
+        kind: GameKind::Field {
+            get: |o| o.steam_app_id.clone(),
+            // A value that the user changed has no reason of cranvr's any more
+            set: |o, v| {
+                if v != o.steam_app_id {
+                    o.steam_app_id_reason.clear();
+                }
+                o.steam_app_id = v.to_owned();
+            },
+        },
+    },
+    GameSetting {
+        id: "game.env",
+        label: "Environment",
+        kind: GameKind::Field {
+            get: |o| o.env.clone(),
+            set: |o, v| o.env = v.to_owned(),
+        },
+    },
+    GameSetting {
+        id: "game.args",
+        label: "Arguments",
+        kind: GameKind::Field {
+            get: |o| o.args.clone(),
+            set: |o, v| o.args = v.to_owned(),
+        },
+    },
+    GameSetting {
+        id: "game.vulkan_args",
+        label: "Vulkan arguments",
+        kind: GameKind::Field {
+            get: |o| o.vulkan_args.clone(),
+            set: |o, v| o.vulkan_args = v.to_owned(),
+        },
+    },
+    GameSetting {
+        id: "game.direct3d_args",
+        label: "Direct3D 11 arguments",
+        kind: GameKind::Field {
+            get: |o| o.direct3d_args.clone(),
+            set: |o, v| o.direct3d_args = v.to_owned(),
+        },
+    },
 ];
+
+const DLL_OVERRIDES_HINT: &str = "As WINEDLLOVERRIDES takes them, such as winhttp=n,b. The program then loads a winhttp.dll from its own folder before Wine's. Use it only for a mod loader that does not start without it: a loader that patched the game's files already starts twice with it.";
+const STEAM_APP_ID_HINT: &str = "The ID that the program's Steam check asks for. A copy of a Steam game needs the ID of the original. Empty: a program in a Steam library gets the ID of its folder's manifest, and any other program gets none. A program with an ID starts Steam first.";
+const ENV_HINT: &str = "NAME=value entries, separated by spaces.";
+const GRAPHICS_ARGS_HINT: &str = "What the Graphics choice adds for this game, such as +gfx_strAPI VLK. Empty: the argument of the game's engine, when cranvr knows the engine.";
 
 const GRAPHICS_HINT: &str = "For a game that draws with Vulkan or with Direct3D 11 as an argument tells it. Game's own adds no argument. Vulkan runs on the Mac's GPU through MoltenVK, Direct3D 11 through DXMT: try the other one for a game that draws wrong or slowly. cranvr adds the argument of the game's engine when the game's files show the engine. For another game, type the argument under Advanced in the Mac's window. A game that was built without the API does not start with it: its log says so. It applies when the game starts.";
 
@@ -899,18 +979,12 @@ fn sound_page(settings: &Settings, model: &Model) -> Page {
     Page { id: SOUND.into(), title: "Sound".into(), short: "Sound".into(), listed: true, items }
 }
 
-/// The Wine that runs the games and the options of every program that cranvr starts. The text
-/// fields stay in the window: the page shows what they hold.
+/// The Wine that runs the games and the options of every program that cranvr starts.
 fn wine_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Wine".into() }];
     items.push(Item::Text { text: format!("Wine: {}", steam::engine().display()), tone: Tone::Muted });
     items.push(Item::Text { text: format!("Prefix: {}", steam::prefix().display()), tone: Tone::Muted });
     items.extend(WINE_SETTINGS.iter().map(|setting| setting.item(settings, model)));
-    for (name, value) in [("DLL overrides for every program", &settings.wine.dll_overrides), ("Environment for every program", &settings.wine.env)] {
-        if !value.is_empty() {
-            items.push(Item::Text { text: format!("{name}: {value}"), tone: Tone::Muted });
-        }
-    }
     Page { id: WINE.into(), title: "Wine".into(), short: "Wine".into(), listed: true, items }
 }
 
@@ -1076,6 +1150,19 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
                 },
                 restarts: false,
             }),
+            GameKind::Field { get, .. } => Item::Field(Field {
+                id: setting.id.into(),
+                subject: Some(program.to_string()),
+                label: setting.label.into(),
+                value: get(&options),
+                hint: match setting.id {
+                    "game.dll_overrides" => DLL_OVERRIDES_HINT.into(),
+                    "game.steam_app_id" => STEAM_APP_ID_HINT.into(),
+                    "game.env" => ENV_HINT.into(),
+                    "game.direct3d_args" => GRAPHICS_ARGS_HINT.into(),
+                    _ => String::new(),
+                },
+            }),
         });
         // cranvr's reason for a value that it chose stands under the setting
         let reason = match setting.id {
@@ -1084,6 +1171,7 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
             "game.openvr" if options.openvr.is_some() => options.openvr_reason.clone(),
             "game.eye_per_pass" if options.eye_per_pass => options.eye_per_pass_reason.clone(),
             "game.eye_one_pass" if options.eye_one_pass => options.eye_one_pass_reason.clone(),
+            "game.steam_app_id" if !options.steam_app_id.is_empty() => options.steam_app_id_reason.clone(),
             _ => String::new(),
         };
         if !reason.is_empty() {
@@ -1224,6 +1312,10 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                         set(&mut options, value == ON);
                     }
                     ok
+                }
+                GameKind::Field { set, .. } => {
+                    set(&mut options, value.trim());
+                    true
                 }
             };
             if !ok {

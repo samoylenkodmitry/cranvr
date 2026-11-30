@@ -13,9 +13,9 @@
 //!
 //! The headset shows no hints: they are the Mac window's long words.
 
-use crate::console::{size, Interface, Menu, Pending, Press, Progress, Shown};
+use crate::console::{size, FieldEdit, Interface, Menu, Pending, Press, Progress, Shown};
 use crate::spatial_ui::STEP_LABELS;
-use cranvr_common::menu::{Buttons, Choice, ChoiceShape, Item, Page, Press as Link, Request, Style, Toggle, Tone, OFF, ON};
+use cranvr_common::menu::{Buttons, Choice, ChoiceShape, Field, Item, Page, Press as Link, Request, Style, Toggle, Tone, OFF, ON};
 use std::time::Instant;
 
 /// The width of the rows inside the console's padding, in dp
@@ -238,14 +238,49 @@ fn label_of(request: &Request, own: &str, running: &str, busy: bool, pending: Op
     }
 }
 
+/// Maximum characters shown on the single-line preview of a typed field in a page row.
+const FIELD_DETAIL_CHARS: usize = 34;
+
 /// The rows of one item of a host's page.
-fn item_rows(item: &Item, pending: Option<(&Pending, Progress)>, drawn: Drawn, rows: &mut Vec<Row>) {
+fn item_rows(item: &Item, return_page: Option<&str>, pending: Option<(&Pending, Progress)>, drawn: Drawn, rows: &mut Vec<Row>) {
     match item {
         Item::Heading { text } => rows.push(Row::new(Line::Heading(text.clone()))),
         Item::Text { text, tone } => rows.push(Row::new(Line::Text { text: text.clone(), tone: *tone })),
         Item::Choice(choice) => choice_rows(choice, pending, drawn, rows),
         Item::Toggle(toggle) => toggle_rows(toggle, pending, drawn, rows),
+        Item::Field(field) => field_rows(field, return_page, pending, rows),
         Item::Buttons(row) => buttons_rows(row, pending, rows),
+    }
+}
+
+fn field_rows(field: &Field, return_page: Option<&str>, pending: Option<(&Pending, Progress)>, rows: &mut Vec<Row>) {
+    let label = match pending.filter(|(p, _)| p.request.id() == field.id && p.request.subject() == field.subject.as_deref()) {
+        Some((_, Progress::Running)) => "Saving...".into(),
+        Some((_, Progress::NoAnswer)) => "Edit: no answer".into(),
+        _ => "Edit".into(),
+    };
+    let detail = truncate_detail(&field.value);
+    let edit = FieldEdit {
+        return_page: return_page.map(str::to_owned),
+        id: field.id.clone(),
+        subject: field.subject.clone(),
+        label: field.label.clone(),
+        value: field.value.clone(),
+    };
+    rows.push(Row::new(Line::Keys {
+        name: Name::Title { title: field.label.clone(), detail, width: KEY },
+        keys: vec![Key { label, press: Press::Edit(edit), look: Look::Normal }],
+        form: Form::Keys,
+    }));
+}
+
+fn truncate_detail(value: &str) -> String {
+    let mut chars = value.chars();
+    let head: String = chars.by_ref().take(FIELD_DETAIL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -366,10 +401,14 @@ fn buttons_rows(row: &Buttons, pending: Option<(&Pending, Progress)>, rows: &mut
 
 /// The rows of a host's page, in the form of `interface`.
 pub fn page_rows(page: &Page, pending: Option<(&Pending, Progress)>, interface: Interface) -> Vec<Row> {
+    page_rows_for(page, Some(&page.id), pending, interface)
+}
+
+fn page_rows_for(page: &Page, return_page: Option<&str>, pending: Option<(&Pending, Progress)>, interface: Interface) -> Vec<Row> {
     let drawn = Drawn::of(interface);
     let mut rows = Vec::new();
     for item in &page.items {
-        item_rows(item, pending, drawn, &mut rows);
+        item_rows(item, return_page, pending, drawn, &mut rows);
     }
     rows
 }
@@ -457,7 +496,7 @@ pub fn console_rows(menu: Option<&Menu>, shown: &Shown, local: Local, no_menu: &
         rows.push(Row::new(Line::Text { text: notice.clone(), tone: Tone::Warn }));
     }
     if let Some(main) = menu.main() {
-        rows.extend(page_rows(main, pending, local.interface));
+        rows.extend(page_rows_for(main, None, pending, local.interface));
     }
     let links: Vec<Key> = menu.listed().into_iter().map(|(id, short)| key(&short, Press::Open(id), Look::Normal)).collect();
     if !links.is_empty() {
@@ -490,6 +529,18 @@ pub fn key_point(rows: &[Row], row: usize, key: usize) -> Option<[f32; 2]> {
 pub fn find_key(rows: &[Row], press: &Press) -> Option<(usize, usize)> {
     rows.iter().enumerate().find_map(|(r, row)| match &row.line {
         Line::Keys { keys, .. } => keys.iter().position(|key| key.press == *press).map(|k| (r, k)),
+        _ => None,
+    })
+}
+
+/// The row and key of the Edit button for the typed field `(id, subject)`.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub fn find_field_edit(rows: &[Row], id: &str, subject: Option<&str>) -> Option<(usize, usize)> {
+    rows.iter().enumerate().find_map(|(r, row)| match &row.line {
+        Line::Keys { keys, .. } => keys
+            .iter()
+            .position(|key| matches!(&key.press, Press::Edit(edit) if edit.id == id && edit.subject.as_deref() == subject))
+            .map(|k| (r, k)),
         _ => None,
     })
 }

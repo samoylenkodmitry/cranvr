@@ -10,20 +10,25 @@
 //! head.
 
 use crate::{
-    console::{self, size, Pending, Press, Shown, View},
+    console::{self, edit_layout, size, FieldEdit, Pending, Press, Shown, View},
+    field_edit::{FieldAction, FieldBuffer},
     hub::{hub, LinkState, Snapshot},
+    keyboard_panel::{FieldPreview, KeySink, KeyboardBody},
     page_model::{self, Key, Line, Local, Look, Name, Row, LABEL},
     place, settings,
     tracking::Read,
     ui::{text_style, ACCENT_COLOR, GOOD_COLOR, KEY_COLOR, MUTED_COLOR, PANEL_COLOR, STOP_COLOR, TEXT_COLOR, WARN_COLOR},
 };
-use cranvr_common::menu::Tone;
+use cranvr_common::menu::{Request, Tone};
 use cranpose::prelude::*;
 use cranpose::text::FontWeight;
 use cranpose_xr::{FollowMode, FollowTarget, TrackedDimensions, FollowingSubspace, Hand, Pose, SpatialPanel, SubspaceModifier, Vibration};
 use cranvr_common::controls::{Control, Controls, Hand as ControlHand, MenuHand, ModelsInGame};
 use cranvr_proto::wire::Nanos;
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// The face of the key that a page is for, such as Play
 const PRIMARY_COLOR: Color = Color(0.2, 0.5, 0.33, 1.0);
@@ -115,18 +120,20 @@ fn OpenConsole(view: View, state: LinkState) {
         _ => "Not connected to a host.",
     };
     let rows = match &shown {
-        Shown::Controls(_) => Vec::new(),
+        Shown::Controls(_) | Shown::Edit(_) => Vec::new(),
         _ => page_model::console_rows(view.menu.as_ref(), &shown, local, no_menu, pending.get().as_ref(), Instant::now()),
     };
-    let height = match shown {
-        Shown::Controls(_) => console::controls_height(),
-        _ => page_model::height(&rows),
+    let (width, height) = match &shown {
+        Shown::Controls(_) => (size::WIDTH, console::controls_height()),
+        Shown::Edit(_) => (edit_layout::WIDTH, edit_layout::HEIGHT),
+        _ => (size::WIDTH, page_model::height(&rows)),
     };
     // The log says each page that shows, with its size, so a test reads what the console drew
     let said = match &shown {
         Shown::Main => "the main page".to_string(),
         Shown::Host(id) => format!("the page {id}"),
         Shown::Controls(hand) => format!("the controls of the {}", hand.label()),
+        Shown::Edit(edit) => format!("editing {}", edit.label),
     };
     let keys = rows.iter().map(|row| match &row.line {
         Line::Keys { keys, .. } => keys.len(),
@@ -135,11 +142,11 @@ fn OpenConsole(view: View, state: LinkState) {
     let summary = format!("{said}: {} rows, {} keys, {height:.0} dp tall", rows.len(), keys.sum::<usize>());
     LaunchedEffect(said, async move |_| log::info!("the console shows {summary}"));
     let start = remember(start_place).with(|pose: &Pose| *pose);
-    let modifier = SubspaceModifier::new().size(size::WIDTH, height).layer_priority(crate::panel_layout::layer_rank::TEXT);
+    let modifier = SubspaceModifier::new().size(width, height).layer_priority(crate::panel_layout::layer_rank::TEXT);
     let (controls, editable) = (view.controls, view.controls_editable);
     let notice = view.menu.as_ref().and_then(|menu| menu.notice.clone());
-    // The 3D form draws every page as a hologram. The Controls page keeps its flat form.
-    if view.interface.is_3d() && !matches!(shown, Shown::Controls(_)) {
+    // The 3D form draws every page as a hologram. The Controls and field editor pages keep their flat form.
+    if view.interface.is_3d() && !matches!(shown, Shown::Controls(_) | Shown::Edit(_)) {
         let looks = (view.theme, crate::hologram_ui::Words::of(view.room));
         crate::hologram_ui::HologramConsole(place::movable("console", modifier, start, |_| {}), rows, page, (pending, notice), looks);
         return;
@@ -150,6 +157,10 @@ fn OpenConsole(view: View, state: LinkState) {
         let shown = shown.clone();
         let rows = rows.clone();
         let notice = notice.clone();
+        if let Shown::Edit(edit) = shown {
+            FieldEditor(edit, hovered, page, pending, notice);
+            return;
+        }
         Column(
             Modifier::empty().fill_max_size().then(hovered).background(PANEL_COLOR).rounded_corners(24.0).padding(size::PADDING),
             ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(size::GAP)),
@@ -276,12 +287,140 @@ pub(crate) fn run(press: &Press, page: MutableState<Shown>, pending: MutableStat
             hub().send_request(request);
         }
         Press::Open(id) => page.set(Shown::Host(id.clone())),
+        Press::Edit(edit) => page.set(Shown::Edit(edit.clone())),
         Press::Back => page.set(Shown::Main),
         Press::Close => hub().close_console(),
         Press::Controls => page.set(Shown::Controls(ControlHand::Right)),
         Press::Disconnect => hub().disconnect(),
         Press::Exit => exit_app(),
     }
+}
+
+/// Callback pair for `FieldEditorBody`, wrapped for `PartialEq` stability across recompositions.
+#[derive(Clone)]
+pub(crate) struct EditCallbacks {
+    pub(crate) save: Rc<dyn Fn(String)>,
+    pub(crate) cancel: Rc<dyn Fn()>,
+}
+
+impl PartialEq for EditCallbacks {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.save, &other.save) && Rc::ptr_eq(&self.cancel, &other.cancel)
+    }
+}
+
+/// Center of the Clear button inside `Shown::Edit`, in dp from the console's top-left corner.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub(crate) fn edit_clear_point() -> [f32; 2] {
+    let w = (edit_layout::KEYBOARD[0] - 2.0 * edit_layout::GAP) / 3.0;
+    let x = edit_layout::PADDING + w + edit_layout::GAP + w / 2.0;
+    let y = edit_layout::PADDING + edit_layout::TITLE + edit_layout::GAP + edit_layout::PREVIEW + edit_layout::GAP + edit_layout::ACTIONS / 2.0;
+    [x, y]
+}
+
+/// Center of keyboard key `(row, col)` inside `Shown::Edit`, in dp from the console's top-left corner.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub(crate) fn edit_key_point(rows: [&[crate::mac_keyboard::KeySpec]; 5], row: usize, col: usize) -> Option<[f32; 2]> {
+    let [kx, ky] = crate::keyboard_panel::key_center(rows, row, col, edit_layout::KEYBOARD)?;
+    Some([edit_layout::PADDING + kx, edit_layout::KEYBOARD_TOP + ky])
+}
+
+/// Console screen for editing one typed field of a host page using the shared keyboard.
+#[composable]
+fn FieldEditor(edit: FieldEdit, hovered: Modifier, page: MutableState<Shown>, pending: MutableState<Option<Pending>>, notice: Option<String>) {
+    let active = rememberMutableStateOf(|| (edit.clone(), notice.clone()));
+    if active.get_non_reactive().0 != edit || active.get_non_reactive().1 != notice {
+        active.set((edit.clone(), notice.clone()));
+    }
+    let callbacks = remember(move || {
+        let save = Rc::new(move |value: String| {
+            let (current, current_notice) = active.get_non_reactive();
+            let trimmed = value.trim().to_owned();
+            let request = Request::Set { id: current.id.clone(), subject: current.subject.clone(), value: trimmed };
+            pending.set(Some(Pending::new(request.clone(), current_notice, Instant::now())));
+            hub().send_request(&request);
+            page.set(current.return_shown());
+        });
+        let cancel = Rc::new(move || {
+            let (current, _) = active.get_non_reactive();
+            page.set(current.return_shown());
+        });
+        EditCallbacks { save, cancel }
+    })
+    .with(Clone::clone);
+    FieldEditorBody((edit.id, edit.subject), edit.label, edit.value, hovered, callbacks);
+}
+
+#[composable]
+pub(crate) fn FieldEditorBody(field_key: (String, Option<String>), label: String, initial: String, extra: Modifier, callbacks: EditCallbacks) {
+    let buffer = rememberMutableStateOf(|| FieldBuffer::new(initial.clone()));
+    let shown_key = rememberMutableStateOf(|| field_key.clone());
+    if shown_key.get_non_reactive() != field_key {
+        buffer.set(FieldBuffer::new(initial));
+        shown_key.set(field_key);
+    }
+    let preview = buffer.get().with_cursor();
+    let sink = remember({
+        let callbacks = callbacks.clone();
+        move || {
+            KeySink(Rc::new(move |output| {
+                let mut next = buffer.get_non_reactive();
+                match next.apply(output) {
+                    FieldAction::Changed => buffer.set(next),
+                    FieldAction::Submit => (callbacks.save)(next.text().to_owned()),
+                    FieldAction::Cancel => (callbacks.cancel)(),
+                    FieldAction::None => {}
+                }
+            }))
+        }
+    })
+    .with(Clone::clone);
+    Column(
+        Modifier::empty().fill_max_size().then(extra).background(PANEL_COLOR).rounded_corners(24.0).padding(edit_layout::PADDING),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(edit_layout::GAP)),
+        move || {
+            Text(label.clone(), Modifier::empty().fill_max_width().height(edit_layout::TITLE), bold(28.0));
+            FieldPreview(preview.clone(), Modifier::empty().fill_max_width().height(edit_layout::PREVIEW));
+            let callbacks = callbacks.clone();
+            Row(
+                Modifier::empty().fill_max_width().height(edit_layout::ACTIONS),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(edit_layout::GAP)),
+                move || {
+                    let save = Rc::clone(&callbacks.save);
+                    Button(
+                        Modifier::empty().weight(1.0).fill_max_height().background(PRIMARY_COLOR).rounded_corners(12.0),
+                        ButtonSpec::default(),
+                        move || save(buffer.get_non_reactive().text().to_owned()),
+                        move || {
+                            Text("Save", Modifier::empty(), bold(20.0));
+                        },
+                    );
+                    Button(
+                        Modifier::empty().weight(1.0).fill_max_height().background(KEY_COLOR).rounded_corners(12.0),
+                        ButtonSpec::default(),
+                        move || {
+                            let mut next = buffer.get_non_reactive();
+                            next.clear();
+                            buffer.set(next);
+                        },
+                        move || {
+                            Text("Clear", Modifier::empty(), bold(20.0));
+                        },
+                    );
+                    let cancel = Rc::clone(&callbacks.cancel);
+                    Button(
+                        Modifier::empty().weight(1.0).fill_max_height().background(KEY_COLOR).rounded_corners(12.0),
+                        ButtonSpec::default(),
+                        move || cancel(),
+                        move || {
+                            Text("Cancel", Modifier::empty(), bold(20.0));
+                        },
+                    );
+                },
+            );
+            KeyboardBody(Modifier::empty().fill_max_width().height(edit_layout::KEYBOARD[1]), sink.clone());
+        },
+    );
 }
 
 /// The hand that carries the hand menu while both controllers are tracked. The Mac keeps the choice
@@ -440,36 +579,5 @@ fn exit_app() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cranpose_testing::robot::{RobotTestRule, TestRenderer};
-    use cranvr_common::menu::{Button, Buttons, Choice, Item, Opt, Page, Style, Toggle};
-
-    /// The console draws a page that the Mac's app made up, with no code of its own for its items:
-    /// a headless shell composes the rows and the test reads the words on the screen.
-    #[test]
-    fn a_made_up_item_shows_in_the_console_with_no_code_of_its_own() {
-        let page = Page {
-            id: "new".into(),
-            title: "New".into(),
-            items: vec![
-                Item::Choice(Choice { id: "new.choice".into(), label: "A new one".into(), options: vec![Opt::new("a", "First"), Opt::new("b", "Second")], value: "a".into(), ..Default::default() }),
-                Item::Toggle(Toggle { id: "new.toggle".into(), label: "A new switch".into(), on: true, ..Default::default() }),
-                Item::Buttons(Buttons { title: "A new action".into(), buttons: vec![Button::run("Do it", "new.action").styled(Style::Danger)], ..Default::default() }),
-            ],
-            ..Default::default()
-        };
-        let rows = page_model::page_rows(&page, None, crate::console::Interface::Flat);
-        let mut robot = RobotTestRule::new(700, 1200, TestRenderer::default(), move || {
-            let page = rememberMutableStateOf(Shown::default);
-            let pending = rememberMutableStateOf(|| None::<Pending>);
-            for row in rows.clone() {
-                RowView(row, page, pending, None);
-            }
-        });
-        let texts = robot.get_all_text();
-        for words in ["A new one", "First", "Second", "A new switch", "On", "Off", "A new action", "Do it"] {
-            assert!(texts.iter().any(|text| text == words), "{words:?} in {texts:?}");
-        }
-    }
-}
+#[path = "tests/console_panel.rs"]
+mod tests;

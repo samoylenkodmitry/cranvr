@@ -359,6 +359,7 @@ fn every_setting_stands_on_one_page_only() {
             let id = match item {
                 Item::Choice(choice) => (choice.id.clone(), choice.subject.clone()),
                 Item::Toggle(toggle) => (toggle.id.clone(), toggle.subject.clone()),
+                Item::Field(field) => (field.id.clone(), field.subject.clone()),
                 _ => continue,
             };
             assert!(seen.insert(id.clone(), page.id.clone()).is_none(), "{id:?} stands twice");
@@ -491,7 +492,12 @@ fn the_wine_page_has_the_options_of_every_program_and_the_mac_page_restarts_the_
     let pages = pages(&settings, &model);
     let wine = page(&pages, WINE);
     assert_eq!(wine.find("wine.openvr", None).and_then(Item::value), Some("opencomposite"));
-    assert!(wine.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "DLL overrides for every program: winhttp=n,b")));
+    assert_eq!(wine.find("wine.dll_overrides", None).and_then(Item::value), Some("winhttp=n,b"));
+    assert_eq!(wine.find("wine.env", None).and_then(Item::value), Some(""));
+    let out = apply(&mut settings, &model, &Request::set("wine.dll_overrides", "  dinput8=n,b  "));
+    assert!(out.changed && !out.restart && settings.wine.dll_overrides == "dinput8=n,b");
+    let out = apply(&mut settings, &model, &Request::set("wine.env", "FOO=1 BAR=2"));
+    assert!(out.changed && !out.restart && settings.wine.env == "FOO=1 BAR=2");
     let out = apply(&mut settings, &model, &Request::set("wine.mac_window", "on"));
     assert!(out.changed && !out.restart && settings.wine.mac_window);
     let mac = page(&pages, MAC);
@@ -653,4 +659,56 @@ fn the_mac_page_lists_paired_headsets_with_forget_and_forgets_only_paired_keys()
     assert_eq!((out.changed, out.restart, out.refused, out.effects), (false, false, None, vec![Effect::ForgetPairing(key_a)]));
     assert!(apply(&mut settings.clone(), &model, &Request::run("pairing.forget").of(unknown)).refused.is_some());
     assert!(apply(&mut settings.clone(), &model, &Request::run("pairing.forget")).refused.is_some());
+}
+
+#[test]
+fn a_games_typed_fields_change_settings_and_drop_hints_for_the_headset() {
+    let mut settings = Settings::default();
+    let game = Game { app_id: "450390".into(), name: "The Lab".into(), exe: Some(PathBuf::from("/Users/x/The Lab/TheLab.exe")), ..Default::default() };
+    let program = steam::program(&game).unwrap();
+    let model = Model { games: vec![game], ..Default::default() };
+
+    let fields = [
+        ("game.dll_overrides", "  winhttp=n,b  ", "winhttp=n,b"),
+        ("game.steam_app_id", " 620 ", "620"),
+        ("game.env", "MOD_DIR=C:\\Games\\My Mod", "MOD_DIR=C:\\Games\\My Mod"),
+        ("game.args", "--mod C:\\Games\\My Mod", "--mod C:\\Games\\My Mod"),
+        ("game.vulkan_args", "+gfx_strAPI VLK", "+gfx_strAPI VLK"),
+        ("game.direct3d_args", "-force-d3d11", "-force-d3d11"),
+    ];
+    for (id, raw, expected) in fields {
+        let out = apply(&mut settings, &model, &Request::set(id, raw).of(program.clone()));
+        assert!(out.changed && !out.restart && out.refused.is_none(), "{id}: {out:?}");
+        let all = pages(&settings, &model);
+        let opt = page(&all, &game_page(&program));
+        assert_eq!(opt.find(id, Some(&program)).and_then(Item::value), Some(expected));
+    }
+
+    // Setting steam_app_id clears cranvr's automatic reason when the value changes
+    settings.launch.get_mut(&program).unwrap().steam_app_id_reason = "from steam_appid.txt".into();
+    let all = pages(&settings, &model);
+    assert!(page(&all, &game_page(&program)).items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "from steam_appid.txt")));
+    let out = apply(&mut settings, &model, &Request::set("game.steam_app_id", "620").of(program.clone()));
+    assert!(!out.changed);
+    assert_eq!(settings.launch[&program].steam_app_id_reason, "from steam_appid.txt");
+    let out = apply(&mut settings, &model, &Request::set("game.steam_app_id", "450390").of(program.clone()));
+    assert!(out.changed);
+    assert!(settings.launch[&program].steam_app_id_reason.is_empty());
+
+    // vr_menu carries every field value and drops its hints for the headset
+    let menu: Value = serde_json::from_str(&vr_menu(&settings, &model)).unwrap();
+    let vr_pages: Vec<Page> = serde_json::from_value(menu["pages"].clone()).unwrap();
+    let vr_opt = page(&vr_pages, &game_page(&program));
+    assert_eq!(vr_opt.find("game.args", Some(&program)).and_then(Item::value), Some("--mod C:\\Games\\My Mod"));
+    for item in &vr_opt.items {
+        if let Item::Field(field) = item {
+            assert!(field.hint.is_empty(), "headset menu kept hint on {}", field.id);
+        }
+    }
+
+    // Clearing every field removes the default entry from settings.launch
+    for (id, _, _) in fields {
+        apply(&mut settings, &model, &Request::set(id, "   ").of(program.clone()));
+    }
+    assert!(!settings.launch.contains_key(&program));
 }

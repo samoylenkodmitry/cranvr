@@ -255,6 +255,81 @@ impl KeyboardState {
     }
 }
 
+/// Finds a special key (such as Return, Space or Backspace) on `rows`.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub fn find_special(rows: [&[KeySpec]; 5], target: KeyCode) -> Option<(usize, usize)> {
+    rows.iter().enumerate().find_map(|(r, row)| {
+        row.iter()
+            .position(|spec| matches!(spec, KeySpec::Special { code, .. } if *code == target))
+            .map(|c| (r, c))
+    })
+}
+
+/// Plans the `(row, col)` key taps from a fresh `KeyboardState` to type every character of `text`.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub fn plan_typing(text: &str) -> Option<Vec<(usize, usize)>> {
+    let mut state = KeyboardState::default();
+    let mut steps = Vec::new();
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let want = ch.encode_utf8(&mut buf);
+        if ch == ' ' {
+            let pos = find_special(state.rows(), KeyCode::Space)?;
+            state.press(state.rows()[pos.0][pos.1]);
+            steps.push(pos);
+            continue;
+        }
+        if !tap_char(&mut state, want, &mut steps) {
+            let toggle = find_toggle_symbols(state.rows())?;
+            state.press(state.rows()[toggle.0][toggle.1]);
+            steps.push(toggle);
+            if !tap_char(&mut state, want, &mut steps) {
+                return None;
+            }
+            let back = find_toggle_symbols(state.rows())?;
+            state.press(state.rows()[back.0][back.1]);
+            steps.push(back);
+        }
+    }
+    Some(steps)
+}
+
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+fn tap_char(state: &mut KeyboardState, want: &str, steps: &mut Vec<(usize, usize)>) -> bool {
+    let rows = state.rows();
+    if let Some((r, c)) = rows.iter().enumerate().find_map(|(r, row)| {
+        row.iter().position(|spec| matches!(spec, KeySpec::Char { normal, .. } if *normal == want)).map(|c| (r, c))
+    }) {
+        state.press(rows[r][c]);
+        steps.push((r, c));
+        return true;
+    }
+    if let Some((r, c)) = rows.iter().enumerate().find_map(|(r, row)| {
+        row.iter().position(|spec| matches!(spec, KeySpec::Char { shifted, .. } if *shifted == want)).map(|c| (r, c))
+    }) {
+        let Some((sr, sc)) = rows.iter().enumerate().find_map(|(sr, row)| {
+            row.iter()
+                .position(|spec| matches!(spec, KeySpec::Modifier { kind: ModifierKind::Shift, .. }))
+                .map(|sc| (sr, sc))
+        }) else {
+            return false;
+        };
+        state.press(rows[sr][sc]);
+        steps.push((sr, sc));
+        state.press(rows[r][c]);
+        steps.push((r, c));
+        return true;
+    }
+    false
+}
+
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+fn find_toggle_symbols(rows: [&[KeySpec]; 5]) -> Option<(usize, usize)> {
+    rows.iter().enumerate().find_map(|(r, row)| {
+        row.iter().position(|spec| matches!(spec, KeySpec::ToggleSymbols { .. })).map(|c| (r, c))
+    })
+}
+
 /// Latin shortcut cap shown while Cmd, Ctrl or Opt is active, so shortcuts are readable on any script.
 fn shortcut_label(code: KeyCode) -> Option<&'static str> {
     Some(match code {
