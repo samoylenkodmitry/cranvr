@@ -26,21 +26,43 @@ fn head_ray_hits_panel_center_corners_and_rejects_misses_or_back() {
     let panel = Pose::at([0.0, 0.0, -0.5]);
     let size = [1.6, 0.9];
 
-    let hit = head_ray_hit(&subspace, &panel, size, &Pose::IDENTITY).expect("center hits");
+    let hit = head_ray_hit(&subspace, &panel, size, None, &Pose::IDENTITY).expect("center hits");
     assert!(close(hit[0], 0.5, 1e-4) && close(hit[1], 0.5, 1e-4), "{hit:?}");
 
     // Shifting head 0.4 m right and 0.225 m up looks at u=0.75, v=0.25.
     let shifted = Pose::at([0.4, 0.225, 0.0]);
-    let hit = head_ray_hit(&subspace, &panel, size, &shifted).expect("shifted hits");
+    let hit = head_ray_hit(&subspace, &panel, size, None, &shifted).expect("shifted hits");
     assert!(close(hit[0], 0.75, 1e-4) && close(hit[1], 0.25, 1e-4), "{hit:?}");
 
     // Outside panel bounds misses.
     let miss = Pose::at([1.2, 0.0, 0.0]);
-    assert_eq!(head_ray_hit(&subspace, &panel, size, &miss), None);
+    assert_eq!(head_ray_hit(&subspace, &panel, size, None, &miss), None);
 
     // Standing behind the panel misses.
     let behind = Pose::at([0.0, 0.0, -2.0]);
-    assert_eq!(head_ray_hit(&subspace, &panel, size, &behind), None);
+    assert_eq!(head_ray_hit(&subspace, &panel, size, None, &behind), None);
+}
+
+#[test]
+fn head_ray_hits_curved_panel_along_arc_and_rejects_back() {
+    let subspace = Pose::at([0.0, 0.0, -1.0]);
+    let panel = Pose::at([0.0, 0.0, -0.5]);
+    let size = [3.0, 1.6875];
+    let radius = Some(1.5);
+
+    // Turning head right by 0.8 rad (45.84 deg) around the cylinder axis hits arc +1.2 m (u = 0.9).
+    let angle = 0.8_f32;
+    let turned = Pose { position: [0.0; 3], orientation: [0.0, (-angle * 0.5).sin(), 0.0, (-angle * 0.5).cos()] };
+    let hit = head_ray_hit(&subspace, &panel, size, radius, &turned).expect("curved side hits");
+    assert!(close(hit[0], 0.9, 1e-3) && close(hit[1], 0.5, 1e-3), "{hit:?}");
+
+    // Turning past the 1.0 rad right edge misses.
+    let past = Pose { position: [0.0; 3], orientation: [0.0, (-1.2_f32 * 0.5).sin(), 0.0, (-1.2_f32 * 0.5).cos()] };
+    assert_eq!(head_ray_hit(&subspace, &panel, size, radius, &past), None);
+
+    // Standing behind the convex wall misses.
+    let behind = Pose { position: [0.0, 0.0, -2.5], orientation: [0.0, 1.0, 0.0, 0.0] };
+    assert_eq!(head_ray_hit(&subspace, &panel, size, radius, &behind), None);
 }
 
 #[test]
@@ -69,7 +91,7 @@ fn loupe_floats_4cm_in_front_faces_head_and_delivers_1_15_to_1_35_hpx_per_dpx() 
     // Head at room origin is at z = +1.0 in the subspace whose origin is at z = -1.0.
     let head = Pose::at([0.0, 0.0, 1.0]);
     let (rect, crop_px) = crop_rect([0.5, 0.5], [3840, 2160]);
-    let quad = loupe_placement(&panel, panel_size, [0.5, 0.5], rect, crop_px, &head);
+    let quad = loupe_placement(&panel, panel_size, None, [0.5, 0.5], rect, crop_px, &head);
 
     // At center (head-on), lift is exact 4 cm.
     assert!(close(quad.pose.position[2], panel.position[2] + LOUPE_LIFT_M, 1e-4), "{quad:?}");
@@ -83,7 +105,7 @@ fn loupe_floats_4cm_in_front_faces_head_and_delivers_1_15_to_1_35_hpx_per_dpx() 
     assert!((1.15..=1.35).contains(&hpx_per_dpx), "ratio={hpx_per_dpx}");
 
     // Near the panel's side edge, the loupe turns toward the head and never slices behind the panel.
-    let edge_quad = loupe_placement(&panel, panel_size, [0.1, 0.5], rect, crop_px, &head);
+    let edge_quad = loupe_placement(&panel, panel_size, None, [0.1, 0.5], rect, crop_px, &head);
     let to_head = [0, 1, 2].map(|i| head.position[i] - edge_quad.pose.position[i]);
     let to_head_len = (to_head[0] * to_head[0] + to_head[1] * to_head[1] + to_head[2] * to_head[2]).sqrt();
     let edge_normal = edge_quad.pose.rotate([0.0, 0.0, 1.0]);
@@ -97,6 +119,38 @@ fn loupe_floats_4cm_in_front_faces_head_and_delivers_1_15_to_1_35_hpx_per_dpx() 
         for sy in [-1.0_f32, 1.0] {
             let corner_z = edge_quad.pose.position[2] + sx * half_w * x_ax[2] + sy * half_h * y_ax[2];
             assert!(corner_z >= panel.position[2] + LOUPE_LIFT_M - 1e-3, "corner z={corner_z} clipped panel");
+        }
+    }
+}
+
+#[test]
+fn loupe_on_curved_panel_stays_clear_of_cylinder_at_middle_and_side() {
+    let panel = Pose::at([0.0, 0.0, -0.5]);
+    let panel_size = [3.0, 1.6875];
+    let radius = 1.5_f32;
+    let head = Pose::at([0.0, 0.0, 1.0]);
+    let axis = [0.0, 0.0, panel.position[2] + radius];
+    for uv in [[0.5, 0.5], [0.9, 0.5], [0.1, 0.3]] {
+        let (rect, crop_px) = crop_rect(uv, [3840, 2160]);
+        let quad = loupe_placement(&panel, panel_size, Some(radius), uv, rect, crop_px, &head);
+        let to_head = [0, 1, 2].map(|i| head.position[i] - quad.pose.position[i]);
+        let dist = (to_head[0] * to_head[0] + to_head[1] * to_head[1] + to_head[2] * to_head[2]).sqrt();
+        let normal = quad.pose.rotate([0.0, 0.0, 1.0]);
+        let dot: f32 = (0..3).map(|i| normal[i] * to_head[i] / dist).sum();
+        assert!(dot > 0.999, "loupe at {uv:?} must face head");
+        let hpx_per_dpx = HEADSET_PX_PER_RAD * (quad.size_dp[0] * METERS_PER_DP / dist) / crop_px[0];
+        assert!((1.15..=1.35).contains(&hpx_per_dpx), "uv={uv:?} ratio={hpx_per_dpx}");
+        // Every corner of the flat loupe stays strictly inside the cylinder by at least 4 cm.
+        let half_w = quad.size_dp[0] * METERS_PER_DP * 0.5;
+        let half_h = quad.size_dp[1] * METERS_PER_DP * 0.5;
+        let x_ax = quad.pose.rotate([1.0, 0.0, 0.0]);
+        let y_ax = quad.pose.rotate([0.0, 1.0, 0.0]);
+        for sx in [-1.0_f32, 1.0] {
+            for sy in [-1.0_f32, 1.0] {
+                let corner = [0, 1, 2].map(|i| quad.pose.position[i] + sx * half_w * x_ax[i] + sy * half_h * y_ax[i]);
+                let corner_r = (corner[0] - axis[0]).hypot(corner[2] - axis[2]);
+                assert!(corner_r <= radius - LOUPE_LIFT_M + 2e-3, "uv={uv:?} corner_r={corner_r} clips cylinder {radius}");
+            }
         }
     }
 }

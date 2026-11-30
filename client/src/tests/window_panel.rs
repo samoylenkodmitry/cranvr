@@ -26,9 +26,12 @@ fn start_pose_stands_in_front_of_parent_display() {
 #[test]
 fn pointer_menu_clamps_inside_display_panel_and_floats_in_front() {
     let panel = Pose::at([0.0, 0.0, -0.5]);
-    let corner = pointer_menu_pose(&panel, [1.6, 0.9], [0.0, 0.0]);
+    let corner = pointer_menu_pose(&panel, [1.6, 0.9], None, [0.0, 0.0]);
     assert!(corner.position[0] > -0.8 && corner.position[1] < 0.45);
     assert!((corner.position[2] - (-0.5 + POINTER_MENU_LIFT_M)).abs() < 1e-5);
+    // Curved panel bends the side pointer menu inward toward the viewer.
+    let curved_side = pointer_menu_pose(&panel, [3.0, 1.5], Some(1.5), [0.95, 0.5]);
+    assert!(curved_side.position[2] > corner.position[2] + 0.1, "{curved_side:?}");
 }
 
 #[test]

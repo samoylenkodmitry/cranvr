@@ -51,9 +51,116 @@ const CURSOR_LIFT: f32 = 0.004;
 const CURSOR_SIZE: f32 = 26.0;
 /// The widths that the user may give a panel in the room, in meters
 pub(crate) const WIDTH_RANGE: [f32; 2] = [0.4, 8.0];
+/// Width steps offered in the display panel's menu, in meters: standard, medium wide and large wide
+pub const SIZE_STEPS: [f32; 3] = [1.6, 2.4, 3.0];
+/// Maximum horizontal wrap angle of a curved room display, in radians (~149 degrees)
+const MAX_CURVE_ARC_RAD: f32 = 2.6;
+/// Cylinder radius bounds for a curved room display, in meters
+const CURVE_RADIUS_RANGE: [f32; 2] = [0.6, 6.0];
 /// The width of the hand's display at the start, and the widths that the user may give it, in meters
 const HAND_START_WIDTH: f32 = 0.42;
 const HAND_WIDTH: [f32; 2] = [0.28, 0.70];
+
+/// Per-display room shape (width in meters and cylinder curve on or off), saved per panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayShape {
+    pub width: f32,
+    pub curved: bool,
+}
+
+impl Default for DisplayShape {
+    fn default() -> Self {
+        Self { width: 1.6, curved: true }
+    }
+}
+
+/// Returns the next width step in [`SIZE_STEPS`] above `width`, wrapping back to the first step.
+pub fn next_size_step(width: f32) -> f32 {
+    SIZE_STEPS.into_iter().find(|&step| step > width + 0.05).unwrap_or(SIZE_STEPS[0])
+}
+
+/// Launch override from `display_curve` (`on`/`off` or a cylinder radius in meters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CurveOverride {
+    Flat,
+    Auto,
+    Radius(f32),
+}
+
+fn curve_override_from(raw: Option<&str>) -> Option<CurveOverride> {
+    let text = raw?.trim();
+    match text {
+        "off" | "false" | "flat" | "0" => Some(CurveOverride::Flat),
+        "on" | "true" | "curve" | "curved" => Some(CurveOverride::Auto),
+        other => other
+            .parse::<f32>()
+            .ok()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| CurveOverride::Radius(r.clamp(CURVE_RADIUS_RANGE[0], CURVE_RADIUS_RANGE[1]))),
+    }
+}
+
+fn curve_override() -> Option<CurveOverride> {
+    curve_override_from(launch::args().string("display_curve"))
+}
+
+/// Decides whether a display starts curved: launch override first, then its saved curve choice,
+/// then flat when an existing saved layout/place/width exists, else curved for a new layout.
+fn start_curved_from(
+    launch: Option<CurveOverride>,
+    saved_curved: Option<bool>,
+    default_places: bool,
+    has_saved_panel: bool,
+    had_saved_room: bool,
+) -> bool {
+    if let Some(over) = launch {
+        return over != CurveOverride::Flat;
+    }
+    if let Some(curved) = saved_curved {
+        return curved;
+    }
+    if default_places {
+        return true;
+    }
+    !(has_saved_panel || had_saved_room)
+}
+
+/// Whether the display `name` starts curved for this launch.
+pub fn start_curved(name: &str, had_saved_room: bool) -> bool {
+    let has_saved_panel = place::saved_pose(name).is_some() || place::saved_width(name).is_some();
+    start_curved_from(curve_override(), place::saved_curved(name), place::default_places(), has_saved_panel, had_saved_room)
+}
+
+/// Cylinder radius in meters for a curved room display at `pose` (relative to the subspace origin
+/// 1 m ahead of the head) with `width` meters, matching horizontal distance from the viewer.
+pub fn curve_radius_m(pose: &Pose, width: f32) -> f32 {
+    let distance = pose.position[0].hypot(1.0 - pose.position[2]);
+    let min_radius = CURVE_RADIUS_RANGE[0].max(width / MAX_CURVE_ARC_RAD);
+    distance.clamp(min_radius, CURVE_RADIUS_RANGE[1])
+}
+
+/// Effective cylinder radius in meters for a room display, or `None` when flat.
+pub fn radius_for(pose: &Pose, width: f32, curved: bool) -> Option<f32> {
+    if !curved {
+        return None;
+    }
+    match curve_override() {
+        Some(CurveOverride::Radius(radius)) => Some(radius),
+        _ => Some(curve_radius_m(pose, width)),
+    }
+}
+
+/// Initial width and curve choice for every display slot.
+pub fn initial_shapes(had_saved_room: bool) -> [DisplayShape; crate::displays::SLOTS] {
+    std::array::from_fn(|index| {
+        let stream = DESKTOP_STREAM + index as u8;
+        let name = panel_name(stream);
+        let curved = start_curved(name, had_saved_room);
+        let (_, start_width) = start_of(stream, curved);
+        let width = place::saved_width(name).map_or(start_width, |width| width.clamp(WIDTH_RANGE[0], WIDTH_RANGE[1]));
+        DisplayShape { width, curved }
+    })
+}
 
 /// The width in meters of the hand's display: the one that the user gave it last, or the width that
 /// it starts with.
@@ -61,7 +168,7 @@ pub fn hand_display_width() -> f32 {
     place::saved_width(hand_menu::frame().display).map_or(HAND_START_WIDTH, |width| width.clamp(HAND_WIDTH[0], HAND_WIDTH[1]))
 }
 
-/// The name under which `place.rs` keeps the pose and width of a display's panel
+/// The name under which `place.rs` keeps the pose, width and curve of a display's panel
 pub fn panel_name(stream: u8) -> &'static str {
     match stream - DESKTOP_STREAM {
         0 => "desktop",
@@ -71,14 +178,38 @@ pub fn panel_name(stream: u8) -> &'static str {
     }
 }
 
+/// Rotates `base` rigidly around the head at `[0, 0, 1.0]` in subspace coordinates so the point
+/// `(look_u, 0.5)` on the flat or curved panel stands straight ahead of the head.
+fn look_at_u_pose(base: Pose, width: f32, curve_radius: Option<f32>, look_u: f32) -> Pose {
+    let u = look_u.clamp(0.0, 1.0);
+    if (u - 0.5).abs() < 1e-4 {
+        return base;
+    }
+    let pt = loupe::surface_point_pose(&base, [width, width * 9.0 / 16.0], [u, 0.5], curve_radius, 0.0).position;
+    let dz = 1.0 - pt[2];
+    if dz <= 1e-4 {
+        return base;
+    }
+    let theta = pt[0].atan2(dz);
+    let half = theta * 0.5;
+    let around_head = Pose::at([0.0, 0.0, 1.0]);
+    let turn = Pose { position: [0.0; 3], orientation: [0.0, half.sin(), 0.0, half.cos()] };
+    around_head.then(&turn).then(&around_head.inverse()).then(&base)
+}
+
 /// Where a display's panel starts when the user never carried it, relative to the origin of the
 /// subspace, which lies 1 m ahead of the head, and how wide it is in meters. The first display stands
 /// 1.5 m ahead of the head and a little below eye level, 1.6 m wide, which fills 56 degrees. The
 /// others stand around it, 1.2 m wide, turned toward the user.
-fn start_of(stream: u8) -> (Pose, f32) {
+fn start_of(stream: u8, curved: bool) -> (Pose, f32) {
     let pose = |x: f32, y: f32, z: f32, pitch: f32, yaw: f32| SubspaceModifier::new().offset(x, y, z).rotate(pitch, yaw, 0.0).pose();
     if let (0, Some((width, distance))) = (stream - DESKTOP_STREAM, test_place()) {
-        return (Pose::at([0.0, 0.0, 1.0 - distance]), width);
+        let base = Pose::at([0.0, 0.0, 1.0 - distance]);
+        let placed = match test_look_u() {
+            Some(u) => look_at_u_pose(base, width, radius_for(&base, width, curved), u),
+            None => base,
+        };
+        return (placed, width);
     }
     match stream - DESKTOP_STREAM {
         0 => (Pose::at([0.0, -0.1, -0.5]), 1.6),
@@ -99,20 +230,31 @@ fn test_place() -> Option<(f32, f32)> {
     ((WIDTH_RANGE[0]..=WIDTH_RANGE[1]).contains(&width) && (0.2..=10.0).contains(&distance)).then_some((width, distance))
 }
 
+/// Optional normalized horizontal coordinate `u` in `[0, 1]` from launch extra `display_look_u`
+/// that orbits the test display around the head so a side of the panel stands straight ahead.
+fn test_look_u() -> Option<f32> {
+    let u = launch::args().string("display_look_u")?.trim().parse::<f32>().ok()?;
+    (u.is_finite() && (0.0..=1.0).contains(&u)).then_some(u)
+}
+
 /// The starting pose of display `stream` in the room (saved place or default), used to place
 /// newly lifted windows in front of their parent display even while the display itself is hidden.
 pub(crate) fn display_pose_for(stream: u8) -> Pose {
-    let (start, _) = start_of(stream);
-    place::start_pose(panel_name(stream), start)
+    let name = panel_name(stream);
+    let (start, _) = start_of(stream, start_curved(name, false));
+    place::start_pose(name, start)
 }
 
-/// Where the first display's panel stands and how wide it is before the user carries it, for the
-/// scripted controllers of a test build (`scripted.rs`)
+/// Where the first display's panel stands, how wide it is, and its cylinder radius before the user
+/// carries it, for the scripted controllers of a test build (`scripted.rs`).
 #[cfg(all(feature = "scripted-hand", target_os = "android"))]
-pub(crate) fn start_panel() -> (Pose, f32) {
-    let (pose, width) = start_of(DESKTOP_STREAM);
+pub(crate) fn start_panel() -> (Pose, f32, Option<f32>) {
     let name = panel_name(DESKTOP_STREAM);
-    (place::start_pose(name, pose), place::saved_width(name).map_or(width, |width| width.clamp(WIDTH_RANGE[0], WIDTH_RANGE[1])))
+    let curved = start_curved(name, false);
+    let (start, start_width) = start_of(DESKTOP_STREAM, curved);
+    let pose = place::start_pose(name, start);
+    let width = place::saved_width(name).map_or(start_width, |width| width.clamp(WIDTH_RANGE[0], WIDTH_RANGE[1]));
+    (pose, width, radius_for(&pose, width, curved))
 }
 
 /// A test with no controller in the room: `--es desktop_pointer_test circle` sends the pointer of a
@@ -297,13 +439,14 @@ impl RayHits {
 /// A display's panel in the room, its optional magnifying loupe or in-place zoom, and the Mac's
 /// cursor over it. It composes nothing while the host has no video of the display for this client.
 #[composable]
-pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
+pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, shapes: MutableState<[DisplayShape; crate::displays::SLOTS]>) {
     let view = watch(stream);
     let name = panel_name(stream);
-    let (start, start_width) = start_of(stream);
-    // Where the user left the panel and how wide it is, as `place.rs` kept it
+    let slot_index = usize::from(stream - DESKTOP_STREAM);
+    let start_curved = shapes.get_non_reactive()[slot_index].curved;
+    let (start, _) = start_of(stream, start_curved);
+    // Where the user left the panel, as `place.rs` kept it
     let pose = rememberMutableStateOf(move || place::start_pose(name, start));
-    let width = rememberMutableStateOf(move || place::saved_width(name).map_or(start_width, |width| width.clamp(WIDTH_RANGE[0], WIDTH_RANGE[1])));
     // Whether the user carries the panel now
     let carrying = rememberMutableStateOf(|| false);
     let cursor = rememberMutableStateOf(|| None::<[f32; 2]>);
@@ -360,10 +503,12 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
             // The thumbstick's forward lean moves a carried panel away in Cranpose. Its lean across
             // resizes the panel.
             let lean = stick_lean(frame, 0);
-            let before = width.get_non_reactive();
+            let mut all = shapes.get_non_reactive();
+            let before = all[slot_index].width;
             let after = (before * (lean * RESIZE_SPEED * frame.period.as_secs_f32().clamp(0.0, 0.1)).exp()).clamp(WIDTH_RANGE[0], WIDTH_RANGE[1]);
             if after != before {
-                width.set(after);
+                all[slot_index].width = after;
+                shapes.set(all);
             }
             // The stick that carries a panel scrolls nothing
             displays().update_pointers(stream, |pointers| ControlHand::BOTH.into_iter().for_each(|hand| pointers.lean(hand, [0.0; 2])));
@@ -401,8 +546,10 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
         }
 
         let panel_pose = pose.get_non_reactive();
+        let shape = shapes.get_non_reactive()[slot_index];
+        let curve_radius = radius_for(&panel_pose, shape.width, shape.curved);
         let aspect = displays().view(stream).aspect;
-        let panel_size_m = surface_size(width.get_non_reactive(), aspect).map(|dp| dp * METERS_PER_DP);
+        let panel_size_m = surface_size(shape.width, aspect).map(|dp| dp * METERS_PER_DP);
         let origin = frame_panel_placement.borrow().as_ref().and_then(SurfacePlacement::subspace_origin);
         let head_local = frame.device_pose.unwrap_or(Pose::IDENTITY);
         let head_in_subspace = origin.map(|origin| origin.inverse().then(&head_local));
@@ -412,7 +559,7 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
         };
         let gaze = fixed_gaze.or_else(|| {
             let mac = displays().recent_cursor(stream, MAC_CURSOR_MAX_AGE);
-            let head = origin.and_then(|origin| loupe::head_ray_hit(&origin, &panel_pose, panel_size_m, &head_local));
+            let head = origin.and_then(|origin| loupe::head_ray_hit(&origin, &panel_pose, panel_size_m, curve_radius, &head_local));
             loupe::gaze_point(ray_gaze, mac, head)
         });
 
@@ -435,7 +582,7 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
                     .update(frame.predicted_display_time, gaze, display_px, aiming_loupe && fixed_gaze.is_none())
                     .map(|center| {
                         let (source_rect, crop_px) = loupe::crop_rect(center, display_px);
-                        loupe::loupe_placement(&panel_pose, panel_size_m, center, source_rect, crop_px, &head)
+                        loupe::loupe_placement(&panel_pose, panel_size_m, curve_radius, center, source_rect, crop_px, &head)
                     })
             })
         } else {
@@ -463,12 +610,15 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
     if display_filter::steps_through() {
         FilterSteps(filter);
     }
-    RoomSurface(stream, name, (pose, width, carrying), view.aspect, filter, panel_hooks);
+    RoomSurface(stream, name, (pose, shapes, carrying), view.aspect, filter, panel_hooks);
     LoupeLayer(stream, loupe_shown, filter, loupe_live, surface_gen, ray_hits);
-    let panel_size_m = surface_size(width.get(), view.aspect).map(|dp| dp * METERS_PER_DP);
-    DisplayPointerMenu(stream, pose.get(), panel_size_m, pointer_menu, loupe_mode);
+    let shape = shapes.get()[slot_index];
+    let panel_pose = pose.get();
+    let panel_size_m = surface_size(shape.width, view.aspect).map(|dp| dp * METERS_PER_DP);
+    let curve_radius = radius_for(&panel_pose, shape.width, shape.curved);
+    DisplayPointerMenu(stream, panel_pose, panel_size_m, curve_radius, pointer_menu, loupe_mode);
     if !displays().cursor_in_video(stream) && launch::args().string("cursor") != Some("none") {
-        CursorRing(pose, width, cursor, view.aspect, cursor_crop);
+        CursorRing(pose, shapes, slot_index, cursor, view.aspect, cursor_crop);
     }
 }
 
@@ -479,54 +629,74 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>) {
 ///
 /// The surface starts at the pose that `pose` holds at its composition. Cranpose keeps the pose of
 /// the user's last carry until the surface leaves the composition. The move events update `pose` for
-/// the cursor ring. The last event goes to `place.rs`.
+/// the cursor ring and curve radius. The last event goes to `place.rs`.
 #[composable]
 fn RoomSurface(
     stream: u8,
     name: &'static str,
-    (pose, width, carrying): (MutableState<Pose>, MutableState<f32>, MutableState<bool>),
+    (pose, shapes, carrying): (MutableState<Pose>, MutableState<[DisplayShape; crate::displays::SLOTS]>, MutableState<bool>),
     aspect: f32,
     filter: MutableState<DisplayFilter>,
     hooks: SurfaceHooks,
 ) {
-    let [surface_width, surface_height] = surface_size(width.get(), aspect);
+    let slot_index = usize::from(stream - DESKTOP_STREAM);
+    let shape = shapes.get()[slot_index];
+    let current_pose = pose.get();
+    let curve_radius = radius_for(&current_pose, shape.width, shape.curved);
+    let summary = match curve_radius {
+        Some(r) => format!("display {}: {:.2} m, curved (r={r:.2} m)", slot_index + 1, shape.width),
+        None => format!("display {}: {:.2} m, flat", slot_index + 1, shape.width),
+    };
+    LaunchedEffect(summary.clone(), async move |_| log::info!("{summary}"));
+    let [surface_width, surface_height] = surface_size(shape.width, aspect);
     // The sphere at the bottom right corner resizes the panel. The picture keeps its shape.
     let [smallest, largest] = WIDTH_RANGE.map(|width| surface_size(width, aspect));
     let limits = ResizeLimits::new().minimum_size(smallest[0], smallest[1]).maximum_size(largest[0], largest[1]).maintain_aspect_ratio(true);
     let resize = ResizePolicy::custom(move |event| {
         hover::set_handle(event.event_type != SpatialResizeEventType::End);
-        width.set((event.size[0] * METERS_PER_DP).clamp(WIDTH_RANGE[0], WIDTH_RANGE[1]));
+        let mut all = shapes.get_non_reactive();
+        all[slot_index].width = (event.size[0] * METERS_PER_DP).clamp(WIDTH_RANGE[0], WIDTH_RANGE[1]);
+        shapes.set(all);
         if event.event_type == SpatialResizeEventType::End {
-            place::save_width(name, width.get_non_reactive());
+            place::save_width(name, all[slot_index].width);
+            place::save_curved(name, all[slot_index].curved);
         }
     });
+    let mut base = SubspaceModifier::new().size(surface_width, surface_height).resizable_with(limits, resize);
+    if let Some(radius) = curve_radius {
+        base = base.curved(radius / METERS_PER_DP);
+    }
     let modifier = place::movable(
         name,
-        SubspaceModifier::new().size(surface_width, surface_height).resizable_with(limits, resize),
-        pose.get_non_reactive(),
+        base,
+        current_pose,
         move |event: &SpatialMoveEvent| {
             let ended = event.event_type == SpatialMoveEventType::End;
             carrying.set(!ended);
             pose.set(event.pose);
             if ended {
-                place::save_width(name, width.get_non_reactive());
+                let current = shapes.get_non_reactive()[slot_index];
+                place::save_width(name, current.width);
+                place::save_curved(name, current.curved);
             }
         },
     );
-    Surface(stream, modifier, width, filter, Some(hooks));
+    Surface(stream, modifier, shape.width, filter, Some(hooks));
 }
 
-/// The surface itself: the decoder's target and the pointer's events. `width` is the panel's width in
-/// meters now, for the point on the picture.
+/// The surface itself: the decoder's target and the pointer's events. `width_m` is the panel's
+/// width in meters now, for the point on the picture.
 #[composable]
 fn Surface(
     stream: u8,
     modifier: SubspaceModifier,
-    width: MutableState<f32>,
+    width_m: f32,
     filter: MutableState<DisplayFilter>,
     hooks: Option<SurfaceHooks>,
 ) {
     let id = hover::DISPLAY + u32::from(stream);
+    let live_width = remember(|| Shared::new(width_m)).with(Clone::clone);
+    live_width.set(width_m);
     let DisplayFilter { sampling, sharpening } = filter.get();
     let crop = hooks.as_ref().and_then(|h| h.crop.get());
     SpatialExternalSurface(StereoMode::Mono, modifier, sampling, sharpening, crop, move |scope| {
@@ -557,6 +727,7 @@ fn Surface(
             }
         });
         let pointer_hooks = hooks.clone();
+        let pointer_width = live_width.clone();
         scope.on_pointer_event(move |event| {
             if let Some(hovered) = hover::hover_of(event.kind) {
                 hover::set(id, event.id.0, hovered);
@@ -565,7 +736,7 @@ fn Surface(
             let at = displays().on_pointer_event_cropped(
                 stream,
                 &event,
-                surface_size(width.get_non_reactive(), displays().view(stream).aspect),
+                surface_size(pointer_width.get(), displays().view(stream).aspect),
                 current_crop,
                 PointerSurface::Panel,
             );
@@ -694,19 +865,26 @@ pub fn HandDisplay(stream: u8, frame: HandFrame) {
     if display_filter::steps_through() {
         FilterSteps(filter);
     }
-    Surface(stream, modifier, width, filter, None);
+    Surface(stream, modifier, width.get(), filter, None);
 }
 
 /// The pose of a ring that lies on the point `[u, v]` of a picture (from its top left corner) on
-/// a panel at `panel`, `CURSOR_LIFT` meters in front of it. `size` is the panel's width and height
-/// in meters.
-fn ring_pose(panel: &Pose, [width, height]: [f32; 2], [u, v]: [f32; 2]) -> Pose {
-    panel.then(&Pose::at([(u - 0.5) * width, (0.5 - v) * height, CURSOR_LIFT]))
+/// a flat or curved panel at `panel`, `CURSOR_LIFT` meters in front of it. `size` is the panel's
+/// width and height in meters.
+fn ring_pose(panel: &Pose, size: [f32; 2], at: [f32; 2], curve_radius: Option<f32>) -> Pose {
+    loupe::surface_point_pose(panel, size, at, curve_radius, CURSOR_LIFT)
 }
 
 /// The Mac's cursor as a small panel in front of the picture.
 #[composable]
-fn CursorRing(pose: MutableState<Pose>, width: MutableState<f32>, cursor: MutableState<Option<[f32; 2]>>, aspect: f32, panel_crop: MutableState<Option<[f32; 4]>>) {
+fn CursorRing(
+    pose: MutableState<Pose>,
+    shapes: MutableState<[DisplayShape; crate::displays::SLOTS]>,
+    slot_index: usize,
+    cursor: MutableState<Option<[f32; 2]>>,
+    aspect: f32,
+    panel_crop: MutableState<Option<[f32; 4]>>,
+) {
     let Some(mut at) = cursor.get() else { return };
     if let Some([u0, v0, u1, v1]) = panel_crop.get() {
         let (du, dv) = (u1 - u0, v1 - v0);
@@ -715,8 +893,14 @@ fn CursorRing(pose: MutableState<Pose>, width: MutableState<f32>, cursor: Mutabl
         }
         at = [(at[0] - u0) / du, (at[1] - v0) / dv];
     }
-    let size = surface_size(width.get(), aspect).map(|dp| dp * METERS_PER_DP);
-    let modifier = SubspaceModifier::new().size(CURSOR_SIZE, CURSOR_SIZE).with_pose(ring_pose(&pose.get(), size, at)).layer_priority(layer_rank::DISPLAY);
+    let current_pose = pose.get();
+    let shape = shapes.get()[slot_index];
+    let size = surface_size(shape.width, aspect).map(|dp| dp * METERS_PER_DP);
+    let curve_radius = radius_for(&current_pose, shape.width, shape.curved);
+    let modifier = SubspaceModifier::new()
+        .size(CURSOR_SIZE, CURSOR_SIZE)
+        .with_pose(ring_pose(&current_pose, size, at, curve_radius))
+        .layer_priority(layer_rank::DISPLAY);
     SpatialPanel(modifier, || {
         Box(
             Modifier::empty()
@@ -758,12 +942,12 @@ mod tests {
 
     #[test]
     fn the_added_displays_start_around_the_first_one() {
-        let (first, first_width) = start_of(DESKTOP_STREAM);
+        let (first, first_width) = start_of(DESKTOP_STREAM, true);
         assert_eq!((first.position, first_width), ([0.0, -0.1, -0.5], 1.6));
-        let (right, _) = start_of(DESKTOP_STREAM + 1);
-        let (left, _) = start_of(DESKTOP_STREAM + 2);
+        let (right, _) = start_of(DESKTOP_STREAM + 1, true);
+        let (left, _) = start_of(DESKTOP_STREAM + 2, true);
         assert!(right.position[0] > 1.0 && left.position[0] < -1.0);
-        let (above, _) = start_of(DESKTOP_STREAM + 3);
+        let (above, _) = start_of(DESKTOP_STREAM + 3, true);
         assert!(above.position[1] > 0.5);
     }
 
@@ -773,11 +957,77 @@ mod tests {
         // origin. The cursor at one quarter across and one quarter down is 40 cm left of the
         // middle and 22.5 cm above it, 4 mm in front.
         let panel = Pose::at([0.0, 0.0, -0.5]);
-        let at = ring_pose(&panel, [1.6, 0.9], [0.25, 0.25]).position;
+        let at = ring_pose(&panel, [1.6, 0.9], [0.25, 0.25], None).position;
         assert!(close(at[0], -0.4) && close(at[1], 0.225) && close(at[2], -0.5 + CURSOR_LIFT), "{at:?}");
         let turned = Pose { position: [1.0, 0.0, 0.0], ..SubspaceModifier::new().rotate(0.0, 90.0, 0.0).pose() };
-        let at = ring_pose(&turned, [1.6, 0.9], [0.0, 0.5]).position;
+        let at = ring_pose(&turned, [1.6, 0.9], [0.0, 0.5], None).position;
         assert!(close(at[0], 1.0 + CURSOR_LIFT) && close(at[2], 0.8), "{at:?}");
+
+        // On a 3.0 m curved panel at r = 1.5 m, u = 0.9 (arc +1.2 m, angle 0.8 rad) lifts 4 mm
+        // toward the cylinder axis and faces the axis.
+        let curved = ring_pose(&panel, [3.0, 1.6875], [0.9, 0.5], Some(1.5));
+        let r_in = 1.5 - CURSOR_LIFT;
+        let angle = 0.8_f32;
+        assert!(close(curved.position[0], r_in * angle.sin()), "{curved:?}");
+        assert!(close(curved.position[2], 1.0 - r_in * angle.cos()), "{curved:?}");
+        let normal = curved.rotate([0.0, 0.0, 1.0]);
+        assert!(close(normal[0], -angle.sin()) && close(normal[2], angle.cos()), "{normal:?}");
+    }
+
+    #[test]
+    fn size_steps_cycle_through_standard_medium_and_large() {
+        assert!(close(next_size_step(1.6), 2.4));
+        assert!(close(next_size_step(2.4), 3.0));
+        assert!(close(next_size_step(3.0), 1.6));
+        assert!(close(next_size_step(2.0), 2.4));
+        assert!(close(next_size_step(0.8), 1.6));
+        assert!(close(next_size_step(4.5), 1.6));
+    }
+
+    #[test]
+    fn curve_radius_matches_distance_and_clamps_wide_close_panels() {
+        assert!(close(curve_radius_m(&Pose::at([0.0, 0.0, -0.5]), 3.0), 1.5));
+        assert!(close(curve_radius_m(&Pose::at([0.0, 0.0, -0.35]), 2.4), 1.35));
+        assert!(close(curve_radius_m(&Pose::at([0.0, 0.0, -2.0]), 6.0), 3.0));
+        // Close very wide panel clamps radius so arc never exceeds MAX_CURVE_ARC_RAD.
+        let clamped = curve_radius_m(&Pose::at([0.0, 0.0, 0.2]), 3.0);
+        assert!((3.0 / clamped) <= MAX_CURVE_ARC_RAD + 1e-4, "radius={clamped}");
+    }
+
+    #[test]
+    fn saved_layouts_stay_flat_and_new_layouts_start_curved() {
+        // Brand-new layout starts curved.
+        assert!(start_curved_from(None, None, false, false, false));
+        // Existing saved room layout without explicit curve choice stays flat.
+        assert!(!start_curved_from(None, None, false, false, true));
+        // Existing saved pose or width without explicit curve choice stays flat.
+        assert!(!start_curved_from(None, None, false, true, false));
+        // Explicit saved choice wins over both.
+        assert!(start_curved_from(None, Some(true), false, true, true));
+        assert!(!start_curved_from(None, Some(false), false, false, false));
+        // Launch override wins over saved choice.
+        assert!(!start_curved_from(Some(CurveOverride::Flat), Some(true), false, false, false));
+        assert!(start_curved_from(Some(CurveOverride::Auto), Some(false), false, true, true));
+        assert_eq!(curve_override_from(Some("1.5")), Some(CurveOverride::Radius(1.5)));
+        assert_eq!(curve_override_from(Some("off")), Some(CurveOverride::Flat));
+        assert_eq!(curve_override_from(Some("on")), Some(CurveOverride::Auto));
+    }
+
+    #[test]
+    fn look_at_u_orbits_flat_and_curved_side_straight_ahead_of_head() {
+        let base = Pose::at([0.0, 0.0, -0.5]);
+        // Curved 3.0 m at 1.5 m: point u = 0.9 lands straight ahead at z = -0.5 facing +z.
+        let curved = look_at_u_pose(base, 3.0, Some(1.5), 0.9);
+        let pt = loupe::surface_point_pose(&curved, [3.0, 1.6875], [0.9, 0.5], Some(1.5), 0.0);
+        assert!(close(pt.position[0], 0.0) && close(pt.position[2], -0.5), "{pt:?}");
+        let normal = pt.rotate([0.0, 0.0, 1.0]);
+        assert!(close(normal[0], 0.0) && close(normal[2], 1.0), "{normal:?}");
+
+        // Flat 3.0 m at 1.5 m: point u = 0.9 lands straight ahead at distance hypot(1.2, 1.5).
+        let flat = look_at_u_pose(base, 3.0, None, 0.9);
+        let pt_flat = loupe::surface_point_pose(&flat, [3.0, 1.6875], [0.9, 0.5], None, 0.0);
+        let expected_dist = 1.2_f32.hypot(1.5);
+        assert!(close(pt_flat.position[0], 0.0) && close(1.0 - pt_flat.position[2], expected_dist), "{pt_flat:?}");
     }
 
     #[test]

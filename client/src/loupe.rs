@@ -5,8 +5,8 @@
 //! hide / 150 ms settle show, zoom-in-place animation, and linear pointer remapping.
 
 use crate::launch;
-use cranpose_xr::{Pose, METERS_PER_DP};
-use std::time::Duration;
+use cranpose_xr::{Pose, Ray, METERS_PER_DP};
+use std::{f32::consts::PI, time::Duration};
 
 /// Crop dimensions in display pixels (within the 640 x 360 to 800 x 450 specification).
 /// 768 x 432 is exactly one-fifth of a 3840 x 2160 display in each axis.
@@ -98,26 +98,56 @@ pub fn fixed_gaze_on_launch() -> Option<[f32; 2]> {
     (u.is_finite() && v.is_finite()).then(|| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
 }
 
-/// Where the head's forward ray (`-Z`) meets a display panel in normalized `[u, v]` coordinates
-/// (`(0, 0)` top-left, `(1, 1)` bottom-right), or `None` when the ray misses the panel or comes
-/// from behind it.
-pub fn head_ray_hit(subspace_origin: &Pose, panel_pose: &Pose, panel_size_m: [f32; 2], head_local: &Pose) -> Option<[f32; 2]> {
+/// Pose on a flat (`curve_radius == None`) or cylindrical (`curve_radius == Some(r)`) display
+/// panel at normalized `[u, v]` (`(0, 0)` top-left, `(1, 1)` bottom-right), lifted `lift_m`
+/// meters along the inward front normal (`+z` for flat, toward the cylinder axis for curved).
+pub fn surface_point_pose(panel_pose: &Pose, panel_size_m: [f32; 2], uv: [f32; 2], curve_radius: Option<f32>, lift_m: f32) -> Pose {
+    let x = (uv[0].clamp(0.0, 1.0) - 0.5) * panel_size_m[0];
+    let y = (0.5 - uv[1].clamp(0.0, 1.0)) * panel_size_m[1];
+    match curve_radius.filter(|r| r.is_finite() && *r > 0.0) {
+        Some(r) => {
+            let angle = x / r;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let radial = (r - lift_m).max(0.05);
+            let half = -angle * 0.5;
+            panel_pose.then(&Pose { position: [radial * sin_a, y, r - radial * cos_a], orientation: [0.0, half.sin(), 0.0, half.cos()] })
+        }
+        None => panel_pose.then(&Pose::at([x, y, lift_m])),
+    }
+}
+
+/// Where the head's forward ray (`-Z`) meets a flat or curved display panel in normalized `[u, v]`
+/// coordinates (`(0, 0)` top-left, `(1, 1)` bottom-right), or `None` when the ray misses the panel
+/// or comes from behind it.
+pub fn head_ray_hit(subspace_origin: &Pose, panel_pose: &Pose, panel_size_m: [f32; 2], curve_radius: Option<f32>, head_local: &Pose) -> Option<[f32; 2]> {
     if panel_size_m[0] <= 1e-4 || panel_size_m[1] <= 1e-4 {
         return None;
     }
     let panel_world = subspace_origin.then(panel_pose);
     let head_in_panel = panel_world.inverse().then(head_local);
-    let o = head_in_panel.position;
-    let d = head_in_panel.rotate([0.0, 0.0, -1.0]);
-    if o[2] <= 0.05 || d[2] >= -1e-4 {
-        return None;
+    match curve_radius.filter(|r| r.is_finite() && *r > 0.0) {
+        Some(r) => {
+            let hit = Ray::of_aim(head_local).hit_cylinder(&panel_world, panel_size_m, r)?;
+            let from_axis = head_in_panel.position[0].hypot(head_in_panel.position[2] - r);
+            let half_angle = (panel_size_m[0] / (2.0 * r)).min(PI);
+            let head_angle = head_in_panel.position[0].atan2(r - head_in_panel.position[2]);
+            let behind_convex = from_axis >= r && head_angle.abs() <= half_angle;
+            (!behind_convex).then_some([hit.u, hit.v])
+        }
+        None => {
+            let o = head_in_panel.position;
+            let d = head_in_panel.rotate([0.0, 0.0, -1.0]);
+            if o[2] <= 0.05 || d[2] >= -1e-4 {
+                return None;
+            }
+            let t = -o[2] / d[2];
+            let hit_x = o[0] + t * d[0];
+            let hit_y = o[1] + t * d[1];
+            let u = hit_x / panel_size_m[0] + 0.5;
+            let v = 0.5 - hit_y / panel_size_m[1];
+            ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some([u, v])
+        }
     }
-    let t = -o[2] / d[2];
-    let hit_x = o[0] + t * d[0];
-    let hit_y = o[1] + t * d[1];
-    let u = hit_x / panel_size_m[0] + 0.5;
-    let v = 0.5 - hit_y / panel_size_m[1];
-    ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some([u, v])
 }
 
 /// Selects the active gaze point in priority order:
@@ -148,22 +178,23 @@ pub struct LoupeQuad {
     pub source_rect: [f32; 4],
 }
 
-/// Places a head-facing loupe quad at least 4 cm in front of the display panel at `center_uv`,
-/// sized to deliver `TARGET_HPX_PER_DPX` (1.25) headset pixels per display pixel at its distance
-/// from the head.
+/// Places a head-facing flat loupe quad at least 4 cm in front of the flat or curved display
+/// panel at `center_uv`, sized to deliver `TARGET_HPX_PER_DPX` (1.25) headset pixels per display
+/// pixel at its distance from the head.
 pub fn loupe_placement(
     panel_pose: &Pose,
     panel_size_m: [f32; 2],
+    curve_radius: Option<f32>,
     center_uv: [f32; 2],
     source_rect: [f32; 4],
     crop_px: [f32; 2],
     head_in_subspace: &Pose,
 ) -> LoupeQuad {
-    let local_x = (center_uv[0].clamp(0.0, 1.0) - 0.5) * panel_size_m[0];
-    let local_y = (0.5 - center_uv[1].clamp(0.0, 1.0)) * panel_size_m[1];
+    let curve = curve_radius.filter(|r| r.is_finite() && *r > 0.0);
     let head = head_in_subspace.position;
     let up_panel = panel_pose.rotate([0.0, 1.0, 0.0]);
-    let at_lift = |lift: f32| panel_pose.then(&Pose::at([local_x, local_y, lift])).position;
+    let tangent = surface_point_pose(panel_pose, panel_size_m, center_uv, curve, 0.0);
+    let at_lift = |lift: f32| surface_point_pose(panel_pose, panel_size_m, center_uv, curve, lift).position;
     let distance = |p: [f32; 3]| {
         let [dx, dy, dz] = [head[0] - p[0], head[1] - p[1], head[2] - p[2]];
         (dx * dx + dy * dy + dz * dz).sqrt().max(0.05)
@@ -177,11 +208,12 @@ pub fn loupe_placement(
     let c0 = at_lift(LOUPE_LIFT_M);
     let rough = Pose::facing(c0, head, up_panel);
     let [w0, h0] = size_for(distance(c0));
-    // Extra lift along the panel normal keeps every corner of an angled head-facing loupe at least
-    // 4 cm in front of the display plane. At head-on gaze, back_reach is 0 and lift is exact 4 cm.
-    let normal_reach = |axis: [f32; 3]| panel_pose.unrotate(rough.rotate(axis))[2].abs();
-    let back_reach = 0.5 * w0 * normal_reach([1.0, 0.0, 0.0]) + 0.5 * h0 * normal_reach([0.0, 1.0, 0.0]);
-    let position = at_lift(LOUPE_LIFT_M + back_reach);
+    // Extra lift along the local surface normal keeps every corner of an angled head-facing flat
+    // loupe at least 4 cm in front of a flat plane or concave cylinder.
+    let normal_reach = |axis: [f32; 3]| tangent.unrotate(rough.rotate(axis))[2].abs();
+    let tilt_reach = 0.5 * w0 * normal_reach([1.0, 0.0, 0.0]) + 0.5 * h0 * normal_reach([0.0, 1.0, 0.0]);
+    let curve_sagitta = curve.map_or(0.0, |r| r - (r * r - (0.5 * w0).powi(2)).max(0.0).sqrt());
+    let position = at_lift(LOUPE_LIFT_M + tilt_reach + curve_sagitta);
     let pose = Pose::facing(position, head, up_panel);
     let [w, h] = size_for(distance(position));
 
