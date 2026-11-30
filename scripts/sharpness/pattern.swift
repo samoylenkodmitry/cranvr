@@ -7,11 +7,10 @@
 // square stands at each corner of the two blocks, so a script finds the pattern in any picture of it
 // (scripts/sharpness/measure.swift). The rest is mid grey.
 //
-// Usage: swift scripts/sharpness/pattern.swift OUT_DIR [--scale 1|2] [--loupe | --side | --window]
+// Usage: swift scripts/sharpness/pattern.swift OUT_DIR [--scale 1|2] [--side | --window]
 //   writes OUT_DIR/pattern.png and OUT_DIR/pattern.json (the place of each element in pixels)
 //   --scale N  draws text and line gratings at N times scale (default 1; 2 matches macOS HiDPI 2x)
-//   --loupe    fits both blocks and all four markers inside the center 768 x 432 loupe crop
-//   --side     places the same compact blocks near the right edge (u = 0.90) to measure panel sides
+//   --side     places compact blocks near the right edge (u = 0.90) to measure panel sides
 //   --window   writes a 1600 x 1000 1x window pattern for lifted-window sharpness proofs
 import AppKit
 import CoreGraphics
@@ -21,21 +20,17 @@ import ImageIO
 import UniformTypeIdentifiers
 
 let args = CommandLine.arguments
-let usage = "usage: swift scripts/sharpness/pattern.swift OUT_DIR [--scale 1|2] [--loupe | --side | --window]"
+let usage = "usage: swift scripts/sharpness/pattern.swift OUT_DIR [--scale 1|2] [--side | --window]"
 guard args.count >= 2 else {
     print(usage)
     exit(2)
 }
 var scale = 1
-var loupe = false
 var side = false
 var windowPattern = false
 var argIndex = 2
 while argIndex < args.count {
     switch args[argIndex] {
-    case "--loupe":
-        loupe = true
-        argIndex += 1
     case "--side":
         side = true
         argIndex += 1
@@ -54,13 +49,13 @@ while argIndex < args.count {
         exit(2)
     }
 }
-if [loupe, side, windowPattern].filter({ $0 }).count > 1 {
-    print("cannot combine --loupe, --side and --window")
+if side && windowPattern {
+    print("cannot combine --side and --window")
     exit(2)
 }
-let compact = loupe || side
+let compact = side
 if (compact || windowPattern) && scale != 1 {
-    print("cannot combine \(loupe ? "--loupe" : (side ? "--side" : "--window")) with --scale \(scale)")
+    print("cannot combine \(side ? "--side" : "--window") with --scale \(scale)")
     exit(2)
 }
 let width = windowPattern ? 1600 : 3840

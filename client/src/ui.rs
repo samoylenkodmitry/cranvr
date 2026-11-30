@@ -122,9 +122,6 @@ fn Client() {
     // Counts the Recenter actions, from a button or from the hand menu. Each count makes the panels'
     // subspace snap in front of the head again.
     let recenters = rememberMutableStateOf(|| 0u32);
-    // Display magnification mode: Off by default (zero layers and zero work), Loupe (+1 layer),
-    // or Zoom (+0 layers).
-    let loupe = rememberMutableStateOf(crate::loupe::mode_on_launch);
     // Per-display room width and cylinder curve choice, saved per panel.
     let shapes = rememberMutableStateOf(move || crate::display_panel::initial_shapes(layout.get_non_reactive().had_saved_room()));
     // Floating transparent screen cutout IDs currently visible in VR.
@@ -141,7 +138,7 @@ fn Client() {
     let left_hand = rememberMutableStateOf(|| false);
     let gaze = rememberMutableStateOf(|| false);
     let looking = rememberMutableStateOf(|| false);
-    let hand = HandState { layout, menu_open, place, present, hint, palm, hands: hands_seen, left_hand, gaze, looking, recenter: recenters, loupe, shapes };
+    let hand = HandState { layout, menu_open, place, present, hint, palm, hands: hands_seen, left_hand, gaze, looking, recenter: recenters, shapes };
     let opened = menu_open.get();
     LaunchedEffect(opened, async move |_| {
         if opened && hint.get_non_reactive() {
@@ -204,7 +201,7 @@ fn Client() {
             }
             for fire in hub().take_fires() {
                 let streaming = snapshot.get_non_reactive().state == LinkState::Streaming;
-                run_fire(fire.action, layout, typing, recenters, menu_open, loupe, streaming);
+                run_fire(fire.action, layout, typing, recenters, menu_open, streaming);
             }
             if hub().take_menu_request() && !menu_open.get_non_reactive() {
                 log::info!("the Mac opens the hand menu {}", hand_menu::current_place().label());
@@ -233,10 +230,10 @@ fn Client() {
             turns = turns.wrapping_add(1);
             if turns.is_multiple_of(20) {
                 let cutout_summaries = crate::cutout::cutouts().summaries();
-                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), loupe.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries);
+                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries);
                 if hub().headset_page_due(page_read.as_ref() != Some(&read)) {
-                    let (shown, console_open, listed, at, loupe_mode, display_shapes, cutout_summaries) = &read;
-                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, loupe: *loupe_mode, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None };
+                    let (shown, console_open, listed, at, display_shapes, cutout_summaries) = &read;
+                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None };
                     hub().send_headset_page(&crate::headset_page::page(&menu_model::rows(&input)));
                 }
                 page_read = Some(read);
@@ -387,7 +384,7 @@ fn Client() {
                 // own slot of the composition: hiding one must not hand its place, its pose and its
                 // surface to another.
                 for stream in layout.displays_shown().into_iter().filter(|stream| layout.pinned() != Some(*stream)) {
-                    key(stream, move || RoomDisplay(stream, loupe, shapes));
+                    key(stream, move || RoomDisplay(stream, shapes));
                 }
                 // Lifted Mac windows stand in front of their parent display. Hidden lifted windows
                 // are not in `windows_shown()` and compose nothing (zero layers, zero streams).
@@ -436,7 +433,6 @@ fn run_fire(
     typing: MutableState<bool>,
     recenters: MutableState<u32>,
     menu_open: MutableState<bool>,
-    loupe: MutableState<crate::loupe::LoupeMode>,
     streaming: bool,
 ) {
     match action {
@@ -468,16 +464,6 @@ fn run_fire(
                 layout.set(next);
                 typing.set(!typing.get());
             }
-        }
-        ControlAction::Loupe => {
-            let next = loupe.get_non_reactive().toggle_loupe();
-            log::info!("a button sets display magnification to {next:?}");
-            loupe.set(next);
-        }
-        ControlAction::Zoom => {
-            let next = loupe.get_non_reactive().toggle_zoom();
-            log::info!("a button sets display magnification to {next:?}");
-            loupe.set(next);
         }
         ControlAction::Recenter => recenters.set(recenters.get().wrapping_add(1)),
         _ => {}

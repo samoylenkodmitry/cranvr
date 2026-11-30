@@ -143,14 +143,24 @@ impl PointerNow {
 /// gives a button.
 const CLICK_INPUTS: [Control; 5] = [Control::Trigger, Control::Grip, Control::Primary, Control::Secondary, Control::StickClick];
 
-/// Which quad of a display delivered a pointer event: the display panel itself, its magnifying
-/// loupe floating in front of it, or a lifted window panel borrowing its coordinates. Tracking them
-/// apart prevents an `Exit` from one quad from cancelling an active hover on another in the same frame.
+/// Maps a pointer position in dp on a surface of `size_dp` linearly into normalized Mac display
+/// coordinates `[u, v]`, respecting an active `source_rect` crop.
+fn map_pointer(pos_dp: [f32; 2], size_dp: [f32; 2], source_rect: Option<[f32; 4]>) -> [f32; 2] {
+    let u = (pos_dp[0] / size_dp[0].max(1e-3)).clamp(0.0, 1.0);
+    let v = (pos_dp[1] / size_dp[1].max(1e-3)).clamp(0.0, 1.0);
+    match source_rect {
+        Some([u0, v0, u1, v1]) => [(u0 + u * (u1 - u0)).clamp(0.0, 1.0), (v0 + v * (v1 - v0)).clamp(0.0, 1.0)],
+        None => [u, v],
+    }
+}
+
+/// Which quad of a display delivered a pointer event: the display panel itself or a lifted window
+/// panel borrowing its coordinates. Tracking them apart prevents an `Exit` from one quad from
+/// cancelling an active hover on another in the same frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PointerSurface {
     #[default]
     Panel,
-    Loupe,
     Window(u32),
 }
 
@@ -159,7 +169,7 @@ pub enum PointerSurface {
 struct HandAt {
     /// Where the controller points on the picture as u and v from its top left corner
     hit: Option<[f32; 2]>,
-    /// Which surface delivered the current hover (`Panel` or `Loupe`)
+    /// Which surface delivered the current hover (`Panel` or `Window`)
     surface: PointerSurface,
     /// The inputs that are down, as bits of the position in `CLICK_INPUTS`
     held: u8,
@@ -199,7 +209,7 @@ impl Pointers {
     }
 
     /// One pointer event of the surface. `hand` is the controller whose pointer it is, `at` is
-    /// the event's place as u and v, and `surface` distinguishes the display panel from its loupe.
+    /// the event's place as u and v, and `surface` distinguishes the display panel from a lifted window.
     /// The surface sends `Up` before `Exit` when the ray left the surface during a press, so an
     /// `Exit` always ends with the buttons up.
     fn on_event(&mut self, hand: Hand, kind: PointerEventKind, at: [f32; 2], surface: PointerSurface) {
@@ -217,7 +227,7 @@ impl Pointers {
             PointerEventKind::ButtonDown(button) => self.press(hand, control_of(button), true, at, surface),
             PointerEventKind::ButtonUp(button) => self.press(hand, control_of(button), false, at, surface),
             PointerEventKind::Exit => {
-                // If the ray already entered the overlapping loupe or panel in the same frame,
+                // If the ray already entered another overlapping quad in the same frame,
                 // ignore the stale Exit from the previous quad.
                 if self.at(hand).hit.is_some() && self.at(hand).surface != surface {
                     return;
@@ -307,13 +317,10 @@ struct Quick {
     visible: std::sync::atomic::AtomicBool,
     /// The picture's width over its height, as f32 bits
     aspect: AtomicU32,
-    /// The picture's width and height in pixels as reported by the host
-    width: AtomicU32,
-    height: AtomicU32,
     cursor_in_video: AtomicBool,
-    /// Latest cursor datagram and when its `[u, v]` last changed while on this display
-    cursor: Mutex<Option<(Cursor, Option<Instant>)>>,
-    /// The display's owning `ExternalSurface`, for borrowed views such as the magnifying loupe
+    /// Latest cursor datagram on this display
+    cursor: Mutex<Option<Cursor>>,
+    /// The display's owning `ExternalSurface`, for borrowed views such as a lifted window
     surface: Mutex<Option<ExternalSurface>>,
     /// The numbers last made, for when `Inner` is busy
     measured: Mutex<Measured>,
@@ -335,8 +342,6 @@ impl Slot {
             quick: Quick {
                 visible: AtomicBool::new(false),
                 aspect: AtomicU32::new((16.0f32 / 9.0).to_bits()),
-                width: AtomicU32::new(3840),
-                height: AtomicU32::new(2160),
                 cursor_in_video: AtomicBool::new(false),
                 cursor: Mutex::new(None),
                 surface: Mutex::new(None),
@@ -515,8 +520,6 @@ impl Displays {
         let shown = inner.params.filter(|_| inner.active);
         if let Some(p) = shown {
             slot.quick.aspect.store((p.size[0] as f32 / p.size[1].max(1) as f32).to_bits(), Ordering::Relaxed);
-            slot.quick.width.store(p.size[0].max(1), Ordering::Relaxed);
-            slot.quick.height.store(p.size[1].max(1), Ordering::Relaxed);
         }
         slot.quick.cursor_in_video.store(inner.params.is_some_and(|p| p.cursor_in_video), Ordering::Relaxed);
         slot.quick.visible.store(shown.is_some(), Ordering::Relaxed);
@@ -664,18 +667,8 @@ impl Displays {
     pub fn on_cursor(&self, stream: u8, cursor: Cursor) {
         if let Some(slot) = slot_of(stream).map(|i| &self.slots[i]) {
             let mut newest = slot.quick.cursor.lock().unwrap();
-            if newest.is_none_or(|(old, _)| cursor.seq.wrapping_sub(old.seq) < u32::MAX / 2) {
-                let prev_moved = newest.and_then(|(_, at)| at);
-                let moved = cursor.on
-                    && newest.is_some_and(|(old, _)| !old.on || (old.u - cursor.u).abs() > 1e-4 || (old.v - cursor.v).abs() > 1e-4);
-                let moved_at = if !cursor.on {
-                    None
-                } else if moved {
-                    Some(Instant::now())
-                } else {
-                    prev_moved
-                };
-                *newest = Some((cursor, moved_at));
+            if newest.is_none_or(|old| cursor.seq.wrapping_sub(old.seq) < u32::MAX / 2) {
+                *newest = Some(cursor);
             }
         }
     }
@@ -696,21 +689,10 @@ impl Displays {
         self.surface_gen.load(Ordering::Relaxed)
     }
 
-    /// The owning `ExternalSurface` of a display or crop stream, for a borrowed view such as the magnifying loupe or a lifted window.
+    /// The owning `ExternalSurface` of a display or crop stream, for a borrowed view such as a lifted window.
     pub fn surface(&self, stream: u8) -> Option<ExternalSurface> {
         let index = stream_slot(stream)?;
         self.slots[index].quick.surface.lock().unwrap().clone()
-    }
-
-    /// The stream's pixel width and height as reported by the host.
-    pub fn picture_size(&self, stream: u8) -> [u32; 2] {
-        match stream_slot(stream) {
-            Some(index) => {
-                let quick = &self.slots[index].quick;
-                [quick.width.load(Ordering::Relaxed), quick.height.load(Ordering::Relaxed)]
-            }
-            None => [3840, 2160],
-        }
     }
 
     /// What the panel of a display or crop stream needs. It never waits for the decoder.
@@ -727,15 +709,7 @@ impl Displays {
     /// Where the Mac's cursor is on the picture of a display as u and v, when it is on the display.
     pub fn cursor(&self, stream: u8) -> Option<[f32; 2]> {
         let index = slot_of(stream)?;
-        self.slots[index].quick.cursor.lock().unwrap().filter(|(c, _)| c.on).map(|(c, _)| [c.u, c.v])
-    }
-
-    /// Where the Mac's cursor is on `stream` if it moved within `max_age`.
-    pub fn recent_cursor(&self, stream: u8, max_age: Duration) -> Option<[f32; 2]> {
-        let index = slot_of(stream)?;
-        let (cursor, moved_at) = (*self.slots[index].quick.cursor.lock().unwrap())?;
-        let moved_at = moved_at?;
-        (cursor.on && moved_at.elapsed() <= max_age).then_some([cursor.u, cursor.v])
+        self.slots[index].quick.cursor.lock().unwrap().filter(|c| c.on).map(|c| [c.u, c.v])
     }
 
     /// Whether the cursor is part of the pictures of the display. The client then draws none.
@@ -931,8 +905,8 @@ impl Displays {
         }
     }
 
-    /// A controller's ray on a possibly cropped display surface or its loupe view, returning the
-    /// mapped normalized `[u, v]` on the display.
+    /// A controller's ray on a display surface or lifted window panel, returning the mapped
+    /// normalized `[u, v]` on the display.
     pub fn on_pointer_event_cropped(
         &self,
         stream: u8,
@@ -941,7 +915,7 @@ impl Displays {
         source_rect: Option<[f32; 4]>,
         surface: PointerSurface,
     ) -> [f32; 2] {
-        let at = crate::loupe::map_pointer([event.position.x, event.position.y], size, source_rect);
+        let at = map_pointer([event.position.x, event.position.y], size, source_rect);
         let hand = if event.id.0 == 1 { Hand::Left } else { Hand::Right };
         self.update_pointers(stream, |pointers| pointers.on_event(hand, event.kind, at, surface));
         at
@@ -1604,13 +1578,10 @@ mod tests {
         owner.on_cursor(2, Cursor { seq: 5, u: 0.2, v: 0.3, on: true });
         owner.on_cursor(2, Cursor { seq: 4, u: 0.9, v: 0.9, on: true });
         assert_eq!(owner.cursor(2), Some([0.2, 0.3]));
-        // Initial cursor position has not moved yet, so it does not claim loupe Priority 2 gaze.
-        assert_eq!(owner.recent_cursor(2, Duration::from_secs(2)), None);
         owner.on_cursor(2, Cursor { seq: 6, u: 0.25, v: 0.3, on: true });
-        assert_eq!(owner.recent_cursor(2, Duration::from_secs(2)), Some([0.25, 0.3]));
+        assert_eq!(owner.cursor(2), Some([0.25, 0.3]));
         owner.on_cursor(2, Cursor { seq: 7, u: 0.0, v: 0.0, on: false });
         assert_eq!(owner.cursor(2), None);
-        assert_eq!(owner.recent_cursor(2, Duration::from_secs(2)), None);
         assert_eq!(owner.cursor(1), None);
     }
 
@@ -1631,13 +1602,25 @@ mod tests {
     }
 
     #[test]
-    fn exit_from_display_panel_does_not_drop_active_hover_on_loupe() {
+    fn exit_from_display_panel_does_not_drop_active_hover_on_lifted_window() {
         let mut pointers = pointing(Hand::Right, [0.4, 0.4]);
-        pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.45, 0.45], PointerSurface::Loupe);
+        pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.45, 0.45], PointerSurface::Window(1));
         pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.4, 0.4], PointerSurface::Panel);
         assert_eq!(now(&pointers).hit, Some([0.45, 0.45]));
-        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.45, 0.45], PointerSurface::Loupe);
+        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.45, 0.45], PointerSurface::Window(1));
         assert_eq!(now(&pointers).hit, None);
+    }
+
+    #[test]
+    fn pointer_events_on_cropped_panel_map_linearly_into_crop_coordinates() {
+        let crop = Some([0.4, 0.2, 0.6, 0.4]);
+        let size = [800.0, 450.0];
+        assert_eq!(map_pointer([0.0, 0.0], size, crop), [0.4, 0.2]);
+        let mid = map_pointer([400.0, 225.0], size, crop);
+        assert!((mid[0] - 0.5).abs() < 1e-5 && (mid[1] - 0.3).abs() < 1e-5, "{mid:?}");
+        assert_eq!(map_pointer([800.0, 450.0], size, crop), [0.6, 0.4]);
+        let full = map_pointer([200.0, 225.0], size, None);
+        assert!((full[0] - 0.25).abs() < 1e-5 && (full[1] - 0.5).abs() < 1e-5, "{full:?}");
     }
 
     #[test]

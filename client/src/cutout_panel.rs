@@ -8,11 +8,10 @@
 //!   thumbstick while carrying, and removable on hover or from the hand menu.
 
 use crate::{
-    cutout::{cutouts, map_polygon_to_source_rect, overlay_geometry, spawn_pose_and_width, FinishedSelection, SelectionDraft, ShapeMode, CUTOUT_WIDTH_RANGE},
-    display_panel::{stick_lean, surface_size, RESIZE_SPEED},
+    cutout::{cutouts, overlay_geometry, spawn_pose_and_width, SelectionDraft, ShapeMode, CUTOUT_WIDTH_RANGE},
+    display_panel::{stick_lean, surface_point_pose, surface_size, RESIZE_SPEED},
     displays::displays,
     hover,
-    loupe::surface_point_pose,
     panel_layout::layer_rank,
     ui::{text_style, ACCENT_COLOR, KEY_COLOR, PANEL_COLOR, STOP_COLOR, TEXT_COLOR},
 };
@@ -46,7 +45,6 @@ pub fn CutoutOverlay(
     panel_pose: Pose,
     panel_size_m: [f32; 2],
     curve_radius: Option<f32>,
-    source_rect: Option<[f32; 4]>,
     active: bool,
 ) {
     if !active {
@@ -78,8 +76,8 @@ pub fn CutoutOverlay(
         overlay_mod = overlay_mod.curved(inner_r / METERS_PER_DP);
     }
 
-    let live_geom = remember(|| Rc::new(RefCell::new((panel_pose, panel_size_m, [width_dp, height_dp], curve_radius, source_rect)))).with(Clone::clone);
-    *live_geom.borrow_mut() = (panel_pose, panel_size_m, [width_dp, height_dp], curve_radius, source_rect);
+    let live_geom = remember(|| Rc::new(RefCell::new((panel_pose, panel_size_m, [width_dp, height_dp], curve_radius)))).with(Clone::clone);
+    *live_geom.borrow_mut() = (panel_pose, panel_size_m, [width_dp, height_dp], curve_radius);
 
     let drag_draft = draft.clone();
     let drag_geom = live_geom.clone();
@@ -103,7 +101,7 @@ pub fn CutoutOverlay(
                                     if let Some(hovered) = hover::hover_of(event.kind) {
                                         hover::set(hover::CUTOUT_OVERLAY, event.id.0, hovered);
                                     }
-                                    let (_, _, [w, h], _, _) = *drag_geom.borrow();
+                                    let (_, _, [w, h], _) = *drag_geom.borrow();
                                     let uv = [event.position.x / w, event.position.y / h];
                                     match event.kind {
                                         PointerEventKind::Down => {
@@ -122,14 +120,10 @@ pub fn CutoutOverlay(
                                             let finished = drag_draft.borrow_mut().finish();
                                             preview.set(Vec::new());
                                             if let Some(selection) = finished {
-                                                let (pose, size_m, _, radius, crop) = *drag_geom.borrow();
+                                                let (pose, size_m, _, radius) = *drag_geom.borrow();
                                                 let (spawn_pose, spawn_width) =
                                                     spawn_pose_and_width(&pose, size_m, radius, selection.bounds_uv);
-                                                let host_selection = FinishedSelection {
-                                                    polygon_uv: map_polygon_to_source_rect(&selection.polygon_uv, crop),
-                                                    bounds_uv: selection.bounds_uv,
-                                                };
-                                                let req = cutouts().prepare_request(stream, host_selection, spawn_pose, spawn_width);
+                                                let req = cutouts().prepare_request(stream, selection, spawn_pose, spawn_width);
                                                 displays().request_cutout(req);
                                             }
                                         }
