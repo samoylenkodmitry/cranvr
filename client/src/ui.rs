@@ -266,8 +266,8 @@ fn Client() {
                 if let Some(models) = &controller_models {
                     let hands = [XrHand::Left, XrHand::Right].map(|hand| models.hand(hand));
                     let before = hands.map(|hand| hand.is_enabled());
-                    let scene = crate::models::Scene { game_runs: now.game_runs, beams, pointing: crate::hover::hands(), carrying: crate::hover::handle_held() };
-                    let wanted = crate::models::shown(hub().controls().models_in_game, scene, before);
+                    let scene = crate::models::Scene { game_runs: now.game_runs, beams, pointing: crate::hover::hands(), handle: crate::hover::handle_active() };
+                    let wanted = crate::models::shown(hub().controls().models_in_game, scene);
                     for (((name, hand), want), had) in ["left", "right"].into_iter().zip(hands).zip(wanted).zip(before) {
                         if want != had {
                             log::info!("the {name} controller's model {}", if want { "shows" } else { "hides" });
@@ -390,7 +390,7 @@ fn Client() {
         let ball_3d = interface.is_3d() && (models_drawn || menu_open.get());
         let look = hand_menu::Look { interface, ball_3d, theme: view.theme, room: view.room };
         HandPanels(hand, (view.open, look), view.controls, snapshot.get().state == LinkState::Streaming);
-        crate::record_gem::RecordGem(hand, view.theme);
+        crate::record_gem::RecordGem(hand, view.theme, backdrop.get().game_runs);
     }
 }
 
@@ -769,7 +769,9 @@ fn held_hands(hold: &mut PanelHold, frame: &cranpose_xr::XrFrame, now: u64, menu
         return [false; 2];
     }
     let hover = hover::hands();
-    if hover[0] || hover[1] {
+    let handle = [frame.handle(XrHand::Left), frame.handle(XrHand::Right)];
+    hover::set_handles(handle);
+    if hover[0] || hover[1] || handle[0].is_some() || handle[1].is_some() {
         hover::mark(now / 1_000_000);
     }
     let trigger = |hand: XrHand| match frame.pointer(hand) {
@@ -780,7 +782,7 @@ fn held_hands(hold: &mut PanelHold, frame: &cranpose_xr::XrFrame, now: u64, menu
     let held = hold.update(&HoldFrame {
         time: frame.predicted_display_time,
         hover,
-        handle: hover::handle_held(),
+        handle,
         trigger: [trigger(XrHand::Left), trigger(XrHand::Right)],
         menu_workers,
     });

@@ -26,7 +26,7 @@ use crate::{
 use cranpose::{prelude::*, text::FontWeight, PointerEventKind};
 use cranpose_xr::{
     MovePolicy, Pose, ResizeLimits, ResizePolicy, SpatialExternalSurface, SpatialExternalSurfaceView, SpatialFrameEffect,
-    SpatialMoveEventType, SpatialPanel, SpatialResizeEventType, StereoMode, SubspaceModifier, SurfacePlacement, XrFrame,
+    SpatialMoveEventType, SpatialPanel, StereoMode, SubspaceModifier, SurfacePlacement, XrFrame,
     METERS_PER_DP,
 };
 use cranvr_common::controls::Hand as ControlHand;
@@ -374,7 +374,6 @@ pub fn LiftedWindowPanel(window_id: u32, parent_pose: Pose, parent_shown: bool) 
         .maximum_size(largest[0], largest[1])
         .maintain_aspect_ratio(true);
     let resize = ResizePolicy::custom(move |event| {
-        hover::set_handle(event.event_type != SpatialResizeEventType::End);
         width.set((event.size[0] * METERS_PER_DP).clamp(WIDTH_RANGE[0], WIDTH_RANGE[1]));
     });
     let modifier = SubspaceModifier::new()
@@ -383,7 +382,6 @@ pub fn LiftedWindowPanel(window_id: u32, parent_pose: Pose, parent_shown: bool) 
         .with_pose(pose.get_non_reactive())
         .movable_with(MovePolicy::system(move |event| {
             let ended = event.event_type == SpatialMoveEventType::End;
-            hover::set_handle(!ended);
             carrying.set(!ended);
             pose.set(event.pose);
         }));

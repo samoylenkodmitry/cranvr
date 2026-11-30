@@ -1,4 +1,4 @@
-//! Which panels of the app each hand's pointer is over.
+//! Which panels of the app each hand's pointer is over, and each hand's panel handle state.
 //!
 //! The rule for the hands that the app holds back from the game (`hold.rs`) needs to know which
 //! hand's ray is on a panel of the app. Cranpose gives each hand a pointer of its own. A pointer event
@@ -10,16 +10,15 @@
 //! An event with another id comes from the window's mouse or from a Cranpose that has one pointer.
 //! It counts for both hands: the app cannot tell which hand points, so it holds back both.
 //!
-//! A grab of a panel's handle (the sphere under it, the sphere at its corner) is not a hover: Cranpose
-//! reports the grab's start and end only, and not the hand. The panels note them with [`set_handle`],
-//! and the hold takes the hands whose triggers are down for the hands that carry. The pull that starts a
-//! grab still leaks to the game: the trigger rises before the grab's start, and the app is told of no
-//! ray on a handle. That is a gap of Cranpose's API (see `hold.rs`).
+//! Each hand's move/resize handle state (`Hovered`, `Pressed`, `Carrying`, `Resizing`) comes directly
+//! from `XrFrame::handle(hand)` in the headset frame loop and is recorded via [`set_handles`] so UI
+//! consumers (such as controller-model visibility) can read it without locks.
 //!
 //! The registry is a set of bits in atomics, so the headset's frame loop reads it without a lock.
 
 use cranpose::{prelude::*, PointerEventKind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cranpose_xr::HandleState;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// The names of the panels, as bit numbers
 pub const CONSOLE: u32 = 0;
@@ -41,10 +40,36 @@ pub const POINTER_MENU: u32 = 20;
 /// The panels that each pointer is over: the left hand's, the right hand's and the one that names no
 /// hand
 static HOVERED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-/// A controller holds a panel by its handle
-static HANDLE: AtomicBool = AtomicBool::new(false);
+/// Each hand's handle state from the last headset frame, left then right.
+static HANDLES: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
 /// When a pointer was last over a panel, in milliseconds on the headset's clock, or 0
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+const HANDLE_NONE: u8 = 0;
+const HANDLE_HOVERED: u8 = 1;
+const HANDLE_PRESSED: u8 = 2;
+const HANDLE_CARRYING: u8 = 3;
+const HANDLE_RESIZING: u8 = 4;
+
+fn encode_handle(state: Option<HandleState>) -> u8 {
+    match state {
+        None => HANDLE_NONE,
+        Some(HandleState::Hovered) => HANDLE_HOVERED,
+        Some(HandleState::Pressed) => HANDLE_PRESSED,
+        Some(HandleState::Carrying) => HANDLE_CARRYING,
+        Some(HandleState::Resizing) => HANDLE_RESIZING,
+    }
+}
+
+fn decode_handle(raw: u8) -> Option<HandleState> {
+    match raw {
+        HANDLE_HOVERED => Some(HandleState::Hovered),
+        HANDLE_PRESSED => Some(HandleState::Pressed),
+        HANDLE_CARRYING => Some(HandleState::Carrying),
+        HANDLE_RESIZING => Some(HandleState::Resizing),
+        _ => None,
+    }
+}
 
 /// The slot of a pointer: 0 for the left hand, 1 for the right hand and 2 for any other pointer.
 fn slot_of(pointer: u64) -> usize {
@@ -73,14 +98,20 @@ pub fn clear_panel(id: u32) {
     }
 }
 
-/// Notes that a controller holds a panel by its handle, or lets go.
-pub fn set_handle(held: bool) {
-    HANDLE.store(held, Ordering::Relaxed);
+/// Records each hand's panel handle state from `XrFrame`, left then right.
+pub fn set_handles(handles: [Option<HandleState>; 2]) {
+    HANDLES[0].store(encode_handle(handles[0]), Ordering::Relaxed);
+    HANDLES[1].store(encode_handle(handles[1]), Ordering::Relaxed);
 }
 
-/// Whether a controller holds a panel by its handle.
-pub fn handle_held() -> bool {
-    HANDLE.load(Ordering::Relaxed)
+/// Each hand's panel handle state from the last headset frame, left then right.
+pub fn handles() -> [Option<HandleState>; 2] {
+    [decode_handle(HANDLES[0].load(Ordering::Relaxed)), decode_handle(HANDLES[1].load(Ordering::Relaxed))]
+}
+
+/// Whether each hand is hovering or holding a panel handle, left then right.
+pub fn handle_active() -> [bool; 2] {
+    handles().map(|state| state.is_some())
 }
 
 /// Notes that a pointer is over a panel at `now_ms`. The frame loop calls it for each frame in which
@@ -119,12 +150,12 @@ pub fn on_menu() -> bool {
     HOVERED.iter().any(|slot| slot.load(Ordering::Relaxed) & MENU_BITS != 0)
 }
 
-/// Forgets every hover: the app lost the input focus, so no pointer points at anything.
+/// Forgets every hover and handle state: the app lost the input focus, so no pointer points at anything.
 pub fn clear() {
     for slot in &HOVERED {
         slot.store(0, Ordering::Relaxed);
     }
-    HANDLE.store(false, Ordering::Relaxed);
+    set_handles([None, None]);
 }
 
 /// What a pointer event does to the hover of a panel: `Some(true)` while the pointer is over it,
@@ -179,59 +210,5 @@ pub fn hover_modifier(id: u32) -> Modifier {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_hand_has_its_own_hover_and_an_unnamed_pointer_counts_for_both() {
-        clear();
-        assert_eq!(hands(), [false, false]);
-        // The right hand's pointer is over the menu
-        set(MENU, 2, true);
-        assert_eq!(hands(), [false, true]);
-        // The left hand's pointer is over a display
-        set(DISPLAY + 2, 1, true);
-        assert_eq!(hands(), [true, true]);
-        set(MENU, 2, false);
-        assert_eq!(hands(), [true, false]);
-        set(DISPLAY + 2, 1, false);
-        assert_eq!(hands(), [false, false]);
-        // The window's mouse names no hand: both hands count as hovering while it is over a panel
-        set(STRIP, 0, true);
-        assert_eq!(hands(), [true, true]);
-        clear_panel(STRIP);
-        assert_eq!(hands(), [false, false]);
-        set(STATS, 2, true);
-        clear();
-        assert_eq!(hands(), [false, false]);
-        // The menu and its ball do not count as other panels
-        set(MENU, 1, true);
-        assert!(on_menu() && hands_off_menu() == [false, false] && hands() == [true, false]);
-        set(CONNECTION, 2, true);
-        assert_eq!(hands_off_menu(), [false, true]);
-        clear();
-        assert!(!on_menu());
-        assert_eq!(idle_for(5000), None);
-        mark(1000);
-        assert_eq!(idle_for(5000), Some(std::time::Duration::from_secs(4)));
-    }
-
-    #[test]
-    fn a_handle_that_a_controller_holds_is_noted_apart() {
-        clear();
-        assert!(!handle_held());
-        set_handle(true);
-        assert!(handle_held() && hands() == [false, false]);
-        clear();
-        assert!(!handle_held());
-    }
-
-    #[test]
-    fn an_event_says_that_the_pointer_is_over_the_panel_until_it_exits() {
-        assert_eq!(hover_of(PointerEventKind::Enter), Some(true));
-        assert_eq!(hover_of(PointerEventKind::Move), Some(true));
-        assert_eq!(hover_of(PointerEventKind::Down), Some(true));
-        assert_eq!(hover_of(PointerEventKind::Exit), Some(false));
-        assert_eq!(hover_of(PointerEventKind::Scroll), None);
-    }
-}
+#[path = "tests/hover.rs"]
+mod tests;

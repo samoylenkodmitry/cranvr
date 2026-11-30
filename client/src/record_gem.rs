@@ -13,10 +13,10 @@
 //! A line beside the gem also shows the Mac's notes for 3 s, such as "Saved: NAME", and "Starting..."
 //! or "Stopping..." after a press until the Mac's state changes. A link that ends while a recording
 //! runs leaves the headset's recorder recording: the gem stays red, and a press says that the Mac
-//! saves the recording once the link is back. The gem shows in games too, as the
-//! ball does, and hides while neither the left controller nor the left hand is tracked. A hidden gem
-//! composes nothing. The hand menu's row "Record what I see" and the Mac window's Record button
-//! share the state.
+//! saves the recording once the link is back. During a game the gem hides unless a recording is
+//! running, so an idle game keeps zero gem layers and zero GPU work; it also hides while neither
+//! the left controller nor the left hand is tracked. A hidden gem composes nothing. The hand menu's
+//! row "Record what I see" and the Mac window's Record button share the state.
 
 use crate::{
     console::Theme,
@@ -98,14 +98,25 @@ pub fn gem_state() -> Option<Recording> {
     hub().recording().or_else(|| hub().recording_lost().then(|| Recording { running: true, blocked: Some(LINK_LOST.into()), ..Default::default() }))
 }
 
+/// Whether the gem composes its 3D hologram and note panel. During a game it shows only while a
+/// recording runs so an idle game keeps zero gem layers, unless the `record_gem` launch extra
+/// explicitly forces it on or off.
+pub fn should_show(in_game: bool, running: bool, forced: Option<bool>) -> bool {
+    match forced {
+        Some(show) => show,
+        None => !in_game || running,
+    }
+}
+
 /// The gem and its line, on the left controller or the left hand while one is tracked.
 #[composable]
-pub fn RecordGem(state: HandState, theme: Theme) {
+pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
     if !local_spatial_capabilities().current().is_spatial_ui_enabled() {
         return;
     }
-    // A launch may leave the gem out, for a measure of what it costs
-    if launch::args().boolean("record_gem") == Some(false) {
+    // A launch may force the gem on or off, for a measure of what it costs
+    let forced = launch::args().boolean("record_gem");
+    if forced == Some(false) {
         return;
     }
     let anchor = if launch::args().string("hand_anchor") == Some("view") {
@@ -158,6 +169,9 @@ pub fn RecordGem(state: HandState, theme: Theme) {
             }
         }
     });
+    if !should_show(in_game, running, forced) {
+        return;
+    }
     let glass = hologram_ui::colors(theme).glass;
     key(anchor, move || {
         let (target, at, turn) = place(anchor);

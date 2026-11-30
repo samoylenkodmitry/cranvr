@@ -1,0 +1,69 @@
+use super::*;
+use cranpose_xr::HandleState;
+
+#[test]
+fn each_hand_has_its_own_hover_and_an_unnamed_pointer_counts_for_both() {
+    clear();
+    assert_eq!(hands(), [false, false]);
+    // The right hand's pointer is over the menu
+    set(MENU, 2, true);
+    assert_eq!(hands(), [false, true]);
+    // The left hand's pointer is over a display
+    set(DISPLAY + 2, 1, true);
+    assert_eq!(hands(), [true, true]);
+    set(MENU, 2, false);
+    assert_eq!(hands(), [true, false]);
+    set(DISPLAY + 2, 1, false);
+    assert_eq!(hands(), [false, false]);
+    // The window's mouse names no hand: both hands count as hovering while it is over a panel
+    set(STRIP, 0, true);
+    assert_eq!(hands(), [true, true]);
+    clear_panel(STRIP);
+    assert_eq!(hands(), [false, false]);
+    set(STATS, 2, true);
+    clear();
+    assert_eq!(hands(), [false, false]);
+    // The menu and its ball do not count as other panels
+    set(MENU, 1, true);
+    assert!(on_menu() && hands_off_menu() == [false, false] && hands() == [true, false]);
+    set(CONNECTION, 2, true);
+    assert_eq!(hands_off_menu(), [false, true]);
+    clear();
+    assert!(!on_menu());
+    assert_eq!(idle_for(5000), None);
+    mark(1000);
+    assert_eq!(idle_for(5000), Some(std::time::Duration::from_secs(4)));
+}
+
+#[test]
+fn each_hand_handle_state_round_trips_and_clears_independently() {
+    clear();
+    assert_eq!(handles(), [None, None]);
+    assert_eq!(handle_active(), [false, false]);
+
+    set_handles([Some(HandleState::Hovered), Some(HandleState::Pressed)]);
+    assert_eq!(handles(), [Some(HandleState::Hovered), Some(HandleState::Pressed)]);
+    assert_eq!(handle_active(), [true, true]);
+    assert_eq!(hands(), [false, false]);
+
+    set_handles([Some(HandleState::Carrying), None]);
+    assert_eq!(handles(), [Some(HandleState::Carrying), None]);
+    assert_eq!(handle_active(), [true, false]);
+
+    set_handles([None, Some(HandleState::Resizing)]);
+    assert_eq!(handles(), [None, Some(HandleState::Resizing)]);
+    assert_eq!(handle_active(), [false, true]);
+
+    clear();
+    assert_eq!(handles(), [None, None]);
+    assert_eq!(handle_active(), [false, false]);
+}
+
+#[test]
+fn an_event_says_that_the_pointer_is_over_the_panel_until_it_exits() {
+    assert_eq!(hover_of(PointerEventKind::Enter), Some(true));
+    assert_eq!(hover_of(PointerEventKind::Move), Some(true));
+    assert_eq!(hover_of(PointerEventKind::Down), Some(true));
+    assert_eq!(hover_of(PointerEventKind::Exit), Some(false));
+    assert_eq!(hover_of(PointerEventKind::Scroll), None);
+}
