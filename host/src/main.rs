@@ -577,7 +577,6 @@ fn main() {
             .unwrap();
     }
 
-    realtime_thread();
     let mut watch = network::StreamWatch::default();
     // Hands, body, face and eyes between the headset and the game (tracking.rs)
     let mut tracking = tracking::Hub::new(Arc::clone(&link), Arc::clone(&headset), options.hand_controllers);
@@ -952,7 +951,7 @@ const MAX_IN_FLIGHT: usize = 2;
 
 /// Asks macOS to schedule this thread before ordinary work (and to run the GPU work it submits
 /// sooner). Without it, a busy Mac delays the frame threads and the stream drops frames.
-pub(crate) fn realtime_thread() {
+fn realtime_thread() {
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
     }

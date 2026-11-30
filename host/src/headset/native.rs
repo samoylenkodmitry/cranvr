@@ -693,7 +693,6 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
 }
 
 fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::message::StreamParams, views: ProtoViews, peer: SocketAddr) {
-    crate::realtime_thread();
     let negotiated = Negotiated {
         eye_width: stream.eye_size[0],
         eye_height: stream.eye_size[1],
@@ -724,7 +723,6 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
         scope.spawn(|| ping_loop(session));
         if session.link.duplex.has_udp() {
             scope.spawn(|| {
-                crate::realtime_thread();
                 session.link.duplex.read_udp(|incoming| handle(shared, session, incoming));
             });
         }
