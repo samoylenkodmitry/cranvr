@@ -81,4 +81,8 @@ runtime/scripts/test-dxmt.zsh
 print "Building the DXMT fork"
 runtime/scripts/build-dxmt-fork.zsh
 
+print "Checking embedded Metal library versions"
+python3 "${cranvr}/scripts/metallib-check.py" --require-embedded "${dir}/runtime/build/dxmt/fork-install/x86_64-windows/d3d11.dll"
+python3 "${cranvr}/scripts/metallib-check.py" "${dir}/runtime/build/dxmt/fork-install"
+
 print "Done. Next: scripts/setup-wine.sh ${dir}"

@@ -79,6 +79,12 @@ for source in "${runtime}"/pe/*.{cpp,hpp,h}(N) "${runtime}"/CMakeLists.txt; do
         exit 1
     fi
 done
+for source in "${cranvr}"/third_party/basaltvr/patches/dxmt/*.patch; do
+    if [[ ${source} -nt ${fork}/x86_64-windows/d3d11.dll ]]; then
+        print -u2 "${source:t} is newer than d3d11.dll. Run scripts/build-basaltvr.sh first."
+        exit 1
+    fi
+done
 
 for f in "${oc_build}/bin/vrclient_x64.dll" "${oc_build}/bin/openvr_smoke.exe" "${oc_build}/bin/version.txt" "${oc_src}/.git"; do
     if [[ ! -e ${f} ]]; then
@@ -157,6 +163,8 @@ for dll in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
 done
 cp "${fork}/x86_64-unix/winemetal.so" "${root}/engine/lib/wine/x86_64-unix/winemetal.so"
 cp "${fork}/x86_64-unix/winemetal.so" "${root}/dxmt/x86_64-unix/winemetal.so"
+python3 "${cranvr}/scripts/metallib-check.py" --require-embedded "${root}/dxmt/x86_64-windows/d3d11.dll"
+python3 "${cranvr}/scripts/metallib-check.py" "${root}/dxmt" "${root}/engine"
 
 print "Copying the OpenXR runtime"
 for f in basalt_openxr.dll basalt_openxr.json loader_smoke.exe d3d11_runtime_smoke.exe tracking_smoke.exe hand_interaction_smoke.exe \
@@ -352,7 +360,7 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
     print
     print -r -- "- Wine 11.10: Gcenx's macOS build, https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.10 (LGPL 2.1 or later; source at https://gitlab.winehq.org/wine/wine/-/tags/wine-11.10). Unchanged, apart from DXMT's DLLs and the patched Wine files (next line)."
     print -r -- "- wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so of Wine 11.10 (LGPL 2.1 or later), built from https://gitlab.winehq.org/wine/wine at the tag wine-11.10, commit ${wine_commit}, with cranvr's patches 0001 (the HLSL intrinsic isnan in vkd3d-shader), 0002 (a core OpenGL context for a request of the compatibility profile), 0003 (legacy GLSL in a core context), 0004 (wininet's handles closed on several threads), 0005 (memory above 4 GB for a program with high-entropy addresses on macOS), 0006 (an unlocked local session for SteamVR), 0007 (DwmGetDxSharedSurface for SteamVR's dashboard), 0008 (the capture device \"cranvr microphone\", which records the headset's microphone, a Mac input device or silence), 0009 (a Vulkan image on a Metal texture of an IOSurface), 0010 (a core context for a versionless wglCreateContext, with CRANVR_GL_LEGACY=1 to keep legacy OpenGL 2.1) and 0011 (core-profile GL_EXTENSIONS, default VAO 0, client-side vertex/index arrays and a fixed-function hint). They replace the files in the engine, and the DLLs also in the Wine prefix. Their source, the patches and the build are in SOURCE/wine-source.tar.xz of this archive and in the file cranvr-wine-source.tar.xz of the release. wine-patched/hlsl_compile.exe, wine-patched/gl_compat_check.exe, wine-patched/far_jump_check.exe, wine-patched/stack_sample_check.exe, wine-patched/session_check.exe, wine-patched/microphone_check.exe and wine-patched/metal_texture_check.exe are cranvr's own test programs (MIT)."
-    print -r -- "- DXMT v0.80 (MIT), https://github.com/3Shain/dxmt, with BasaltVR's patches 0001 to 0004 and cranvr's patches 0005 to 0024. Tree commit ${dxmt_commit}."
+    print -r -- "- DXMT v0.80 (MIT), https://github.com/3Shain/dxmt, with BasaltVR's patches 0001 to 0004 and cranvr's patches 0005 to 0025. Tree commit ${dxmt_commit}."
     print -r -- "- steamvr-driver/: cranvr's SteamVR driver (MIT), built from steamvr/driver_cranvr.cpp of cranvr with MinGW-w64. It includes Valve's openvr_driver.h of OpenVR 2.15.6 (BSD 3-Clause, LICENSES/SteamVR-driver-OpenVR-headers-BSD-3-Clause.txt). SteamVR itself is not part of this archive: it comes from the user's Steam library."
     print -r -- "- BasaltVR (MIT), https://github.com/Stooovie/BasaltVR at ${basalt_commit}, with cranvr's runtime patches."
     print -r -- "- The OpenXR SDK loader in the runtime's checks (Apache 2.0)."
@@ -370,7 +378,8 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
     print "their objects. Patch 0021 opens a shared fence in another process. Patch 0022 makes another process's GPU wait for"
     print "the flushed writes of a shared texture without a keyed mutex. Patch 0023 keeps a shared resource's device for its"
     print "allocation, so a resource that outlives its device frees the allocation through it. Patch 0024 writes the Metal"
-    print "shaders' metadata without the paths of the Mac that built them. cranvr's runtime patches add the headset's refresh rate,"
+    print "shaders' metadata without the paths of the Mac that built them. Patch 0025 compiles DXMT's internal command shaders"
+    print "for Metal 3.1 on macOS 14.0 so builds on newer macOS run on macOS 14 and 15. cranvr's runtime patches add the headset's refresh rate,"
     print "a view size per game, an optional limit of one slice per swapchain, a separate aim pose for each"
     print "controller and the tracking of hands, body, face and eyes (XR_EXT_hand_tracking, XR_FB_body_tracking,"
     print "XR_META_body_tracking_full_body, XR_FB_face_tracking2 and XR_EXT_eye_gaze_interaction). Patch 0006"
@@ -396,6 +405,25 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
 } > "${root}/SOURCES.md"
 
 print -r -- "${version}" > "${root}/VERSION"
+
+python3 - "${root}" <<'PY'
+import os, sys
+root = sys.argv[1]
+hits = []
+for dirpath, _dirnames, filenames in os.walk(root):
+    if os.path.relpath(dirpath, root).startswith("SOURCE"):
+        continue
+    for name in sorted(filenames):
+        full = os.path.join(dirpath, name)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        with open(full, "rb") as f:
+            if b"/Users/" in f.read():
+                hits.append(os.path.relpath(full, root))
+if hits:
+    print("FAIL: build host path (/Users/) found in game support files:", ", ".join(hits), file=sys.stderr)
+    sys.exit(1)
+PY
 
 archive=${out}/cranvr-game-support-macos.tar.xz
 print "Packing ${archive:t} (this takes a few minutes)"
