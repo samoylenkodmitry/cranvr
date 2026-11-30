@@ -56,7 +56,7 @@ Press the gem above your left hand to start a recording. The gem glows red while
 
 ## Build from source
 
-[docs/README.md](docs/README.md) lists the developer documentation: the build, the parts, the protocol, the games and the tests. [AGENTS.md](AGENTS.md) holds the rules for work on the code.
+[docs/README.md](docs/README.md) lists the developer documentation: the build, the parts, the protocol, the games and the tests. [AGENTS.md](AGENTS.md) holds the rules for work on the code. [docs/privacy.md](docs/privacy.md) holds the privacy policy.
 
 ## License
 

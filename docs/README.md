@@ -15,5 +15,6 @@ The text of a file names a section of another file in quotes, such as "Foveated 
 | [status.md](status.md) | Not tested yet, Next steps |
 | [quest-first-run.md](quest-first-run.md) | A first run with Steam and Beat Saber, step by step |
 | [release.md](release.md) | Releases of the Mac app, the game support and the headset app |
+| [privacy.md](privacy.md) | Privacy policy |
 | [cranpose-xr.md](cranpose-xr.md) | What cranvr needs from Cranpose's XR layer |
 | [plan.md](plan.md) | The plan |
