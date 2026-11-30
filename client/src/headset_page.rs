@@ -65,6 +65,10 @@ fn request_of(action: MenuAction) -> Option<(&'static str, Option<String>)> {
         MenuAction::DropWindow(window_id) => Some(("headset.drop_window", Some(window_id.to_string()))),
         MenuAction::ToggleCurve(stream) => Some(("headset.curve", display(stream))),
         MenuAction::StepDisplaySize(stream) => Some(("headset.size", display(stream))),
+        MenuAction::StartCutout(stream) => Some(("headset.cutout", display(stream))),
+        MenuAction::ToggleCutout(id) => Some(("headset.cutout_toggle", Some(id.to_string()))),
+        MenuAction::RemoveCutout(id) => Some(("headset.cutout_remove", Some(id.to_string()))),
+        MenuAction::ClearCutouts => Some(("headset.cutouts_clear", None)),
         // The Mac's window has its own Record button
         MenuAction::OpenPage(_) | MenuAction::ToggleRecording => None,
     }
@@ -158,6 +162,10 @@ pub fn remote(request: &Request) -> Option<Remote> {
         "headset.drop_window" => Remote::Menu(MenuAction::DropWindow(subject.as_deref()?.parse().ok()?)),
         "headset.curve" => Remote::Menu(MenuAction::ToggleCurve(display()?)),
         "headset.size" => Remote::Menu(MenuAction::StepDisplaySize(display()?)),
+        "headset.cutout" => Remote::Menu(MenuAction::StartCutout(display()?)),
+        "headset.cutout_toggle" => Remote::Menu(MenuAction::ToggleCutout(subject.as_deref()?.parse().ok()?)),
+        "headset.cutout_remove" => Remote::Menu(MenuAction::RemoveCutout(subject.as_deref()?.parse().ok()?)),
+        "headset.cutouts_clear" => Remote::Menu(MenuAction::ClearCutouts),
         "headset.menu" => Remote::OpenMenu,
         "headset.disconnect" => Remote::Disconnect,
         "headset.exit" => Remote::Exit,

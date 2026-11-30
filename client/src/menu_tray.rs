@@ -108,13 +108,29 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
             delay(MENU_POLL).await;
         }
     });
+    let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
+    let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
     let adding = rememberMutableStateOf(|| None::<Adding>);
+    LaunchedEffect((), async move |_| {
+        let mut cutout_gen = crate::cutout::cutouts().generation();
+        loop {
+            let next = crate::cutout::cutouts().generation();
+            if next != cutout_gen {
+                cutout_gen = next;
+                cutout_list.set(crate::cutout::cutouts().summaries());
+                cutout_note.set(crate::cutout::cutouts().notice());
+            }
+            delay(MENU_POLL).await;
+        }
+    });
     let layout = state.layout.get();
     let wishes = crate::displays::wishes_of(&layout);
     let displays_view = view.get();
     let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
     let listed = pages.get();
     let recorded = recording.get();
+    let cutouts_now = cutout_list.get();
+    let note_now = cutout_note.get();
     let input = MenuInput {
         layout: &layout,
         console_open,
@@ -127,6 +143,8 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
         recording: recorded.as_ref(),
         loupe: state.loupe.get(),
         shapes: state.shapes.get(),
+        cutouts: &cutouts_now,
+        cutout_notice: note_now.as_deref(),
     };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::ThreeD);

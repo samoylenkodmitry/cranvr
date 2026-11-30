@@ -163,7 +163,7 @@ pub fn DisplayPointerMenu(
     });
     let current_target = target.get();
     let liftable = offers_lift(current_target.as_ref(), stream).then_some(current_target).flatten();
-    let height_dp = if liftable.is_some() { 268.0 } else { 156.0 };
+    let height_dp = if liftable.is_some() { 324.0 } else { 212.0 };
     let pose = pointer_menu_pose(&panel_pose, panel_size_m, curve_radius, at);
     let modifier = SubspaceModifier::new()
         .size(POINTER_MENU_WIDTH_DP, height_dp)
@@ -231,6 +231,18 @@ pub fn DisplayPointerMenu(
                                 Text("Zoom", Modifier::empty(), text_style(20.0, TEXT_COLOR, Some(FontWeight::BOLD)));
                             },
                         );
+                    },
+                );
+                Button(
+                    Modifier::empty().fill_max_width().height(46.0).background(ACCENT_COLOR).rounded_corners(12.0),
+                    ButtonSpec::default(),
+                    move || {
+                        displays().clear_window_target();
+                        crate::cutout::cutouts().start_selecting(stream);
+                        menu_at.set(None);
+                    },
+                    || {
+                        Text("Cut out", Modifier::empty(), text_style(20.0, TEXT_COLOR, Some(FontWeight::BOLD)));
                     },
                 );
                 Button(

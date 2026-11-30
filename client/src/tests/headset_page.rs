@@ -24,6 +24,8 @@ fn input_rows(layout: &Layout, displays: &DisplaysView) -> Vec<MenuRow> {
         recording: None,
         loupe: LoupeMode::Off,
         shapes: Default::default(),
+        cutouts: &[],
+        cutout_notice: None,
     })
 }
 

@@ -462,6 +462,7 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, shapes: Muta
     // recomposes immediately even when `loupe_shown` is already true.
     let surface_gen = rememberMutableStateOf(|| 0u64);
     let pointer_menu = rememberMutableStateOf(|| None::<[f32; 2]>);
+    let cutout_active = rememberMutableStateOf(move || crate::cutout::cutouts().selecting_stream() == Some(stream));
     let ray_hits = remember(RayHitsHandle::default).with(Clone::clone);
     let panel_hooks = SurfaceHooks { crop: panel_crop.clone(), placement: panel_placement.clone(), surface_gen, ray_hits: ray_hits.clone(), pointer_menu };
     let trackers = remember(|| Rc::new(RefCell::new((LoupeTracker::default(), ZoomTracker::default())))).with(Clone::clone);
@@ -497,7 +498,15 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, shapes: Muta
             if pointer_menu.get_non_reactive().is_some() {
                 pointer_menu.set(None);
             }
+            if cutout_active.get_non_reactive() {
+                cutout_active.set(false);
+                crate::cutout::cutouts().cancel_selecting();
+            }
             return;
+        }
+        let want_cutout = crate::cutout::cutouts().selecting_stream() == Some(stream);
+        if cutout_active.get_non_reactive() != want_cutout {
+            cutout_active.set(want_cutout);
         }
         if carrying.get_non_reactive() {
             // The thumbstick's forward lean moves a carried panel away in Cranpose. Its lean across
@@ -574,7 +583,7 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, shapes: Muta
             }
         }
 
-        let next_loupe = if mode == LoupeMode::Loupe && !carrying.get_non_reactive() {
+        let next_loupe = if mode == LoupeMode::Loupe && !carrying.get_non_reactive() && !cutout_active.get_non_reactive() {
             let display_px = displays().picture_size(stream);
             head_in_subspace.and_then(|head| {
                 state
@@ -610,6 +619,7 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, shapes: Muta
     if display_filter::steps_through() {
         FilterSteps(filter);
     }
+    let cutout_crop = panel_hooks.crop.get();
     RoomSurface(stream, name, (pose, shapes, carrying), view.aspect, filter, panel_hooks);
     LoupeLayer(stream, loupe_shown, filter, loupe_live, surface_gen, ray_hits);
     let shape = shapes.get()[slot_index];
@@ -617,6 +627,7 @@ pub fn RoomDisplay(stream: u8, loupe_mode: MutableState<LoupeMode>, shapes: Muta
     let panel_size_m = surface_size(shape.width, view.aspect).map(|dp| dp * METERS_PER_DP);
     let curve_radius = radius_for(&panel_pose, shape.width, shape.curved);
     DisplayPointerMenu(stream, panel_pose, panel_size_m, curve_radius, pointer_menu, loupe_mode);
+    crate::cutout_panel::CutoutOverlay(stream, panel_pose, panel_size_m, curve_radius, cutout_crop, cutout_active.get());
     if !displays().cursor_in_video(stream) && launch::args().string("cursor") != Some("none") {
         CursorRing(pose, shapes, slot_index, cursor, view.aspect, cursor_crop);
     }

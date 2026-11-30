@@ -36,6 +36,12 @@ pub const KEYBOARD: u32 = 7;
 pub const DISPLAY: u32 = 8;
 /// The display panel's floating pointer menu (`window_panel.rs`)
 pub const POINTER_MENU: u32 = 20;
+/// The display cutout selection overlay (`cutout_panel.rs`)
+pub const CUTOUT_OVERLAY: u32 = 21;
+/// The cutout selection toolbar (`cutout_panel.rs`)
+pub const CUTOUT_BAR: u32 = 22;
+/// Floating cutout screenshot pieces (`cutout_panel.rs`, bits 24..31)
+pub const CUTOUT_PIECE: u32 = 24;
 
 /// The panels that each pointer is over: the left hand's, the right hand's and the one that names no
 /// hand
@@ -89,6 +95,12 @@ pub fn set(id: u32, pointer: u64, hovered: bool) {
     if id == GEM && (before & bit != 0) != hovered {
         log::info!("{} pointer {} the gem that records", ["the left", "the right", "a"][slot_of(pointer)], if hovered { "rests on" } else { "leaves" });
     }
+}
+
+/// Whether any pointer is over the panel `id`.
+pub fn is_panel_hovered(id: u32) -> bool {
+    let bit = 1u64 << id;
+    HOVERED.iter().any(|slot| slot.load(Ordering::Relaxed) & bit != 0)
 }
 
 /// Ends the hover of the panel `id` for every pointer: the panel left the composition.

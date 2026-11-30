@@ -1389,6 +1389,7 @@ dependencies = [
  "cranvr-proto",
  "env_logger",
  "log",
+ "png",
  "serde_json",
 ]
 

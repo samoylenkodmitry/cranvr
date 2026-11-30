@@ -25,8 +25,8 @@ use crate::{
     window_list::{self, DisplayRect},
 };
 use cranvr_proto::message::{
-    display_index, display_stream, window_index, window_stream, DesktopWish, DisplayInfo, DisplayList, DisplayRequest, HostMsg, LiftedWindow,
-    Mouse, WindowRequest, WindowTarget, DESKTOP_STREAM, MAX_DISPLAYS, MAX_WINDOWS,
+    display_index, display_stream, window_index, window_stream, CutoutImage, CutoutRequest, DesktopWish, DisplayInfo, DisplayList, DisplayRequest,
+    HostMsg, LiftedWindow, Mouse, WindowRequest, WindowTarget, DESKTOP_STREAM, MAX_DISPLAYS, MAX_WINDOWS,
 };
 use log::{info, warn};
 use std::{
@@ -505,6 +505,79 @@ impl Displays {
             self.sync_crops();
             session.link.duplex.send_control(&HostMsg::Windows(proto)).ok();
         }
+    }
+
+    /// Cuts a free-style polygon from one display's newest frame, saves the PNG on the Mac, and
+    /// sends the transparent PNG back to the headset on a worker thread.
+    pub(super) fn on_cutout_request(&self, request: CutoutRequest) {
+        let Some(session) = self.session.upgrade() else { return };
+        let frame = {
+            let slots = self.slots.lock().unwrap();
+            slots.iter().find(|s| s.desktop.stream() == request.stream).and_then(|s| s.desktop.latest_frame())
+        };
+        let Some(buffer) = frame else {
+            warn!("Native cutout {}: display stream {} has no captured frame", request.id, request.stream);
+            session
+                .link
+                .duplex
+                .send_control(&HostMsg::ScreenCutout(CutoutImage {
+                    id: request.id,
+                    size_px: [0, 0],
+                    bounds_uv: [0.0; 4],
+                    png: Vec::new(),
+                    saved_path: None,
+                    error: Some("The display has no active frame to cut.".to_string()),
+                }))
+                .ok();
+            return;
+        };
+        thread::Builder::new()
+            .name("native-cutout".into())
+            .spawn(move || {
+                let result = match crate::cutout::cut_from_pixel_buffer(&buffer, &request.polygon_uv) {
+                    Ok(out) => {
+                        let dir = crate::cutout::screenshots_dir();
+                        let saved_path = match crate::cutout::save_png(&dir, request.id, &out.png) {
+                            Ok(path) => {
+                                info!(
+                                    "Native cutout {}: {}x{} px ({} KB), saved to {}",
+                                    request.id,
+                                    out.size_px[0],
+                                    out.size_px[1],
+                                    out.png.len() / 1024,
+                                    path.display()
+                                );
+                                Some(path.to_string_lossy().into_owned())
+                            }
+                            Err(e) => {
+                                warn!("Native cutout {}: save failed: {e}", request.id);
+                                None
+                            }
+                        };
+                        CutoutImage {
+                            id: request.id,
+                            size_px: out.size_px,
+                            bounds_uv: out.bounds_uv,
+                            png: out.png,
+                            saved_path,
+                            error: None,
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Native cutout {} failed: {e}", request.id);
+                        CutoutImage {
+                            id: request.id,
+                            size_px: [0, 0],
+                            bounds_uv: [0.0; 4],
+                            png: Vec::new(),
+                            saved_path: None,
+                            error: Some(e),
+                        }
+                    }
+                };
+                session.link.duplex.send_control(&HostMsg::ScreenCutout(result)).ok();
+            })
+            .ok();
     }
 
     /// The client adds a display or removes one.

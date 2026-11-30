@@ -519,8 +519,11 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     // The pages of the Mac's settings, as the host's menu lists them
     let pages = rememberMutableStateOf(|| hub().listed_pages());
     let recording = rememberMutableStateOf(|| hub().recording());
+    let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
+    let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
     LaunchedEffect((), async move |_| {
         let mut seen = hub().recording_changes();
+        let mut cutout_gen = crate::cutout::cutouts().generation();
         loop {
             let now = displays().menu_view();
             if view.get_non_reactive() != now {
@@ -535,6 +538,12 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
                 seen = changes;
                 recording.set(hub().recording());
             }
+            let next_cutout_gen = crate::cutout::cutouts().generation();
+            if next_cutout_gen != cutout_gen {
+                cutout_gen = next_cutout_gen;
+                cutout_list.set(crate::cutout::cutouts().summaries());
+                cutout_note.set(crate::cutout::cutouts().notice());
+            }
             delay(MENU_POLL).await;
         }
     });
@@ -546,6 +555,8 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
     let listed = pages.get();
     let recorded = recording.get();
+    let cutouts_now = cutout_list.get();
+    let note_now = cutout_note.get();
     let input = MenuInput {
         layout: &layout,
         console_open,
@@ -558,6 +569,8 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
         recording: recorded.as_ref(),
         loupe: state.loupe.get(),
         shapes: state.shapes.get(),
+        cutouts: &cutouts_now,
+        cutout_notice: note_now.as_deref(),
     };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::Flat);
@@ -757,6 +770,20 @@ pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<Mutab
                 log::info!("the hand menu sets display {} size to {:.1} m", index + 1, shape.width);
                 state.shapes.set(shapes);
             }
+        }
+        MenuAction::StartCutout(stream) => {
+            log::info!("the hand menu starts screen cutout on display {}", stream - cranvr_proto::message::DESKTOP_STREAM + 1);
+            crate::cutout::cutouts().start_selecting(stream);
+            state.menu_open.set(false);
+        }
+        MenuAction::ToggleCutout(id) => {
+            crate::cutout::cutouts().toggle_visible(id);
+        }
+        MenuAction::RemoveCutout(id) => {
+            crate::cutout::cutouts().remove(id);
+        }
+        MenuAction::ClearCutouts => {
+            crate::cutout::cutouts().clear_all();
         }
     }
 }

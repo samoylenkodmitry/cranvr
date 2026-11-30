@@ -146,3 +146,14 @@ cranvr moves no window by itself. Two switches in the Desktop tab change that. B
 - "Bring the cranvr window into VR": the cranvr window moves onto the virtual display while the headset streams. It moves back afterwards.
 
 A cranvr window that sits on the virtual display when no headset streams moves to the main display: nobody would see it there.
+
+## Screen cutouts
+
+A user can cut any region or free-style shape from a virtual display into a floating transparent screenshot in VR.
+
+- Open cutout mode from the display pointer menu (Grip then `Cut out`) or from the `Cut out` button under a shown room display in the hand menu.
+- A transparent selection overlay appears 6 mm in front of the display. The overlay matches the display's cylinder angle on curved displays. A floating bar above the display switches between `Freehand` (default) and `Rectangle` or cancels selection.
+- Hold the trigger and draw any shape on the screen. Release the trigger to send the shape to the Mac (`ClientMsg::ScreenCutout`).
+- The Mac host crops the latest full-resolution display capture (`host/src/cutout.rs`). The host masks pixels outside the shape with 4x4 subpixel anti-aliasing and encodes a transparent RGBA8 PNG. The host saves a copy in `~/Pictures/cranvr/` (or `$CRANVR_SCREENSHOTS`) and returns the PNG (`HostMsg::ScreenCutout`).
+- The headset shows the PNG on a frameless transparent `SpatialPanel` (`client/src/cutout_panel.rs`) 8 cm in front of the cut region. The user can move the cutout to any position in VR and resize it with its corner handle or the thumbstick while carrying. The user can hide or show cutouts in the hand menu. The user can remove a cutout from its hover close button or from the hand menu. Hidden cutouts compose nothing and cost zero layers.
+

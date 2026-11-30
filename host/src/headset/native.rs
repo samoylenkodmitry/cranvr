@@ -866,6 +866,11 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
                 displays.on_window_request(request, session);
             }
         }
+        Incoming::Control(ClientMsg::ScreenCutout(request)) => {
+            if let Some(displays) = session.displays.get() {
+                displays.on_cutout_request(request);
+            }
+        }
         Incoming::Datagram(ClientDatagram::Microphone(sound)) => microphone::on_datagram(session, sound),
         Incoming::Datagram(ClientDatagram::DisplayMouse { stream, mouse }) => {
             if let Some(displays) = session.displays.get() {

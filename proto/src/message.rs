@@ -257,6 +257,8 @@ pub enum ClientMsg {
     Key { code: KeyCode, modifiers: KeyModifiers },
     /// Lifted Mac window actions: inspect, lift, drop or focus a window (see [`WindowRequest`]).
     Window(WindowRequest),
+    /// Cut a free-style polygon from one display into a transparent PNG screenshot.
+    ScreenCutout(CutoutRequest),
 }
 
 /// Modifier keys held during a [`ClientMsg::Key`] press.
@@ -457,6 +459,38 @@ pub enum HostMsg {
     /// bounds on their parent displays. Sent whenever a window is lifted, dropped, moved, resized
     /// or closed.
     Windows(Vec<LiftedWindow>),
+    /// A transparent PNG screenshot cut from one display in answer to [`ClientMsg::ScreenCutout`].
+    ScreenCutout(CutoutImage),
+}
+
+/// Maximum number of vertices allowed in one free-style cutout polygon.
+pub const MAX_CUTOUT_POINTS: usize = 512;
+
+/// A request from the headset to cut a free-style polygon from one display into a transparent PNG.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutoutRequest {
+    /// Client-chosen id that pairs the request with its [`CutoutImage`].
+    pub id: u32,
+    /// The display stream (`DESKTOP_STREAM..DESKTOP_STREAM + MAX_DISPLAYS`).
+    pub stream: u8,
+    /// Closed polygon vertices in normalized display `[u, v]` coordinates (`0.0..=1.0`).
+    pub polygon_uv: Vec<[f32; 2]>,
+}
+
+/// A transparent PNG screenshot cut from one display for [`CutoutRequest`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutoutImage {
+    pub id: u32,
+    /// Cropped image size in pixels (`[width, height]`).
+    pub size_px: [u32; 2],
+    /// Normalized `[u0, v0, u1, v1]` bounding box of the cutout on the display.
+    pub bounds_uv: [f32; 4],
+    /// Lossless RGBA8 PNG bytes (alpha is 0 outside the polygon). Empty when `error` is `Some`.
+    pub png: Vec<u8>,
+    /// File path on the Mac where the PNG was saved, when saving succeeded.
+    pub saved_path: Option<String>,
+    /// Plain error message when the host could not capture the cutout.
+    pub error: Option<String>,
 }
 
 /// A game's loading screen and its message to the user, as text. A game that speaks OpenVR tells

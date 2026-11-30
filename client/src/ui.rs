@@ -127,6 +127,8 @@ fn Client() {
     let loupe = rememberMutableStateOf(crate::loupe::mode_on_launch);
     // Per-display room width and cylinder curve choice, saved per panel.
     let shapes = rememberMutableStateOf(move || crate::display_panel::initial_shapes(layout.get_non_reactive().had_saved_room()));
+    // Floating transparent screen cutout IDs currently visible in VR.
+    let visible_cutouts = rememberMutableStateOf(|| crate::cutout::cutouts().visible_ids());
     // Where the hand menu stands: the frame loop follows the controllers (see `menu_place.rs`)
     let place = rememberMutableStateOf(hand_menu::current_place);
     let present = rememberMutableStateOf(|| [true; 2]);
@@ -181,7 +183,13 @@ fn Client() {
         let mut turns = 0u32;
         let mut page_read = None;
         let mut counters_now = false;
+        let mut cutout_gen = crate::cutout::cutouts().generation();
         loop {
+            let next_cutout_gen = crate::cutout::cutouts().generation();
+            if next_cutout_gen != cutout_gen {
+                cutout_gen = next_cutout_gen;
+                visible_cutouts.set(crate::cutout::cutouts().visible_ids());
+            }
             console.set(hub().console());
             let now = hub().backdrop();
             backdrop.set(now);
@@ -224,10 +232,11 @@ fn Client() {
             }
             turns = turns.wrapping_add(1);
             if turns.is_multiple_of(20) {
-                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), loupe.get_non_reactive(), shapes.get_non_reactive());
+                let cutout_summaries = crate::cutout::cutouts().summaries();
+                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), loupe.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries);
                 if hub().headset_page_due(page_read.as_ref() != Some(&read)) {
-                    let (shown, console_open, listed, at, loupe_mode, display_shapes) = &read;
-                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, loupe: *loupe_mode, shapes: *display_shapes };
+                    let (shown, console_open, listed, at, loupe_mode, display_shapes, cutout_summaries) = &read;
+                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, loupe: *loupe_mode, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None };
                     hub().send_headset_page(&crate::headset_page::page(&menu_model::rows(&input)));
                 }
                 page_read = Some(read);
@@ -246,7 +255,9 @@ fn Client() {
                 // A panel that the hand menu opens, a display in the room and the display on the hand are panels
                 // too: the beams show while any of them does
                 let any_display = shown.displays_shown().iter().any(|stream| displays().view(*stream).visible)
-                    || !shown.windows_shown().is_empty();
+                    || !shown.windows_shown().is_empty()
+                    || !visible_cutouts.get_non_reactive().is_empty()
+                    || crate::cutout::cutouts().selecting_stream().is_some();
                 let beams = beams_wanted(
                     !hands_in_game.get_non_reactive(),
                     shown.shown(PanelId::Connection) || shown.shown(PanelId::Stats) || shown.shown(PanelId::Keyboard),
@@ -283,6 +294,7 @@ fn Client() {
     // show, and for no other: a hidden display or hidden lifted window costs nothing.
     LaunchedEffect((), async move |_| {
         let mut auto_lift = crate::window_panel::lift_on_launch();
+        let mut auto_cutout = crate::cutout::cutout_on_launch();
         let auto_show_lifted = !crate::window_panel::hide_lifted_on_launch();
         loop {
             let mut current = layout.get_non_reactive();
@@ -298,6 +310,22 @@ fn Client() {
                     log::info!("launch extra lift_window: lifting window at ({:.3}, {:.3}) on display 1", at[0], at[1]);
                     displays().lift_window(cranvr_proto::message::DESKTOP_STREAM, at);
                     auto_lift = None;
+                }
+            }
+            if let Some(selection) = auto_cutout.as_ref() {
+                let stream = cranvr_proto::message::DESKTOP_STREAM;
+                let view = displays().view(stream);
+                if view.visible {
+                    let shape = shapes.get_non_reactive()[0];
+                    let panel_pose = crate::display_panel::display_pose_for(stream);
+                    let panel_size_m = crate::display_panel::surface_size(shape.width, view.aspect).map(|dp| dp * cranpose_xr::METERS_PER_DP);
+                    let curve_radius = crate::display_panel::radius_for(&panel_pose, shape.width, shape.curved);
+                    let (spawn_pose, spawn_width) =
+                        crate::cutout::spawn_pose_and_width(&panel_pose, panel_size_m, curve_radius, selection.bounds_uv);
+                    let req = crate::cutout::cutouts().prepare_request(stream, selection.clone(), spawn_pose, spawn_width);
+                    log::info!("launch extra cutout_test: requesting cutout {} ({} points) on display 1", req.id, req.polygon_uv.len());
+                    displays().request_cutout(req);
+                    auto_cutout = None;
                 }
             }
             let focused = crate::focus::current().is_focused();
@@ -321,6 +349,7 @@ fn Client() {
                 }
             }
         }
+        counts.panels += visible_cutouts.get().len();
         counts
     };
     LaunchedEffect(shown_layers, async move |_| {
@@ -368,6 +397,11 @@ fn Client() {
                         let parent_pose = crate::display_panel::display_pose_for(win.parent_stream);
                         key(window_id, move || crate::window_panel::LiftedWindowPanel(window_id, parent_pose, parent_shown));
                     }
+                }
+                // Floating transparent screen cutout pieces placed anywhere in VR. Hidden cutouts
+                // are omitted from `visible_cutouts` and compose nothing (zero layers, zero cost).
+                for piece_id in visible_cutouts.get() {
+                    key(piece_id, move || crate::cutout_panel::CutoutPiecePanel(piece_id));
                 }
             });
         });

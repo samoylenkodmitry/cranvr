@@ -11,6 +11,7 @@
 
 use crate::{
     console::Interface,
+    cutout::CutoutSummary,
     display_panel::DisplayShape,
     display_wish::{cost_lines, Place},
     displays::DisplaysView,
@@ -48,6 +49,14 @@ pub enum MenuAction {
     ToggleCurve(u8),
     /// Steps a room display panel's width through its preset sizes
     StepDisplaySize(u8),
+    /// Starts free-style cutout selection on a room display panel
+    StartCutout(u8),
+    /// Shows or hides one floating cutout piece in VR
+    ToggleCutout(u32),
+    /// Removes one floating cutout piece from VR
+    RemoveCutout(u32),
+    /// Removes all floating cutout pieces from VR
+    ClearCutouts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +105,10 @@ pub struct MenuInput<'a> {
     pub loupe: LoupeMode,
     /// Current width and curve setting for each room display panel.
     pub shapes: [DisplayShape; crate::displays::SLOTS],
+    /// Floating transparent screen cutouts currently placed in VR.
+    pub cutouts: &'a [CutoutSummary],
+    /// Brief status line for the newest cutout (saved filename or error).
+    pub cutout_notice: Option<&'a str>,
 }
 
 /// The page buttons stand three in a row
@@ -171,6 +184,50 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
                         label: format!("Size {:.1} m", shape.width),
                         action: MenuAction::StepDisplaySize(stream),
                         kind: ButtonKind::Normal,
+                    },
+                    MenuButton {
+                        label: "Cut out".into(),
+                        action: MenuAction::StartCutout(stream),
+                        kind: ButtonKind::Normal,
+                    },
+                ],
+            });
+        }
+    }
+    if !input.cutouts.is_empty() || input.cutout_notice.is_some() {
+        let mut header_buttons = Vec::new();
+        if input.cutouts.len() >= 2 {
+            header_buttons.push(MenuButton {
+                label: "Clear all".into(),
+                action: MenuAction::ClearCutouts,
+                kind: ButtonKind::Danger,
+            });
+        }
+        if !header_buttons.is_empty() || input.cutout_notice.is_some() {
+            rows.push(MenuRow {
+                title: "Cutouts".into(),
+                details: input.cutout_notice.map(str::to_string).into_iter().collect(),
+                buttons: header_buttons,
+            });
+        }
+        for (idx, piece) in input.cutouts.iter().enumerate() {
+            let mut details = vec![format!("{} x {} px", piece.size_px[0], piece.size_px[1])];
+            if let Some(name) = &piece.saved_name {
+                details[0].push_str(&format!(" ({name})"));
+            }
+            rows.push(MenuRow {
+                title: format!("Cutout {}", idx + 1),
+                details,
+                buttons: vec![
+                    MenuButton {
+                        label: if piece.visible { "Hide" } else { "Show" }.into(),
+                        action: MenuAction::ToggleCutout(piece.id),
+                        kind: if piece.visible { ButtonKind::On } else { ButtonKind::Normal },
+                    },
+                    MenuButton {
+                        label: "Remove".into(),
+                        action: MenuAction::RemoveCutout(piece.id),
+                        kind: ButtonKind::Danger,
                     },
                 ],
             });
@@ -334,6 +391,8 @@ mod tests {
             recording: None,
             loupe: LoupeMode::Off,
             shapes: Default::default(),
+            cutouts: &[],
+            cutout_notice: None,
         }
     }
 
@@ -364,10 +423,14 @@ mod tests {
         assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", "Text zoom", ""]);
         // The first display cannot be removed, an added one can
         assert_eq!(rows[4].buttons.len(), 2);
-        // The shown room display offers Curve (on by default in a new layout) and its size step
+        // The shown room display offers Curve (on by default in a new layout), its size step and Cut out
         assert_eq!(
             rows[5].buttons.iter().map(|b| (b.label.as_str(), b.action, b.kind)).collect::<Vec<_>>(),
-            vec![("Curve", MenuAction::ToggleCurve(1), ButtonKind::On), ("Size 1.6 m", MenuAction::StepDisplaySize(1), ButtonKind::Normal)]
+            vec![
+                ("Curve", MenuAction::ToggleCurve(1), ButtonKind::On),
+                ("Size 1.6 m", MenuAction::StepDisplaySize(1), ButtonKind::Normal),
+                ("Cut out", MenuAction::StartCutout(1), ButtonKind::Normal),
+            ]
         );
         assert_eq!(rows[6].buttons.len(), 3);
         assert_eq!(rows[6].buttons[2].action, MenuAction::RemoveDisplay(2));
@@ -401,6 +464,28 @@ mod tests {
         let displays = view(vec![info(1, "Mac display", false)], false);
         let rows = rows(&input(&layout, &displays));
         assert!(rows.last().unwrap().buttons.iter().all(|b| b.action != MenuAction::AddDisplay));
+    }
+
+    #[test]
+    fn the_menu_lists_active_cutouts_and_offers_clear_all() {
+        let layout = Layout::default();
+        let displays = view(vec![info(1, "Mac display", false)], false);
+        let pieces = [
+            CutoutSummary { id: 1, size_px: [320, 180], visible: true, saved_name: Some("cranvr-cutout-1.png".into()) },
+            CutoutSummary { id: 2, size_px: [400, 300], visible: false, saved_name: None },
+        ];
+        let mut inp = input(&layout, &displays);
+        inp.cutouts = &pieces;
+        inp.cutout_notice = Some("Saved cranvr-cutout-1.png in Pictures/cranvr");
+        let built = rows(&inp);
+        let header = built.iter().find(|r| r.title == "Cutouts").expect("cutouts header row");
+        assert_eq!(header.buttons[0].action, MenuAction::ClearCutouts);
+        let first = built.iter().find(|r| r.title == "Cutout 1").expect("first cutout row");
+        assert_eq!(first.buttons[0].label, "Hide");
+        assert_eq!(first.buttons[1].action, MenuAction::RemoveCutout(1));
+        let second = built.iter().find(|r| r.title == "Cutout 2").expect("second cutout row");
+        assert_eq!(second.buttons[0].label, "Show");
+        assert_eq!(second.buttons[0].action, MenuAction::ToggleCutout(2));
     }
 
     #[test]
