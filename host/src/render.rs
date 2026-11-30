@@ -1,16 +1,19 @@
 //! Metal compute shaders that write straight into the encoder's NV12 buffer, so a frame never
 //! leaves the GPU before encoding:
 //! - `pattern` draws the head-tracked test scene;
-//! - `compose` copies the eyes of a game frame (IOSurfaces shared by the runtime under Wine).
+//! - `compose` copies the eyes of a game frame (IOSurfaces shared by the runtime under Wine);
+//! - `skybox_cube` and `skybox_equirect` draw a game's skybox override around the head during loads.
 
+use crate::runtime_link::SkyboxLayout;
 use cranvr_common::foveation::Foveation;
 use cranvr_vt::{ffi::*, PixelBuffer};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLBlitCommandEncoder, MTLCommandBufferError, MTLCommandBufferStatus, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLLibrary, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLLibrary, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage,
 };
 use std::{
     ffi::c_void,
@@ -149,6 +152,18 @@ impl ComposeParams {
     }
 }
 
+/// OpenVR `SetSkyboxOverride` face order (Front, Back, Left, Right, Top, Bottom) mapped into
+/// Metal's left-handed cube slices (+X, -X, +Y, -Y, +Z, -Z) when sampled at `(d.x, d.y, -d.z)`.
+const CUBE_SLICES: [usize; 6] = [4, 5, 1, 0, 2, 3];
+
+enum SkyboxTexture {
+    Cube(Retained<ProtocolObject<dyn MTLTexture>>),
+    Equirect {
+        texture: Retained<ProtocolObject<dyn MTLTexture>>,
+        stereo: bool,
+    },
+}
+
 pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -157,6 +172,8 @@ pub struct Renderer {
     upload_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pattern: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     compose: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    skybox_cube: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    skybox_equirect: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     texture_cache: CVMetalTextureCacheRef,
     /// The newest desktop capture, copied into GPU memory with mipmaps. Sampling a private copy
     /// keeps each frame from waiting on the window server, and the mipmaps keep small text from
@@ -166,6 +183,9 @@ pub struct Renderer {
     spare: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// The copy in flight and its target; the target replaces `desktop` once the copy is done
     upload: Option<(Upload, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    /// The game's skybox override, copied into a private mipmapped cube or 2D-array texture.
+    /// `None` when no skybox is set (zero VRAM overhead).
+    skybox: Option<SkyboxTexture>,
     /// GPU execution time of the last dispatch, in seconds
     pub last_gpu_s: f64,
     /// The time from the commit to the end of the last dispatch, in seconds
@@ -228,7 +248,12 @@ impl Renderer {
             let function = library.newFunctionWithName(&NSString::from_str(name)).ok_or(format!("no {name} function"))?;
             device.newComputePipelineStateWithFunction_error(&function).map_err(|e| format!("{name} pipeline failed: {e}"))
         };
-        let (pattern, compose) = (pipeline("pattern")?, pipeline("compose")?);
+        let (pattern, compose, skybox_cube, skybox_equirect) = (
+            pipeline("pattern")?,
+            pipeline("compose")?,
+            pipeline("skybox_cube")?,
+            pipeline("skybox_equirect")?,
+        );
         let mut texture_cache = ptr::null_mut();
         let status = unsafe {
             CVMetalTextureCacheCreate(
@@ -249,10 +274,13 @@ impl Renderer {
             upload_queue,
             pattern,
             compose,
+            skybox_cube,
+            skybox_equirect,
             texture_cache,
             desktop,
             spare: None,
             upload: None,
+            skybox: None,
             last_gpu_s: 0.0,
             last_wall_s: 0.0,
             waiting_since: Arc::new(AtomicU64::new(0)),
@@ -343,6 +371,97 @@ impl Renderer {
     pub fn compose(&mut self, out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> Result<(), RenderError> {
         let pipeline = self.compose.clone();
         self.run(&pipeline, out, &[left, right], &[], bytes_of(params))
+    }
+
+    pub fn has_skybox(&self) -> bool {
+        self.skybox.is_some()
+    }
+
+    pub fn clear_skybox(&mut self) {
+        self.skybox = None;
+    }
+
+    /// Copies the game's skybox override faces into a private mipmapped Metal texture and waits
+    /// for the copy to finish, so the source swapchain images can be released immediately.
+    pub fn set_skybox(&mut self, layout: SkyboxLayout, images: &[PixelBuffer]) -> Result<(), String> {
+        if images.len() != layout.face_count() {
+            return Err(format!("skybox {:?} expects {} face(s), got {}", layout, layout.face_count(), images.len()));
+        }
+        let (target, copy_w, copy_h, slices): (Retained<ProtocolObject<dyn MTLTexture>>, usize, usize, &[usize]) = match layout {
+            SkyboxLayout::Cube => {
+                let side = images.iter().map(|img| img.width().min(img.height())).min().unwrap_or(0);
+                if side == 0 {
+                    return Err("skybox cube face has zero dimension".into());
+                }
+                (skybox_cube_texture(&self.device, side)?, side, side, &CUBE_SLICES)
+            }
+            SkyboxLayout::Equirect | SkyboxLayout::EquirectStereo => {
+                let w = images.iter().map(PixelBuffer::width).min().unwrap_or(0);
+                let h = images.iter().map(PixelBuffer::height).min().unwrap_or(0);
+                if w == 0 || h == 0 {
+                    return Err("skybox equirect texture has zero dimension".into());
+                }
+                static ARRAY_SLICES: [usize; 2] = [0, 1];
+                (skybox_array_texture(&self.device, w, h, images.len())?, w, h, &ARRAY_SLICES[..images.len()])
+            }
+        };
+
+        let mut keep = CvTextures(Vec::new());
+        let mut sources = Vec::with_capacity(images.len());
+        for img in images {
+            sources.push(self.texture(img, 0, MTLPixelFormat::BGRA8Unorm, img.width(), img.height(), &mut keep)?);
+        }
+
+        let gpu_error = unsafe {
+            let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
+            let blit = commands.blitCommandEncoder().ok_or("no blit encoder")?;
+            for (source, &dst_slice) in sources.into_iter().zip(slices.iter()) {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &*source,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize { width: copy_w, height: copy_h, depth: 1 },
+                    &target,
+                    dst_slice,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.generateMipmapsForTexture(&target);
+            blit.endEncoding();
+            commands.commit();
+            commands.waitUntilCompleted();
+            commands.error().map(|e| e.localizedDescription().to_string())
+        };
+        drop(keep);
+        unsafe { CVMetalTextureCacheFlush(self.texture_cache, 0) };
+        if let Some(err) = gpu_error {
+            return Err(format!("skybox copy GPU error: {err}"));
+        }
+        self.skybox = Some(match layout {
+            SkyboxLayout::Cube => SkyboxTexture::Cube(target),
+            SkyboxLayout::Equirect => SkyboxTexture::Equirect { texture: target, stereo: false },
+            SkyboxLayout::EquirectStereo => SkyboxTexture::Equirect { texture: target, stereo: true },
+        });
+        Ok(())
+    }
+
+    /// Draws the loaded skybox override around the head into `out` and waits for the GPU.
+    pub fn render_skybox(&mut self, out: &PixelBuffer, params: &Params) -> Result<(), RenderError> {
+        match &self.skybox {
+            Some(SkyboxTexture::Cube(sky)) => {
+                let (pipeline, sky) = (self.skybox_cube.clone(), sky.clone());
+                self.run(&pipeline, out, &[], &[&sky], bytes_of(params))
+            }
+            Some(SkyboxTexture::Equirect { texture, stereo }) => {
+                let (pipeline, sky, stereo) = (self.skybox_equirect.clone(), texture.clone(), *stereo);
+                let mut p = *params;
+                p.scene = u32::from(stereo);
+                self.run(&pipeline, out, &[], &[&sky], bytes_of(&p))
+            }
+            None => Err(RenderError::Setup("no skybox override loaded".into())),
+        }
     }
 
     fn texture(&self, buffer: &PixelBuffer, plane: usize, format: MTLPixelFormat, w: usize, h: usize, keep: &mut CvTextures) -> Result<*const ProtocolObject<dyn MTLTexture>, String> {
@@ -440,6 +559,30 @@ fn mipmapped_texture(device: &ProtocolObject<dyn MTLDevice>, w: usize, h: usize)
         device.newTextureWithDescriptor(&d).ok_or_else(|| format!("no {w}x{h} desktop texture"))
     }
 }
+
+fn skybox_cube_texture(device: &ProtocolObject<dyn MTLDevice>, side: usize) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+    unsafe {
+        let d = MTLTextureDescriptor::textureCubeDescriptorWithPixelFormat_size_mipmapped(MTLPixelFormat::BGRA8Unorm, side, true);
+        d.setStorageMode(MTLStorageMode::Private);
+        d.setUsage(MTLTextureUsage::ShaderRead);
+        device.newTextureWithDescriptor(&d).ok_or_else(|| format!("no {side}x{side} skybox cube texture"))
+    }
+}
+
+fn skybox_array_texture(device: &ProtocolObject<dyn MTLDevice>, w: usize, h: usize, layers: usize) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+    unsafe {
+        let d = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w, h, true);
+        d.setTextureType(MTLTextureType::Type2DArray);
+        d.setArrayLength(layers);
+        d.setStorageMode(MTLStorageMode::Private);
+        d.setUsage(MTLTextureUsage::ShaderRead);
+        device.newTextureWithDescriptor(&d).ok_or_else(|| format!("no {w}x{h}x{layers} skybox texture"))
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/render_skybox.rs"]
+mod skybox_tests;
 
 fn bytes_of<T: Copy>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) }

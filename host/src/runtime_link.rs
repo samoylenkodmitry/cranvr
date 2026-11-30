@@ -27,6 +27,11 @@
 //! hands each message to the runtime, and the runtime sends it here unchanged. `game_screen.rs` makes
 //! the screen that the headset shows from them.
 //!
+//! A game's skybox override is cranvr's extension too (runtime patch 0025, message 26). OpenComposite
+//! copies the 1, 2 or 6 textures from `SetSkyboxOverride` into a static OpenXR swapchain and calls
+//! `xrSetSkyboxCRANVR`; the runtime exports the slices and sends `SKYBOX`. While the game sends no
+//! frames, `cranvr-host` draws the skybox around the head from the head pose.
+//!
 //! The runtime finds the host through a control file: "<port> <token> <eye width> <eye height>".
 //! The launcher passes the file's Windows path to the game in the `BASALT_CONTROL` variable.
 
@@ -104,6 +109,8 @@ pub(crate) mod msg {
     pub const HAND_INTERACTION: u16 = 24;
     /// cranvr's runtime patch 0023: a game's mailbox message (runtime to host)
     pub const MAILBOX_MESSAGE: u16 = 25;
+    /// cranvr's runtime patch 0025: a game's skybox override swapchain (runtime to host)
+    pub const SKYBOX: u16 = 26;
 }
 
 /// The bit of `TRACKING_REQUEST` with which the runtime asks for the hand interaction profile
@@ -134,12 +141,52 @@ pub struct GameFrame {
     pub views: [GameView; 2],
 }
 
+/// Layout of a game's skybox override (`BASALT_MSG_SKYBOX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkyboxLayout {
+    /// One equirectangular (lat-long) image for both eyes.
+    Equirect,
+    /// Two equirectangular (lat-long) images: slice 0 left eye, slice 1 right eye.
+    EquirectStereo,
+    /// Six cubemap faces in OpenVR order: Front, Back, Left, Right, Top, Bottom.
+    Cube,
+}
+
+impl SkyboxLayout {
+    pub fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Equirect),
+            2 => Some(Self::EquirectStereo),
+            3 => Some(Self::Cube),
+            _ => None,
+        }
+    }
+
+    pub fn face_count(self) -> usize {
+        match self {
+            Self::Equirect => 1,
+            Self::EquirectStereo => 2,
+            Self::Cube => 6,
+        }
+    }
+}
+
+/// A skybox override sent by the game runtime (`BASALT_MSG_SKYBOX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameSkybox {
+    pub swapchain: u64,
+    pub layout: SkyboxLayout,
+    /// Index of the first face in the swapchain's registered IOSurface list.
+    pub first_image: u32,
+}
+
 pub enum GameEvent {
     /// `program` is the game's program path, which a runtime with cranvr's patch 0002 writes to
     /// game-program.txt before it connects
     Connected { renderer: String, program: Option<String> },
     Swapchain { id: u64, images: Vec<PixelBuffer> },
     SwapchainGone { id: u64 },
+    Skybox(Option<GameSkybox>),
     Frame(GameFrame),
     Disconnected,
     /// Not from the game: the headset sent a new pose. The host's own scene draws for it at once.
@@ -480,6 +527,19 @@ impl RuntimeLink {
                     let length = r.u16()? as usize;
                     let text = String::from_utf8_lossy(r.bytes(length)?).into_owned();
                     self.on_mailbox(&address, &text);
+                }
+                msg::SKYBOX => {
+                    let swapchain = r.u64()?;
+                    let layout = r.u32()?;
+                    let first_image = r.u32()?;
+                    if swapchain == 0 || layout == 0 {
+                        events.send(GameEvent::Skybox(None)).ok();
+                    } else if let Some(layout) = SkyboxLayout::from_wire(layout) {
+                        info!("Game skybox: swapchain {swapchain}, {layout:?}, first image {first_image}");
+                        events.send(GameEvent::Skybox(Some(GameSkybox { swapchain, layout, first_image }))).ok();
+                    } else {
+                        warn!("Game skybox: unknown layout {layout}");
+                    }
                 }
                 msg::TEARDOWN => {
                     info!("Game runtime closed the session");
@@ -860,11 +920,20 @@ impl Swapchains {
         // `image` already counts the layers: the runtime flattens it
         self.0.get(&view.swapchain)?.get(view.image as usize)
     }
+    pub fn slice(&self, id: u64, first: u32, count: usize) -> Option<&[PixelBuffer]> {
+        let images = self.0.get(&id)?;
+        let start = first as usize;
+        images.get(start..start.checked_add(count)?)
+    }
 }
 
 #[cfg(test)]
 #[path = "tests/runtime_mailbox.rs"]
 mod mailbox_tests;
+
+#[cfg(test)]
+#[path = "tests/runtime_skybox.rs"]
+mod skybox_tests;
 
 #[cfg(test)]
 mod tests {

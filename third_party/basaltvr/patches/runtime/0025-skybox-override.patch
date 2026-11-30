@@ -1,0 +1,958 @@
+diff --git i/runtime/pe/basalt_control_protocol.h w/runtime/pe/basalt_control_protocol.h
+index 8d7050c..e031504 100644
+--- i/runtime/pe/basalt_control_protocol.h
++++ w/runtime/pe/basalt_control_protocol.h
+@@ -147,6 +147,17 @@
+  *     u16 message_length, the message in UTF-8 (a JSON object in the games known so far)
+  */
+ 
++/*
++ * cranvr: a game's skybox override (message 26). OpenComposite copies a game's SetSkyboxOverride
++ * textures (1 equirect, 2 stereo equirect, or 6 cube faces in OpenVR order: Front, Back, Left,
++ * Right, Top, Bottom) once into a static swapchain and calls xrSetSkyboxCRANVR. The runtime
++ * exports the swapchain's slices to their IOSurfaces, waits for the GPU copy to finish, and sends:
++ *   SKYBOX (runtime -> daemon)
++ *     u64 swapchain_id (0 clears the skybox)
++ *     u32 layout (0 none, 1 equirect, 2 equirect stereo, 3 cube)
++ *     u32 first_image (index of the first slice in the swapchain's registered IOSurface array)
++ */
++
+ #define BASALT_CONTROL_PROTOCOL_VERSION 9u
+ #define BASALT_CONTROL_TOKEN_LENGTH 32u
+ #define BASALT_CONTROL_MAX_MESSAGE_LENGTH 4096u
+@@ -185,6 +196,14 @@ enum {
+     BASALT_MSG_EYE_GAZE = 23,
+     BASALT_MSG_HAND_INTERACTION = 24,
+     BASALT_MSG_MAILBOX_MESSAGE = 25,
++    BASALT_MSG_SKYBOX = 26,
++};
++
++enum {
++    BASALT_SKYBOX_NONE = 0,
++    BASALT_SKYBOX_EQUIRECT = 1,
++    BASALT_SKYBOX_EQUIRECT_STEREO = 2,
++    BASALT_SKYBOX_CUBE = 3,
+ };
+ 
+ /* Bits of TRACKING_REQUEST and of tracking-features.txt's words. FACE_VISUAL and FACE_AUDIO
+diff --git i/runtime/pe/control.cpp w/runtime/pe/control.cpp
+index 06385fa..7e52170 100644
+--- i/runtime/pe/control.cpp
++++ w/runtime/pe/control.cpp
+@@ -1498,6 +1498,10 @@ struct D3D11FrameSync {
+     ID3D11DeviceContext4* context;
+     ID3D11Fence* fence;
+     HANDLE event;
++    // cranvr: dedicated fence/event for synchronous static skybox export
++    ID3D11Fence* syncFence;
++    HANDLE syncEvent;
++    uint64_t syncValue;
+ };
+ 
+ bool d3d11PrepareView(basalt::FrameSync* sync, basalt::ControlFrameView* view) {
+@@ -1517,26 +1521,62 @@ bool d3d11Wait(basalt::FrameSync* sync, uint64_t frameNumber, DWORD milliseconds
+            WaitForSingleObject(d3d->event, milliseconds) == WAIT_OBJECT_0;
+ }
+ 
++bool d3d11ExportSwapchain(
++    basalt::FrameSync* sync, XrSwapchain swapchain, uint32_t imageIndex, uint32_t arraySize) {
++    auto* d3d = reinterpret_cast<D3D11FrameSync*>(sync);
++    if (arraySize > 1) {
++        for (uint32_t slice = 0; slice < arraySize; ++slice) {
++            basalt::ControlFrameView view{};
++            view.swapchainId = reinterpret_cast<uintptr_t>(swapchain);
++            view.imageIndex = imageIndex;
++            view.imageArrayIndex = slice;
++            if (!basalt::prepareSwapchainViewForExport(d3d->context, &view)) {
++                return false;
++            }
++        }
++    }
++    const uint64_t value = ++d3d->syncValue;
++    if (FAILED(d3d->context->Signal(d3d->syncFence, value))) {
++        return false;
++    }
++    d3d->context->Flush();
++    return SUCCEEDED(d3d->syncFence->SetEventOnCompletion(value, d3d->syncEvent)) &&
++           WaitForSingleObject(d3d->syncEvent, kFenceWaitMilliseconds) == WAIT_OBJECT_0;
++}
++
+ void d3d11Destroy(basalt::FrameSync* sync) {
+     auto* d3d = reinterpret_cast<D3D11FrameSync*>(sync);
++    if (d3d->syncEvent != nullptr) {
++        CloseHandle(d3d->syncEvent);
++    }
++    release(d3d->syncFence);
+     CloseHandle(d3d->event);
+     release(d3d->fence);
+     release(d3d->context);
+     std::free(d3d);
+ }
+ 
+-basalt::FrameSync* makeD3D11FrameSync(ID3D11DeviceContext4* context, ID3D11Fence* fence, HANDLE event) {
++basalt::FrameSync* makeD3D11FrameSync(
++    ID3D11DeviceContext4* context,
++    ID3D11Fence* fence,
++    HANDLE event,
++    ID3D11Fence* syncFence,
++    HANDLE syncEvent) {
+     auto* d3d = static_cast<D3D11FrameSync*>(std::calloc(1, sizeof(D3D11FrameSync)));
+     if (d3d == nullptr) {
++        CloseHandle(syncEvent);
++        release(syncFence);
+         CloseHandle(event);
+         release(fence);
+         release(context);
+         return nullptr;
+     }
+-    d3d->base = {d3d11PrepareView, d3d11Signal, d3d11Wait, d3d11Destroy};
++    d3d->base = {d3d11PrepareView, d3d11Signal, d3d11Wait, d3d11ExportSwapchain, d3d11Destroy};
+     d3d->context = context;
+     d3d->fence = fence;
+     d3d->event = event;
++    d3d->syncFence = syncFence;
++    d3d->syncEvent = syncEvent;
+     return &d3d->base;
+ }
+ 
+@@ -1683,13 +1723,28 @@ void controlSessionCreated(XrSession session, ID3D11Device* device) {
+     ID3D11Fence* fence = nullptr;
+     const HRESULT fenceResult = device5->CreateFence(
+         0, D3D11_FENCE_FLAG_NONE, IID_ID3D11Fence, reinterpret_cast<void**>(&fence));
++    ID3D11Fence* syncFence = nullptr;
++    const HRESULT syncFenceResult = SUCCEEDED(fenceResult)
++        ? device5->CreateFence(
++              0, D3D11_FENCE_FLAG_NONE, IID_ID3D11Fence, reinterpret_cast<void**>(&syncFence))
++        : E_FAIL;
+     device5->Release();
+-    if (FAILED(fenceResult)) {
++    if (FAILED(fenceResult) || FAILED(syncFenceResult)) {
++        release(syncFence);
++        release(fence);
+         context4->Release();
+         return;
+     }
+     const HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+-    if (fenceEvent == nullptr) {
++    const HANDLE syncEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
++    if (fenceEvent == nullptr || syncEvent == nullptr) {
++        if (syncEvent != nullptr) {
++            CloseHandle(syncEvent);
++        }
++        if (fenceEvent != nullptr) {
++            CloseHandle(fenceEvent);
++        }
++        release(syncFence);
+         release(fence);
+         release(context4);
+         return;
+@@ -1697,7 +1752,8 @@ void controlSessionCreated(XrSession session, ID3D11Device* device) {
+ 
+     char renderer[kMaxRendererLength]{};
+     adapterDescription(device, renderer, sizeof(renderer));
+-    controlSessionCreatedWith(session, makeD3D11FrameSync(context4, fence, fenceEvent), renderer);
++    controlSessionCreatedWith(
++        session, makeD3D11FrameSync(context4, fence, fenceEvent, syncFence, syncEvent), renderer);
+ }
+ 
+ void controlSessionCreatedWith(XrSession session, FrameSync* sync, const char* rendererName) {
+@@ -2392,6 +2448,41 @@ bool controlSendMailboxMessage(const char* address, const char* message) {
+     return sent;
+ }
+ 
++bool controlSetSkybox(
++    XrSession session, XrSwapchain swapchain, uint32_t layout, uint32_t imageIndex, uint32_t arraySize) {
++    AcquireSRWLockExclusive(&gControlLock);
++    if (session == XR_NULL_HANDLE || gControlSession != session ||
++        gSocket == INVALID_SOCKET || gReceiverFailed) {
++        ReleaseSRWLockExclusive(&gControlLock);
++        return false;
++    }
++    if (swapchain != XR_NULL_HANDLE) {
++        if (gFrameSync == nullptr || gFrameSync->exportSwapchain == nullptr ||
++            !gFrameSync->exportSwapchain(gFrameSync, swapchain, imageIndex, arraySize)) {
++            ReleaseSRWLockExclusive(&gControlLock);
++            note("cranvr: skybox export failed (layout %u, %u slices)\n", layout, arraySize);
++            return false;
++        }
++    }
++    uint8_t payload[16]{};
++    MessageWriter writer(payload, sizeof(payload));
++    const uint64_t swapchainId = reinterpret_cast<uintptr_t>(swapchain);
++    writer.u64(swapchainId);
++    writer.u32(layout);
++    writer.u32(swapchain != XR_NULL_HANDLE ? imageIndex * arraySize : 0u);
++    const bool sent = writer.ok() && sendMessage(gSocket, BASALT_MSG_SKYBOX, payload, writer.length());
++    ReleaseSRWLockExclusive(&gControlLock);
++    if (sent) {
++        if (swapchain == XR_NULL_HANDLE || layout == BASALT_SKYBOX_NONE) {
++            note("cranvr: skybox cleared\n");
++        } else {
++            note("cranvr: skybox set (swapchain %llu, layout %u, %u slices)\n",
++                 static_cast<unsigned long long>(swapchainId), layout, arraySize);
++        }
++    }
++    return sent;
++}
++
+ bool controlHandState(XrSession session, uint32_t hand, XrTime locateTime, ControlHandState* state) {
+     if (state == nullptr || hand > 1) {
+         return false;
+diff --git i/runtime/pe/control.hpp w/runtime/pe/control.hpp
+index 3fcf7e7..024f671 100644
+--- i/runtime/pe/control.hpp
++++ w/runtime/pe/control.hpp
+@@ -39,6 +39,9 @@ struct FrameSync {
+     bool (*signal)(FrameSync* sync, uint64_t frameNumber);
+     // Called on the waiter thread: true once the GPU has passed the frame's mark.
+     bool (*wait)(FrameSync* sync, uint64_t frameNumber, DWORD milliseconds);
++    // cranvr: copies every slice of a static swapchain into its exported IOSurface images (when
++    // arraySize > 1) and waits for the GPU commands on the caller's device/queue to finish.
++    bool (*exportSwapchain)(FrameSync* sync, XrSwapchain swapchain, uint32_t imageIndex, uint32_t arraySize);
+     // Frees the sync and what it holds; null is no sync
+     void (*destroy)(FrameSync* sync);
+ };
+@@ -62,6 +65,10 @@ void controlSessionDestroyed(XrSession session);
+ // fit into one control message is dropped. True when the message went out at once.
+ bool controlSendMailboxMessage(const char* address, const char* message);
+ 
++// cranvr: exports a skybox swapchain (when non-null) and sends BASALT_MSG_SKYBOX to the daemon.
++bool controlSetSkybox(
++    XrSession session, XrSwapchain swapchain, uint32_t layout, uint32_t imageIndex, uint32_t arraySize);
++
+ // True only while the daemon handshake is complete for the live session.
+ bool controlActive(XrSession session);
+ 
+diff --git i/runtime/pe/runtime.cpp w/runtime/pe/runtime.cpp
+index 05aab02..b6ca937 100644
+--- i/runtime/pe/runtime.cpp
++++ w/runtime/pe/runtime.cpp
+@@ -24,6 +24,7 @@ bool gVulkanEnable2Enabled = false;
+ bool gDisplayRefreshRateEnabled = false;
+ bool gHandInteractionEnabled = false;
+ bool gMailboxEnabled = false;
++bool gSkyboxEnabled = false;
+ 
+ XrResult XRAPI_CALL basaltEnumerateInstanceExtensionProperties(
+     const char* layerName,
+@@ -54,9 +55,11 @@ XrResult XRAPI_CALL basaltEnumerateInstanceExtensionProperties(
+     // cranvr: XR_CRANVR_mailbox carries a game's OpenVR mailbox messages to cranvr-host. It comes with
+     // the graphics extension, as the refresh rate does.
+     const uint32_t mailboxCount = graphicsAvailable ? 1u : 0u;
++    // cranvr: XR_CRANVR_skybox carries a game's OpenVR SetSkyboxOverride swapchain to cranvr-host.
++    const uint32_t skyboxCount = graphicsAvailable ? 1u : 0u;
+     const uint32_t vulkanCount = vulkanAvailable ? 2u : 0u;
+     const uint32_t total =
+-        (d3d11Available ? 1u : 0u) + vulkanCount + trackingCount + displayCount + handInteractionCount + mailboxCount;
++        (d3d11Available ? 1u : 0u) + vulkanCount + trackingCount + displayCount + handInteractionCount + mailboxCount + skyboxCount;
+     *propertyCountOutput = total;
+     if (propertyCapacityInput == 0) {
+         return XR_SUCCESS;
+@@ -130,6 +133,12 @@ XrResult XRAPI_CALL basaltEnumerateInstanceExtensionProperties(
+         properties[next].extensionVersion = XR_CRANVR_mailbox_SPEC_VERSION;
+         ++next;
+     }
++    if (skyboxCount != 0) {
++        std::strncpy(properties[next].extensionName, XR_CRANVR_SKYBOX_EXTENSION_NAME, XR_MAX_EXTENSION_NAME_SIZE - 1);
++        properties[next].extensionName[XR_MAX_EXTENSION_NAME_SIZE - 1] = '\0';
++        properties[next].extensionVersion = XR_CRANVR_skybox_SPEC_VERSION;
++        ++next;
++    }
+     return XR_SUCCESS;
+ }
+ 
+@@ -187,6 +196,7 @@ XrResult XRAPI_CALL basaltCreateInstance(
+     bool enableDisplayRefreshRate = false;
+     bool enableHandInteraction = false;
+     bool enableMailbox = false;
++    bool enableSkybox = false;
+     uint32_t enabledTracking = 0;
+     for (uint32_t index = 0; index < createInfo->enabledExtensionCount; ++index) {
+         const char* extensionName = createInfo->enabledExtensionNames[index];
+@@ -214,6 +224,11 @@ XrResult XRAPI_CALL basaltCreateInstance(
+             enableMailbox = true;
+             continue;
+         }
++        if (std::strcmp(extensionName, XR_CRANVR_SKYBOX_EXTENSION_NAME) == 0 &&
++            (basalt::isD3D11RuntimeAvailable() || basalt::isVulkanRuntimeOffered())) {
++            enableSkybox = true;
++            continue;
++        }
+         if (std::strcmp(extensionName, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME) == 0 ||
+             std::strcmp(extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME) == 0) {
+             if (!basalt::isVulkanRuntimeOffered()) {
+@@ -250,6 +265,7 @@ XrResult XRAPI_CALL basaltCreateInstance(
+     gDisplayRefreshRateEnabled = enableDisplayRefreshRate;
+     gHandInteractionEnabled = enableHandInteraction;
+     gMailboxEnabled = enableMailbox;
++    gSkyboxEnabled = enableSkybox;
+     gNextInstanceHandle += kInstanceHandleStride;
+     *instance = gLiveInstance;
+     ReleaseSRWLockExclusive(&gInstanceLock);
+@@ -273,6 +289,7 @@ XrResult XRAPI_CALL basaltDestroyInstance(XrInstance instance) {
+     gVulkanEnable2Enabled = false;
+     gHandInteractionEnabled = false;
+     gMailboxEnabled = false;
++    gSkyboxEnabled = false;
+     gDisplayRefreshRateEnabled = false;
+     ReleaseSRWLockExclusive(&gInstanceLock);
+     basalt::setEnabledTrackingExtensions(0);
+@@ -424,6 +441,56 @@ XrResult XRAPI_CALL sendMailboxMessage(XrInstance instance, const char* address,
+     return XR_SUCCESS;
+ }
+ 
++bool isSkyboxEnabled(XrInstance instance) {
++    if (instance == XR_NULL_HANDLE) {
++        return false;
++    }
++    AcquireSRWLockShared(&gInstanceLock);
++    const bool enabled = instance == gLiveInstance && gSkyboxEnabled;
++    ReleaseSRWLockShared(&gInstanceLock);
++    return enabled;
++}
++
++XrResult XRAPI_CALL setSkybox(XrSession session, XrSwapchain swapchain, uint32_t layout) {
++    if (!isValidSession(session)) {
++        return XR_ERROR_HANDLE_INVALID;
++    }
++    AcquireSRWLockShared(&gInstanceLock);
++    const bool enabled = gLiveInstance != XR_NULL_HANDLE && gSkyboxEnabled;
++    ReleaseSRWLockShared(&gInstanceLock);
++    if (!enabled) {
++        return XR_ERROR_FUNCTION_UNSUPPORTED;
++    }
++    if (swapchain == XR_NULL_HANDLE || layout == XR_SKYBOX_LAYOUT_NONE_CRANVR) {
++        controlSetSkybox(session, XR_NULL_HANDLE, XR_SKYBOX_LAYOUT_NONE_CRANVR, 0, 0);
++        return XR_SUCCESS;
++    }
++    uint32_t expectedSlices = 0;
++    if (layout == XR_SKYBOX_LAYOUT_EQUIRECT_CRANVR) {
++        expectedSlices = 1;
++    } else if (layout == XR_SKYBOX_LAYOUT_EQUIRECT_STEREO_CRANVR) {
++        expectedSlices = 2;
++    } else if (layout == XR_SKYBOX_LAYOUT_CUBE_CRANVR) {
++        expectedSlices = 6;
++    } else {
++        return XR_ERROR_VALIDATION_FAILURE;
++    }
++    XrSession swapchainSession = XR_NULL_HANDLE;
++    uint32_t arraySize = 0;
++    bool hasReleased = false;
++    uint32_t lastReleasedIndex = 0;
++    if (!getSwapchainSubmitState(
++            swapchain, &swapchainSession, nullptr, nullptr, &arraySize, &hasReleased, &lastReleasedIndex) ||
++        swapchainSession != session) {
++        return XR_ERROR_HANDLE_INVALID;
++    }
++    if (!hasReleased || arraySize != expectedSlices) {
++        return XR_ERROR_VALIDATION_FAILURE;
++    }
++    controlSetSkybox(session, swapchain, layout, lastReleasedIndex, arraySize);
++    return XR_SUCCESS;
++}
++
+ bool isD3D11ExtensionEnabled(XrInstance instance) {
+     if (instance == XR_NULL_HANDLE) {
+         return false;
+@@ -562,6 +629,8 @@ XrResult XRAPI_CALL getInstanceProcAddr(
+         *function = asVoidFunction(enumerateDisplayRefreshRates);
+     } else if (std::strcmp(name, "xrSendMailboxMessageCRANVR") == 0 && isMailboxEnabled(instance)) {
+         *function = asVoidFunction(sendMailboxMessage);
++    } else if (std::strcmp(name, "xrSetSkyboxCRANVR") == 0 && isSkyboxEnabled(instance)) {
++        *function = asVoidFunction(setSkybox);
+     } else if (std::strcmp(name, "xrGetDisplayRefreshRateFB") == 0 &&
+                isDisplayRefreshRateEnabled(instance)) {
+         *function = asVoidFunction(getDisplayRefreshRate);
+diff --git i/runtime/pe/runtime.hpp w/runtime/pe/runtime.hpp
+index a7015ad..e1e7aa3 100644
+--- i/runtime/pe/runtime.hpp
++++ w/runtime/pe/runtime.hpp
+@@ -86,6 +86,10 @@ struct ControlFrameView;
+ struct VulkanSession;
+ struct VulkanSwapchainImages;
+ constexpr uint32_t kVulkanSwapchainImageCount = 3;
++// cranvr: one static swapchain holds 1, 2 or 6 slices (skybox override), which fits in the 6
++// export slots that a 3-image stereo array swapchain already allocates.
++constexpr uint32_t kMaxExportTextures = kVulkanSwapchainImageCount * 2;
++constexpr uint32_t kMaxStaticSwapchainArraySize = 6;
+ XrResult XRAPI_CALL getVulkanInstanceExtensions(
+     XrInstance instance, XrSystemId systemId, uint32_t capacity, uint32_t* countOutput, char* buffer);
+ XrResult XRAPI_CALL getVulkanDeviceExtensions(
+@@ -137,6 +141,20 @@ bool isHandInteractionEnabled(XrInstance instance);
+ typedef XrResult(XRAPI_PTR* PFN_xrSendMailboxMessageCRANVR)(XrInstance instance, const char* address, const char* message);
+ bool isMailboxEnabled(XrInstance instance);
+ XrResult XRAPI_CALL sendMailboxMessage(XrInstance instance, const char* address, const char* message);
++// cranvr: XR_CRANVR_skybox, a game's OpenVR SetSkyboxOverride textures handed to cranvr-host
++// through a static swapchain so the host draws the skybox while the game loads and sends no frames.
++#define XR_CRANVR_skybox 1
++#define XR_CRANVR_skybox_SPEC_VERSION 1
++#define XR_CRANVR_SKYBOX_EXTENSION_NAME "XR_CRANVR_skybox"
++enum XrSkyboxLayoutCRANVR {
++    XR_SKYBOX_LAYOUT_NONE_CRANVR = 0,
++    XR_SKYBOX_LAYOUT_EQUIRECT_CRANVR = 1,
++    XR_SKYBOX_LAYOUT_EQUIRECT_STEREO_CRANVR = 2,
++    XR_SKYBOX_LAYOUT_CUBE_CRANVR = 3,
++};
++typedef XrResult(XRAPI_PTR* PFN_xrSetSkyboxCRANVR)(XrSession session, XrSwapchain swapchain, uint32_t layout);
++bool isSkyboxEnabled(XrInstance instance);
++XrResult XRAPI_CALL setSkybox(XrSession session, XrSwapchain swapchain, uint32_t layout);
+ // XR_FB_display_refresh_rate (frame.cpp): the rate of cranvr-host's headset is the only rate
+ XrResult XRAPI_CALL enumerateDisplayRefreshRates(
+     XrSession session, uint32_t capacityInput, uint32_t* countOutput, float* rates);
+diff --git i/runtime/pe/swapchain.cpp w/runtime/pe/swapchain.cpp
+index 47f6e43..429818e 100644
+--- i/runtime/pe/swapchain.cpp
++++ w/runtime/pe/swapchain.cpp
+@@ -17,6 +17,9 @@ constexpr uintptr_t kSwapchainHandleStride = static_cast<uintptr_t>(0x10);
+ constexpr uint32_t kSwapchainImageCount = 3;
+ static_assert(kSwapchainImageCount == basalt::kVulkanSwapchainImageCount, "one image count for both APIs");
+ constexpr uint32_t kMaxArraySize = 2;
++static_assert(basalt::kMaxExportTextures == kSwapchainImageCount * kMaxArraySize &&
++                  basalt::kMaxExportTextures == basalt::kMaxStaticSwapchainArraySize,
++              "flat export slots hold 3x2 stereo or 1x6 static cubemap");
+ 
+ // cranvr: BASALT_MAX_ARRAY_SIZE=1 rejects two-slice swapchains, as this runtime
+ // once did, so a Unity game falls back to one draw per eye. SUPERHOT VR renders
+@@ -27,7 +30,7 @@ uint32_t maxArraySize() {
+     const DWORD length = GetEnvironmentVariableA("BASALT_MAX_ARRAY_SIZE", value, sizeof(value));
+     return length == 1 && value[0] == '1' ? 1 : kMaxArraySize;
+ }
+-constexpr size_t kMaxSwapchains = 4;
++constexpr size_t kMaxSwapchains = 8;
+ 
+ constexpr std::array<DXGI_FORMAT, 2> kSupportedFormats = {
+     // Runtime order is preference order. The native CoreVideo handoff can
+@@ -50,11 +53,10 @@ struct SwapchainRecord {
+     // Array swapchains stay private to the game/DXMT device. Each array
+     // slice is copied into one simple IOSurface-backed 2D texture before the
+     // frame fence is signalled so the native daemon can map it zero-copy.
+-    std::array<
+-        std::array<ID3D11Texture2D*, kMaxArraySize>,
+-        kSwapchainImageCount>
+-        exportTextures{};
++    // Indexed by image * arraySize + slice.
++    std::array<ID3D11Texture2D*, basalt::kMaxExportTextures> exportTextures{};
+     std::array<ImageState, kSwapchainImageCount> imageStates{};
++    uint32_t imageCount = 0;
+     uint32_t nextAcquireIndex = 0;
+     uint32_t width = 0;
+     uint32_t height = 0;
+@@ -107,13 +109,9 @@ void releaseTextures(std::array<ID3D11Texture2D*, kSwapchainImageCount>& texture
+ }
+ 
+ void releaseExportTextures(
+-    std::array<
+-        std::array<ID3D11Texture2D*, kMaxArraySize>,
+-        kSwapchainImageCount>& textures) {
+-    for (auto& image : textures) {
+-        for (ID3D11Texture2D*& texture : image) {
+-            release(texture);
+-        }
++    std::array<ID3D11Texture2D*, basalt::kMaxExportTextures>& textures) {
++    for (ID3D11Texture2D*& texture : textures) {
++        release(texture);
+     }
+ }
+ 
+@@ -137,9 +135,10 @@ XrResult createVulkanSwapchain(
+     XrSession session,
+     VulkanSession* vulkanSession,
+     const XrSwapchainCreateInfo* createInfo,
++    uint32_t imageCount,
+     XrSwapchain* swapchain) {
+     VulkanSwapchainImages* images = nullptr;
+-    std::array<uint32_t, kSwapchainImageCount * kMaxArraySize> iosurfaceIds{};
++    std::array<uint32_t, basalt::kMaxExportTextures> iosurfaceIds{};
+     const XrResult result = createVulkanSwapchainImages(vulkanSession, createInfo, &images, iosurfaceIds.data());
+     if (XR_FAILED(result)) {
+         return result;
+@@ -169,6 +168,7 @@ XrResult createVulkanSwapchain(
+     available->session = session;
+     available->vulkan = images;
+     available->imageStates.fill(ImageState::Available);
++    available->imageCount = imageCount;
+     available->nextAcquireIndex = 0;
+     available->width = createInfo->width;
+     available->height = createInfo->height;
+@@ -185,7 +185,7 @@ XrResult createVulkanSwapchain(
+             createInfo->height,
+             createInfo->format,
+             iosurfaceIds.data(),
+-            kSwapchainImageCount * createInfo->arraySize);
++            imageCount * createInfo->arraySize);
+     }
+     return XR_SUCCESS;
+ }
+@@ -251,14 +251,22 @@ XrResult XRAPI_CALL createSwapchain(
+     }
+     *swapchain = XR_NULL_HANDLE;
+     if (createInfo == nullptr || createInfo->type != XR_TYPE_SWAPCHAIN_CREATE_INFO ||
+-        createInfo->createFlags != 0 || createInfo->usageFlags == 0 ||
++        (createInfo->createFlags != 0 && createInfo->createFlags != XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) ||
++        createInfo->usageFlags == 0 ||
+         createInfo->width == 0 || createInfo->height == 0 ||
+         createInfo->width > basalt::kMaxImageWidth || createInfo->height > basalt::kMaxImageHeight ||
+-        createInfo->arraySize == 0 || createInfo->arraySize > maxArraySize() ||
+         createInfo->faceCount != 1 || createInfo->mipCount != 1 ||
+         createInfo->sampleCount != 1) {
+         return XR_ERROR_VALIDATION_FAILURE;
+     }
++    const bool staticImage = createInfo->createFlags == XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
++    const bool validArray = staticImage
++        ? (createInfo->arraySize == 1 || createInfo->arraySize == 2 || createInfo->arraySize == basalt::kMaxStaticSwapchainArraySize)
++        : (createInfo->arraySize != 0 && createInfo->arraySize <= maxArraySize());
++    if (!validArray) {
++        return XR_ERROR_VALIDATION_FAILURE;
++    }
++    const uint32_t imageCount = staticImage ? 1u : kSwapchainImageCount;
+     VulkanSession* vulkanSession = sessionVulkan(session);
+     if (vulkanSession != nullptr ? !isVulkanSwapchainFormat(createInfo->format)
+                                  : !isSupportedFormat(createInfo->format)) {
+@@ -268,7 +276,7 @@ XrResult XRAPI_CALL createSwapchain(
+         return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+     }
+     if (vulkanSession != nullptr) {
+-        return createVulkanSwapchain(session, vulkanSession, createInfo, swapchain);
++        return createVulkanSwapchain(session, vulkanSession, createInfo, imageCount, swapchain);
+     }
+ 
+     ID3D11Device* device = retainSessionDevice(session);
+@@ -292,13 +300,10 @@ XrResult XRAPI_CALL createSwapchain(
+         ? D3D11_RESOURCE_MISC_SHARED_NTHANDLE : 0;
+ 
+     std::array<ID3D11Texture2D*, kSwapchainImageCount> textures{};
+-    std::array<
+-        std::array<ID3D11Texture2D*, kMaxArraySize>,
+-        kSwapchainImageCount>
+-        exportTextures{};
++    std::array<ID3D11Texture2D*, basalt::kMaxExportTextures> exportTextures{};
+     HRESULT result = S_OK;
+-    for (ID3D11Texture2D*& texture : textures) {
+-        result = device->CreateTexture2D(&description, nullptr, &texture);
++    for (uint32_t image = 0; image < imageCount; ++image) {
++        result = device->CreateTexture2D(&description, nullptr, &textures[image]);
+         if (FAILED(result)) {
+             break;
+         }
+@@ -309,11 +314,11 @@ XrResult XRAPI_CALL createSwapchain(
+         exportDescription.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+         exportDescription.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+         for (uint32_t image = 0;
+-             image < kSwapchainImageCount && SUCCEEDED(result); ++image) {
++             image < imageCount && SUCCEEDED(result); ++image) {
+             for (uint32_t slice = 0; slice < createInfo->arraySize; ++slice) {
+                 result = device->CreateTexture2D(
+                     &exportDescription, nullptr,
+-                    &exportTextures[image][slice]);
++                    &exportTextures[image * createInfo->arraySize + slice]);
+                 if (FAILED(result)) {
+                     break;
+                 }
+@@ -355,6 +360,7 @@ XrResult XRAPI_CALL createSwapchain(
+     available->textures = textures;
+     available->exportTextures = exportTextures;
+     available->imageStates.fill(ImageState::Available);
++    available->imageCount = imageCount;
+     available->nextAcquireIndex = 0;
+     available->width = createInfo->width;
+     available->height = createInfo->height;
+@@ -365,14 +371,14 @@ XrResult XRAPI_CALL createSwapchain(
+     ReleaseSRWLockExclusive(&gSwapchainLock);
+ 
+     if (controlActive(session)) {
+-        std::array<uint32_t, kSwapchainImageCount * kMaxArraySize> iosurfaceIds{};
++        std::array<uint32_t, basalt::kMaxExportTextures> iosurfaceIds{};
+         bool allBacked = true;
+-        for (uint32_t image = 0; image < kSwapchainImageCount; ++image) {
++        for (uint32_t image = 0; image < imageCount; ++image) {
+             for (uint32_t slice = 0; slice < createInfo->arraySize; ++slice) {
+-                ID3D11Texture2D* exported = createInfo->arraySize == 1
+-                    ? textures[image] : exportTextures[image][slice];
+                 const uint32_t flatIndex =
+                     image * createInfo->arraySize + slice;
++                ID3D11Texture2D* exported = createInfo->arraySize == 1
++                    ? textures[image] : exportTextures[flatIndex];
+                 iosurfaceIds[flatIndex] = queryTextureIOSurfaceId(exported);
+                 allBacked = allBacked && iosurfaceIds[flatIndex] != 0;
+             }
+@@ -384,7 +390,7 @@ XrResult XRAPI_CALL createSwapchain(
+                 createInfo->height,
+                 createInfo->format,
+                 iosurfaceIds.data(),
+-                kSwapchainImageCount * createInfo->arraySize);
++                imageCount * createInfo->arraySize);
+         }
+     }
+     return XR_SUCCESS;
+@@ -396,10 +402,7 @@ XrResult XRAPI_CALL destroySwapchain(XrSwapchain swapchain) {
+     }
+ 
+     std::array<ID3D11Texture2D*, kSwapchainImageCount> textures{};
+-    std::array<
+-        std::array<ID3D11Texture2D*, kMaxArraySize>,
+-        kSwapchainImageCount>
+-        exportTextures{};
++    std::array<ID3D11Texture2D*, basalt::kMaxExportTextures> exportTextures{};
+     AcquireSRWLockExclusive(&gSwapchainLock);
+     SwapchainRecord* record = findSwapchainLocked(swapchain);
+     if (record == nullptr) {
+@@ -410,9 +413,7 @@ XrResult XRAPI_CALL destroySwapchain(XrSwapchain swapchain) {
+     exportTextures = record->exportTextures;
+     VulkanSwapchainImages* vulkanImages = record->vulkan;
+     record->textures.fill(nullptr);
+-    for (auto& image : record->exportTextures) {
+-        image.fill(nullptr);
+-    }
++    record->exportTextures.fill(nullptr);
+     *record = {};
+     ReleaseSRWLockExclusive(&gSwapchainLock);
+     // The daemon holds IOSurface retains until this ack (or disconnect), so
+@@ -439,7 +440,8 @@ XrResult XRAPI_CALL enumerateSwapchainImages(
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return XR_ERROR_HANDLE_INVALID;
+     }
+-    *imageCountOutput = kSwapchainImageCount;
++    const uint32_t imageCount = record->imageCount;
++    *imageCountOutput = imageCount;
+     if (imageCapacityInput == 0) {
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return XR_SUCCESS;
+@@ -448,20 +450,20 @@ XrResult XRAPI_CALL enumerateSwapchainImages(
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return XR_ERROR_VALIDATION_FAILURE;
+     }
+-    if (imageCapacityInput < kSwapchainImageCount) {
++    if (imageCapacityInput < imageCount) {
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return XR_ERROR_SIZE_INSUFFICIENT;
+     }
+ 
+     if (record->vulkan != nullptr) {
+         auto* vulkanImages = reinterpret_cast<XrSwapchainImageVulkanKHR*>(images);
+-        for (uint32_t index = 0; index < kSwapchainImageCount; ++index) {
++        for (uint32_t index = 0; index < imageCount; ++index) {
+             if (vulkanImages[index].type != XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR) {
+                 ReleaseSRWLockShared(&gSwapchainLock);
+                 return XR_ERROR_VALIDATION_FAILURE;
+             }
+         }
+-        for (uint32_t index = 0; index < kSwapchainImageCount; ++index) {
++        for (uint32_t index = 0; index < imageCount; ++index) {
+             vulkanImages[index].image = vulkanSwapchainImage(record->vulkan, index);
+         }
+         ReleaseSRWLockShared(&gSwapchainLock);
+@@ -469,13 +471,13 @@ XrResult XRAPI_CALL enumerateSwapchainImages(
+     }
+ 
+     auto* d3dImages = reinterpret_cast<XrSwapchainImageD3D11KHR*>(images);
+-    for (uint32_t index = 0; index < kSwapchainImageCount; ++index) {
++    for (uint32_t index = 0; index < imageCount; ++index) {
+         if (d3dImages[index].type != XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR) {
+             ReleaseSRWLockShared(&gSwapchainLock);
+             return XR_ERROR_VALIDATION_FAILURE;
+         }
+     }
+-    for (uint32_t index = 0; index < kSwapchainImageCount; ++index) {
++    for (uint32_t index = 0; index < imageCount; ++index) {
+         d3dImages[index].texture = record->textures[index];
+     }
+     ReleaseSRWLockShared(&gSwapchainLock);
+@@ -500,12 +502,12 @@ XrResult XRAPI_CALL acquireSwapchainImage(
+         ReleaseSRWLockExclusive(&gSwapchainLock);
+         return XR_ERROR_HANDLE_INVALID;
+     }
+-    for (uint32_t offset = 0; offset < kSwapchainImageCount; ++offset) {
++    for (uint32_t offset = 0; offset < record->imageCount; ++offset) {
+         const uint32_t candidate =
+-            (record->nextAcquireIndex + offset) % kSwapchainImageCount;
++            (record->nextAcquireIndex + offset) % record->imageCount;
+         if (record->imageStates[candidate] == ImageState::Available) {
+             record->imageStates[candidate] = ImageState::Acquired;
+-            record->nextAcquireIndex = (candidate + 1) % kSwapchainImageCount;
++            record->nextAcquireIndex = (candidate + 1) % record->imageCount;
+             *index = candidate;
+             ReleaseSRWLockExclusive(&gSwapchainLock);
+             return XR_SUCCESS;
+@@ -528,9 +530,9 @@ XrResult XRAPI_CALL waitSwapchainImage(
+         ReleaseSRWLockExclusive(&gSwapchainLock);
+         return XR_ERROR_HANDLE_INVALID;
+     }
+-    for (ImageState& state : record->imageStates) {
+-        if (state == ImageState::Acquired) {
+-            state = ImageState::Waited;
++    for (uint32_t index = 0; index < record->imageCount; ++index) {
++        if (record->imageStates[index] == ImageState::Acquired) {
++            record->imageStates[index] = ImageState::Waited;
+             ReleaseSRWLockExclusive(&gSwapchainLock);
+             return XR_SUCCESS;
+         }
+@@ -552,7 +554,7 @@ XrResult XRAPI_CALL releaseSwapchainImage(
+         ReleaseSRWLockExclusive(&gSwapchainLock);
+         return XR_ERROR_HANDLE_INVALID;
+     }
+-    for (uint32_t index = 0; index < kSwapchainImageCount; ++index) {
++    for (uint32_t index = 0; index < record->imageCount; ++index) {
+         if (record->imageStates[index] == ImageState::Waited) {
+             record->imageStates[index] = ImageState::Available;
+             record->everReleased = true;
+@@ -613,7 +615,8 @@ bool prepareSwapchainViewForExport(
+         reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(view->swapchainId));
+     AcquireSRWLockShared(&gSwapchainLock);
+     const SwapchainRecord* record = findSwapchainLocked(swapchain);
+-    if (record == nullptr || record->vulkan != nullptr || view->imageArrayIndex >= record->arraySize) {
++    if (record == nullptr || record->vulkan != nullptr || view->imageIndex >= record->imageCount ||
++        view->imageArrayIndex >= record->arraySize) {
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return false;
+     }
+@@ -621,7 +624,7 @@ bool prepareSwapchainViewForExport(
+     const uint32_t sourceSlice = view->imageArrayIndex;
+     if (record->arraySize > 1) {
+         ID3D11Texture2D* destination =
+-            record->exportTextures[sourceImage][sourceSlice];
++            record->exportTextures[sourceImage * record->arraySize + sourceSlice];
+         ID3D11Texture2D* source = record->textures[sourceImage];
+         if (destination == nullptr || source == nullptr) {
+             ReleaseSRWLockShared(&gSwapchainLock);
+@@ -649,7 +652,8 @@ bool vulkanSwapchainViewForExport(
+         reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(view->swapchainId));
+     AcquireSRWLockShared(&gSwapchainLock);
+     const SwapchainRecord* record = findSwapchainLocked(swapchain);
+-    if (record == nullptr || record->vulkan == nullptr || view->imageArrayIndex >= record->arraySize) {
++    if (record == nullptr || record->vulkan == nullptr || view->imageIndex >= record->imageCount ||
++        view->imageArrayIndex >= record->arraySize) {
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return false;
+     }
+@@ -669,9 +673,7 @@ void invalidateSwapchainForSession(XrSession session) {
+         kMaxSwapchains>
+         textures{};
+     std::array<
+-        std::array<
+-            std::array<ID3D11Texture2D*, kMaxArraySize>,
+-            kSwapchainImageCount>,
++        std::array<ID3D11Texture2D*, basalt::kMaxExportTextures>,
+         kMaxSwapchains>
+         exportTextures{};
+     std::array<XrSwapchain, kMaxSwapchains> handles{};
+@@ -686,9 +688,7 @@ void invalidateSwapchainForSession(XrSession session) {
+             vulkanImages[textureSetCount] = record.vulkan;
+             ++textureSetCount;
+             record.textures.fill(nullptr);
+-            for (auto& image : record.exportTextures) {
+-                image.fill(nullptr);
+-            }
++            record.exportTextures.fill(nullptr);
+             record = {};
+         }
+     }
+diff --git i/runtime/pe/vulkan.cpp w/runtime/pe/vulkan.cpp
+index af61703..cc9889d 100644
+--- i/runtime/pe/vulkan.cpp
++++ w/runtime/pe/vulkan.cpp
+@@ -261,16 +261,17 @@ struct VulkanSwapchainImages {
+     VulkanSession* session = nullptr;
+     uint32_t width = 0;
+     uint32_t height = 0;
++    uint32_t imageCount = kVulkanSwapchainImageCount;
+     uint32_t arraySize = 1;
+     VkFormat format = VK_FORMAT_UNDEFINED;
+-    // The images that the game renders into: on IOSurfaces for one slice, private for two
++    // The images that the game renders into: on IOSurfaces for one slice, private for arrays
+     std::array<VkImage, kVulkanSwapchainImageCount> images{};
+     std::array<VkDeviceMemory, kVulkanSwapchainImageCount> memory{};
+-    // For two slices: one IOSurface image per slice of each image
+-    std::array<std::array<VkImage, 2>, kVulkanSwapchainImageCount> exports{};
+-    std::array<std::array<VkDeviceMemory, 2>, kVulkanSwapchainImageCount> exportMemory{};
++    // For array swapchains: one IOSurface image per slice of each image (image * arraySize + slice)
++    std::array<VkImage, kMaxExportTextures> exports{};
++    std::array<VkDeviceMemory, kMaxExportTextures> exportMemory{};
+     // The Metal textures that the IOSurface images lie on: the swapchain owns them
+-    std::array<ObjHandle, kVulkanSwapchainImageCount * 2> textures{};
++    std::array<ObjHandle, kMaxExportTextures> textures{};
+     uint32_t textureCount = 0;
+ };
+ 
+@@ -436,6 +437,9 @@ struct VulkanFrameSync {
+     basalt::VulkanSession* session;
+     VkCommandPool pool;
+     FrameSlot slots[kFrameSlots];
++    // cranvr: dedicated one-shot command buffer and fence for synchronous static skybox export
++    VkCommandBuffer skyboxCommands;
++    VkFence skyboxFence;
+     uint64_t next;
+     bool recording;
+     // The waiter's counts for the note; submitSeconds comes from the xrEndFrame thread and is read
+@@ -480,7 +484,7 @@ void recordSliceCopy(basalt::VulkanSession* session, VkCommandBuffer commands,
+     barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+     barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     barriers[1].srcQueueFamilyIndex = barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-    barriers[1].image = images.exports[image][slice];
++    barriers[1].image = images.exports[image * images.arraySize + slice];
+     barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+     session->cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
+@@ -489,7 +493,7 @@ void recordSliceCopy(basalt::VulkanSession* session, VkCommandBuffer commands,
+     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+     region.extent = {images.width, images.height, 1};
+     session->cmdCopyImage(commands, images.images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                          images.exports[image][slice], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++                          images.exports[image * images.arraySize + slice], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+     VkImageMemoryBarrier back = barriers[0];
+     back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+     back.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+@@ -603,6 +607,53 @@ bool vulkanWait(basalt::FrameSync* base, uint64_t frameNumber, DWORD millisecond
+     return true;
+ }
+ 
++bool vulkanExportSwapchain(
++    basalt::FrameSync* base, XrSwapchain swapchain, uint32_t imageIndex, uint32_t arraySize) {
++    auto* sync = reinterpret_cast<VulkanFrameSync*>(base);
++    basalt::VulkanSession* session = sync->session;
++    AcquireSRWLockExclusive(&session->syncLock);
++    if (session->resetFences(session->device, 1, &sync->skyboxFence) != VK_SUCCESS) {
++        ReleaseSRWLockExclusive(&session->syncLock);
++        return false;
++    }
++    auto submitInfo = vkStruct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
++    if (arraySize > 1) {
++        auto beginInfo = vkStruct<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
++        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++        if (session->resetCommandBuffer(sync->skyboxCommands, 0) != VK_SUCCESS ||
++            session->beginCommandBuffer(sync->skyboxCommands, &beginInfo) != VK_SUCCESS) {
++            ReleaseSRWLockExclusive(&session->syncLock);
++            return false;
++        }
++        for (uint32_t slice = 0; slice < arraySize; ++slice) {
++            basalt::ControlFrameView view{};
++            view.swapchainId = reinterpret_cast<uintptr_t>(swapchain);
++            view.imageIndex = imageIndex;
++            view.imageArrayIndex = slice;
++            basalt::VulkanSwapchainImages* images = nullptr;
++            uint32_t srcImage = 0;
++            uint32_t srcSlice = 0;
++            if (!basalt::vulkanSwapchainViewForExport(&view, &images, &srcImage, &srcSlice) || images == nullptr) {
++                ReleaseSRWLockExclusive(&session->syncLock);
++                return false;
++            }
++            recordSliceCopy(session, sync->skyboxCommands, *images, srcImage, srcSlice);
++        }
++        if (session->endCommandBuffer(sync->skyboxCommands) != VK_SUCCESS) {
++            ReleaseSRWLockExclusive(&session->syncLock);
++            return false;
++        }
++        submitInfo.commandBufferCount = 1;
++        submitInfo.pCommandBuffers = &sync->skyboxCommands;
++    }
++    const VkResult submitted = session->queueSubmit(
++        session->queue, submitInfo.commandBufferCount == 0 ? 0 : 1, &submitInfo, sync->skyboxFence);
++    const bool ok = submitted == VK_SUCCESS &&
++                    session->waitForFences(session->device, 1, &sync->skyboxFence, VK_TRUE, 2000000000ull) == VK_SUCCESS;
++    ReleaseSRWLockExclusive(&session->syncLock);
++    return ok;
++}
++
+ void vulkanDestroy(basalt::FrameSync* base) {
+     auto* sync = reinterpret_cast<VulkanFrameSync*>(base);
+     basalt::VulkanSession* session = sync->session;
+@@ -622,6 +673,9 @@ void vulkanDestroy(basalt::FrameSync* base) {
+         }
+         session->destroyFence(session->device, slot.fence, nullptr);
+     }
++    if (sync->skyboxFence != VK_NULL_HANDLE) {
++        session->destroyFence(session->device, sync->skyboxFence, nullptr);
++    }
+     if (sync->pool != VK_NULL_HANDLE) {
+         // The pool frees its command buffers
+         session->destroyCommandPool(session->device, sync->pool, nullptr);
+@@ -634,23 +688,25 @@ basalt::FrameSync* makeVulkanFrameSync(basalt::VulkanSession* session) {
+     if (sync == nullptr) {
+         return nullptr;
+     }
+-    sync->base = {vulkanPrepareView, vulkanSignal, vulkanWait, vulkanDestroy};
++    sync->base = {vulkanPrepareView, vulkanSignal, vulkanWait, vulkanExportSwapchain, vulkanDestroy};
+     sync->session = session;
+     sync->next = 1;
+     auto poolInfo = vkStruct<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+     poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+     poolInfo.queueFamilyIndex = session->queueFamilyIndex;
+     bool ok = session->createCommandPool(session->device, &poolInfo, nullptr, &sync->pool) == VK_SUCCESS;
++    auto bufferInfo = vkStruct<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
++    bufferInfo.commandPool = sync->pool;
++    bufferInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    bufferInfo.commandBufferCount = 1;
++    auto fenceInfo = vkStruct<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+     for (FrameSlot& slot : sync->slots) {
+-        auto bufferInfo = vkStruct<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+-        bufferInfo.commandPool = sync->pool;
+-        bufferInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-        bufferInfo.commandBufferCount = 1;
+-        auto fenceInfo = vkStruct<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+         slot.waited = 1;
+         ok = ok && session->allocateCommandBuffers(session->device, &bufferInfo, &slot.commands) == VK_SUCCESS &&
+              session->createFence(session->device, &fenceInfo, nullptr, &slot.fence) == VK_SUCCESS;
+     }
++    ok = ok && session->allocateCommandBuffers(session->device, &bufferInfo, &sync->skyboxCommands) == VK_SUCCESS &&
++         session->createFence(session->device, &fenceInfo, nullptr, &sync->skyboxFence) == VK_SUCCESS;
+     if (!ok) {
+         vulkanDestroy(&sync->base);
+         return nullptr;
+@@ -927,19 +983,20 @@ XrResult createVulkanSwapchainImages(
+     images->session = session;
+     images->width = createInfo->width;
+     images->height = createInfo->height;
++    images->imageCount = createInfo->createFlags == XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT ? 1u : kVulkanSwapchainImageCount;
+     images->arraySize = createInfo->arraySize;
+     images->format = static_cast<VkFormat>(createInfo->format);
+     const VkImageUsageFlags usage = imageUsage(createInfo->usageFlags);
+     const VkImageCreateFlags flags =
+         (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT) != 0 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+     bool ok = true;
+-    for (uint32_t image = 0; image < kVulkanSwapchainImageCount && ok; ++image) {
++    for (uint32_t image = 0; image < images->imageCount && ok; ++image) {
+         if (createInfo->arraySize == 1) {
+             ok = createSurfaceImage(session, createInfo, usage, flags, images, &images->images[image],
+                                     &images->memory[image], &iosurfaceIds[image]);
+             continue;
+         }
+-        // Two slices: a private image for the game, an IOSurface image for each slice
++        // Multi-slice swapchain: a private image for the game, an IOSurface image for each slice
+         auto imageInfo = vkStruct<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+         imageInfo.flags = flags;
+         imageInfo.imageType = VK_IMAGE_TYPE_2D;
+@@ -955,10 +1012,11 @@ XrResult createVulkanSwapchainImages(
+         ok = session->createImage(session->device, &imageInfo, nullptr, &images->images[image]) == VK_SUCCESS &&
+              bindMemory(session, images->images[image], &images->memory[image]);
+         for (uint32_t slice = 0; slice < createInfo->arraySize && ok; ++slice) {
++            const uint32_t flat = image * createInfo->arraySize + slice;
+             ok = createSurfaceImage(session, createInfo, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+-                                    images, &images->exports[image][slice],
+-                                    &images->exportMemory[image][slice],
+-                                    &iosurfaceIds[image * createInfo->arraySize + slice]);
++                                    images, &images->exports[flat],
++                                    &images->exportMemory[flat],
++                                    &iosurfaceIds[flat]);
+         }
+     }
+     if (!ok) {
+@@ -982,13 +1040,13 @@ void destroyVulkanSwapchainImages(VulkanSwapchainImages* images) {
+         if (images->memory[image] != VK_NULL_HANDLE) {
+             session->freeMemory(session->device, images->memory[image], nullptr);
+         }
+-        for (uint32_t slice = 0; slice < 2; ++slice) {
+-            if (images->exports[image][slice] != VK_NULL_HANDLE) {
+-                session->destroyImage(session->device, images->exports[image][slice], nullptr);
+-            }
+-            if (images->exportMemory[image][slice] != VK_NULL_HANDLE) {
+-                session->freeMemory(session->device, images->exportMemory[image][slice], nullptr);
+-            }
++    }
++    for (uint32_t flat = 0; flat < kMaxExportTextures; ++flat) {
++        if (images->exports[flat] != VK_NULL_HANDLE) {
++            session->destroyImage(session->device, images->exports[flat], nullptr);
++        }
++        if (images->exportMemory[flat] != VK_NULL_HANDLE) {
++            session->freeMemory(session->device, images->exportMemory[flat], nullptr);
+         }
+     }
+     // The textures go after their images, so MoltenVK's images never point at a released texture

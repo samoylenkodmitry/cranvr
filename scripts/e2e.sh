@@ -7,7 +7,7 @@
 #                       [--quest [SERIAL] [--room scene|passthrough] | --native-tcp] [--native-drop PERCENT] [--native-port PORT]
 #                       [--host-arg ARG]... [--probe-arg ARG]... [--report FILE]
 #                       [--tracking [FEATURES] | --hand-controllers | --tracking-wine | --hand-interaction [hand|both]
-#                        | --openvr-wine | --openvr-actions MODE | --openvr-overlay | --openvr-mailbox | --openvr-gl | --openvr-vulkan | --steamvr
+#                        | --openvr-wine | --openvr-actions MODE | --openvr-overlay | --openvr-mailbox | --openvr-skybox | --openvr-gl | --openvr-vulkan | --steamvr
 #                        | --xr-vulkan [enable2|enable1|array]
 #                        | --swapchain-churn d3d11|d3d11-array|vulkan|vulkan-array [--churn-cycles N] [--churn-frames]]
 #                       [--openvr-arg ARG]...
@@ -76,6 +76,10 @@
 #                 restart of its session and "end_loading" a second later. The run fails unless the probe gets three
 #                 screens in this order: the load with its words and lines, the load with the message, and none.
 #                 Implies --openvr-wine.
+#   --openvr-skybox  the same program sets a 6-face colored cubemap skybox (openvr_smoke.exe --skybox), pauses submits
+#                 for 2 s, then clears the skybox and resumes frames. With --quest-view the probe's outer and bottom edges
+#                 see four distinct faces (Front green, Left cyan, Right magenta, Bottom yellow). The run checks the host's
+#                 skybox eye dumps and confirms normal frames resume after the clear. Implies --openvr-wine.
 #   --openvr-gl   the same program with OpenGL, as Google Earth VR draws: it asks Wine for an OpenGL 3.2 context with the
 #                 compatibility profile, draws with a shader of GLSL 1.10 and submits one OpenGL texture with both eyes
 #                 side by side. OpenComposite copies it into the runtime's Direct3D 11 images. The run checks the
@@ -230,7 +234,7 @@ root=${0:A:h:h}
 source "${root}/scripts/guardian.sh"
 seconds=12 seconds_given=0 fps=120 fps_given=0 game=0 desktop=0 sound=0 client=mac serial="" report=""
 displays=1 hold=0 hand_hold=0 displays_in_game=0 display_test=0
-tracking=0 tracking_features=hands,body,full_body,face,eyes hand_controllers=0 tracking_wine=0 hand_interaction="" openvr_wine=0 openvr_actions="" openvr_overlay=0 openvr_mailbox=0 openvr_gl=0 steamvr=0 face_source=audio
+tracking=0 tracking_features=hands,body,full_body,face,eyes hand_controllers=0 tracking_wine=0 hand_interaction="" openvr_wine=0 openvr_actions="" openvr_overlay=0 openvr_mailbox=0 openvr_skybox=0 openvr_gl=0 steamvr=0 face_source=audio
 openvr_vulkan=0 openvr_args=() xr_vulkan="" swapchain_churn="" churn_cycles=1000 churn_cycles_given=0 churn_frames=0
 game_stall="" moving=0
 wine="" wine_args=() wine_given=0
@@ -255,6 +259,7 @@ while (( $# )); do
         --openvr-wine) openvr_wine=1; shift ;;
         --openvr-overlay) openvr_wine=1 openvr_overlay=1; shift ;;
         --openvr-mailbox) openvr_wine=1 openvr_mailbox=1; shift ;;
+        --openvr-skybox) openvr_wine=1 openvr_skybox=1; shift ;;
         --openvr-gl) openvr_wine=1 openvr_gl=1; shift ;;
         --openvr-vulkan) openvr_wine=1 openvr_vulkan=1; shift ;;
         --openvr-arg) openvr_args+=("$2"); shift 2 ;;
@@ -340,6 +345,7 @@ if (( openvr_wine )); then
     [[ -z ${openvr_actions} ]] || wine_args+=(--actions "${openvr_actions}")
     (( ! openvr_overlay )) || wine_args+=(--overlay)
     (( ! openvr_mailbox )) || wine_args+=(--mailbox)
+    (( ! openvr_skybox )) || wine_args+=(--skybox)
     (( ! openvr_gl )) || wine_args+=(--gl)
     (( ! openvr_vulkan )) || wine_args+=(--vulkan)
     wine_args+=("${openvr_args[@]}")
@@ -734,7 +740,7 @@ fi
 probe_args=(--seconds "${seconds}" --connect "127.0.0.1:${native_port}" --drop-percent "${native_drop}")
 (( native_tcp )) && probe_args+=(--tcp)
 (( game )) && probe_args+=(--game)
-(( steamvr )) && probe_args+=(--quest-view)
+(( steamvr || openvr_skybox )) && probe_args+=(--quest-view)
 # A real program, the desktop scene and the moving landscape of the fake game draw no eye badges
 if [[ -n ${wine} ]] || (( desktop || moving )); then
     probe_args+=(--any-picture)
@@ -910,6 +916,66 @@ if expected:
     expected = (load["loading"] == "LOADING" and len(load["lines"]) == 2 and load["message"] is None and load["facing_deg"] == 0.0
                 and message["message"] == "Press Trigger To Start" and message["lines"] == load["lines"])
 sys.exit(0 if expected else 1)
+PYTHON
+    fi
+    if (( openvr_skybox )); then
+        # The host loaded the 6-face cubemap, drew it during the pause, and cleared it afterwards.
+        # With --quest-view (54 deg out, 55 deg down), center hits Front (green), left outer hits Left (cyan),
+        # right outer hits Right (magenta), and bottom hits Bottom (yellow).
+        python3 -I - "${work}/host.out" "${work}/eyes" <<'PYTHON' || { print -u2 "The skybox override did not render the expected faces in the host; see ${work}/host.out and ${work}/eyes"; openvr_exit=1; }
+import os, struct, sys, zlib
+host_log = open(sys.argv[1], errors="replace").read()
+for needle in ("Game skybox: loaded Cube", "Game skybox: drawing", "Game skybox: cleared"):
+    if needle not in host_log:
+        print("skybox: missing %r in host.out" % (needle,), file=sys.stderr)
+        sys.exit(1)
+def read_png(path):
+    data = open(path, "rb").read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat, width, height = 8, b"", 0, 0
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            width, height = struct.unpack(">II", body[:8])
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + length
+    raw = zlib.decompress(idat)
+    stride = width * 3 + 1
+    return width, height, [raw[y * stride + 1:(y + 1) * stride] for y in range(height)]
+def rgb_at(rows, x, y):
+    row = rows[y]
+    return row[x * 3], row[x * 3 + 1], row[x * 3 + 2]
+bad = False
+for eye in ("left", "right"):
+    path = os.path.join(sys.argv[2], "skybox-%s.png" % eye)
+    if not os.path.isfile(path):
+        print("skybox: missing %s" % path, file=sys.stderr)
+        sys.exit(1)
+    w, h, rows = read_png(path)
+    center = rgb_at(rows, w // 2, h // 2)
+    outer = rgb_at(rows, 2 if eye == "left" else w - 3, h // 2)
+    bottom = rgb_at(rows, w // 2, h - 3)
+    print("skybox: %s eye (%dx%d) center=%s outer=%s bottom=%s" % (eye, w, h, center, outer, bottom))
+    # Front (-Z) is green (20, 220, 20)
+    if not (center[1] > 150 and center[0] < 80 and center[2] < 80):
+        print("skybox: %s center expected green, got %s" % (eye, center), file=sys.stderr)
+        bad = True
+    # Left (-X) is cyan (20, 220, 220); Right (+X) is magenta (220, 20, 220)
+    if eye == "left":
+        if not (outer[1] > 150 and outer[2] > 150 and outer[0] < 80):
+            print("skybox: left outer expected cyan, got %s" % (outer,), file=sys.stderr)
+            bad = True
+    else:
+        if not (outer[0] > 150 and outer[2] > 150 and outer[1] < 80):
+            print("skybox: right outer expected magenta, got %s" % (outer,), file=sys.stderr)
+            bad = True
+    # Bottom (-Y) is yellow (220, 220, 20)
+    if not (bottom[0] > 150 and bottom[1] > 150 and bottom[2] < 80):
+        print("skybox: %s bottom expected yellow, got %s" % (eye, bottom), file=sys.stderr)
+        bad = True
+sys.exit(1 if bad else 0)
 PYTHON
     fi
     # The picture of each eye reaches the host the right way up: the program's upper half is bright, its lower half nearly black
