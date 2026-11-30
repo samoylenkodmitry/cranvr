@@ -763,10 +763,6 @@ public:
             CloseHandle(doneEvent_);
             doneEvent_ = nullptr;
         }
-        if (waitTimer_) {
-            CloseHandle(waitTimer_);
-            waitTimer_ = nullptr;
-        }
         release(context_);
         release(device_);
     }
@@ -890,9 +886,23 @@ public:
 
     void GetFrameTiming(DriverDirectMode_FrameTiming *timing) override { timing->m_nReprojectionFlags = 0; }
 
-    // The vsync clock that PostPresent waits for
+    // The vsync clock shared between the driver's VsyncEvent thread and PostPresent
     void SetPeriod(double seconds) { period_ = seconds; }
     double Period() const { return period_; }
+    void NotifyVsync() {
+        {
+            std::lock_guard<std::mutex> lock(vsyncLock_);
+            vsyncTick_++;
+        }
+        vsyncCv_.notify_all();
+    }
+    void StopVsync() {
+        {
+            std::lock_guard<std::mutex> lock(vsyncLock_);
+            stopVsync_ = true;
+        }
+        vsyncCv_.notify_all();
+    }
 
 private:
     struct Slot {
@@ -944,6 +954,7 @@ private:
     std::mutex lock_;
     std::vector<SwapSet> sets_;
     std::vector<Layer> layers_;
+    std::vector<Layer> presentLayers_;
     uint32_t setsMade_ = 0;
     uint32_t width_ = 1832, height_ = 1920;
 
@@ -998,8 +1009,22 @@ private:
     EyeFov fov_[2] = {{-1.0f, 1.0f, 1.0f, -1.0f}, {-1.0f, 1.0f, 1.0f, -1.0f}};
 
     std::atomic<double> period_{1.0 / 72};
-    std::chrono::steady_clock::time_point lastPresent_ = std::chrono::steady_clock::now();
-    HANDLE waitTimer_ = nullptr;
+    std::mutex vsyncLock_;
+    std::condition_variable vsyncCv_;
+    uint64_t vsyncTick_ = 0;
+    uint64_t lastPresentedTick_ = 0;
+    bool stopVsync_ = false;
+    bool presentPrioritySet_ = false;
+    struct LayerKey {
+        uint32_t pid, width, height;
+        float uMin, vMin, uMax, vMax, m11, m12;
+        bool operator==(const LayerKey &o) const {
+            return pid == o.pid && width == o.width && height == o.height &&
+                   uMin == o.uMin && vMin == o.vMin && uMax == o.uMax && vMax == o.vMax &&
+                   m11 == o.m11 && m12 == o.m12;
+        }
+    };
+    std::vector<LayerKey> lastLayerKeys_;
 
     // Counts for the log line every 5 seconds
     uint32_t presents_ = 0, sent_ = 0, dropped_ = 0, layerCount_ = 0, unknown_ = 0;
@@ -1632,6 +1657,7 @@ EVRInitError Driver::Init(IVRDriverContext *context) {
             if (hmd_ && hmd_->Id() != k_unTrackedDeviceIndexInvalid) {
                 VRServerDriverHost()->VsyncEvent(offset);
             }
+            frames.NotifyVsync();
         }
         if (timer) {
             CloseHandle(timer);
@@ -1643,6 +1669,7 @@ EVRInitError Driver::Init(IVRDriverContext *context) {
 void Driver::Cleanup() {
     Log("driver stops");
     stopVsync_.store(true, std::memory_order_release);
+    frames.StopVsync();
     if (vsyncThread_.joinable()) {
         vsyncThread_.join();
     }
@@ -2138,35 +2165,62 @@ void Frames::ReleaseSync() {
 }
 
 void Frames::Present(SharedTextureHandle_t syncTexture) {
+    if (!presentPrioritySet_) {
+        // vrserver's SubmitFrameThread runs Present and PostPresent; keep it above background work so
+        // vrcompositor's 5 ms WaitForAcquire deadline is not missed under CPU load
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        presentPrioritySet_ = true;
+    }
     auto started = std::chrono::steady_clock::now();
-    std::vector<Layer> layers;
+    presentLayers_.clear();
     {
         std::lock_guard<std::mutex> lock(lock_);
-        layers.swap(layers_);
+        presentLayers_.swap(layers_);
     }
+    const std::vector<Layer> &layers = presentLayers_;
     presents_++;
     layerCount_ += static_cast<uint32_t>(layers.size());
     {
         std::lock_guard<std::mutex> lock(lock_);
-        std::string sources;
-        for (const Layer &layer : layers) {
+        bool changed = layers.size() != lastLayerKeys_.size();
+        for (size_t i = 0; i < layers.size(); i++) {
+            const Layer &layer = layers[i];
             SwapSet *set = Find(layer.eye[0].hTexture, nullptr);
             if (set) {
                 g_driver->NoteLayerProcess(set->pid);
             }
-            // The vertical tangents of the left eye's projection: the part of the view that the layer covers
             const HmdMatrix44_t &m = layer.eye[0].mProjection;
-            bool projected = std::fabs(m.m[1][1]) > 1e-6f;
-            char part[160];
-            snprintf(part, sizeof part, "%s[process %u, %ux%u, bounds %.2f %.2f %.2f %.2f, view up %.3f down %.3f]", sources.empty() ? "" : " ",
-                     set ? set->pid : 0, set ? set->width : 0, set ? set->height : 0, layer.eye[0].bounds.uMin, layer.eye[0].bounds.vMin,
-                     layer.eye[0].bounds.uMax, layer.eye[0].bounds.vMax, projected ? (m.m[1][2] + 1) / m.m[1][1] : 0.0f,
-                     projected ? (m.m[1][2] - 1) / m.m[1][1] : 0.0f);
-            sources += part;
+            LayerKey k = {set ? set->pid : 0, set ? set->width : 0, set ? set->height : 0,
+                          layer.eye[0].bounds.uMin, layer.eye[0].bounds.vMin,
+                          layer.eye[0].bounds.uMax, layer.eye[0].bounds.vMax,
+                          m.m[1][1], m.m[1][2]};
+            if (!changed && !(lastLayerKeys_[i] == k)) {
+                changed = true;
+            }
         }
-        if (sources != sources_) {
-            sources_ = sources;
-            Log("the frame's layers now come from: %s", sources.empty() ? "nothing" : sources.c_str());
+        if (changed) {
+            lastLayerKeys_.clear();
+            std::string sources;
+            for (const Layer &layer : layers) {
+                SwapSet *set = Find(layer.eye[0].hTexture, nullptr);
+                // The vertical tangents of the left eye's projection: the part of the view that the layer covers
+                const HmdMatrix44_t &m = layer.eye[0].mProjection;
+                lastLayerKeys_.push_back({set ? set->pid : 0, set ? set->width : 0, set ? set->height : 0,
+                                          layer.eye[0].bounds.uMin, layer.eye[0].bounds.vMin,
+                                          layer.eye[0].bounds.uMax, layer.eye[0].bounds.vMax,
+                                          m.m[1][1], m.m[1][2]});
+                bool projected = std::fabs(m.m[1][1]) > 1e-6f;
+                char part[160];
+                snprintf(part, sizeof part, "%s[process %u, %ux%u, bounds %.2f %.2f %.2f %.2f, view up %.3f down %.3f]", sources.empty() ? "" : " ",
+                         set ? set->pid : 0, set ? set->width : 0, set ? set->height : 0, layer.eye[0].bounds.uMin, layer.eye[0].bounds.vMin,
+                         layer.eye[0].bounds.uMax, layer.eye[0].bounds.vMax, projected ? (m.m[1][2] + 1) / m.m[1][1] : 0.0f,
+                         projected ? (m.m[1][2] - 1) / m.m[1][1] : 0.0f);
+                sources += part;
+            }
+            if (sources != sources_) {
+                sources_ = sources;
+                Log("the frame's layers now come from: %s", sources.empty() ? "nothing" : sources.c_str());
+            }
         }
     }
     bool sent = false;
@@ -2336,6 +2390,7 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
 }
 
 void Frames::Send() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     for (;;) {
         Job job;
         {
@@ -2367,22 +2422,19 @@ void Frames::Send() {
 }
 
 void Frames::PostPresent(const Throttling_t *) {
-    // The compositor's next frame starts at the next vsync of the headset's rate
-    auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(period_.load()));
-    auto grace = std::min(period / 4, std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(2)));
-    auto next = lastPresent_ + period;
+    // Wait until the driver's vsync thread has delivered the vsync for this frame, so SteamVR's
+    // GetTimeSinceLastVsync sees the new tick. If that vsync already fired while the frame was
+    // rendering, return at once so the next frame keeps its full budget and stays locked to the
+    // vsync grid instead of drifting onto an independent phase.
     auto now = std::chrono::steady_clock::now();
-    if (now < next && next <= now + period) {
-        if (!waitTimer_) {
-            waitTimer_ = MakeWaitTimer();
+    auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(period_.load()));
+    uint64_t target = lastPresentedTick_ + 1;
+    {
+        std::unique_lock<std::mutex> lock(vsyncLock_);
+        if (vsyncTick_ < target && !stopVsync_) {
+            vsyncCv_.wait_for(lock, period, [&] { return vsyncTick_ >= target || stopVsync_; });
         }
-        WaitUntil(waitTimer_, next);
-        lastPresent_ = next;
-    } else if (now >= next && now < next + grace) {
-        // Brief overrun: return at once without slipping the phase forward so the next frame catches up
-        lastPresent_ = next;
-    } else {
-        lastPresent_ = now;
+        lastPresentedTick_ = vsyncTick_;
     }
     postPresentEnd_ = std::chrono::steady_clock::now();
     vsyncWaitMs_ += std::chrono::duration<double, std::milli>(postPresentEnd_ - now).count();
