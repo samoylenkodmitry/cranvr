@@ -12,7 +12,7 @@
 // each layer of a frame (a game's eyes, then SteamVR's own panels such as the controller hints) into textures that
 // the driver made for it, and calls Present with its sync texture. The driver acquires the sync texture's keyed
 // mutex, so its GPU work waits until the GPU has finished the compositor's draws (cranvr's DXMT patch 0014). It
-// then draws the layers into one of its three pairs of eye images with one draw per layer and eye. A thread of the
+// then draws the layers into one of its four pairs of eye images with one draw per layer and eye. A thread of the
 // driver waits for that GPU work and tells the host which images hold the frame, so Present returns while the GPU
 // still draws. The eye images are IOSurfaces: DXMT backs a SHARED_NTHANDLE BGRA texture with one when
 // DXMT_BASALT_IOSURFACE=1, as it does for the OpenXR runtime. The pixels never leave the GPU.
@@ -873,7 +873,7 @@ public:
     }
 
     void SubmitLayer(const SubmitLayerPerEye (&perEye)[2]) override {
-        std::lock_guard<std::mutex> lock(lock_);
+        std::lock_guard<std::mutex> lock(layersLock_);
         Layer layer;
         layer.eye[0] = perEye[0];
         layer.eye[1] = perEye[1];
@@ -886,23 +886,9 @@ public:
 
     void GetFrameTiming(DriverDirectMode_FrameTiming *timing) override { timing->m_nReprojectionFlags = 0; }
 
-    // The vsync clock shared between the driver's VsyncEvent thread and PostPresent
+    // The display period read by the driver's VsyncEvent thread
     void SetPeriod(double seconds) { period_ = seconds; }
     double Period() const { return period_; }
-    void NotifyVsync() {
-        {
-            std::lock_guard<std::mutex> lock(vsyncLock_);
-            vsyncTick_++;
-        }
-        vsyncCv_.notify_all();
-    }
-    void StopVsync() {
-        {
-            std::lock_guard<std::mutex> lock(vsyncLock_);
-            stopVsync_ = true;
-        }
-        vsyncCv_.notify_all();
-    }
 
 private:
     struct Slot {
@@ -911,7 +897,7 @@ private:
         uint32_t surface[2] = {};
         uint64_t pending = 0; // the frame that the host still reads, 0 when free
     };
-    static constexpr int kSlots = 3;
+    static constexpr int kSlots = 4;
 
     bool Device();
     bool MakeOutputs();
@@ -952,6 +938,7 @@ private:
     void Draw(const Layer &layer, int eye, bool base, const EyeFov &fov);
 
     std::mutex lock_;
+    std::mutex layersLock_;
     std::vector<SwapSet> sets_;
     std::vector<Layer> layers_;
     std::vector<Layer> presentLayers_;
@@ -987,6 +974,7 @@ private:
         int slot;
         uint64_t number;
         std::vector<uint8_t> message;
+        std::string statsLine;
     };
     void Send();
     std::thread sender_;
@@ -1009,11 +997,6 @@ private:
     EyeFov fov_[2] = {{-1.0f, 1.0f, 1.0f, -1.0f}, {-1.0f, 1.0f, 1.0f, -1.0f}};
 
     std::atomic<double> period_{1.0 / 72};
-    std::mutex vsyncLock_;
-    std::condition_variable vsyncCv_;
-    uint64_t vsyncTick_ = 0;
-    uint64_t lastPresentedTick_ = 0;
-    bool stopVsync_ = false;
     bool presentPrioritySet_ = false;
     struct LayerKey {
         uint32_t pid, width, height;
@@ -1031,9 +1014,8 @@ private:
     // Which processes drew the layers of the last frame, as a log line when it changes
     std::string sources_;
     double waitMs_ = 0, composeMs_ = 0;
-    // The compositor's frame in three parts: its own work from PostPresent's return to Present, Present, and
-    // PostPresent's wait for the next vsync
-    double compositorMs_ = 0, presentMs_ = 0, vsyncWaitMs_ = 0;
+    // The compositor's frame in two parts: its own work from PostPresent's return to Present, and Present
+    double compositorMs_ = 0, presentMs_ = 0;
     std::chrono::steady_clock::time_point postPresentEnd_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point statsSince_ = std::chrono::steady_clock::now();
 };
@@ -1657,7 +1639,6 @@ EVRInitError Driver::Init(IVRDriverContext *context) {
             if (hmd_ && hmd_->Id() != k_unTrackedDeviceIndexInvalid) {
                 VRServerDriverHost()->VsyncEvent(offset);
             }
-            frames.NotifyVsync();
         }
         if (timer) {
             CloseHandle(timer);
@@ -1669,7 +1650,6 @@ EVRInitError Driver::Init(IVRDriverContext *context) {
 void Driver::Cleanup() {
     Log("driver stops");
     stopVsync_.store(true, std::memory_order_release);
-    frames.StopVsync();
     if (vsyncThread_.joinable()) {
         vsyncThread_.join();
     }
@@ -2174,7 +2154,7 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
     auto started = std::chrono::steady_clock::now();
     presentLayers_.clear();
     {
-        std::lock_guard<std::mutex> lock(lock_);
+        std::lock_guard<std::mutex> lock(layersLock_);
         presentLayers_.swap(layers_);
     }
     const std::vector<Layer> &layers = presentLayers_;
@@ -2225,7 +2205,7 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
     }
     bool sent = false;
     if (g_driver->link.Connected() && !layers.empty()) {
-        std::lock_guard<std::mutex> lock(lock_);
+        std::unique_lock<std::mutex> lock(lock_);
         if (Device() && (outWidth_ == width_ && outHeight_ == height_ ? true : MakeOutputs())) {
             if (register_.exchange(false) || swapchainId_ == 0) {
                 if (swapchainId_) {
@@ -2263,7 +2243,15 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
                     }
                     return false;
                 };
-                slotFree_.wait_for(slotLock, std::chrono::milliseconds(50), pick);
+                if (!pick()) {
+                    lock.unlock();
+                    slotFree_.wait_for(slotLock, std::chrono::milliseconds(50), pick);
+                    slotLock.unlock();
+                    lock.lock();
+                    if (!device_ || outWidth_ != width_ || outHeight_ != height_) {
+                        free = -1;
+                    }
+                }
             }
             auto composeStart = std::chrono::steady_clock::now();
             waitMs_ += std::chrono::duration<double, std::milli>(composeStart - started).count();
@@ -2310,7 +2298,7 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
                     head.q = QuatFromMatrix(hp);
                     head.p = {hp.m[0][3], hp.m[1][3], hp.m[2][3]};
                 }
-                if (sent_ < 3 || meters > 0.01f || radians > 0.02f) {
+                if (frameNumber_ < 3 || meters > 0.01f || radians > 0.02f) {
                     static int told = 0;
                     if (told++ < 10) {
                         Log("frame %llu: %zu layers, drawn with the head pose of %llu (off by %.1f mm and %.2f degrees)",
@@ -2359,7 +2347,7 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
                 }
                 {
                     std::lock_guard<std::mutex> jobs(jobLock_);
-                    jobs_.push_back(Job{free, number, std::move(w.bytes)});
+                    jobs_.push_back(Job{free, number, std::move(w.bytes), {}});
                 }
                 jobReady_.notify_one();
                 sent = true;
@@ -2376,16 +2364,28 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
     double seconds = std::chrono::duration<double>(now - statsSince_).count();
     if (seconds >= 5.0) {
         uint64_t waits = gpuWaits_.exchange(0), waitUs = gpuWaitUs_.exchange(0);
-        Log("in %.1f s: %u presents, %u frames sent, %u not sent, %.1f layers a frame, %u unknown textures, wait for a free image %.2f ms, "
+        char line[1024];
+        snprintf(
+            line, sizeof line,
+            "in %.1f s: %u presents, %u frames sent, %u not sent, %.1f layers a frame, %u unknown textures, wait for a free image %.2f ms, "
             "AcquireSync of the sync texture %.2f ms (%u timeouts), draw %.2f ms a frame, its GPU work done %.2f ms later; a frame: compositor %.2f ms, "
-            "Present %.2f ms, wait for vsync %.2f ms",
+            "Present %.2f ms",
             seconds, presents_, sent_, dropped_, presents_ ? static_cast<double>(layerCount_) / presents_ : 0.0, unknown_,
-            presents_ ? waitMs_ / presents_ : 0.0, sent_ ? syncWaitMs_ / sent_ : 0.0, syncTimeouts_, sent_ ? composeMs_ / sent_ : 0.0, waits ? waitUs / 1000.0 / waits : 0.0,
-            presents_ ? compositorMs_ / presents_ : 0.0,
-            presents_ ? presentMs_ / presents_ : 0.0, presents_ ? vsyncWaitMs_ / presents_ : 0.0);
+            presents_ ? waitMs_ / presents_ : 0.0, sent_ ? syncWaitMs_ / sent_ : 0.0, syncTimeouts_, sent_ ? composeMs_ / sent_ : 0.0,
+            waits ? waitUs / 1000.0 / waits : 0.0, presents_ ? compositorMs_ / presents_ : 0.0,
+            presents_ ? presentMs_ / presents_ : 0.0);
         presents_ = sent_ = dropped_ = layerCount_ = unknown_ = syncTimeouts_ = 0;
-        waitMs_ = composeMs_ = compositorMs_ = presentMs_ = vsyncWaitMs_ = syncWaitMs_ = 0;
+        waitMs_ = composeMs_ = compositorMs_ = presentMs_ = syncWaitMs_ = 0;
         statsSince_ = now;
+        if (sender_.joinable()) {
+            {
+                std::lock_guard<std::mutex> jobs(jobLock_);
+                jobs_.push_back(Job{-1, 0, {}, line});
+            }
+            jobReady_.notify_one();
+        } else {
+            Log("%s", line);
+        }
     }
 }
 
@@ -2402,42 +2402,35 @@ void Frames::Send() {
             job = std::move(jobs_.front());
             jobs_.pop_front();
         }
-        // The host reads the images as soon as it hears of them, so the GPU must be done with them first
-        auto start = std::chrono::steady_clock::now();
-        // A late signal of a frame whose wait timed out wakes the event early, so the loop asks the fence again
-        while (done_->GetCompletedValue() < job.number && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(200) &&
-               SUCCEEDED(done_->SetEventOnCompletion(job.number, doneEvent_))) {
-            WaitForSingleObject(doneEvent_, 100);
-        }
-        gpuWaitUs_ += static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
-        gpuWaits_++;
-        if (!g_driver->link.Send(MSG_FRAME_READY, job.message)) {
-            std::lock_guard<std::mutex> slotLock(slotLock_);
-            if (slots_[job.slot].pending == job.number) {
-                slots_[job.slot].pending = 0;
+        if (job.slot >= 0) {
+            // The host reads the images as soon as it hears of them, so the GPU must be done with them first
+            auto start = std::chrono::steady_clock::now();
+            // A late signal of a frame whose wait timed out wakes the event early, so the loop asks the fence again
+            while (done_->GetCompletedValue() < job.number && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(200) &&
+                   SUCCEEDED(done_->SetEventOnCompletion(job.number, doneEvent_))) {
+                WaitForSingleObject(doneEvent_, 100);
             }
-            slotFree_.notify_all();
+            gpuWaitUs_ += static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+            gpuWaits_++;
+            if (!g_driver->link.Send(MSG_FRAME_READY, job.message)) {
+                std::lock_guard<std::mutex> slotLock(slotLock_);
+                if (slots_[job.slot].pending == job.number) {
+                    slots_[job.slot].pending = 0;
+                }
+                slotFree_.notify_all();
+            }
+        }
+        if (!job.statsLine.empty()) {
+            Log("%s", job.statsLine.c_str());
         }
     }
 }
 
 void Frames::PostPresent(const Throttling_t *) {
-    // Wait until the driver's vsync thread has delivered the vsync for this frame, so SteamVR's
-    // GetTimeSinceLastVsync sees the new tick. If that vsync already fired while the frame was
-    // rendering, return at once so the next frame keeps its full budget and stays locked to the
-    // vsync grid instead of drifting onto an independent phase.
-    auto now = std::chrono::steady_clock::now();
-    auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(period_.load()));
-    uint64_t target = lastPresentedTick_ + 1;
-    {
-        std::unique_lock<std::mutex> lock(vsyncLock_);
-        if (vsyncTick_ < target && !stopVsync_) {
-            vsyncCv_.wait_for(lock, period, [&] { return vsyncTick_ >= target || stopVsync_; });
-        }
-        lastPresentedTick_ = vsyncTick_;
-    }
+    // The driver sends VsyncEvent from vsyncThread_ (Prop_DriverDirectModeSendsVsyncEvents_Bool is true),
+    // which paces SteamVR's compositor. Waiting here holds SubmitFrameThread past vrcompositor's
+    // WaitForAcquire timeout and pushes Running Start earlier.
     postPresentEnd_ = std::chrono::steady_clock::now();
-    vsyncWaitMs_ += std::chrono::duration<double, std::milli>(postPresentEnd_ - now).count();
 }
 
 Driver g_instance;
