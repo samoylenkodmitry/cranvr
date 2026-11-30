@@ -325,6 +325,237 @@ pub(crate) fn edit_key_point(rows: [&[crate::mac_keyboard::KeySpec]; 5], row: us
     Some([edit_layout::PADDING + kx, edit_layout::KEYBOARD_TOP + ky])
 }
 
+/// Default test value for each typed field during `scripted_pointer=fields`.
+/// Keeps the 4-field game walk under Horizon OS's ~26 s USB reset window while exercising
+/// backslash, space, shift, colon, equals, digits and letters.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub(crate) fn field_test_value(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "game.dll_overrides" => "d3d9=n",
+        "game.steam_app_id" => "620",
+        "game.env" => "a=1",
+        "game.args" => r"C:\My Mod",
+        "game.vulkan_args" => "+gfx_strAPI VLK",
+        "game.direct3d_args" => "-force-d3d11",
+        "wine.dll_overrides" => "d3d9=n",
+        "wine.env" => "a=1",
+        _ => return None,
+    })
+}
+
+/// Which console panel size applies to a planned `scripted_pointer=fields` tap.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FieldWalkSurface {
+    Console { height: f32 },
+    Edit,
+}
+
+/// One controller tap in a `scripted_pointer=fields` walk.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FieldWalkTap {
+    pub(crate) surface: FieldWalkSurface,
+    pub(crate) point: [f32; 2],
+    pub(crate) pause_before_ms: u64,
+    pub(crate) settle_ms: u64,
+    pub(crate) pull_ms: u64,
+    pub(crate) rest_ms: u64,
+}
+
+/// One field edited by a planned `scripted_pointer=fields` walk.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FieldWalkTarget {
+    pub(crate) id: String,
+    pub(crate) subject: Option<String>,
+    pub(crate) previous: String,
+    pub(crate) value: String,
+    pub(crate) edit_point: [f32; 2],
+    pub(crate) page_height: f32,
+}
+
+/// Complete single-controller tap plan for `scripted_pointer=fields`.
+/// Cranpose allows one `ScriptedController` per hand per process, so opening the page and editing
+/// every requested field must share a single timeline.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+#[derive(Clone, Debug)]
+pub(crate) struct FieldWalkPlan {
+    pub(crate) open_point: Option<([f32; 2], f32)>,
+    pub(crate) targets: Vec<FieldWalkTarget>,
+    pub(crate) taps: Vec<FieldWalkTap>,
+    pub(crate) total_ms: u64,
+}
+
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+fn set_simulated_field(menu: &mut console::Menu, page_id: &str, id: &str, subject: Option<&str>, value: &str) {
+    let pages = std::sync::Arc::make_mut(&mut menu.pages);
+    if let Some(page) = pages.iter_mut().find(|page| page.id == page_id) {
+        if let Some(cranvr_common::menu::Item::Field(field)) = page.items.iter_mut().find(|item| match item {
+            cranvr_common::menu::Item::Field(field) => field.id == id && field.subject.as_deref() == subject,
+            _ => false,
+        }) {
+            field.value = value.to_owned();
+        }
+    }
+}
+
+/// Plans all taps for `scripted_pointer=fields` into one contiguous timeline, advancing a simulated
+/// menu after each field so subsequent `Edit` coordinates reflect `DETAIL_EXTRA` row growth.
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub(crate) fn plan_fields_walk(
+    menu: &console::Menu,
+    page_id: &str,
+    open_from_main: bool,
+    wanted: &[String],
+    local: Local,
+) -> Option<FieldWalkPlan> {
+    use crate::mac_keyboard::{find_special, plan_typing, KeyboardState};
+    use cranvr_common::menu::Item;
+    use cranvr_proto::message::KeyCode;
+
+    let now = Instant::now();
+    let mut taps = Vec::new();
+    let mut open_point = None;
+    let push_tap = |taps: &mut Vec<FieldWalkTap>, tap: FieldWalkTap, total_ms: &mut u64| {
+        *total_ms += tap.pause_before_ms + 1 + tap.settle_ms + tap.pull_ms + tap.rest_ms;
+        taps.push(tap);
+    };
+    let mut total_ms = 0u64;
+
+    if open_from_main {
+        let rows = page_model::console_rows(Some(menu), &Shown::Main, local, "", None, now);
+        let (row, key) = page_model::find_key(&rows, &Press::Open(page_id.to_owned()))?;
+        let point = page_model::key_point(&rows, row, key)?;
+        let height = page_model::height(&rows);
+        open_point = Some((point, height));
+        push_tap(
+            &mut taps,
+            FieldWalkTap {
+                surface: FieldWalkSurface::Console { height },
+                point,
+                pause_before_ms: 300,
+                settle_ms: 400,
+                pull_ms: 120,
+                rest_ms: 120,
+            },
+            &mut total_ms,
+        );
+    }
+
+    let page = menu.page(page_id)?;
+    let requested: Vec<(String, Option<String>, String)> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Field(field) if wanted.contains(&field.id) => {
+                let value = field_test_value(&field.id)?;
+                Some((field.id.clone(), field.subject.clone(), value.to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    if requested.is_empty() {
+        return None;
+    }
+
+    let mut simulated = menu.clone();
+    let mut targets = Vec::with_capacity(requested.len());
+    for (index, (id, subject, target_value)) in requested.into_iter().enumerate() {
+        let previous = simulated
+            .page(page_id)
+            .and_then(|p| p.find(&id, subject.as_deref()))
+            .and_then(Item::value)
+            .unwrap_or("")
+            .to_owned();
+        let rows = page_model::console_rows(Some(&simulated), &Shown::Host(page_id.to_owned()), local, "", None, now);
+        let page_height = page_model::height(&rows);
+        let Some((row, key)) = page_model::find_field_edit(&rows, &id, subject.as_deref()) else {
+            continue;
+        };
+        let Some(edit_point) = page_model::key_point(&rows, row, key) else {
+            continue;
+        };
+        let Some(steps) = plan_typing(&target_value) else {
+            continue;
+        };
+        // After a prior field's Return, give the Mac host one menu-poll cycle (~1.0 s + 150 ms)
+        // to echo vr-menu.json so row heights match `simulated` before aiming at the next Edit.
+        let pause_before_edit = if index == 0 { 300 } else { 1300 };
+        push_tap(
+            &mut taps,
+            FieldWalkTap {
+                surface: FieldWalkSurface::Console { height: page_height },
+                point: edit_point,
+                pause_before_ms: pause_before_edit,
+                settle_ms: 350,
+                pull_ms: 120,
+                rest_ms: 120,
+            },
+            &mut total_ms,
+        );
+
+        let mut first_in_edit = true;
+        if !previous.is_empty() {
+            push_tap(
+                &mut taps,
+                FieldWalkTap {
+                    surface: FieldWalkSurface::Edit,
+                    point: edit_clear_point(),
+                    pause_before_ms: 200,
+                    settle_ms: 250,
+                    pull_ms: 100,
+                    rest_ms: 100,
+                },
+                &mut total_ms,
+            );
+            first_in_edit = false;
+        }
+        let mut keyboard = KeyboardState::default();
+        for (r, c) in steps {
+            if let Some(point) = edit_key_point(keyboard.rows(), r, c) {
+                push_tap(
+                    &mut taps,
+                    FieldWalkTap {
+                        surface: FieldWalkSurface::Edit,
+                        point,
+                        pause_before_ms: if first_in_edit { 200 } else { 0 },
+                        settle_ms: 220,
+                        pull_ms: 100,
+                        rest_ms: 100,
+                    },
+                    &mut total_ms,
+                );
+                first_in_edit = false;
+            }
+            let spec = keyboard.rows()[r][c];
+            keyboard.press(spec);
+        }
+        if let Some((rr, rc)) = find_special(keyboard.rows(), KeyCode::Return) {
+            if let Some(point) = edit_key_point(keyboard.rows(), rr, rc) {
+                push_tap(
+                    &mut taps,
+                    FieldWalkTap {
+                        surface: FieldWalkSurface::Edit,
+                        point,
+                        pause_before_ms: if first_in_edit { 200 } else { 0 },
+                        settle_ms: 250,
+                        pull_ms: 100,
+                        rest_ms: 100,
+                    },
+                    &mut total_ms,
+                );
+            }
+        }
+        set_simulated_field(&mut simulated, page_id, &id, subject.as_deref(), &target_value);
+        targets.push(FieldWalkTarget { id, subject, previous, value: target_value, edit_point, page_height });
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    Some(FieldWalkPlan { open_point, targets, taps, total_ms })
+}
+
 /// Console screen for editing one typed field of a host page using the shared keyboard.
 #[composable]
 fn FieldEditor(edit: FieldEdit, hovered: Modifier, page: MutableState<Shown>, pending: MutableState<Option<Pending>>, notice: Option<String>) {

@@ -144,3 +144,211 @@ fn connect_panel_address_entry_uses_shared_keyboard_at_expected_coordinates() {
     assert!(robot.find_by_text("Hide").click());
     assert!(!typing_holder.borrow().unwrap().get_non_reactive());
 }
+
+fn fake_game_menu(initial_dll: &str) -> crate::console::Menu {
+    let prog = r"C:\Games\Fake\fake.exe";
+    let page_id = format!("game:{prog}");
+    let main = Page {
+        id: "main".into(),
+        title: "Games".into(),
+        short: "Games".into(),
+        listed: false,
+        items: vec![Item::Buttons(Buttons {
+            title: "Fake".into(),
+            buttons: vec![Button::open("Options", &page_id)],
+            ..Default::default()
+        })],
+    };
+    let game = Page {
+        id: page_id,
+        title: "Fake".into(),
+        short: "Fake".into(),
+        listed: false,
+        items: vec![
+            Item::Choice(Choice {
+                id: "game.runtime".into(),
+                subject: Some(prog.into()),
+                label: "VR runtime".into(),
+                options: vec![Opt::new("auto", "Auto"), Opt::new("steamvr", "SteamVR")],
+                value: "auto".into(),
+                ..Default::default()
+            }),
+            Item::Toggle(Toggle {
+                id: "game.legacy_opengl".into(),
+                subject: Some(prog.into()),
+                label: "Legacy OpenGL (2.1)".into(),
+                on: false,
+                ..Default::default()
+            }),
+            Item::Field(Field {
+                id: "game.dll_overrides".into(),
+                subject: Some(prog.into()),
+                label: "Wine DLL overrides".into(),
+                value: initial_dll.into(),
+                ..Default::default()
+            }),
+            Item::Field(Field {
+                id: "game.steam_app_id".into(),
+                subject: Some(prog.into()),
+                label: "Steam app ID".into(),
+                value: String::new(),
+                ..Default::default()
+            }),
+            Item::Field(Field {
+                id: "game.env".into(),
+                subject: Some(prog.into()),
+                label: "Environment".into(),
+                value: String::new(),
+                ..Default::default()
+            }),
+            Item::Field(Field {
+                id: "game.args".into(),
+                subject: Some(prog.into()),
+                label: "Arguments".into(),
+                value: String::new(),
+                ..Default::default()
+            }),
+        ],
+    };
+    crate::console::Menu {
+        pages: std::sync::Arc::new(vec![main, game]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn fields_walk_plan_edits_all_four_game_fields_in_one_controller_script() {
+    let prog = r"C:\Games\Fake\fake.exe";
+    let page_id = format!("game:{prog}");
+    let mut live_menu = fake_game_menu("");
+    let local = Local { link: true, interface: crate::console::Interface::Flat };
+    let wanted: Vec<String> = ["game.dll_overrides", "game.steam_app_id", "game.env", "game.args"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let plan = plan_fields_walk(&live_menu, &page_id, true, &wanted, local).expect("fields walk plan");
+    assert!(plan.open_point.is_some());
+    assert_eq!(plan.targets.len(), 4);
+    assert!(plan.total_ms < 25_000, "4-field walk took {} ms, want < 25000 ms", plan.total_ms);
+    // Each empty -> non-empty field adds 10 dp of DETAIL_EXTRA to the game page height.
+    for pair in plan.targets.windows(2) {
+        assert!((pair[1].page_height - pair[0].page_height - 10.0).abs() < 0.01);
+    }
+
+    // Walk every planned tap against the real console and editor composables.
+    let mut shown = Shown::Main;
+    let mut saved_pairs: Vec<(String, String)> = Vec::new();
+    let mut tap_iter = plan.taps.iter().peekable();
+
+    // Step 1: Options on Main opens the game's page.
+    let open_tap = tap_iter.next().expect("open tap");
+    let main_rows = page_model::console_rows(Some(&live_menu), &shown, local, "", None, Instant::now());
+    let main_h = page_model::height(&main_rows);
+    assert_eq!(open_tap.surface, FieldWalkSurface::Console { height: main_h });
+    {
+        let page_holder: Rc<RefCell<Option<MutableState<Shown>>>> = Rc::new(RefCell::new(None));
+        let holder = Rc::clone(&page_holder);
+        let rows_clone = main_rows.clone();
+        let mut robot = RobotTestRule::new(size::WIDTH as u32, main_h.ceil() as u32, TestRenderer::default(), move || {
+            let page = rememberMutableStateOf(|| Shown::Main);
+            let pending = rememberMutableStateOf(|| None::<Pending>);
+            *holder.borrow_mut() = Some(page);
+            let rows = rows_clone.clone();
+            Column(
+                Modifier::empty().fill_max_size().background(PANEL_COLOR).rounded_corners(24.0).padding(size::PADDING),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(size::GAP)),
+                move || {
+                    for row in rows.clone() {
+                        RowView(row, page, pending, None);
+                    }
+                },
+            );
+        });
+        robot.click_at(open_tap.point[0], open_tap.point[1]);
+        shown = page_holder.borrow().unwrap().get_non_reactive();
+    }
+    assert_eq!(shown, Shown::Host(page_id.clone()));
+
+    // Steps 2..N: each field's Edit tap, typing taps, and Return tap.
+    while let Some(edit_tap) = tap_iter.next() {
+        let host_rows = page_model::console_rows(Some(&live_menu), &shown, local, "", None, Instant::now());
+        let host_h = page_model::height(&host_rows);
+        assert_eq!(edit_tap.surface, FieldWalkSurface::Console { height: host_h });
+        {
+            let page_holder: Rc<RefCell<Option<MutableState<Shown>>>> = Rc::new(RefCell::new(None));
+            let holder = Rc::clone(&page_holder);
+            let initial_shown = shown.clone();
+            let rows_clone = host_rows.clone();
+            let mut robot = RobotTestRule::new(size::WIDTH as u32, host_h.ceil() as u32, TestRenderer::default(), move || {
+                let page = rememberMutableStateOf(|| initial_shown.clone());
+                let pending = rememberMutableStateOf(|| None::<Pending>);
+                *holder.borrow_mut() = Some(page);
+                let rows = rows_clone.clone();
+                Column(
+                    Modifier::empty().fill_max_size().background(PANEL_COLOR).rounded_corners(24.0).padding(size::PADDING),
+                    ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(size::GAP)),
+                    move || {
+                        for row in rows.clone() {
+                            RowView(row, page, pending, None);
+                        }
+                    },
+                );
+            });
+            robot.click_at(edit_tap.point[0], edit_tap.point[1]);
+            shown = page_holder.borrow().unwrap().get_non_reactive();
+        }
+        let Shown::Edit(edit) = shown else {
+            panic!("expected Edit screen after tapping {:?}, got {shown:?}", edit_tap.point);
+        };
+
+        let saved: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let saved_cb = Rc::clone(&saved);
+        let edit_clone = edit.clone();
+        let mut robot = RobotTestRule::new(
+            edit_layout::WIDTH as u32,
+            edit_layout::HEIGHT as u32,
+            TestRenderer::default(),
+            move || {
+                let saved_cb = Rc::clone(&saved_cb);
+                let callbacks = remember(move || EditCallbacks {
+                    save: Rc::new(move |value| *saved_cb.borrow_mut() = Some(value)),
+                    cancel: Rc::new(|| {}),
+                })
+                .with(Clone::clone);
+                FieldEditorBody(
+                    (edit_clone.id.clone(), edit_clone.subject.clone()),
+                    edit_clone.label.clone(),
+                    edit_clone.value.clone(),
+                    Modifier::empty(),
+                    callbacks,
+                );
+            },
+        );
+        while let Some(tap) = tap_iter.next_if(|tap| tap.surface == FieldWalkSurface::Edit) {
+            robot.click_at(tap.point[0], tap.point[1]);
+        }
+        let value = saved.borrow().clone().expect("Return tap should save field");
+        set_simulated_field(&mut live_menu, &page_id, &edit.id, edit.subject.as_deref(), &value);
+        saved_pairs.push((edit.id, value));
+        shown = Shown::Host(page_id.clone());
+    }
+
+    assert_eq!(
+        saved_pairs,
+        vec![
+            ("game.dll_overrides".into(), "d3d9=n".into()),
+            ("game.steam_app_id".into(), "620".into()),
+            ("game.env".into(), "a=1".into()),
+            ("game.args".into(), r"C:\My Mod".into()),
+        ]
+    );
+
+    // Pre-filled field inserts a Clear tap so old text is replaced rather than appended.
+    let prefilled = fake_game_menu("old=b");
+    let single = plan_fields_walk(&prefilled, &page_id, false, &["game.dll_overrides".into()], local).expect("prefilled plan");
+    assert!(
+        single.taps.iter().any(|tap| tap.surface == FieldWalkSurface::Edit && tap.point == edit_clear_point()),
+        "expected Clear tap for non-empty field"
+    );
+}

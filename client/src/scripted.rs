@@ -630,6 +630,14 @@ fn on_console(rows: &[crate::page_model::Row], x: f32, y: f32) -> [f32; 3] {
     console_place(rows, x, y).at
 }
 
+/// The place in the room of the point `x`, `y` dp from the top left corner of the console of
+/// `height` dp at its default place.
+fn on_console_height(height: f32, x: f32, y: f32) -> [f32; 3] {
+    use crate::console::size::WIDTH;
+    let console = Pose::at([0.0, 0.0, -1.0]).then(&crate::console_panel::start_place());
+    FacePoint::on(&console, [(x - WIDTH / 2.0) / 1000.0, (height / 2.0 - y) / 1000.0]).at
+}
+
 /// The point `x`, `y` dp from the top left corner of the console with the rows `rows`, and the
 /// console's front there.
 fn console_place(rows: &[crate::page_model::Row], x: f32, y: f32) -> FacePoint {
@@ -681,36 +689,17 @@ fn address_keyboard_walk(text: &str) {
     script_controller(right.moving_to(Duration::from_millis(1), (at, away_from(at)), rest));
 }
 
-/// Default test value for each typed field during `scripted_pointer=fields`.
-/// Keeps the 4-field game walk well under Horizon OS's ~26 s USB reset window while exercising
-/// backslash, space, shift, colon, equals, digits and letters.
-fn field_test_value(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "game.dll_overrides" => "d3d9=n",
-        "game.steam_app_id" => "620",
-        "game.env" => "a=1",
-        "game.args" => r"C:\My Mod",
-        "game.vulkan_args" => "+gfx_strAPI VLK",
-        "game.direct3d_args" => "-force-d3d11",
-        "wine.dll_overrides" => "d3d9=n",
-        "wine.env" => "a=1",
-        _ => return None,
-    })
-}
-
 /// Plays `scripted_pointer=fields`: opens a game's Options page (or `walk_page`), edits each
 /// requested typed field through `Shown::Edit` using `KeyboardBody`, and verifies each value
-/// arrives back in the host's menu.
+/// arrives back in the host's menu. Builds one `ScriptedController` for the whole walk because
+/// Cranpose allows one script per hand per process.
 fn fields_walk() {
     use crate::{
-        console::{Press, Shown},
-        console_panel::{edit_clear_point, edit_key_point},
+        console_panel::{plan_fields_walk, FieldWalkSurface},
         hub::hub,
-        mac_keyboard::{find_special, plan_typing, KeyboardState},
-        page_model::{console_rows, find_field_edit, find_key, key_point, Local},
+        page_model::Local,
     };
     use cranvr_common::menu::Item;
-    use cranvr_proto::message::KeyCode;
 
     let since = std::time::Instant::now();
     let menu = loop {
@@ -728,7 +717,7 @@ fn fields_walk() {
 
     let args = launch::args();
     let explicit_page = args.string("walk_page").or_else(|| args.string("console_page")).map(str::to_owned);
-    let page_id = match explicit_page.clone() {
+    let page_id = match explicit_page {
         Some(id) => id,
         None => {
             let Some(found) = menu.pages.iter().find(|page| page.id.starts_with("game:")).map(|page| page.id.clone()) else {
@@ -738,127 +727,82 @@ fn fields_walk() {
             found
         }
     };
-    let at = MENU_RIGHT_AT;
-    let rest = ScriptedButtons::default();
-    let pull = ScriptedButtons { trigger: 1.0, ..rest };
-    let local = Local { link: true, interface: hub().console().interface };
-    let tap = |script: ScriptedController, target: [f32; 3], settle_ms: u64| {
-        script
-            .moving_to(Duration::from_millis(1), (at, target), rest)
-            .holding(Duration::from_millis(settle_ms), rest)
-            .holding(Duration::from_millis(120), pull)
-            .holding(Duration::from_millis(130), rest)
-    };
-
-    // If the console started on the main page, press Options on the game's row first
-    if launch::args().string("console_page").is_none() {
-        let rows = console_rows(Some(&menu), &Shown::Main, local, "", None, std::time::Instant::now());
-        let Some((row, key)) = find_key(&rows, &Press::Open(page_id.clone())) else {
-            log::warn!("scripted fields: main page has no Options key for {page_id}");
-            return;
-        };
-        let Some([x, y]) = key_point(&rows, row, key) else {
-            return;
-        };
-        let target = on_console(&rows, x, y);
-        log::info!("scripted fields: opening {page_id} at {target:?}");
-        let open = tap(ScriptedController::new(Hand::Right, at, away_from(at)).holding(Duration::from_millis(300), rest), target, 700)
-            .moving_to(Duration::from_millis(1), (at, away_from(at)), rest);
-        script_controller(open);
-        std::thread::sleep(Duration::from_millis(1500));
-    }
-
-    let wanted: Vec<String> = launch::args()
+    let wanted: Vec<String> = args
         .string("walk_items")
         .map(|list| list.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
         .unwrap_or_else(|| vec!["game.dll_overrides".into(), "game.steam_app_id".into(), "game.env".into(), "game.args".into()]);
 
-    let Some(page) = menu.page(&page_id) else {
-        log::warn!("scripted fields: page {page_id} missing from menu");
+    let open_from_main = args.string("console_page").is_none();
+    let local = Local { link: true, interface: hub().console().interface };
+    let Some(plan) = plan_fields_walk(&menu, &page_id, open_from_main, &wanted, local) else {
+        log::warn!("scripted fields: cannot build walk plan for {page_id}");
         return;
     };
-    let targets: Vec<(String, Option<String>, String)> = page
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Field(field) if wanted.contains(&field.id) => {
-                let value = field_test_value(&field.id)?;
-                Some((field.id.clone(), field.subject.clone(), value.to_owned()))
-            }
-            _ => None,
-        })
-        .collect();
-    if targets.is_empty() {
-        log::warn!("scripted fields: no matching fields on {page_id}");
-        return;
+
+    let at = MENU_RIGHT_AT;
+    let rest = ScriptedButtons::default();
+    let pull = ScriptedButtons { trigger: 1.0, ..rest };
+    if let Some(([ox, oy], height)) = plan.open_point {
+        let target = on_console_height(height, ox, oy);
+        log::info!("scripted fields: opening {page_id} at {target:?}");
+    }
+    for target in &plan.targets {
+        let edit_at = on_console_height(target.page_height, target.edit_point[0], target.edit_point[1]);
+        log::info!("scripted fields: planned {} (was {:?}) -> {:?} via Edit at {edit_at:?}", target.id, target.previous, target.value);
     }
 
-    for (id, subject, target_value) in targets {
-        let Some(live_menu) = hub().console().menu else {
-            log::warn!("scripted fields: menu vanished before {id}");
-            return;
-        };
-        let current_val = live_menu
-            .page(&page_id)
-            .and_then(|p| p.find(&id, subject.as_deref()))
-            .and_then(Item::value)
-            .unwrap_or("")
-            .to_owned();
-        let rows = console_rows(Some(&live_menu), &Shown::Host(page_id.clone()), local, "", None, std::time::Instant::now());
-        let Some((row, key)) = find_field_edit(&rows, &id, subject.as_deref()) else {
-            log::warn!("scripted fields: no Edit key for {id}");
-            continue;
-        };
-        let Some([ex, ey]) = key_point(&rows, row, key) else {
-            continue;
-        };
-        let Some(steps) = plan_typing(&target_value) else {
-            log::warn!("scripted fields: cannot plan typing {target_value:?}");
-            continue;
-        };
-        let edit_at = on_console(&rows, ex, ey);
-        log::info!("scripted fields: editing {id} (was {current_val:?}) -> {target_value:?} via Edit at {edit_at:?}");
-        let mut right = tap(ScriptedController::new(Hand::Right, at, away_from(at)).holding(Duration::from_millis(250), rest), edit_at, 700);
-        // Let the panel switch to Shown::Edit before aiming at Clear / keys
-        right = right.holding(Duration::from_millis(250), rest);
-        let mut total_ms: u64 = 250 + 950 + 250;
-        if !current_val.is_empty() {
-            let [cx, cy] = edit_clear_point();
-            right = tap(right, on_edit_console(cx, cy), 400);
-            total_ms += 650;
+    let mut right = ScriptedController::new(Hand::Right, at, away_from(at));
+    for tap in &plan.taps {
+        if tap.pause_before_ms > 0 {
+            right = right.holding(Duration::from_millis(tap.pause_before_ms), rest);
         }
-        let mut keyboard = KeyboardState::default();
-        for (r, c) in steps {
-            if let Some([kx, ky]) = edit_key_point(keyboard.rows(), r, c) {
-                right = tap(right, on_edit_console(kx, ky), 350);
-                total_ms += 600;
-            }
-            let spec = keyboard.rows()[r][c];
-            keyboard.press(spec);
-        }
-        if let Some((rr, rc)) = find_special(keyboard.rows(), KeyCode::Return) {
-            if let Some([rx, ry]) = edit_key_point(keyboard.rows(), rr, rc) {
-                right = tap(right, on_edit_console(rx, ry), 400);
-                total_ms += 650;
-            }
-        }
-        script_controller(right.moving_to(Duration::from_millis(1), (at, away_from(at)), rest));
-        std::thread::sleep(Duration::from_millis(total_ms + 300));
+        let target = match tap.surface {
+            FieldWalkSurface::Console { height } => on_console_height(height, tap.point[0], tap.point[1]),
+            FieldWalkSurface::Edit => on_edit_console(tap.point[0], tap.point[1]),
+        };
+        right = right
+            .moving_to(Duration::from_millis(1), (at, target), rest)
+            .holding(Duration::from_millis(tap.settle_ms), rest)
+            .holding(Duration::from_millis(tap.pull_ms), pull)
+            .holding(Duration::from_millis(tap.rest_ms), rest);
+    }
+    log::info!("scripted fields: running one Right controller script ({} taps, {:.1} s)", plan.taps.len(), plan.total_ms as f32 / 1000.0);
+    script_controller(right.moving_to(Duration::from_millis(1), (at, away_from(at)), rest));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(12);
-        let mut echoed = None;
-        while std::time::Instant::now() < deadline {
-            echoed = hub()
-                .console()
-                .menu
-                .and_then(|m| m.page(&page_id).and_then(|p| p.find(&id, subject.as_deref())).and_then(Item::value).map(str::to_owned));
-            if echoed.as_deref() == Some(target_value.as_str()) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(plan.total_ms + 8_000);
+    let mut confirmed = vec![false; plan.targets.len()];
+    while std::time::Instant::now() < deadline {
+        if let Some(live_menu) = hub().console().menu {
+            for (idx, target) in plan.targets.iter().enumerate() {
+                if confirmed[idx] {
+                    continue;
+                }
+                let echoed = live_menu
+                    .page(&page_id)
+                    .and_then(|p| p.find(&target.id, target.subject.as_deref()))
+                    .and_then(Item::value);
+                if echoed == Some(target.value.as_str()) {
+                    confirmed[idx] = true;
+                    log::info!("scripted fields: {} shows {:?} (expected {:?}: changed)", target.id, echoed, target.value);
+                }
+            }
+            if confirmed.iter().all(|done| *done) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(200));
         }
-        let ok = echoed.as_deref() == Some(target_value.as_str());
-        log::info!("scripted fields: {id} shows {echoed:?} (expected {target_value:?}: {})", if ok { "changed" } else { "NOT changed" });
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let live_menu = hub().console().menu;
+    for (idx, target) in plan.targets.iter().enumerate() {
+        if confirmed[idx] {
+            continue;
+        }
+        let echoed = live_menu
+            .as_ref()
+            .and_then(|m| m.page(&page_id))
+            .and_then(|p| p.find(&target.id, target.subject.as_deref()))
+            .and_then(Item::value);
+        log::info!("scripted fields: {} shows {:?} (expected {:?}: NOT changed)", target.id, echoed, target.value);
     }
     log::info!("scripted fields: done");
 }
