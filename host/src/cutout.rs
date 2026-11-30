@@ -1,0 +1,349 @@
+//! Free-style screen cutouts from a captured display frame.
+//!
+//! Takes a closed normalized polygon (`[u, v]` in `0.0..=1.0`) on one display, crops the latest
+//! full-resolution display capture to the polygon's tight bounding box, masks pixels outside the
+//! shape with 4x4 subpixel anti-aliasing, encodes a transparent RGBA8 PNG, and saves a copy under
+//! `~/Pictures/cranvr/` (or `CRANVR_SCREENSHOTS`).
+
+use cranvr_proto::message::MAX_CUTOUT_POINTS;
+use cranvr_vt::PixelBuffer;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Maximum output width or height in pixels. Larger selections scale down smoothly while keeping
+/// their aspect ratio so transfer and GPU texture memory stay bounded.
+pub const MAX_CUTOUT_DIM: u32 = 2048;
+
+const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
+const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
+const SUBPIXEL: usize = 4;
+
+/// A cut-out display region encoded as a transparent RGBA8 PNG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutoutOutput {
+    pub size_px: [u32; 2],
+    pub bounds_uv: [f32; 4],
+    pub png: Vec<u8>,
+}
+
+/// Directory on the Mac where cutout PNG files are saved (`~/Pictures/cranvr` by default).
+pub fn screenshots_dir() -> PathBuf {
+    env::var_os("CRANVR_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("Pictures/cranvr"))
+}
+
+/// Cuts `polygon_uv` from a captured `PixelBuffer` (NV12 full-range or 32BGRA).
+pub fn cut_from_pixel_buffer(buffer: &PixelBuffer, polygon_uv: &[[f32; 2]]) -> Result<CutoutOutput, String> {
+    let width = u32::try_from(buffer.width()).map_err(|_| "Display width is out of range.".to_string())?;
+    let height = u32::try_from(buffer.height()).map_err(|_| "Display height is out of range.".to_string())?;
+    match buffer.pixel_format() {
+        K_CV_PIXEL_FORMAT_420_FULL => buffer
+            .with_planes(|y, y_stride, uv, uv_stride| cut_from_nv12(width, height, y, y_stride, uv, uv_stride, polygon_uv))
+            .ok_or_else(|| "Could not lock display NV12 pixel buffer.".to_string())?,
+        K_CV_PIXEL_FORMAT_32BGRA => buffer
+            .with_pixels(|pixels, stride| cut_from_bgra(width, height, pixels, stride, polygon_uv))
+            .ok_or_else(|| "Could not lock display BGRA pixel buffer.".to_string())?,
+        other => Err(format!("Unsupported display pixel format {other:#010x}.")),
+    }
+}
+
+/// Cuts `polygon_uv` from a 32BGRA image with row stride `stride` bytes.
+pub fn cut_from_bgra(width: u32, height: u32, bgra: &[u8], stride: usize, polygon_uv: &[[f32; 2]]) -> Result<CutoutOutput, String> {
+    let min_stride = (width as usize).checked_mul(4).ok_or("Image stride overflow.")?;
+    if stride < min_stride || bgra.len() < stride.saturating_mul(height as usize) {
+        return Err("BGRA buffer size does not match dimensions.".to_string());
+    }
+    cut_with_sampler(width, height, polygon_uv, |sx, sy| {
+        let base = sy as usize * stride + sx as usize * 4;
+        [bgra[base + 2], bgra[base + 1], bgra[base]]
+    })
+}
+
+/// Cuts `polygon_uv` from a full-range BT.709 NV12 image (Y plane + interleaved CbCr plane).
+pub fn cut_from_nv12(
+    width: u32,
+    height: u32,
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    polygon_uv: &[[f32; 2]],
+) -> Result<CutoutOutput, String> {
+    if width < 2 || height < 2 {
+        return Err("Display frame is too small.".to_string());
+    }
+    let uv_h = (height as usize).div_ceil(2);
+    if y_stride < width as usize
+        || uv_stride < (width as usize).div_ceil(2) * 2
+        || y_plane.len() < y_stride * height as usize
+        || uv_plane.len() < uv_stride * uv_h
+    {
+        return Err("NV12 plane sizes do not match dimensions.".to_string());
+    }
+    cut_with_sampler(width, height, polygon_uv, |sx, sy| {
+        let y = f32::from(y_plane[sy as usize * y_stride + sx as usize]);
+        let uv_base = (sy as usize / 2) * uv_stride + (sx as usize / 2) * 2;
+        let cb = f32::from(uv_plane[uv_base]) - 128.0;
+        let cr = f32::from(uv_plane[uv_base + 1]) - 128.0;
+        let r = (y + 1.5748 * cr).round().clamp(0.0, 255.0) as u8;
+        let g = (y - 0.1873 * cb - 0.4681 * cr).round().clamp(0.0, 255.0) as u8;
+        let b = (y + 1.8556 * cb).round().clamp(0.0, 255.0) as u8;
+        [r, g, b]
+    })
+}
+
+/// Atomically saves `png` under `dir` as `cranvr-cutout-YYYY-MM-DD-HHMMSS-<id>.png`.
+pub fn save_png(dir: &Path, id: u32, png: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create screenshot directory: {e}"))?;
+    let stamp = local_timestamp();
+    let filename = format!("cranvr-cutout-{stamp}-{id}.png");
+    let final_path = dir.join(&filename);
+    let tmp_path = dir.join(format!(".{filename}.tmp"));
+    fs::write(&tmp_path, png).map_err(|e| format!("Could not write screenshot file: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Could not finalize screenshot file: {e}"));
+    }
+    Ok(final_path)
+}
+
+fn local_timestamp() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        format!(
+            "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        format!("{secs}")
+    }
+}
+
+struct CropPlan {
+    crop_x0: u32,
+    crop_y0: u32,
+    crop_w: u32,
+    crop_h: u32,
+    out_w: u32,
+    out_h: u32,
+    bounds_uv: [f32; 4],
+    local_poly: Vec<[f32; 2]>,
+}
+
+fn plan_crop(width: u32, height: u32, polygon_uv: &[[f32; 2]]) -> Result<CropPlan, String> {
+    if width < 2 || height < 2 {
+        return Err("Display frame is too small.".to_string());
+    }
+    if polygon_uv.len() < 3 {
+        return Err("Selection needs at least three points.".to_string());
+    }
+    if polygon_uv.len() > MAX_CUTOUT_POINTS {
+        return Err(format!("Selection has more than {MAX_CUTOUT_POINTS} points."));
+    }
+    let wf = width as f32;
+    let hf = height as f32;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut pts_px = Vec::with_capacity(polygon_uv.len());
+    for &[u, v] in polygon_uv {
+        if !u.is_finite() || !v.is_finite() {
+            return Err("Selection contains non-finite coordinates.".to_string());
+        }
+        let x = u.clamp(0.0, 1.0) * wf;
+        let y = v.clamp(0.0, 1.0) * hf;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+        pts_px.push([x, y]);
+    }
+    // 1 px margin on every side gives clean anti-aliased edges right at the boundary.
+    let crop_x0 = (min_x.floor() as i64 - 1).clamp(0, width as i64 - 1) as u32;
+    let crop_y0 = (min_y.floor() as i64 - 1).clamp(0, height as i64 - 1) as u32;
+    let crop_x1 = (max_x.ceil() as i64 + 1).clamp(crop_x0 as i64 + 1, width as i64) as u32;
+    let crop_y1 = (max_y.ceil() as i64 + 1).clamp(crop_y0 as i64 + 1, height as i64) as u32;
+    let crop_w = crop_x1 - crop_x0;
+    let crop_h = crop_y1 - crop_y0;
+    if crop_w < 2 || crop_h < 2 {
+        return Err("Selection is too small.".to_string());
+    }
+
+    let max_dim = crop_w.max(crop_h);
+    let (out_w, out_h) = if max_dim > MAX_CUTOUT_DIM {
+        let scale = MAX_CUTOUT_DIM as f32 / max_dim as f32;
+        (((crop_w as f32 * scale).round() as u32).clamp(2, MAX_CUTOUT_DIM), ((crop_h as f32 * scale).round() as u32).clamp(2, MAX_CUTOUT_DIM))
+    } else {
+        (crop_w, crop_h)
+    };
+
+    let scale_x = out_w as f32 / crop_w as f32;
+    let scale_y = out_h as f32 / crop_h as f32;
+    let local_poly = pts_px
+        .into_iter()
+        .map(|[x, y]| [(x - crop_x0 as f32) * scale_x, (y - crop_y0 as f32) * scale_y])
+        .collect();
+
+    let bounds_uv = [crop_x0 as f32 / wf, crop_y0 as f32 / hf, crop_x1 as f32 / wf, crop_y1 as f32 / hf];
+    Ok(CropPlan { crop_x0, crop_y0, crop_w, crop_h, out_w, out_h, bounds_uv, local_poly })
+}
+
+fn cut_with_sampler(width: u32, height: u32, polygon_uv: &[[f32; 2]], sample: impl Fn(u32, u32) -> [u8; 3]) -> Result<CutoutOutput, String> {
+    let plan = plan_crop(width, height, polygon_uv)?;
+    let alpha = rasterize_polygon_mask(plan.out_w, plan.out_h, &plan.local_poly);
+    if !alpha.iter().any(|&a| a > 0) {
+        return Err("Selection encloses no pixels.".to_string());
+    }
+
+    let mut rgba = vec![0u8; plan.out_w as usize * plan.out_h as usize * 4];
+    let exact = plan.out_w == plan.crop_w && plan.out_h == plan.crop_h;
+    let inv_scale_x = plan.crop_w as f32 / plan.out_w as f32;
+    let inv_scale_y = plan.crop_h as f32 / plan.out_h as f32;
+    let max_sx = width - 1;
+    let max_sy = height - 1;
+
+    for py in 0..plan.out_h {
+        let row_offset = py as usize * plan.out_w as usize;
+        for px in 0..plan.out_w {
+            let a = alpha[row_offset + px as usize];
+            if a == 0 {
+                continue;
+            }
+            let [r, g, b] = if exact {
+                sample(plan.crop_x0 + px, plan.crop_y0 + py)
+            } else {
+                sample_bilinear(
+                    plan.crop_x0 as f32 + (px as f32 + 0.5) * inv_scale_x - 0.5,
+                    plan.crop_y0 as f32 + (py as f32 + 0.5) * inv_scale_y - 0.5,
+                    max_sx,
+                    max_sy,
+                    &sample,
+                )
+            };
+            let dst = (row_offset + px as usize) * 4;
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = a;
+        }
+    }
+
+    let png = encode_png_rgba(plan.out_w, plan.out_h, &rgba)?;
+    Ok(CutoutOutput { size_px: [plan.out_w, plan.out_h], bounds_uv: plan.bounds_uv, png })
+}
+
+fn sample_bilinear(fx: f32, fy: f32, max_x: u32, max_y: u32, sample: &impl Fn(u32, u32) -> [u8; 3]) -> [u8; 3] {
+    let fx = fx.clamp(0.0, max_x as f32);
+    let fy = fy.clamp(0.0, max_y as f32);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(max_x);
+    let y1 = (y0 + 1).min(max_y);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let c00 = sample(x0, y0);
+    let c10 = sample(x1, y0);
+    let c01 = sample(x0, y1);
+    let c11 = sample(x1, y1);
+    let mut out = [0u8; 3];
+    for ch in 0..3 {
+        let top = f32::from(c00[ch]) * (1.0 - tx) + f32::from(c10[ch]) * tx;
+        let bot = f32::from(c01[ch]) * (1.0 - tx) + f32::from(c11[ch]) * tx;
+        out[ch] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// 4x4 subpixel scanline polygon fill (even-odd rule) producing an anti-aliased alpha mask.
+fn rasterize_polygon_mask(width: u32, height: u32, poly: &[[f32; 2]]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut alpha = vec![0u8; w * h];
+    if poly.len() < 3 || w == 0 || h == 0 {
+        return alpha;
+    }
+
+    let n = poly.len();
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] - b[1]).abs() < 1e-6 {
+            continue;
+        }
+        if a[1] < b[1] {
+            edges.push((a[0], a[1], b[0], b[1]));
+        } else {
+            edges.push((b[0], b[1], a[0], a[1]));
+        }
+    }
+
+    let mut crossings = Vec::with_capacity(edges.len());
+    let mut row_cov = vec![0u8; w];
+    let sub_step = 1.0 / SUBPIXEL as f32;
+    let max_cov = (SUBPIXEL * SUBPIXEL) as u32;
+
+    for py in 0..h {
+        row_cov.fill(0);
+        for sy in 0..SUBPIXEL {
+            let y = py as f32 + (sy as f32 + 0.5) * sub_step;
+            crossings.clear();
+            for &(x0, y0, x1, y1) in &edges {
+                if y >= y0 && y < y1 {
+                    let t = (y - y0) / (y1 - y0);
+                    crossings.push(x0 + t * (x1 - x0));
+                }
+            }
+            crossings.sort_by(|a, b| a.total_cmp(b));
+            for pair in crossings.as_chunks::<2>().0 {
+                let left = pair[0];
+                let right = pair[1];
+                if right <= 0.0 || left >= width as f32 {
+                    continue;
+                }
+                let start_sub = ((left * SUBPIXEL as f32 - 0.5).ceil() as isize).max(0) as usize;
+                let end_sub = ((right * SUBPIXEL as f32 - 0.5).floor() as isize).min((w * SUBPIXEL) as isize - 1);
+                if end_sub < start_sub as isize {
+                    continue;
+                }
+                for sx in start_sub..=(end_sub as usize) {
+                    row_cov[sx / SUBPIXEL] += 1;
+                }
+            }
+        }
+        let dst_row = &mut alpha[py * w..(py + 1) * w];
+        for (dst, &cov) in dst_row.iter_mut().zip(row_cov.iter()) {
+            *dst = ((u32::from(cov) * 255 + max_cov / 2) / max_cov) as u8;
+        }
+    }
+    alpha
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|e| format!("PNG header failed: {e}"))?;
+        writer.write_image_data(rgba).map_err(|e| format!("PNG encode failed: {e}"))?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "tests/cutout.rs"]
+mod tests;

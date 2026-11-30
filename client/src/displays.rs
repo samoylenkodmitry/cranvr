@@ -40,8 +40,8 @@ use cranvr_proto::{
     link::ClientLink,
     media::Received,
     message::{
-        display_index, display_stream, window_index, window_stream, ClientDatagram, ClientMsg, Cursor, DesktopParams, DesktopWish, DisplayInfo,
-        DisplayList, DisplayRequest, HostMsg, LiftedWindow, Mouse, WindowRequest, WindowTarget, MAX_DISPLAYS, MAX_WINDOWS,
+        display_index, display_stream, window_index, window_stream, ClientDatagram, ClientMsg, Cursor, CutoutRequest, DesktopParams, DesktopWish,
+        DisplayInfo, DisplayList, DisplayRequest, HostMsg, LiftedWindow, Mouse, WindowRequest, WindowTarget, MAX_DISPLAYS, MAX_WINDOWS,
     },
     wire::Codec,
 };
@@ -367,6 +367,8 @@ struct State {
     window_target: Option<WindowTarget>,
     /// Window requests waiting to be sent by the uplink thread
     window_requests: Vec<WindowRequest>,
+    /// Screen cutout requests waiting to be sent by the uplink thread
+    cutout_requests: Vec<CutoutRequest>,
     /// Last lifted window focused on the Mac, to avoid spamming Focus requests while hovering
     focused_window: Option<u32>,
 }
@@ -836,6 +838,13 @@ impl Displays {
             }
             state.window_requests.push(WindowRequest::Drop { window_id });
         }
+        self.uplink.lock().unwrap().dirty = true;
+        self.wake.notify_all();
+    }
+
+    /// Asks the host to cut a free-style polygon from one display into a transparent PNG.
+    pub fn request_cutout(&self, request: CutoutRequest) {
+        self.state.lock().unwrap().cutout_requests.push(request);
         self.uplink.lock().unwrap().dirty = true;
         self.wake.notify_all();
     }
@@ -1324,7 +1333,7 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
         // change wakes the loop at once, so it sleeps longer then
         let idle = {
             let state = owner.state.lock().unwrap();
-            state.wanted.iter().all(Option::is_none) && state.window_requests.is_empty()
+            state.wanted.iter().all(Option::is_none) && state.window_requests.is_empty() && state.cutout_requests.is_empty()
         };
         let (keys, frames, pointers, pointer_dirty) = {
             let guard = owner.uplink.lock().unwrap();
@@ -1335,7 +1344,7 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
             (uplink.key, uplink.frame, uplink.pointer, std::mem::take(&mut uplink.pointer_dirty))
         };
         // The wishes that changed, the displays to add/remove and any window requests
-        let (changes, adds, removes, window_requests) = {
+        let (changes, adds, removes, window_requests, cutout_requests) = {
             let mut state = owner.state.lock().unwrap();
             let mut changes = Vec::new();
             for index in 0..STREAM_SLOTS {
@@ -1350,7 +1359,13 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
                     }
                 }
             }
-            (changes, std::mem::take(&mut state.adds), std::mem::take(&mut state.removes), std::mem::take(&mut state.window_requests))
+            (
+                changes,
+                std::mem::take(&mut state.adds),
+                std::mem::take(&mut state.removes),
+                std::mem::take(&mut state.window_requests),
+                std::mem::take(&mut state.cutout_requests),
+            )
         };
         for (stream, wanted) in changes {
             let wish = wanted.unwrap_or(NO_WISH);
@@ -1370,6 +1385,9 @@ pub fn uplink(link: &ClientLink, stop: &AtomicBool) {
         }
         for request in window_requests {
             link.duplex.send_control(&ClientMsg::Window(request)).ok();
+        }
+        for request in cutout_requests {
+            link.duplex.send_control(&ClientMsg::ScreenCutout(request)).ok();
         }
         for index in 0..STREAM_SLOTS {
             if keys[index] && last_key[index].elapsed() >= KEY_REQUEST_GAP {

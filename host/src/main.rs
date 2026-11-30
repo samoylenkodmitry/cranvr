@@ -4,6 +4,7 @@
 
 mod bitrate;
 mod crop;
+mod cutout;
 mod desktop;
 mod desktop_layer;
 mod display_modes;

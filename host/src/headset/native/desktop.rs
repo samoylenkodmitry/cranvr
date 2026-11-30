@@ -140,6 +140,8 @@ struct Inner {
     key: AtomicBool,
     /// The display of the running capture, for the pointer. 0 while none runs.
     display: AtomicU32,
+    /// Newest captured frame for on-demand screen cutouts (`cutout.rs`).
+    latest_frame: Mutex<Option<PixelBuffer>>,
     pointer: Sender<Mouse>,
     stop: AtomicBool,
     counters: Counters,
@@ -187,6 +189,7 @@ impl Desktop {
             crop_keys: Mutex::new(Vec::new()),
             key: AtomicBool::new(false),
             display: AtomicU32::new(0),
+            latest_frame: Mutex::new(None),
             pointer,
             stop: AtomicBool::new(false),
             counters: Counters::default(),
@@ -277,6 +280,11 @@ impl Desktop {
     pub(super) fn on_mouse(&self, mouse: Mouse) {
         self.inner.counters.pointer_datagrams.fetch_add(1, Ordering::Relaxed);
         self.inner.pointer.send(mouse).ok();
+    }
+
+    /// Returns a retained handle to this display's newest captured frame, if capture is active.
+    pub(super) fn latest_frame(&self) -> Option<PixelBuffer> {
+        self.inner.latest_frame.lock().unwrap().clone()
     }
 }
 
@@ -703,6 +711,7 @@ fn desktop_loop(inner: &Inner, session: &Session) {
                 }
                 running = None;
                 inner.display.store(0, Ordering::Relaxed);
+                *inner.latest_frame.lock().unwrap() = None;
                 inner.options.layer.active.store(false, Ordering::Relaxed);
             }
             _ => {}
@@ -878,10 +887,11 @@ fn step(inner: &Inner, session: &Session, run: &mut Running, captured: &Receiver
     }
 
     let latest = if live { run.capture.latest() } else { None };
-    if let Some((seq, _)) = &latest {
+    if let Some((seq, buf)) = &latest {
         if *seq > run.counted_seq {
             run.counted_seq = *seq;
             inner.counters.captured.fetch_add(1, Ordering::Relaxed);
+            *inner.latest_frame.lock().unwrap() = Some(buf.clone());
         }
     }
 

@@ -19,6 +19,8 @@ mod connection;
 mod console;
 mod console_panel;
 mod controls;
+mod cutout;
+mod cutout_panel;
 mod display_filter;
 mod display_panel;
 mod display_wish;
