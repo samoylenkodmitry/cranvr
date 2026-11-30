@@ -273,11 +273,29 @@ fn the_standard_button_gives_the_standard_mapping_back() {
 }
 
 #[test]
+fn restore_menu_buttons_sets_left_menu_and_b_without_wiping_other_buttons() {
+    let mut console = Console::default();
+    let now = Instant::now();
+    let mut custom = Controls::default();
+    custom.set(Hand::Left, Control::Menu, ControlAction::Console);
+    custom.set(Hand::Right, Control::Secondary, ControlAction::Panels);
+    custom.set(Hand::Left, Control::Primary, ControlAction::MiddleClick);
+    console.on_menu_at(with_controls(&custom), now);
+    assert!(!console.controls().has_menu_button());
+    let restored = console.restore_menu_buttons(now).expect("menu buttons restored");
+    assert!(restored.has_menu_button());
+    assert_eq!(restored.action(Hand::Left, Control::Menu), ControlAction::Menu);
+    assert_eq!(restored.action(Hand::Right, Control::Secondary), ControlAction::Menu);
+    assert_eq!(restored.action(Hand::Left, Control::Primary), ControlAction::MiddleClick);
+}
+
+#[test]
 fn the_controls_page_fits_a_panel_that_a_person_can_reach() {
     // The title, two tabs, eight inputs, the menu hand, the controller models, two lines and the
     // buttons: about 930 dp, under a meter
-    let tall = controls_height();
+    let tall = controls_height(false);
     assert!(tall > 800.0 && tall < 1000.0, "{tall}");
+    assert!(controls_height(true) > tall);
 }
 
 #[test]

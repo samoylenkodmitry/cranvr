@@ -415,6 +415,9 @@ fn Window() {
             HeadsetCard(settings, model);
             if let Some(problem) = model.with(|m| m.settings_problem.clone()) {
                 Text(problem, Modifier::empty(), colored(240, 170, 90));
+                if model.with(|m| m.settings_broken) {
+                    Styled("Reset settings".into(), DANGER, move || press(settings, model, menu::Request::run("settings.reset")));
+                }
             }
             if let Some(message) = model.with(|m| m.message.clone()) {
                 Text(message, Modifier::empty(), colored(240, 170, 90));
@@ -939,6 +942,11 @@ fn reset_controls(settings: MutableState<Settings>) {
     settings.with(Settings::save);
 }
 
+fn restore_menu_buttons(settings: MutableState<Settings>) {
+    settings.update(|s| s.controls.restore_menu_buttons());
+    settings.with(Settings::save);
+}
+
 /// What each button of each controller does in the headset. A row lists the actions that the
 /// button can have and marks the current one. The headset's console has the same page.
 #[composable]
@@ -947,6 +955,12 @@ fn ControlsPage(settings: MutableState<Settings>) {
     Card(move || {
         Heading("Controls".into());
         Hint("Each button of each controller does one thing in the headset's own panels. A game that runs still gets every button. The Meta button belongs to the headset's system and is not listed.".into());
+        if !controls.has_menu_button() {
+            Text("No button opens the hand menu.", Modifier::empty(), colored(240, 170, 90));
+            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+                Primary("Put Open the menu on Left Menu and B".into(), move || restore_menu_buttons(settings));
+            });
+        }
         for hand in Hand::BOTH {
             Heading(hand.label().to_string());
             for control in Control::ALL.into_iter().filter(|control| control.exists(hand)) {

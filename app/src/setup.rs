@@ -121,9 +121,30 @@ fn step_at(index: usize) -> Option<Step> {
     current()?.steps.get(index).map(|(step, _)| *step)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReopenSteam {
+    No,
+    FreshLogin,
+    Restart,
+}
+
+fn reopen_after_setup(ran_steam_step: bool, steam_was_running: bool, state: SteamState) -> ReopenSteam {
+    if ran_steam_step {
+        ReopenSteam::FreshLogin
+    } else if steam_was_running && state == SteamState::Ready {
+        ReopenSteam::Restart
+    } else {
+        ReopenSteam::No
+    }
+}
+
 fn run() {
     let mut index = 0;
+    let mut steam_was_running = false;
     while let Some(step) = step_at(index) {
+        if step == Step::GameSupport {
+            steam_was_running = steam::running();
+        }
         set(index, Progress::Working(step.starting().into()));
         match run_step(step, index) {
             Ok(()) => set(index, Progress::Done),
@@ -144,9 +165,17 @@ fn run() {
         }
         index += 1;
     }
-    // The user only signs in now: the Steam window opens for it
-    if current().is_some_and(|setup| setup.steps.iter().any(|(step, _)| *step == Step::Steam)) {
-        open_steam();
+    let ran_steam = current().is_some_and(|setup| setup.steps.iter().any(|(step, _)| *step == Step::Steam));
+    match reopen_after_setup(ran_steam, steam_was_running, steam::state()) {
+        // The user only signs in now: the Steam window opens for it
+        ReopenSteam::FreshLogin => open_steam(),
+        // The update stopped a running Steam: start it again automatically
+        ReopenSteam::Restart => {
+            if let Err(e) = steam::start() {
+                backend::notify(e);
+            }
+        }
+        ReopenSteam::No => {}
     }
 }
 
@@ -257,6 +286,14 @@ mod tests {
         assert_eq!(plan(true, SteamState::NeedsSetup, false), [Step::Steam]);
         assert_eq!(plan(true, SteamState::NotInstalled, true), [Step::GameSupport, Step::Steam]);
         assert!(plan(true, SteamState::Ready, false).is_empty());
+    }
+
+    #[test]
+    fn game_support_update_reopens_steam_when_it_was_running() {
+        assert_eq!(reopen_after_setup(true, false, SteamState::Ready), ReopenSteam::FreshLogin);
+        assert_eq!(reopen_after_setup(false, true, SteamState::Ready), ReopenSteam::Restart);
+        assert_eq!(reopen_after_setup(false, false, SteamState::Ready), ReopenSteam::No);
+        assert_eq!(reopen_after_setup(false, true, SteamState::NeedsSetup), ReopenSteam::No);
     }
 
     #[test]

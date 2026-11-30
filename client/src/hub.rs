@@ -1072,6 +1072,12 @@ impl Hub {
         self.send_controls(sent);
     }
 
+    /// Assigns Open the menu to the left menu button and B while keeping every other binding.
+    pub fn restore_menu_buttons(&self) {
+        let sent = self.console.lock().unwrap().restore_menu_buttons(Instant::now());
+        self.send_controls(sent);
+    }
+
     fn send_controls(&self, controls: Option<Controls>) {
         let Some(controls) = controls else { return };
         settings::remember_controls(&controls);

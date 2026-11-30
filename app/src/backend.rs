@@ -158,8 +158,9 @@ impl Settings {
     /// The settings in `app.json`. An entry that cranvr cannot read keeps its standard value, and
     /// `settings_problem` names it. A missing file gives the standard settings.
     pub fn load() -> Self {
-        let reading = Self::load_from(&Self::path());
-        set_settings_problem(reading.problem(&Self::path()));
+        let path = Self::path();
+        let reading = Self::load_from(&path);
+        set_settings_status(reading.problem(&path), reading.broken.is_some());
         reading.settings
     }
 
@@ -222,7 +223,8 @@ impl Settings {
         if let Err(e) = crate::microphone::write_choice(&config_dir(), &self.microphone) {
             log(format!("The microphone's choice is not written: {e}"));
         }
-        set_settings_problem(Self::load_from(&path).problem(&path));
+        let reading = Self::load_from(&path);
+        set_settings_status(reading.problem(&path), reading.broken.is_some());
     }
 
     /// Writes the settings to `path` through a new file, so a crash leaves the old file or the new
@@ -289,15 +291,48 @@ impl Reading {
     }
 }
 
-static SETTINGS_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+#[derive(Clone, Default)]
+struct SettingsStatus {
+    problem: Option<String>,
+    broken: bool,
+}
 
-fn set_settings_problem(problem: Option<String>) {
-    *SETTINGS_PROBLEM.lock().unwrap() = problem;
+static SETTINGS_STATUS: Mutex<SettingsStatus> = Mutex::new(SettingsStatus { problem: None, broken: false });
+
+fn set_settings_status(problem: Option<String>, broken: bool) {
+    *SETTINGS_STATUS.lock().unwrap() = SettingsStatus { problem, broken };
 }
 
 /// What the last read or save of `app.json` found wrong in it, for the window.
 pub fn settings_problem() -> Option<String> {
-    SETTINGS_PROBLEM.lock().unwrap().clone()
+    SETTINGS_STATUS.lock().unwrap().problem.clone()
+}
+
+/// Whether the entire `app.json` file failed to parse as JSON, blocking saves until reset.
+pub fn settings_broken() -> bool {
+    SETTINGS_STATUS.lock().unwrap().broken
+}
+
+/// Moves an unreadable `app.json` to `app.json.broken` and writes clean standard settings.
+pub fn reset_broken_settings() -> Result<Settings, String> {
+    let path = Settings::path();
+    let settings = reset_broken_settings_at(&path)?;
+    if let Err(e) = crate::microphone::write_choice(&config_dir(), &settings.microphone) {
+        log(format!("The microphone's choice is not written: {e}"));
+    }
+    set_settings_status(None, false);
+    log(format!("Moved the unreadable settings file to {} and wrote standard settings.", path.with_extension("json.broken").display()));
+    Ok(settings)
+}
+
+fn reset_broken_settings_at(path: &Path) -> Result<Settings, String> {
+    if path.exists() {
+        let backup = path.with_extension("json.broken");
+        fs::rename(path, &backup).map_err(|e| format!("cranvr could not move the unreadable settings file: {e}"))?;
+    }
+    let settings = Settings::default();
+    settings.save_to(path)?;
+    Ok(settings)
 }
 
 /// Puts the file's `value` at `path` of `doc` when the settings still read with it. An object or a
@@ -505,11 +540,15 @@ pub struct Model {
     /// What cranvr cannot read in `app.json`. It has its own place: the host's messages replace
     /// `message`.
     pub settings_problem: Option<String>,
+    /// True when the whole `app.json` is invalid JSON so saves stay blocked until reset.
+    pub settings_broken: bool,
     /// Screen Recording and Accessibility
     pub permissions: [bool; 3],
     /// The Mac's input devices, for the microphone's choice
     pub input_devices: Vec<crate::microphone::InputDevice>,
     pub steam: crate::steam::SteamState,
+    /// Whether SteamVR (app 250820) is installed in a Steam library of the prefix
+    pub steamvr_installed: bool,
     /// Whether Rosetta 2 runs Intel code, which Wine needs
     pub rosetta: bool,
     pub steam_running: bool,
@@ -1791,6 +1830,23 @@ mod tests {
         assert_eq!(steam_app_id(&root.join("steamapps/common/Other")).as_deref(), Some("1"));
         assert_eq!(steam_app_id(&root), None);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reset_broken_settings_backs_up_corrupt_file_and_writes_defaults() {
+        let dir = env::temp_dir().join(format!("cranvr-reset-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.json");
+        fs::write(&path, "{ not valid json").unwrap();
+        assert!(Settings::load_from(&path).broken.is_some());
+
+        let fresh = reset_broken_settings_at(&path).unwrap();
+        assert_eq!(fresh, Settings::default());
+        assert_eq!(fs::read_to_string(path.with_extension("json.broken")).unwrap(), "{ not valid json");
+        let reloaded = Settings::load_from(&path);
+        assert!(reloaded.broken.is_none());
+        assert_eq!(reloaded.settings, Settings::default());
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// Starts the real host the way the window does, connects the headless probe, and checks

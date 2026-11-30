@@ -123,8 +123,9 @@ fn OpenConsole(view: View, state: LinkState) {
         Shown::Controls(_) | Shown::Edit(_) => Vec::new(),
         _ => page_model::console_rows(view.menu.as_ref(), &shown, local, no_menu, pending.get().as_ref(), Instant::now()),
     };
+    let missing_menu_button = view.controls_editable && !view.controls.has_menu_button();
     let (width, height) = match &shown {
-        Shown::Controls(_) => (size::WIDTH, console::controls_height()),
+        Shown::Controls(_) => (size::WIDTH, console::controls_height(missing_menu_button)),
         Shown::Edit(_) => (edit_layout::WIDTH, edit_layout::HEIGHT),
         _ => (size::WIDTH, page_model::height(&rows)),
     };
@@ -726,6 +727,17 @@ fn ControlsPage(page: MutableState<Shown>, hand: ControlHand, controls: Controls
             }
         },
     );
+    if editable && !controls.has_menu_button() {
+        Text("No button opens the hand menu.", Modifier::empty().height(size::TEXT), text_style(20.0, WARN_COLOR, None));
+        Button(
+            Modifier::empty().fill_max_width().height(size::BUTTON).background(PRIMARY_COLOR).rounded_corners(12.0),
+            ButtonSpec::default(),
+            || hub().restore_menu_buttons(),
+            || {
+                Text("Put Open the menu on Left Menu and B", Modifier::empty(), bold(20.0));
+            },
+        );
+    }
     for control in Control::ALL {
         ControlRow(hand, control, controls, editable);
     }

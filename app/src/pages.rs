@@ -162,7 +162,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "mbps",
         label: "Bitrate",
         restarts: true,
-        hint: no_hint,
+        hint: |_| "This sets the top bitrate. The host adjusts the rate for the link. Lower caps reduce latency and higher caps keep more detail.",
         kind: Kind::Choice {
             options: |_, _| numbers(&MBPS_CHOICES, " Mbps"),
             get: |s| s.mbps.to_string(),
@@ -857,6 +857,8 @@ fn steam_page(model: &Model) -> Page {
         };
         let hint = if plan.contains(&setup::Step::Steam) {
             "Keep cranvr open. This takes a few minutes. Steam opens at the end: sign in there once."
+        } else if model.steam_running {
+            "Keep cranvr open. Steam stops during the update and starts again at the end. Your games and your Steam login stay."
         } else {
             "Keep cranvr open. Steam and running games stop while this runs. Your games and your Steam login stay."
         };
@@ -929,7 +931,7 @@ fn connection_page(settings: &Settings, model: &Model) -> Page {
             }
         }
     }
-    items.push(Item::Text { text: "The cable needs developer mode on the headset. Turn it on in the Meta Horizon app on your phone.".into(), tone: Tone::Muted });
+    items.push(Item::Text { text: "The headset connects over the USB cable without developer mode. Developer mode adds fallback adb support and recording.".into(), tone: Tone::Muted });
     for note in &model.network {
         items.push(Item::Text { text: note.clone(), tone: Tone::Warn });
     }
@@ -985,7 +987,19 @@ fn wine_page(settings: &Settings, model: &Model) -> Page {
     items.push(Item::Text { text: format!("Wine: {}", steam::engine().display()), tone: Tone::Muted });
     items.push(Item::Text { text: format!("Prefix: {}", steam::prefix().display()), tone: Tone::Muted });
     items.extend(WINE_SETTINGS.iter().map(|setting| setting.item(settings, model)));
+    if settings.wine.openvr == OpenVr::SteamVr && model.steam == SteamState::Ready && !model.steamvr_installed {
+        items.push(steamvr_install_item());
+    }
     Page { id: WINE.into(), title: "Wine".into(), short: "Wine".into(), listed: true, items }
+}
+
+fn steamvr_install_item() -> Item {
+    Item::Buttons(Buttons {
+        title: "SteamVR is not installed".into(),
+        detail: "SteamVR mode needs SteamVR in your Steam library.".into(),
+        buttons: vec![Button::run("Install SteamVR", "steam.install_steamvr").styled(Style::Primary)],
+        hint: "Opens Steam's install dialog for SteamVR on this Mac.".into(),
+    })
 }
 
 /// The headset's room and volume, which the headset applies and the Mac keeps.
@@ -1047,6 +1061,14 @@ fn mac_page(model: &Model) -> Page {
     }));
     if let Some(problem) = &model.settings_problem {
         items.push(Item::Text { text: problem.clone(), tone: Tone::Warn });
+        if model.settings_broken {
+            items.push(Item::Buttons(Buttons {
+                title: "Reset broken settings".into(),
+                detail: String::new(),
+                buttons: vec![Button::run("Reset settings", "settings.reset").styled(Style::Danger)],
+                hint: "This moves the unreadable file to app.json.broken and writes the standard settings.".into(),
+            }));
+        }
     }
     match &model.native {
         None => items.push(Item::Text { text: "The host tells which headsets are paired while it runs.".into(), tone: Tone::Normal }),
@@ -1178,6 +1200,9 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
             items.push(Item::Text { text: reason, tone: Tone::Muted });
         }
     }
+    if launch::openvr(&settings.wine, &options) == OpenVr::SteamVr && model.steam == SteamState::Ready && !model.steamvr_installed {
+        items.push(steamvr_install_item());
+    }
     let summary = launch::summary(&settings.wine, &options, engine);
     items.push(Item::Text { text: if summary.is_empty() { "The game starts with nothing added.".into() } else { format!("The game starts with: {summary}") }, tone: Tone::Muted });
     Page { id: game_page(program), title: program.rsplit('\\').next().unwrap_or(program).to_string(), short: "Options".into(), listed: false, items }
@@ -1203,6 +1228,10 @@ pub enum Effect {
     Setup,
     /// Starts Steam
     OpenSteam,
+    /// Opens Steam's install dialog for SteamVR (app 250820)
+    InstallSteamVr,
+    /// Moves an unreadable `app.json` aside to `app.json.broken` and restores standard settings
+    ResetBrokenSettings,
     /// Tells a running host the Connection choice
     TellConnection(Connection),
     /// Downloads Google's platform-tools for the USB cable
@@ -1376,6 +1405,8 @@ fn run(settings: &mut Settings, games: &[Game], id: &str, subject: Option<&str>)
         "sizes.forget" => Outcome { effects: vec![Effect::ForgetSizes], ..Default::default() },
         "setup.start" => Outcome { effects: vec![Effect::Setup], ..Default::default() },
         "steam.open" => Outcome { effects: vec![Effect::OpenSteam], pending: Some(pending::Request::OpenSteam), ..Default::default() },
+        "steam.install_steamvr" => Outcome { effects: vec![Effect::InstallSteamVr], ..Default::default() },
+        "settings.reset" => Outcome { effects: vec![Effect::ResetBrokenSettings], ..Default::default() },
         "usb.download" => Outcome { effects: vec![Effect::DownloadUsb], ..Default::default() },
         "host.restart" => Outcome { effects: vec![Effect::RestartHost], ..Default::default() },
         "log.watch" => Outcome { effects: vec![Effect::WatchLog], ..Default::default() },

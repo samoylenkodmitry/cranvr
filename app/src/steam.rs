@@ -855,14 +855,82 @@ fn copy_of<'a>(program: &Path, games: &'a [Game]) -> Option<&'a Game> {
     })
 }
 
-/// Ends Steam and every game in the prefix.
+/// Opens Steam's install dialog for SteamVR (app 250820) inside this prefix.
+pub fn install_steamvr() -> Result<(), String> {
+    start()?;
+    let since = Instant::now();
+    while !running() && since.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(500));
+    }
+    wine("steam.exe")
+        .arg(format!("steam://install/{STEAMVR_APP_ID}"))
+        .current_dir(steam_dir())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    backend::log("Asked Steam to open the SteamVR install dialog.".into());
+    Ok(())
+}
+
+/// Ends Steam and every game in the prefix. If `wineserver` does not answer or leaves Wine
+/// processes behind, terminates processes mapping this stack's `ntdll.so`.
 pub fn stop_all() {
     game_run::stopping();
-    Command::new(config_dir().join("wine/engine/bin/wineserver"))
+    let status = Command::new(config_dir().join("wine/engine/bin/wineserver"))
         .arg("-k")
         .env("WINEPREFIX", prefix())
-        .status()
-        .ok();
+        .status();
+    let ntdll = config_dir().join("wine/engine/lib/wine/x86_64-unix/ntdll.so");
+    if !ntdll.is_file() {
+        return;
+    }
+    if status.is_ok_and(|s| s.success()) {
+        // Give Wine processes a moment to exit after wineserver -k before checking for leftovers.
+        let since = Instant::now();
+        while !pids_mapping(&ntdll).is_empty() && since.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let leftover = pids_mapping(&ntdll);
+    if leftover.is_empty() {
+        return;
+    }
+    backend::log(format!("Wine left {} process(es) after wineserver -k. Ending them by PID.", leftover.len()));
+    signal_pids("-TERM", &leftover);
+    let since = Instant::now();
+    while !pids_mapping(&ntdll).is_empty() && since.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let stubborn = pids_mapping(&ntdll);
+    if !stubborn.is_empty() {
+        signal_pids("-KILL", &stubborn);
+    }
+}
+
+fn pids_mapping(path: &Path) -> Vec<u32> {
+    let Ok(output) = Command::new("lsof").arg("-t").arg(path).output() else { return Vec::new() };
+    parse_pids(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_pids(text: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let mut pids: Vec<u32> = text.split_whitespace().filter_map(|word| word.parse::<u32>().ok()).filter(|&pid| pid > 1 && pid != me).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn signal_pids(signal: &str, pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut command = Command::new("kill");
+    command.arg(signal);
+    for pid in pids {
+        command.arg(pid.to_string());
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
 }
 
 #[cfg(test)]
@@ -877,6 +945,13 @@ mod tests {
         };
         assert_eq!(env(&wine_with("game.exe", 2)).as_deref(), Some(std::ffi::OsStr::new("2")));
         assert_eq!(env(&wine_with("game.exe", 0)), None);
+    }
+
+    #[test]
+    fn parse_pids_deduplicates_and_skips_invalid_or_current_pid() {
+        let me = std::process::id();
+        let text = format!("1\n0\n{me}\n4200\n4100\n4200\nnot-a-pid\n");
+        assert_eq!(parse_pids(&text), vec![4100, 4200]);
     }
 
     #[test]

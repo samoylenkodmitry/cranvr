@@ -712,3 +712,36 @@ fn a_games_typed_fields_change_settings_and_drop_hints_for_the_headset() {
     }
     assert!(!settings.launch.contains_key(&program));
 }
+
+#[test]
+fn broken_settings_and_missing_steamvr_offer_one_click_actions() {
+    let mut settings = Settings::default();
+    let games = [lab()];
+    let program = steam::program(&lab()).unwrap();
+    settings.launch.insert(program.clone(), GameOptions { openvr: Some(OpenVr::SteamVr), ..Default::default() });
+    let mut model = Model {
+        games: games.to_vec(),
+        steam: SteamState::Ready,
+        steamvr_installed: false,
+        settings_problem: Some("cranvr cannot read its settings file.".into()),
+        settings_broken: true,
+        ..Default::default()
+    };
+
+    let all = pages(&settings, &model);
+    assert!(page(&all, MAC).find("settings.reset", None).is_some());
+    assert!(page(&all, &game_page(&program)).find("steam.install_steamvr", None).is_some());
+
+    let out = apply(&mut settings, &model, &Request::run("settings.reset"));
+    assert_eq!(out.effects, vec![Effect::ResetBrokenSettings]);
+    let out = apply(&mut settings, &model, &Request::run("steam.install_steamvr"));
+    assert_eq!(out.effects, vec![Effect::InstallSteamVr]);
+
+    // Once SteamVR is installed and settings are healthy, neither action shows.
+    model.steamvr_installed = true;
+    model.settings_broken = false;
+    model.settings_problem = None;
+    let clean = pages(&settings, &model);
+    assert!(page(&clean, MAC).find("settings.reset", None).is_none());
+    assert!(page(&clean, &game_page(&program)).find("steam.install_steamvr", None).is_none());
+}

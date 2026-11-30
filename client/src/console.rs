@@ -427,10 +427,11 @@ pub mod size {
 /// each of the eight inputs, the menu hand, the controller models, two lines of notes and the buttons
 /// at the bottom. A controller with no menu button leaves its row empty, so both pages have one
 /// height.
-pub fn controls_height() -> f32 {
+pub fn controls_height(missing_menu_button: bool) -> f32 {
     use size::*;
     let rows = |heights: &[f32]| heights.iter().map(|h| h + GAP).sum::<f32>();
-    2.0 * PADDING + rows(&[TITLE, BUTTON]) + Control::ALL.len() as f32 * (BUTTON + GAP) + rows(&[TEXT, BUTTON, TEXT, BUTTON, TEXT, TEXT, BUTTON])
+    let extra = if missing_menu_button { rows(&[TEXT, BUTTON]) } else { 0.0 };
+    2.0 * PADDING + rows(&[TITLE, BUTTON]) + extra + Control::ALL.len() as f32 * (BUTTON + GAP) + rows(&[TEXT, BUTTON, TEXT, BUTTON, TEXT, TEXT, BUTTON])
 }
 
 /// How long the headset waits for the Mac to repeat a change of the controls that the user made in
@@ -574,6 +575,14 @@ impl Console {
     pub fn reset_controls(&mut self, now: Instant) -> Option<Controls> {
         self.menu.as_ref()?;
         self.show_controls(Controls::default(), now)
+    }
+
+    /// Assigns Open the menu to the left menu button and B while keeping every other binding.
+    pub fn restore_menu_buttons(&mut self, now: Instant) -> Option<Controls> {
+        self.menu.as_ref()?;
+        let mut next = self.controls;
+        next.restore_menu_buttons();
+        self.show_controls(next, now)
     }
 
     fn show_controls(&mut self, next: Controls, now: Instant) -> Option<Controls> {
