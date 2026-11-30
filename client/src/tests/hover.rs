@@ -1,8 +1,13 @@
 use super::*;
 use cranpose_xr::HandleState;
+use std::sync::Mutex;
+
+/// Both tests mutate the process-global hover atomics and must not interleave under parallel runs.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn each_hand_has_its_own_hover_and_an_unnamed_pointer_counts_for_both() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear();
     assert_eq!(hands(), [false, false]);
     // The right hand's pointer is over the menu
@@ -37,6 +42,7 @@ fn each_hand_has_its_own_hover_and_an_unnamed_pointer_counts_for_both() {
 
 #[test]
 fn each_hand_handle_state_round_trips_and_clears_independently() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear();
     assert_eq!(handles(), [None, None]);
     assert_eq!(handle_active(), [false, false]);

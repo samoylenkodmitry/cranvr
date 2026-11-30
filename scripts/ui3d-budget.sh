@@ -96,6 +96,7 @@ for case in warm:closed:none ${cases}; do
     # The client counts as started when it still runs 3 s after its link. A case runs once more when
     # its start did not hold or its link ended.
     for attempt in 1 2; do
+        client_waiting
         ${adb_cmd} shell am force-stop ${CLIENT_PACKAGE}
         ${adb_cmd} shell am broadcast -a com.oculus.vrpowermanager.prox_close > /dev/null
         ${adb_cmd} logcat -c
