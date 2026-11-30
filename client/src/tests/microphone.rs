@@ -98,13 +98,14 @@ fn speaker_click_renderer_publishes_clicks_and_round_trip_subtracts_output_laten
     }
     assert_eq!(published_seq.load(Ordering::Acquire), 0);
 
-    // Next 10 ms callback emits click #1 with loud non-zero burst
+    // Next 10 ms callback emits click #1: 5 ms quiet 2 kHz burst (~0.15 peak), followed by silence
     assert_eq!(renderer.render(&mut buf), RenderStatus::Continue);
     assert_eq!(published_seq.load(Ordering::Acquire), 1);
     let write_ns = last_write_ns.load(Ordering::Acquire);
     assert!(write_ns > 0);
-    let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-    assert!(peak > 0.7, "expected loud speaker click, got {peak}");
+    let peak = buf[..240 * 2].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!((0.10..=0.20).contains(&peak), "expected quiet speaker click (~0.15), got {peak}");
+    assert!(buf[240 * 2..].iter().all(|&s| s == 0.0), "click should end after 5 ms");
 
     // Round-trip detector calibrates on ambient floor, then subtracts AAudio output latency
     let mut rt = AcousticRoundTrip::new();

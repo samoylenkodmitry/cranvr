@@ -231,7 +231,7 @@ impl Renderer for ClickRenderer {
         // Initial 600 ms settle lets output/input timestamps and mic noise floor initialize.
         let settle = rate * 6 / 10;
         let period = rate;
-        let burst = (rate / 50).max(1); // 20 ms crisp 2 kHz click
+        let burst = (rate / 200).max(1); // 5 ms quiet 2 kHz click
         let callback_now = now_ns();
         for i in 0..frames {
             let f = self.frame + i as u64;
@@ -245,7 +245,7 @@ impl Renderer for ClickRenderer {
                 }
                 if in_period < burst {
                     let phase = (in_period as f32 * 2000.0 / self.rate) * TAU;
-                    phase.sin() * 0.85
+                    phase.sin() * 0.15
                 } else {
                     0.0
                 }
@@ -321,7 +321,7 @@ pub(crate) struct AcousticRoundTrip {
 
 impl AcousticRoundTrip {
     const CALIBRATE_FRAMES: u64 = 19_200; // 400 ms ambient baseline
-    const MIN_THRESHOLD: f32 = 0.03;
+    const MIN_THRESHOLD: f32 = 0.015;
 
     pub(crate) fn new() -> Self {
         Self { seen_seq: 0, calibrating_frames: 0, ambient_peak: 0.0, pending: None }
