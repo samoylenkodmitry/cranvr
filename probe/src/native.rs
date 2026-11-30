@@ -26,8 +26,8 @@ use cranvr_proto::{
     link::{ClientLink, ClientSide, Incoming},
     media::{FrameReceiver, Received},
     message::{
-        buttons, display_index, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, Focus, HandInput, HostDatagram, HostMsg, Input, InputHold, KeyCode,
-        KeyModifiers, LossReport, Ping, Pong, Tracking, Views, DESKTOP_STREAM,
+        buttons, display_index, window_index, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, Focus, HandInput, HostDatagram, HostMsg, Input,
+        InputHold, KeyCode, KeyModifiers, LiftedWindow, LossReport, Ping, Pong, Tracking, Views, WindowRequest, DESKTOP_STREAM,
     },
     tracking::{BodySet, Features},
     wire::{Codec, Fov, Motion, Pose},
@@ -126,6 +126,16 @@ pub struct Options {
     pub identity: Option<[u8; cranvr_proto::identity::KEY_LEN]>,
     /// When this file appears the probe ends cleanly before `seconds` runs out.
     pub stop_file: Option<std::path::PathBuf>,
+    /// Timed `WindowRequest::Probe` calls on display 1 (`--probe-window AT:U,V`).
+    pub probe_windows: Vec<(f32, [f32; 2])>,
+    /// Timed `WindowRequest::Lift` call on display 1 (`--lift-window AT:U,V`).
+    pub lift_window: Option<(f32, [f32; 2])>,
+    /// Timed `WindowRequest::Focus` call for the first lifted window (`--focus-window AT`).
+    pub focus_window: Option<f32>,
+    /// Time in seconds to hide display 1 and wish the first lifted window's standalone crop stream.
+    pub hide_display: Option<f32>,
+    /// Time in seconds to hide the lifted window's standalone crop stream.
+    pub hide_window: Option<f32>,
 }
 
 /// The probe's clock runs this far ahead of the process clock, as a headset's clock has its own
@@ -235,6 +245,13 @@ struct Shared {
     taps: bool,
     console: Option<(f32, String)>,
     keyboard: Vec<(f32, KeyboardAction)>,
+    probe_windows: Vec<(f32, [f32; 2])>,
+    lift_window: Option<(f32, [f32; 2])>,
+    focus_window: Option<f32>,
+    hide_display: Option<f32>,
+    hide_window: Option<f32>,
+    lifted_windows: Mutex<Vec<LiftedWindow>>,
+    window_probes: Mutex<Vec<Arc<DesktopProbe>>>,
     /// Frames of the eye stream that arrived, for the pause test
     units_seen: AtomicU64,
     /// What the pause test measured: frames that arrived in the first 0.3 s of the pause, frames
@@ -256,6 +273,20 @@ struct PauseResult {
 }
 
 impl Shared {
+    fn window_probe(&self, stream: u8) -> Option<Arc<DesktopProbe>> {
+        self.window_probes.lock().unwrap().iter().find(|p| p.stream == stream).cloned()
+    }
+
+    fn ensure_window_probe(&self, stream: u8) -> Arc<DesktopProbe> {
+        let mut probes = self.window_probes.lock().unwrap();
+        if let Some(existing) = probes.iter().find(|p| p.stream == stream) {
+            return Arc::clone(existing);
+        }
+        let probe = DesktopProbe::new(stream, None);
+        probes.push(Arc::clone(&probe));
+        probe
+    }
+
     fn request_key_frame(&self, frame: u32) {
         let mut last = self.last_key_request.lock().unwrap();
         if last.elapsed() < KEY_REQUEST_GAP {
@@ -375,7 +406,8 @@ pub fn run(o: Options) -> i32 {
         drop_percent: o.drop_percent,
         rng: Mutex::new(Rng(0x9E37_79B9_7F4A_7C15)),
         stop: AtomicBool::new(false),
-        desktop: (o.desktop || o.displays > 1 || o.displays_in_game).then(|| DesktopProbe::new(DESKTOP_STREAM, o.save_display.clone())),
+        desktop: (o.desktop || o.displays > 1 || o.displays_in_game || o.lift_window.is_some() || !o.probe_windows.is_empty())
+            .then(|| DesktopProbe::new(DESKTOP_STREAM, o.save_display.clone())),
         displays: DisplaySet::new(DisplayPlan { wanted: o.displays.max(1), in_game: o.displays_in_game, max_fps: o.display_fps, max_width: o.display_width }),
         hold_script: o.hold_script,
         hold_hands: o.hold_hands,
@@ -394,6 +426,13 @@ pub fn run(o: Options) -> i32 {
         taps: o.taps,
         console: o.console.clone(),
         keyboard: o.keyboard.clone(),
+        probe_windows: o.probe_windows.clone(),
+        lift_window: o.lift_window,
+        focus_window: o.focus_window,
+        hide_display: o.hide_display,
+        hide_window: o.hide_window,
+        lifted_windows: Mutex::new(Vec::new()),
+        window_probes: Mutex::new(Vec::new()),
         units_seen: AtomicU64::new(0),
         pause_result: Mutex::new(None),
     });
@@ -414,12 +453,14 @@ pub fn run(o: Options) -> i32 {
             desktop.wish(&shared.link, true, (width, fps));
             println!("probe: asked the host for the desktop at up to {width} pixels and {fps} pictures a second");
         }
-        let (send, stop) = (Arc::clone(&shared), Arc::clone(&shared));
-        DesktopProbe::pointer_script(
-            DESKTOP_STREAM,
-            move |datagram| drop(send.link.duplex.send_datagram(&datagram)),
-            move || stop.stop.load(Ordering::Relaxed),
-        );
+        if o.desktop || o.displays > 1 || o.displays_in_game {
+            let (send, stop) = (Arc::clone(&shared), Arc::clone(&shared));
+            DesktopProbe::pointer_script(
+                DESKTOP_STREAM,
+                move |datagram| drop(send.link.duplex.send_datagram(&datagram)),
+                move || stop.stop.load(Ordering::Relaxed),
+            );
+        }
     }
     if o.displays_in_game {
         play_in_game(&shared, Duration::from_secs(5), Duration::from_secs(5));
@@ -545,6 +586,21 @@ pub fn run(o: Options) -> i32 {
         );
     }
     let desktop_ok = shared.desktop.as_ref().is_none_or(|d| d.summary() || o.displays_in_game) && shared.displays.summary();
+    let window_probes: Vec<Arc<DesktopProbe>> = shared.window_probes.lock().unwrap().clone();
+    let mut windows_ok = true;
+    let mut window_decoded_any = false;
+    for probe in &window_probes {
+        let (_, pics) = probe.counts();
+        if pics > 0 || o.hide_display.is_some() {
+            let ok = probe.summary() && probe.wrong_size() == 0;
+            window_decoded_any |= pics > 0;
+            windows_ok &= ok;
+        }
+    }
+    if o.hide_display.is_some() && !window_decoded_any {
+        println!("probe: window crop FAIL: expected decoded crop frames after --hide-display");
+        windows_ok = false;
+    }
     let pause_ok = match (shared.pause, *shared.pause_result.lock().unwrap()) {
         (None, _) => true,
         (Some(_), None) => {
@@ -565,7 +621,7 @@ pub fn run(o: Options) -> i32 {
             ok
         }
     };
-    i32::from(r.good * 2 < expected && shared.pause.is_none() || !desktop_ok || !pause_ok)
+    i32::from(r.good * 2 < expected && shared.pause.is_none() || !desktop_ok || !windows_ok || !pause_ok)
 }
 
 #[derive(Default)]
@@ -655,6 +711,9 @@ fn read_loop(shared: &Arc<Shared>, units: &mpsc::Sender<Received>, udp: bool) {
                     display.on_message(&HostMsg::DecoderConfig { stream, config, codec });
                 }
             }
+            None if window_index(stream).is_some() => {
+                shared.ensure_window_probe(stream).on_message(&HostMsg::DecoderConfig { stream, config, codec });
+            }
             None => {
                 let mut c = shared.config.lock().unwrap();
                 *c = (c.0 + 1, config);
@@ -664,7 +723,34 @@ fn read_loop(shared: &Arc<Shared>, units: &mpsc::Sender<Received>, udp: bool) {
         Incoming::Control(message @ HostMsg::DisplayStream { stream, .. }) => {
             if let Some(display) = shared.displays.extra(stream) {
                 display.on_message(&message);
+            } else if window_index(stream).is_some() {
+                shared.ensure_window_probe(stream).on_message(&message);
+            } else if stream == DESKTOP_STREAM {
+                if let Some(desktop) = &shared.desktop {
+                    desktop.on_message(&message);
+                }
             }
+        }
+        Incoming::Control(HostMsg::WindowTarget(target)) => match target {
+            Some(t) => println!(
+                "probe: window target: id={} title={:?} size={}x{} at=({:.3},{:.3}) stream={}",
+                t.window_id, t.title, t.size_px[0], t.size_px[1], t.at[0], t.at[1], t.stream
+            ),
+            None => println!("probe: window target: None"),
+        },
+        Incoming::Control(HostMsg::Windows(list)) => {
+            let desc: Vec<String> = list
+                .iter()
+                .map(|w| {
+                    shared.ensure_window_probe(w.crop_stream);
+                    format!(
+                        "id={} title={:?} crop_stream={} uv=[{:.3},{:.3},{:.3},{:.3}] px={}x{} pts={}x{}",
+                        w.window_id, w.title, w.crop_stream, w.bounds_uv[0], w.bounds_uv[1], w.bounds_uv[2], w.bounds_uv[3], w.size_px[0], w.size_px[1], w.points[0], w.points[1]
+                    )
+                })
+                .collect();
+            println!("probe: lifted windows ({}): {}", list.len(), if desc.is_empty() { "none".into() } else { desc.join("; ") });
+            *shared.lifted_windows.lock().unwrap() = list;
         }
         Incoming::Control(HostMsg::GameRuns(runs)) => {
             if shared.game_runs.swap(runs, Ordering::Relaxed) != runs {
@@ -796,6 +882,11 @@ fn on_lost(shared: &Shared, lost: &[cranvr_proto::media::LostUnit]) {
                     display.on_lost(&shared.link, unit.frame);
                 }
             }
+            None if window_index(unit.stream).is_some() => {
+                if let Some(win) = shared.window_probe(unit.stream) {
+                    win.on_lost(&shared.link, unit.frame);
+                }
+            }
             None => {}
         }
     }
@@ -814,6 +905,14 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
     let mut keyboard = shared.keyboard.clone();
     keyboard.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut keyboard_next = 0usize;
+    let mut probe_windows = shared.probe_windows.clone();
+    probe_windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut probe_next = 0usize;
+    let mut lift_window = shared.lift_window;
+    let mut focus_window = shared.focus_window;
+    let mut hide_display = shared.hide_display;
+    let mut hide_window = shared.hide_window;
+    let mut wished_crop_stream: Option<u8> = None;
     // The input that went out last, whose counts of edges the next input carries on
     let mut sent_input = Input::default();
     // The second of the last tap of --taps
@@ -839,6 +938,46 @@ fn tracking_loop(shared: &Shared, period_ns: u64, vsync_origin: u64) {
                 }
             }
             keyboard_next += 1;
+        }
+        while let Some((at, uv)) = probe_windows.get(probe_next) {
+            if t < *at {
+                break;
+            }
+            println!("probe: {t:.2} s: probing window at ({:.3}, {:.3}) on display 1", uv[0], uv[1]);
+            shared.link.duplex.send_control(&ClientMsg::Window(WindowRequest::Probe { stream: DESKTOP_STREAM, at: *uv })).ok();
+            probe_next += 1;
+        }
+        if let Some((_, uv)) = lift_window.take_if(|(at, _)| t >= *at) {
+            println!("probe: {t:.2} s: lifting window at ({:.3}, {:.3}) on display 1", uv[0], uv[1]);
+            shared.link.duplex.send_control(&ClientMsg::Window(WindowRequest::Lift { stream: DESKTOP_STREAM, at: uv })).ok();
+        }
+        if focus_window.take_if(|at| t >= *at).is_some() {
+            if let Some(win) = shared.lifted_windows.lock().unwrap().first().cloned() {
+                println!("probe: {t:.2} s: focusing lifted window {} ({:?})", win.window_id, win.title);
+                shared.link.duplex.send_control(&ClientMsg::Window(WindowRequest::Focus { window_id: win.window_id })).ok();
+            }
+        }
+        if hide_display.take_if(|at| t >= *at).is_some() {
+            if let Some(desktop) = &shared.desktop {
+                desktop.wish(&shared.link, false, (0, 0));
+            }
+            if let Some(win) = shared.lifted_windows.lock().unwrap().first().cloned() {
+                let probe = shared.ensure_window_probe(win.crop_stream);
+                let size = shared.displays.wish_size();
+                probe.wish(&shared.link, true, size);
+                wished_crop_stream = Some(win.crop_stream);
+                println!("probe: {t:.2} s: hid display 1 and wished window crop stream {} at up to {} px and {} fps", win.crop_stream, size.0, size.1);
+            } else {
+                println!("probe: {t:.2} s: hid display 1 (no lifted window yet)");
+            }
+        }
+        if hide_window.take_if(|at| t >= *at).is_some() {
+            if let Some(stream) = wished_crop_stream.take() {
+                if let Some(probe) = shared.window_probe(stream) {
+                    probe.wish(&shared.link, false, (0, 0));
+                    println!("probe: {t:.2} s: hid window crop stream {stream}");
+                }
+            }
         }
         if let Some((at, length)) = shared.pause {
             let seen = shared.units_seen.load(Ordering::Relaxed);
@@ -1076,6 +1215,11 @@ fn decode_loop(
                 Some(_) => {
                     if let Some(display) = shared.displays.extra(unit.meta.stream) {
                         display.on_unit(&unit, &shared.link, &shared.clock);
+                    }
+                }
+                None if window_index(unit.meta.stream).is_some() => {
+                    if let Some(win) = shared.window_probe(unit.meta.stream) {
+                        win.on_unit(&unit, &shared.link, &shared.clock);
                     }
                 }
                 None => {}

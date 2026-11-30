@@ -39,11 +39,13 @@ pub enum Action {
     Loupe,
     /// Zooms the Mac display panel in place to half of the display.
     Zoom,
+    /// Opens the display panel's pointer menu at the ray, with "Lift this window".
+    PanelMenu,
     Nothing,
 }
 
 impl Action {
-    pub const ALL: [Action; 12] = [
+    pub const ALL: [Action; 13] = [
         Action::LeftClick,
         Action::RightClick,
         Action::MiddleClick,
@@ -55,6 +57,7 @@ impl Action {
         Action::Keyboard,
         Action::Loupe,
         Action::Zoom,
+        Action::PanelMenu,
         Action::Nothing,
     ];
 
@@ -72,6 +75,7 @@ impl Action {
             Action::Keyboard => "keyboard",
             Action::Loupe => "loupe",
             Action::Zoom => "zoom",
+            Action::PanelMenu => "panel_menu",
             Action::Nothing => "nothing",
         }
     }
@@ -94,6 +98,7 @@ impl Action {
             Action::Keyboard => "Keyboard",
             Action::Loupe => "Loupe",
             Action::Zoom => "Zoom display",
+            Action::PanelMenu => "Display menu",
             Action::Nothing => "Nothing",
         }
     }
@@ -112,6 +117,7 @@ impl Action {
             Action::Keyboard => "Opens or closes the Mac keyboard while streaming, or the address field while no link runs.",
             Action::Loupe => "Shows or hides the magnifying loupe over a Mac display.",
             Action::Zoom => "Zooms the Mac display panel in place to half of the display.",
+            Action::PanelMenu => "Opens the display panel's pointer menu at the ray, with Lift this window.",
             Action::Nothing => "Does nothing.",
         }
     }
@@ -119,6 +125,11 @@ impl Action {
     /// A mouse button of the Mac's desktop panel
     pub fn is_click(self) -> bool {
         matches!(self, Action::LeftClick | Action::RightClick | Action::MiddleClick)
+    }
+
+    /// Handled by the display panel's pointer events when a ray points at a display panel
+    pub fn is_panel_pointer(self) -> bool {
+        self.is_click() || self == Action::PanelMenu
     }
 
     /// The headset does it with no regard for where the controller points
@@ -336,10 +347,11 @@ impl Control {
     pub fn offers(self) -> &'static [Action] {
         const AXIS: [Action; 2] = [Action::Scroll, Action::Nothing];
         const MENU: [Action; 8] = [Action::Menu, Action::Panels, Action::Console, Action::Recenter, Action::Keyboard, Action::Loupe, Action::Zoom, Action::Nothing];
-        const BUTTON: [Action; 11] = [
+        const BUTTON: [Action; 12] = [
             Action::LeftClick,
             Action::RightClick,
             Action::MiddleClick,
+            Action::PanelMenu,
             Action::Menu,
             Action::Panels,
             Action::Console,
@@ -376,7 +388,8 @@ impl HandControls {
     /// The mapping that a controller has before the user changes anything:
     ///
     /// - The trigger is the left mouse button, as it was.
-    /// - The grip does nothing: a window is carried by its handle, as it was.
+    /// - The grip opens the display panel's pointer menu when pointing at a Mac display panel (a
+    ///   window is carried by its handle, as it was). Outside a display panel it does nothing.
     /// - The first face button (A or X) is the right mouse button.
     /// - Y on the left controller shows or hides the panels.
     /// - The thumbstick scrolls, and its press is the middle mouse button, as a mouse wheel's.
@@ -389,7 +402,7 @@ impl HandControls {
     pub fn standard(hand: Hand) -> Self {
         Self {
             trigger: Action::LeftClick,
-            grip: Action::Nothing,
+            grip: Action::PanelMenu,
             primary: Action::RightClick,
             secondary: if hand == Hand::Left { Action::Panels } else { Action::Menu },
             stick_click: Action::MiddleClick,

@@ -86,7 +86,11 @@ pub use wire::{Error, Nanos};
 ///
 /// Version 20 adds [`message::ClientMsg::KeyText`] and [`message::ClientMsg::Key`], so the headset
 /// types text and key combinations into the focused Mac window.
-pub const PROTOCOL_VERSION: u16 = 20;
+///
+/// Version 21 adds lifted window panels ([`message::ClientMsg::Window`],
+/// [`message::HostMsg::WindowTarget`], [`message::HostMsg::Windows`]) and crop stream IDs
+/// ([`message::WINDOW_STREAM`]..[`message::WINDOW_STREAM`] + [`message::MAX_WINDOWS`]).
+pub const PROTOCOL_VERSION: u16 = 21;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

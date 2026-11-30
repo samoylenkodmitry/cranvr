@@ -41,7 +41,7 @@ use cranvr_proto::{
     link::{HostLink, HostListener, HostSide, Incoming, MediaMode, Pending},
     media::{FrameMeta, DEFAULT_SHARD_LEN},
     message::{
-        buttons, display_index, negotiate, ClientDatagram, ClientMsg, FrameTiming, Focus, GameScreen, HostDatagram, HostMsg, HostWishes, Input,
+        buttons, is_panel_stream, negotiate, ClientDatagram, ClientMsg, FrameTiming, Focus, GameScreen, HostDatagram, HostMsg, HostWishes, Input,
         InputHold, LossReport, Ping, Pong, Recording, RejectReason, Tracking, Views as ProtoViews, UPDATE_HEADSET, UPDATE_MAC,
     },
     motion::extrapolate,
@@ -845,7 +845,7 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
             session.apply_wish(*shared.wish.lock().unwrap());
         }
         Incoming::Datagram(ClientDatagram::Hello { .. }) | Incoming::Media(_) => {}
-        Incoming::Control(ClientMsg::RequestKeyFrame { stream, .. }) if display_index(stream).is_some() => {
+        Incoming::Control(ClientMsg::RequestKeyFrame { stream, .. }) if is_panel_stream(stream) => {
             if let Some(displays) = session.displays.get() {
                 displays.request_key_frame(stream);
             }
@@ -859,6 +859,11 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
         Incoming::Control(ClientMsg::Display(request)) => {
             if let Some(displays) = session.displays.get() {
                 displays.on_request(request);
+            }
+        }
+        Incoming::Control(ClientMsg::Window(request)) => {
+            if let Some(displays) = session.displays.get() {
+                displays.on_window_request(request, session);
             }
         }
         Incoming::Datagram(ClientDatagram::Microphone(sound)) => microphone::on_datagram(session, sound),

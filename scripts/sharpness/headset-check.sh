@@ -14,14 +14,18 @@
 # Usage: scripts/sharpness/headset-check.sh SERIAL WORKDIR CAPTURES CASE...
 #   CAPTURES  a folder for the captures that pass capture-check.py, or `-` to delete every capture
 #   CASE      WIDTH,DISTANCE in meters, then `:PIXELS` for the widest picture to ask for, then
-#             optional `+2x` to draw the pattern at macOS 2x HiDPI scale (`pattern.swift --scale 2`)
-#             or `+loupe` / `+zoom` to turn on the magnifying loupe or zoom in place at the middle
-#             of the pattern (`pattern.swift --loupe`), then `@` and the compositor's filters of the
-#             panel (`display_filters`, client/src/display_filter.rs), such as 1.6,1.5 (the panel's
-#             default size and distance), 1.6,1.5+2x, 1.6,1.5+loupe, 1.6,1.5+zoom, 3.0,1.5:2560 or
-#             1.6,1.5@pentagon. A filter is `none` or the words `pentagon`, `normal` and `quality`
-#             joined by `+`. Several filters joined by `/` show in turn in one start of the client,
-#             6 s each after a first step of the first filter, such as 1.6,1.5@none/normal/quality/none.
+#             optional `+2x` to draw the pattern at macOS 2x HiDPI scale (`pattern.swift --scale 2`),
+#             `+loupe` / `+zoom` to turn on the magnifying loupe or zoom in place at the middle
+#             of the pattern (`pattern.swift --loupe`), or `+window-base`, `+window`, `+window-crop`
+#             or `+window-hidden` to test a 1600 x 1000 window on the display unlifted, lifted
+#             (shared swapchain), lifted with parent display hidden (standalone crop stream) or
+#             lifted and hidden (zero cost), then `@` and the compositor's filters of the panel
+#             (`display_filters`, client/src/display_filter.rs), such as 1.6,1.5 (the panel's
+#             default size and distance), 1.6,1.5+2x, 1.6,1.5+loupe, 1.6,1.5+zoom, 1.6,1.5+window,
+#             3.0,1.5:2560 or 1.6,1.5@pentagon. A filter is `none` or the words `pentagon`, `normal`
+#             and `quality` joined by `+`. Several filters joined by `/` show in turn in one start
+#             of the client, 6 s each after a first step of the first filter, such as
+#             1.6,1.5@none/normal/quality/none.
 #             The first step gives the decoder and the compositor their first pictures while the
 #             script waits for the client's start to hold. Each capture of the case then has the same
 #             head pose. A list that starts and ends with the same filter gives the noise of the
@@ -66,15 +70,21 @@ trap 'exit 130' INT TERM
 swift ${here}/pattern.swift ${work}/pattern > /dev/null || exit 1
 need_2x_pattern=0
 need_loupe_pattern=0
+need_window_pattern=0
 for case in ${cases}; do
-    [[ +${case%%@*}+ == *+2x+* ]] && need_2x_pattern=1
-    [[ +${case%%@*}+ == *+loupe+* || +${case%%@*}+ == *+zoom+* ]] && need_loupe_pattern=1
+    base=+${case%%@*}+
+    [[ ${base} == *+2x+* ]] && need_2x_pattern=1
+    [[ ${base} == *+loupe+* || ${base} == *+zoom+* ]] && need_loupe_pattern=1
+    [[ ${base} == *+window+* || ${base} == *+window-base+* || ${base} == *+window-crop+* || ${base} == *+window-hidden+* ]] && need_window_pattern=1
 done
 if (( need_2x_pattern )); then
     swift ${here}/pattern.swift ${work}/pattern-2x --scale 2 > /dev/null || exit 1
 fi
 if (( need_loupe_pattern )); then
     swift ${here}/pattern.swift ${work}/pattern-loupe --loupe > /dev/null || exit 1
+fi
+if (( need_window_pattern )); then
+    swift ${here}/pattern.swift ${work}/pattern-window --window > /dev/null || exit 1
 fi
 for tool in show measure crop; do
     swiftc -O ${here}/${tool}.swift -o ${work}/bin/${tool} || exit 1
@@ -159,7 +169,8 @@ for case in ${cases}; do
     filters=(); [[ ${case} == *@* ]] && filters=(${(s:/:)${case##*@}})
     hidpi=""
     loupe_mode=""
-    while [[ ${spec} == *+2x || ${spec} == *+loupe || ${spec} == *+zoom ]]; do
+    window_mode=""
+    while [[ ${spec} == *+2x || ${spec} == *+loupe || ${spec} == *+zoom || ${spec} == *+window-base || ${spec} == *+window-crop || ${spec} == *+window-hidden || ${spec} == *+window ]]; do
         if [[ ${spec} == *+2x ]]; then
             hidpi=2x
             spec=${spec%+2x}
@@ -169,11 +180,24 @@ for case in ${cases}; do
         elif [[ ${spec} == *+zoom ]]; then
             loupe_mode=zoom
             spec=${spec%+zoom}
+        elif [[ ${spec} == *+window-base ]]; then
+            window_mode=window-base
+            spec=${spec%+window-base}
+        elif [[ ${spec} == *+window-crop ]]; then
+            window_mode=window-crop
+            spec=${spec%+window-crop}
+        elif [[ ${spec} == *+window-hidden ]]; then
+            window_mode=window-hidden
+            spec=${spec%+window-hidden}
+        elif [[ ${spec} == *+window ]]; then
+            window_mode=window
+            spec=${spec%+window}
         fi
     done
     place=${spec%%:*}
     limit=(); [[ ${spec} == *:* ]] && limit=(--ei desktop_width ${spec##*:})
-    name=${${spec//,/x}//:/-}${hidpi:+-${hidpi}}${loupe_mode:+-${loupe_mode}}
+    mode_tag=${loupe_mode:-${window_mode}}
+    name=${${spec//,/x}//:/-}${hidpi:+-${hidpi}}${mode_tag:+-${mode_tag}}
     pat_dir=${work}/pattern
     [[ -n ${hidpi} ]] && pat_dir=${work}/pattern-2x
     extras=()
@@ -183,6 +207,17 @@ for case in ${cases}; do
     elif [[ ${loupe_mode} == zoom ]]; then
         pat_dir=${work}/pattern-loupe
         extras+=(--es loupe zoom --es loupe_gaze 0.5,0.5)
+    elif [[ ${window_mode} == window-base ]]; then
+        pat_dir=${work}/pattern-window
+    elif [[ ${window_mode} == window ]]; then
+        pat_dir=${work}/pattern-window
+        extras+=(--es lift_window 0.5,0.5)
+    elif [[ ${window_mode} == window-crop ]]; then
+        pat_dir=${work}/pattern-window
+        extras+=(--es shown none --es lift_window 0.5,0.5)
+    elif [[ ${window_mode} == window-hidden ]]; then
+        pat_dir=${work}/pattern-window
+        extras+=(--es shown none --es lift_window 0.5,0.5 --es lifted_window_mode hidden)
     fi
     show_for ${pat_dir}
     if (( ${#filters} > 1 )); then
@@ -239,22 +274,58 @@ for case in ${cases}; do
         done
         continue
     fi
-    # The display's first pictures and the refresh 250 ms after them
-    for i in {1..20}; do
-        ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -qE "displays: 1 wished; in the last 5 s: [1-9]" && break
-        sleep 0.5
-    done
+    # Wait for the expected stream/panel state before capturing
+    if [[ ${window_mode} == window-hidden ]]; then
+        for i in {1..20}; do
+            ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -q "launch extra lift_window:" && break
+            sleep 0.5
+        done
+        sleep 6
+        vrapi_summary=$(${adb_cmd} logcat -d -s VrApi 2> /dev/null | grep "FPS=" | tail -n 5 | python3 -I ${root}/scripts/vrapi-summary.py)
+        print "${name}: hidden lifted window cost check"
+        ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "the frame has [0-9]+ layers" | tail -1 | sed -E 's/.*cranpose xr: /  client: /'
+        ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "layers composed by the app:" | tail -1 | sed -E 's/.*cranvr_client::ui: /  client: /'
+        print "  vrapi:${vrapi_summary}"
+        ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "displays: [0-9]+ wished" | tail -1 | sed -E 's/.*cranvr_client::displays: /  client: /'
+        grep -E "Native displays:" ${host_log} | tail -1 | sed -E 's/.*Native displays:/  host: Native displays:/'
+        continue
+    elif [[ ${window_mode} == window ]]; then
+        for i in {1..30}; do
+            log_now=$(${adb_cmd} logcat -d -s Cranpose 2> /dev/null)
+            print -r -- "${log_now}" | grep -q "window panel .*shared swapchain" \
+                && print -r -- "${log_now}" | grep -qE "displays: 1 wished; in the last 5 s: [1-9]" && break
+            sleep 0.5
+        done
+    elif [[ ${window_mode} == window-crop ]]; then
+        for i in {1..30}; do
+            log_now=$(${adb_cmd} logcat -d -s Cranpose 2> /dev/null)
+            print -r -- "${log_now}" | grep -q "window panel .*standalone crop stream" \
+                && print -r -- "${log_now}" | grep -qE "displays: 1 wished; in the last 5 s: [1-9]" && break
+            sleep 0.5
+        done
+    else
+        for i in {1..20}; do
+            ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -qE "displays: 1 wished; in the last 5 s: [1-9]" && break
+            sleep 0.5
+        done
+    fi
     sleep 2
     shot=${name}${filters:+-${filters[1]}}
     vrapi_summary=$(${adb_cmd} logcat -d -s VrApi 2> /dev/null | grep "FPS=" | tail -n 5 | python3 -I ${root}/scripts/vrapi-summary.py)
     shoot ${shot} || void=1
     print "  vrapi:${vrapi_summary}"
     ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "displays: [0-9]+ wished" | tail -1 | sed -E 's/.*cranvr_client::displays: /  client: /'
+    ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "layers composed by the app:" | tail -1 | sed -E 's/.*cranvr_client::ui: /  client: /'
+    if [[ -n ${window_mode} ]]; then
+        ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "window panel [0-9]+ " | tail -1 | sed -E 's/.*window_panel: /  client: /'
+        grep -E "Native window [0-9]+ " ${host_log} | tail -2 | sed -E 's/.*Native window/  host: Native window/'
+    fi
     if [[ ${loupe_mode} == loupe ]]; then
         loupe_comps=$(${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -c "loupe: composed")
         print "  client: loupe composed ${loupe_comps} time(s)"
     fi
     measure ${shot} ${pat_dir}
     grep -E "Native display 1: capturing" ${host_log} | tail -1 | sed -E 's/.*capturing/  host: capturing/'
+    grep -E "Native displays:" ${host_log} | tail -1 | sed -E 's/.*Native displays:/  host: Native displays:/'
 done
 exit $(( void ? 2 : 0 ))

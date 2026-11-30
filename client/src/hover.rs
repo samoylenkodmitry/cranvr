@@ -35,6 +35,8 @@ pub const GEM: u32 = 6;
 pub const KEYBOARD: u32 = 7;
 /// The first bit of the displays: the display of stream `s` has bit `DISPLAY + s`
 pub const DISPLAY: u32 = 8;
+/// The display panel's floating pointer menu (`window_panel.rs`)
+pub const POINTER_MENU: u32 = 20;
 
 /// The panels that each pointer is over: the left hand's, the right hand's and the one that names no
 /// hand

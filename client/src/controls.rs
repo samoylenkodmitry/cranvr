@@ -86,7 +86,7 @@ pub fn pointer_mapping(controls: &Controls) -> PointerMapping {
         (ControllerInput::ThumbstickClick, Control::StickClick),
         (ControllerInput::Menu, Control::Menu),
     ];
-    let clicks = |control: Control| control == Control::Trigger || Hand::BOTH.into_iter().any(|hand| controls.action(hand, control).is_click());
+    let clicks = |control: Control| control == Control::Trigger || Hand::BOTH.into_iter().any(|hand| controls.action(hand, control).is_panel_pointer());
     let mapping = pairs
         .into_iter()
         .fold(PointerMapping::new(), |mapping, (input, control)| mapping.with_button(input, button_of(control).filter(|_| clicks(control))));

@@ -255,6 +255,8 @@ pub enum ClientMsg {
     /// One key press and release on the Mac with optional modifier keys, for editing keys, arrows,
     /// Escape, Tab and shortcuts such as Cmd-L or Cmd-T.
     Key { code: KeyCode, modifiers: KeyModifiers },
+    /// Lifted Mac window actions: inspect, lift, drop or focus a window (see [`WindowRequest`]).
+    Window(WindowRequest),
 }
 
 /// Modifier keys held during a [`ClientMsg::Key`] press.
@@ -448,6 +450,13 @@ pub enum HostMsg {
     /// nothing. The host sends it when it changes, and when the client connects while a screen
     /// shows.
     GameScreen(Option<GameScreen>),
+    /// The liftable Mac window under a display pointer probe, or `None` when none can be lifted
+    /// (for example a window as wide as the display).
+    WindowTarget(Option<WindowTarget>),
+    /// The Mac windows currently lifted onto panels of their own, with their latest normalized
+    /// bounds on their parent displays. Sent whenever a window is lifted, dropped, moved, resized
+    /// or closed.
+    Windows(Vec<LiftedWindow>),
 }
 
 /// A game's loading screen and its message to the user, as text. A game that speaks OpenVR tells
@@ -787,6 +796,80 @@ pub const fn display_index(stream: u8) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// The first stream id for standalone lifted-window crop streams.
+pub const WINDOW_STREAM: u8 = DESKTOP_STREAM + MAX_DISPLAYS;
+
+/// The most Mac windows lifted onto panels of their own at once.
+pub const MAX_WINDOWS: u8 = 4;
+
+/// The standalone crop stream id of the lifted window slot `index`.
+pub const fn window_stream(index: u8) -> u8 {
+    WINDOW_STREAM + index
+}
+
+/// The lifted window slot index for `stream`, or `None` when `stream` is not a window crop stream.
+pub const fn window_index(stream: u8) -> Option<u8> {
+    if stream >= WINDOW_STREAM && stream < WINDOW_STREAM + MAX_WINDOWS {
+        Some(stream - WINDOW_STREAM)
+    } else {
+        None
+    }
+}
+
+/// Whether `stream` carries either a display video stream or a standalone lifted-window crop stream.
+pub const fn is_panel_stream(stream: u8) -> bool {
+    display_index(stream).is_some() || window_index(stream).is_some()
+}
+
+/// What the client asks about Mac windows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WindowRequest {
+    /// Inspect whether the window under normalized `[u, v]` on display `stream` can be lifted.
+    /// The host answers with [`HostMsg::WindowTarget`].
+    Probe { stream: u8, at: [f32; 2] },
+    /// Lift the window under normalized `[u, v]` on display `stream` onto a panel of its own.
+    /// The host answers with [`HostMsg::Windows`].
+    Lift { stream: u8, at: [f32; 2] },
+    /// Drop the lifted window with macOS window id `window_id`.
+    Drop { window_id: u32 },
+    /// Raise and focus the lifted window with macOS window id `window_id`.
+    Focus { window_id: u32 },
+}
+
+/// A Mac window under a display panel's pointer that is smaller than the display and can be lifted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowTarget {
+    /// The display stream that was probed.
+    pub stream: u8,
+    /// Normalized `[u, v]` coordinates on `stream` that were probed.
+    pub at: [f32; 2],
+    /// macOS `CGWindowID`.
+    pub window_id: u32,
+    /// Window title, or owning application name when untitled.
+    pub title: String,
+    /// Visible window size in display backing pixels `[width, height]`.
+    pub size_px: [u32; 2],
+}
+
+/// One lifted Mac window tracked by the host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiftedWindow {
+    /// macOS `CGWindowID`.
+    pub window_id: u32,
+    /// Display stream that currently holds the window (`DESKTOP_STREAM..`).
+    pub parent_stream: u8,
+    /// Dedicated stream id for standalone cropped encoding when the parent display is hidden.
+    pub crop_stream: u8,
+    /// Window title, or owning application name when untitled.
+    pub title: String,
+    /// Visible bounds on the parent display, normalized `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
+    pub bounds_uv: [f32; 4],
+    /// Visible window size in display backing pixels `[width, height]` (even-aligned).
+    pub size_px: [u32; 2],
+    /// Visible window size in display points `[width, height]`.
+    pub points: [u32; 2],
 }
 
 /// What the client asks of the Mac's displays.
