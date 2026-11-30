@@ -115,6 +115,28 @@ impl PixelBuffer {
         unsafe { CVPixelBufferGetHeight(self.0) }
     }
 
+    /// Calls `f` with (Y plane, Y bytes per row, CbCr plane, CbCr bytes per row), for CPU reads.
+    pub fn with_planes<R>(&self, f: impl FnOnce(&[u8], usize, &[u8], usize) -> R) -> Option<R> {
+        const READ_ONLY: u64 = 1;
+        unsafe {
+            if CVPixelBufferLockBaseAddress(self.0, READ_ONLY) != 0 {
+                return None;
+            }
+            let h = self.height();
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 0);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 1);
+            let y_ptr = CVPixelBufferGetBaseAddressOfPlane(self.0, 0) as *const u8;
+            let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(self.0, 1) as *const u8;
+            let r = (!y_ptr.is_null() && !uv_ptr.is_null()).then(|| {
+                let y = std::slice::from_raw_parts(y_ptr, y_stride * h);
+                let uv = std::slice::from_raw_parts(uv_ptr, uv_stride * h.div_ceil(2));
+                f(y, y_stride, uv, uv_stride)
+            });
+            CVPixelBufferUnlockBaseAddress(self.0, READ_ONLY);
+            r
+        }
+    }
+
     /// Calls `f` with (Y plane, Y bytes per row, CbCr plane, CbCr bytes per row), for CPU writes.
     pub fn with_planes_mut<R>(&mut self, f: impl FnOnce(&mut [u8], usize, &mut [u8], usize) -> R) -> R {
         unsafe {

@@ -312,6 +312,18 @@ applies these patches and builds both parts.
   'C:\basalt\runtime\d3d11_runtime_smoke.exe' --wine-arg --render-frames --wine-arg 600 --wine-arg --expect-taps
   --probe-arg --taps`).
 
+`0025-skybox-override.patch`
+
+- The runtime offers `XR_CRANVR_skybox`, cranvr's extension, with the graphics extension. Its function
+  `xrSetSkyboxCRANVR(session, swapchain, layout)` receives a static OpenXR swapchain of 1 (equirectangular), 2 (stereo
+  equirectangular) or 6 (cubemap) array slices, or `XR_NULL_HANDLE` / `XR_SKYBOX_LAYOUT_NONE_CRANVR` to clear.
+- Static swapchains (`XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT`) allocate a single image with up to 6 array slices, ignore
+  `BASALT_MAX_ARRAY_SIZE=1` (which applies to eye swapchains), and register one exported IOSurface per slice in
+  `CREATE_SWAPCHAIN`. `kMaxSwapchains` grows to 8 so games with eye, overlay and skybox swapchains fit.
+- `xrSetSkyboxCRANVR` copies each slice to its export surface on the GPU, waits for a dedicated sync fence (separate
+  from the frame waiter thread and `gNextFrameNumber`), and sends control message 26 (`BASALT_MSG_SKYBOX`: swapchain ID,
+  layout, first image index) to `cranvr-host`. Clearing sends swapchain 0 / layout 0.
+
 ## patches/dxmt
 
 `0005-public-atomic-for-new-metal-compiler.patch`: DXMT 0.80 calls a private Metal builtin

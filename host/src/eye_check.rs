@@ -91,6 +91,99 @@ fn dump_queue() -> Option<&'static SyncSender<Dump>> {
         .as_ref()
 }
 
+/// One skybox frame for the dump: the NV12 encoder buffer, its per-eye size and range.
+type SkyboxDump = (PixelBuffer, usize, usize, bool);
+
+/// Minimum gap between skybox dump files when `CRANVR_EYE_DUMP` is set.
+const SKYBOX_DUMP_INTERVAL: Duration = Duration::from_millis(400);
+
+fn skybox_dump_queue() -> Option<&'static SyncSender<SkyboxDump>> {
+    static QUEUE: OnceLock<Option<SyncSender<SkyboxDump>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let dir = dump_dir()?;
+            let (queue, dumps) = sync_channel::<SkyboxDump>(1);
+            let spawned = std::thread::Builder::new().name("cranvr-skybox-dump".into()).spawn(move || {
+                for (buffer, eye_w, eye_h, full_range) in dumps {
+                    for (eye, name) in ["left", "right"].into_iter().enumerate() {
+                        let Some(png) = buffer
+                            .with_planes(|y, ys, uv, uvs| nv12_eye_png((y, ys), (uv, uvs), eye, (eye_w, eye_h), full_range))
+                            .flatten()
+                        else {
+                            continue;
+                        };
+                        let final_path = dir.join(format!("skybox-{name}.png"));
+                        let temp_path = dir.join(format!(".skybox-{name}.png.tmp"));
+                        if let Err(e) = std::fs::write(&temp_path, png).and_then(|()| std::fs::rename(&temp_path, &final_path)) {
+                            warn!("Skybox dump: cannot write {name} eye to {}: {e}", dir.display());
+                        }
+                    }
+                }
+            });
+            if let Err(e) = &spawned {
+                warn!("Skybox dump: no thread for the dump: {e}");
+            }
+            spawned.ok().map(|_| queue)
+        })
+        .as_ref()
+}
+
+/// Writes `skybox-left.png` and `skybox-right.png` into `CRANVR_EYE_DUMP`, off the frame loop.
+/// Does nothing when `CRANVR_EYE_DUMP` is unset.
+pub fn dump_skybox(last: &mut Option<Instant>, buffer: &PixelBuffer, eye_w: u32, eye_h: u32, full_range: bool) {
+    if dump_dir().is_none() || last.is_some_and(|at| at.elapsed() < SKYBOX_DUMP_INTERVAL) {
+        return;
+    }
+    if let Some(queue) = skybox_dump_queue() {
+        if queue.try_send((buffer.clone(), eye_w as usize, eye_h as usize, full_range)).is_ok() {
+            *last = Some(Instant::now());
+        }
+    }
+}
+
+/// One eye (`eye` 0 = left, 1 = right) of a side-by-side NV12 BT.709 frame as an RGB PNG,
+/// shrunk by a whole factor to at most `dump_width()` pixels across.
+fn nv12_eye_png(
+    (y_plane, y_stride): (&[u8], usize),
+    (uv_plane, uv_stride): (&[u8], usize),
+    eye: usize,
+    (eye_w, eye_h): (usize, usize),
+    full_range: bool,
+) -> Option<Vec<u8>> {
+    let total_w = eye_w.checked_mul(2)?;
+    if eye > 1 || eye_w == 0 || eye_h == 0 || y_stride < total_w || uv_stride < total_w {
+        return None;
+    }
+    if y_plane.len() < y_stride * (eye_h - 1) + total_w || uv_plane.len() < uv_stride * (eye_h.div_ceil(2) - 1) + total_w {
+        return None;
+    }
+    let x0 = eye * eye_w;
+    let step = eye_w.div_ceil(dump_width());
+    let (out_w, out_h) = (eye_w / step, eye_h / step);
+    let mut rgb = Vec::with_capacity(out_w * out_h * 3);
+    for oy in 0..out_h {
+        let sy = oy * step;
+        let y_row = sy * y_stride;
+        let uv_row = (sy / 2) * uv_stride;
+        for ox in 0..out_w {
+            let sx = x0 + ox * step;
+            let y_raw = f32::from(y_plane[y_row + sx]);
+            let cb_raw = f32::from(uv_plane[uv_row + (sx / 2) * 2]);
+            let cr_raw = f32::from(uv_plane[uv_row + (sx / 2) * 2 + 1]);
+            let (y, cb, cr) = if full_range {
+                (y_raw / 255.0, cb_raw / 255.0 - 0.5, cr_raw / 255.0 - 0.5)
+            } else {
+                ((y_raw - 16.0) / 219.0, (cb_raw - 128.0) / 224.0, (cr_raw - 128.0) / 224.0)
+            };
+            let r = (y + 1.5748 * cr).clamp(0.0, 1.0);
+            let g = (y - 0.468_124_27 * cr - 0.187_324_27 * cb).clamp(0.0, 1.0);
+            let b = (y + 1.8556 * cb).clamp(0.0, 1.0);
+            rgb.extend_from_slice(&[(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8]);
+        }
+    }
+    Some(png_rgb(out_w, out_h, &rgb))
+}
+
 /// The widest dump in pixels: `CRANVR_EYE_DUMP_WIDTH`, else 640. A test that reads a game's menu asks for the whole
 /// width of an eye (1500 or more), which writes a file of several megabytes each second.
 fn dump_width() -> usize {

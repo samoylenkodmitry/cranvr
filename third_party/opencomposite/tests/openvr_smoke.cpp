@@ -74,8 +74,13 @@
 // the game's address.
 // scripts/e2e.sh --openvr-mailbox checks that the probe gets the screens in this order.
 //
+// --skybox calls SetSkyboxOverride with six colored mipmapped cube faces (Front green, Back red, Left cyan, Right
+// magenta, Top blue, Bottom yellow) after 60 frames, stops submitting frames for 2 s while the host draws the skybox
+// around the head, then calls ClearSkyboxOverride and resumes submitting. scripts/e2e.sh --openvr-skybox checks the
+// host's rendered skybox eye pictures for the expected face colors.
+//
 // Usage: openvr_smoke.exe [--seconds N] [--expect-input] [--no-input] [--trace-poses] [--actions MODE] [--expect-hz N] [--overlay] [--format F]
-//                         [--threads] [--mailbox] [--gl | --vulkan [--samples N]] [--load-only --runtime DIR] [--app-type TYPE [--runtime DIR]]
+//                         [--threads] [--mailbox] [--skybox] [--gl | --vulkan [--samples N]] [--load-only --runtime DIR] [--app-type TYPE [--runtime DIR]]
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1168,7 +1173,7 @@ int main(int argc, char** argv)
 {
 	double seconds = 15;
 	bool expect_input = false, load_only = false, no_input = false, trace_poses = false, with_overlay = false, with_gl = false, with_vulkan = false,
-	     with_threads = false, with_mailbox = false;
+	     with_threads = false, with_mailbox = false, with_skybox = false;
 	uint32_t sample_count = 1;
 	// The eye textures' share of the recommended size: Serious Sam VR renders at 1.118 times it
 	double scale = 1.0;
@@ -1200,6 +1205,8 @@ int main(int argc, char** argv)
 			with_threads = true;
 		} else if (!std::strcmp(argv[i], "--mailbox")) {
 			with_mailbox = true;
+		} else if (!std::strcmp(argv[i], "--skybox")) {
+			with_skybox = true;
 		} else if (!std::strcmp(argv[i], "--gl")) {
 			with_gl = true;
 		} else if (!std::strcmp(argv[i], "--vulkan")) {
@@ -1241,7 +1248,7 @@ int main(int argc, char** argv)
 			g_runtime_path = argv[++i];
 			g_runtime_given = true;
 		} else {
-			std::fprintf(stderr, "usage: openvr_smoke.exe [--seconds N] [--expect-input] [--no-input] [--actions MODE] [--expect-hz N] [--overlay] [--format F] [--scale S] [--threads] [--mailbox] [--gl | --vulkan [--samples N]] [--load-only --runtime DIR] [--app-type TYPE [--runtime DIR]]\n");
+			std::fprintf(stderr, "usage: openvr_smoke.exe [--seconds N] [--expect-input] [--no-input] [--actions MODE] [--expect-hz N] [--overlay] [--format F] [--scale S] [--threads] [--mailbox] [--skybox] [--gl | --vulkan [--samples N]] [--load-only --runtime DIR] [--app-type TYPE [--runtime DIR]]\n");
 			return 2;
 		}
 	}
@@ -1647,6 +1654,70 @@ int main(int argc, char** argv)
 		if (mailbox && frames == 90) {
 			mailbox->Send(mailbox_handle, kMailboxAddress, kEndLoading);
 			say("mailbox: sent end_loading");
+		}
+		if (with_skybox && frames == 60) {
+			// OpenVR face order: Front, Back, Left, Right, Top, Bottom.
+			// Distinct colors (also exercising 2-mip RGBA textures).
+			constexpr float kFaceRgb[6][3] = {
+				{ 0.05f, 0.90f, 0.10f }, // Front: green
+				{ 0.90f, 0.10f, 0.10f }, // Back: red
+				{ 0.05f, 0.85f, 0.90f }, // Left: cyan
+				{ 0.90f, 0.10f, 0.90f }, // Right: magenta
+				{ 0.10f, 0.20f, 0.95f }, // Top: blue
+				{ 0.95f, 0.90f, 0.05f }, // Bottom: yellow
+			};
+			constexpr uint32_t kSkySide = 256;
+			ID3D11Texture2D* sky_tex[6] = {};
+			vr::Texture_t vr_sky[6] = {};
+			for (int f = 0; f < 6; f++) {
+				std::vector<uint8_t> mip0(kSkySide * kSkySide * 4);
+				std::vector<uint8_t> mip1((kSkySide / 2) * (kSkySide / 2) * 4);
+				const auto fill_rgba = [&](std::vector<uint8_t>& buf) {
+					for (size_t p = 0; p < buf.size(); p += 4) {
+						buf[p + 0] = static_cast<uint8_t>(std::lround(255.0f * kFaceRgb[f][0]));
+						buf[p + 1] = static_cast<uint8_t>(std::lround(255.0f * kFaceRgb[f][1]));
+						buf[p + 2] = static_cast<uint8_t>(std::lround(255.0f * kFaceRgb[f][2]));
+						buf[p + 3] = 255;
+					}
+				};
+				fill_rgba(mip0);
+				fill_rgba(mip1);
+				D3D11_SUBRESOURCE_DATA init[2] = {
+					{ mip0.data(), kSkySide * 4, 0 },
+					{ mip1.data(), (kSkySide / 2) * 4, 0 },
+				};
+				D3D11_TEXTURE2D_DESC sdesc{};
+				sdesc.Width = kSkySide;
+				sdesc.Height = kSkySide;
+				sdesc.MipLevels = 2;
+				sdesc.ArraySize = 1;
+				sdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				sdesc.SampleDesc.Count = 1;
+				sdesc.Usage = D3D11_USAGE_DEFAULT;
+				sdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				if (FAILED(device->CreateTexture2D(&sdesc, init, &sky_tex[f]))) {
+					for (int j = 0; j < f; j++) {
+						release(sky_tex[j]);
+					}
+					return fail("the skybox face texture");
+				}
+				vr_sky[f] = { sky_tex[f], vr::TextureType_DirectX, vr::ColorSpace_Gamma };
+			}
+			const vr::EVRCompositorError sky_err = compositor->SetSkyboxOverride(vr_sky, 6);
+			if (sky_err != vr::VRCompositorError_None) {
+				for (int f = 0; f < 6; f++) {
+					release(sky_tex[f]);
+				}
+				return fail("SetSkyboxOverride returned an error");
+			}
+			say("skybox: set 6 faces, stopping submits for 2.0 s");
+			Sleep(2000);
+			compositor->ClearSkyboxOverride();
+			for (int f = 0; f < 6; f++) {
+				release(sky_tex[f]);
+			}
+			say("skybox: cleared, resuming submits");
+			last_return = Clock::time_point{};
 		}
 		if (!actions_mode.empty()) {
 			actions.frame(poses);

@@ -279,3 +279,86 @@ kernel void compose(texture2d<float, access::write> luma [[texture(0)]],
     c = p.full_range != 0 ? c + 0.5 : (c * 224.0 + 128.0) / 255.0;
     chroma.write(float4(c, 0.0, 0.0), gid);
 }
+
+// World-space eye ray and angular pixel size for a skybox override sample.
+static float3 sky_ray(uint2 px, uint eye, constant Params &p, thread float &pixel_size) {
+    float2 uv = float2((float(px.x - eye * p.eye_w) + 0.5) / float(p.eye_w), (float(px.y) + 0.5) / float(p.eye_h));
+    float squeeze = 1.0;
+    if (p.foveated != 0) {
+        float2 e = float2(eye == 1 ? 1.0 - uv.x : uv.x, uv.y) / p.fov_edge.zw;
+        float2 c = compression(e, p.fov_center, p.fov_edge);
+        squeeze = max(c.x, c.y);
+        float2 v = foveated_to_view(e, p.fov_center, p.fov_edge);
+        uv = float2(eye == 1 ? 1.0 - v.x : v.x, v.y);
+    }
+    float4 f = p.fov[eye];
+    float3 ray_eye = normalize(float3(mix(f.x, f.y, uv.x), mix(f.z, f.w, uv.y), -1.0));
+    pixel_size = ((f.y - f.x) / float(p.eye_w)) * squeeze;
+    return normalize(qrot(qmul(p.head_q, p.eye_q[eye]), ray_eye));
+}
+
+static void write_nv12_chroma(float3 sum, constant Params &p, texture2d<float, access::write> chroma, uint2 gid) {
+    float3 rgb = sum * 0.25;
+    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float2 c = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+    c = p.full_range != 0 ? c + 0.5 : (c * 224.0 + 128.0) / 255.0;
+    chroma.write(float4(c, 0.0, 0.0), gid);
+}
+
+// Six-face cubemap skybox override (OpenVR order Front/Back/Left/Right/Top/Bottom mapped into
+// Metal's left-handed cube slices [4, 5, 1, 0, 2, 3], sampled at (d.x, d.y, -d.z)).
+kernel void skybox_cube(texture2d<float, access::write> luma [[texture(0)]],
+                        texture2d<float, access::write> chroma [[texture(1)]],
+                        texturecube<float, access::sample> sky [[texture(2)]],
+                        constant Params &p [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    uint width = p.eye_w * 2;
+    if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
+        return;
+    }
+    constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge, coord::normalized);
+    float3 sum = float3(0.0);
+    for (uint k = 0; k < 4; k++) {
+        uint2 px = gid * 2 + uint2(k & 1, k >> 1);
+        uint eye = px.x >= p.eye_w ? 1 : 0;
+        float pixel_size = 0.0;
+        float3 d = sky_ray(px, eye, p, pixel_size);
+        float texels = pixel_size * 0.5 * float(sky.get_width());
+        float3 rgb = saturate(sky.sample(s, float3(d.x, d.y, -d.z), level(max(log2(texels), 0.0))).rgb);
+        float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), px);
+        sum += rgb;
+    }
+    write_nv12_chroma(sum, p, chroma, gid);
+}
+
+// One- or two-texture equirectangular (lat-long) skybox override. `p.scene != 0` selects stereo
+// (slice 0 left eye, slice 1 right eye).
+kernel void skybox_equirect(texture2d<float, access::write> luma [[texture(0)]],
+                            texture2d<float, access::write> chroma [[texture(1)]],
+                            texture2d_array<float, access::sample> sky [[texture(2)]],
+                            constant Params &p [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    uint width = p.eye_w * 2;
+    if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
+        return;
+    }
+    constexpr sampler s(filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge, coord::normalized);
+    float3 sum = float3(0.0);
+    for (uint k = 0; k < 4; k++) {
+        uint2 px = gid * 2 + uint2(k & 1, k >> 1);
+        uint eye = px.x >= p.eye_w ? 1 : 0;
+        float pixel_size = 0.0;
+        float3 d = sky_ray(px, eye, p, pixel_size);
+        float lon = atan2(d.x, -d.z);
+        float lat = asin(clamp(d.y, -1.0, 1.0));
+        float2 uv = float2(lon / 6.2831853 + 0.5, 0.5 - lat / 3.14159265);
+        uint slice = p.scene != 0 ? eye : 0;
+        float texels = pixel_size * float(sky.get_height()) / 3.14159265;
+        float3 rgb = saturate(sky.sample(s, uv, slice, level(max(log2(texels), 0.0))).rgb);
+        float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), px);
+        sum += rgb;
+    }
+    write_nv12_chroma(sum, p, chroma, gid);
+}

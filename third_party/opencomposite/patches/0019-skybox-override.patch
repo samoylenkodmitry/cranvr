@@ -1,0 +1,725 @@
+diff --git i/CMakeLists.txt w/CMakeLists.txt
+index d8635b7..d91b23b 100644
+--- i/CMakeLists.txt
++++ w/CMakeLists.txt
+@@ -441,6 +441,7 @@ add_library(OCCore STATIC
+ 	RuntimeExtensions/openxr_extension_helpers.h
+ 	RuntimeExtensions/XR_MNDX_xdev_space.h
+ 	RuntimeExtensions/XR_CRANVR_mailbox.h
++	RuntimeExtensions/XR_CRANVR_skybox.h
+ 	# Ensuring vrtypes.h exists should mean the rest of our generated interfaces exists
+ 	${GENERATED_DIR}/interfaces/vrtypes.h
+ )
+diff --git i/DrvOpenXR/DrvOpenXR.cpp w/DrvOpenXR/DrvOpenXR.cpp
+index a1a55f0..c0ba41f 100644
+--- i/DrvOpenXR/DrvOpenXR.cpp
++++ w/DrvOpenXR/DrvOpenXR.cpp
+@@ -10,6 +10,7 @@
+ #include "../OpenOVR/Reimpl/BaseInput.h"
+ #include "../RuntimeExtensions/XR_MNDX_xdev_space.h"
+ #include "../RuntimeExtensions/XR_CRANVR_mailbox.h"
++#include "../RuntimeExtensions/XR_CRANVR_skybox.h"
+ #include "XrBackend.h"
+ #include "XrGenericTracker.h"
+ #include "generated/static_bases.gen.h"
+@@ -233,6 +234,10 @@ IBackend* DrvOpenXR::CreateOpenXRBackend(const char* startupInfo)
+ 	if (availableExtensions.count(XR_CRANVR_MAILBOX_EXTENSION_NAME))
+ 		extensions.push_back(XR_CRANVR_MAILBOX_EXTENSION_NAME);
+ 
++	// cranvr: the game's SetSkyboxOverride textures go to cranvr-host through a static swapchain
++	if (availableExtensions.count(XR_CRANVR_SKYBOX_EXTENSION_NAME))
++		extensions.push_back(XR_CRANVR_SKYBOX_EXTENSION_NAME);
++
+ 	if (availableExtensions.count(XR_MNDX_XDEV_SPACE_EXTENSION_NAME))
+ 		extensions.push_back(XR_MNDX_XDEV_SPACE_EXTENSION_NAME);
+ 
+diff --git i/DrvOpenXR/XrBackend.cpp w/DrvOpenXR/XrBackend.cpp
+index 8489454..bb96953 100644
+--- i/DrvOpenXR/XrBackend.cpp
++++ w/DrvOpenXR/XrBackend.cpp
+@@ -621,86 +621,72 @@ void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
+ 
+ IBackend::openvr_enum_t XrBackend::SetSkyboxOverride(const vr::Texture_t* pTextures, uint32_t unTextureCount)
+ {
+-	// cranvr: the runtime ends a frame with projection layers only, and this override is a quad layer. A game
+-	// that sets a skybox (a loading screen, as the Unity plugin of SteamVR does) would have the frame refused, or,
+-	// with a texture that has mip levels, stop here with "Cannot create DX texture swap chain". The override
+-	// does nothing: the game goes on to submit its frames.
+-	if (unTextureCount && pTextures) {
++	// cranvr: copy the game's skybox textures (1 equirect, 2 stereo equirect, or 6 cube faces)
++	// once into a static OpenXR swapchain and hand it to the runtime via XR_CRANVR_skybox.
++	// cranvr-host then draws the skybox around the head while the game sends no frames.
++	if (!pTextures || unTextureCount == 0) {
++		ClearSkyboxOverride();
++		return 0;
++	}
++	uint32_t layout = XR_SKYBOX_LAYOUT_NONE_CRANVR;
++	if (unTextureCount == 1)
++		layout = XR_SKYBOX_LAYOUT_EQUIRECT_CRANVR;
++	else if (unTextureCount == 2)
++		layout = XR_SKYBOX_LAYOUT_EQUIRECT_STEREO_CRANVR;
++	else if (unTextureCount == 6)
++		layout = XR_SKYBOX_LAYOUT_CUBE_CRANVR;
++	else {
++		OOVR_LOGF("Ignoring skybox override with unsupported texture count %u", unTextureCount);
++		return 102; // VRCompositorError_InvalidTexture
++	}
++
++	if (!xr_ext || !xr_ext->xrSetSkyboxCRANVR_Available()) {
+ 		static bool logged = false;
+ 		if (!logged) {
+ 			logged = true;
+-			OOVR_LOG("Ignoring the skybox override: the runtime has no quad layers");
++			OOVR_LOG("Ignoring the skybox override: the runtime lacks XR_CRANVR_skybox");
+ 		}
+ 		return 0;
+ 	}
+ 
+-	// Needed for rFactor2 loading screens
+-	if (unTextureCount && pTextures) {
+-		CheckOrInitCompositors(pTextures);
+-
+-		if (!sessionActive || !usingApplicationGraphicsAPI)
+-			return 0;
+-
+-		// Make sure any unfinished frames don't call xrEndFrame after this call
+-		renderingFrame = false;
+-
+-		XrFrameWaitInfo waitInfo{ XR_TYPE_FRAME_WAIT_INFO };
+-		XrFrameState state{ XR_TYPE_FRAME_STATE };
+-
+-		OOVR_FAILED_XR_ABORT(xrWaitFrame(xr_session.get(), &waitInfo, &state));
+-		xr_gbl->nextPredictedFrameTime = state.predictedDisplayTime;
+-		xr_gbl->predictedDisplayPeriod = state.predictedDisplayPeriod;
+-		xr_gbl->frameWaitEnd = std::chrono::steady_clock::now();
+-
+-		// This submits a frame when a skybox override is set. This is designed around rFactor2 where the skybox is used as
+-		// a loading screen and is frequently updated, and most other games probably behave in a similar manner. It'd be
+-		// ideal to run a separate thread while the skybox override is set to submit frames if IVRCompositor->Submit is not
+-		// being called frequently enough, and that'd need to be carefully synchronised with the main submit thread. That's
+-		// not yet implemented since it's not currently worth the hassle, but if someone in the future wants to do it:
+-		// TODO submit skybox frames in their own thread.
+-		XrFrameBeginInfo beginInfo{ XR_TYPE_FRAME_BEGIN_INFO };
+-		OOVR_FAILED_XR_ABORT(xrBeginFrame(xr_session.get(), &beginInfo));
+-
+-		if (skybox_compositor == nullptr)
+-			skybox_compositor = BaseCompositor::CreateCompositorAPI(pTextures);
+-
+-		vr::VRTextureBounds_t bounds;
+-		bounds.uMin = 0.0;
+-		bounds.uMax = 1.0;
+-		bounds.vMin = 1.0;
+-		bounds.vMax = 0.0;
+-
+-		XrCompositionLayerQuad layerQuad = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+-		skybox_compositor->Invoke(pTextures, &bounds, layerQuad.subImage);
+-		layerQuad.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+-		layerQuad.next = NULL;
+-		layerQuad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+-		layerQuad.space = xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace);
+-		layerQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+-		layerQuad.pose = { { 0.f, 0.f, 0.f, 1.f },
+-			{ 0.0f, 0.0f, -0.65f } };
+-		layerQuad.size = { 1.0f, 1.0f / 1.333f };
+-
+-		XrCompositionLayerBaseHeader* layers[1];
+-		layers[0] = (XrCompositionLayerBaseHeader*)&layerQuad;
+-		XrFrameEndInfo info{ XR_TYPE_FRAME_END_INFO };
+-		info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+-		info.displayTime = xr_gbl->nextPredictedFrameTime;
+-		info.layers = layers;
+-		info.layerCount = 1;
+-
+-		OOVR_FAILED_XR_SOFT_ABORT(xrEndFrame(xr_session.get(), &info));
+-
++	CheckOrInitCompositors(pTextures);
++	if (!usingApplicationGraphicsAPI || xr_session.get() == XR_NULL_HANDLE)
++		return 0;
++
++	if (skybox_compositor == nullptr)
++		skybox_compositor = BaseCompositor::CreateCompositorAPI(pTextures);
++	if (skybox_compositor == nullptr) {
++		OOVR_LOG("Ignoring the skybox override: unsupported graphics API");
++		return 0;
++	}
++
++	XrSwapchain skyboxChain = XR_NULL_HANDLE;
++	if (!skybox_compositor->InvokeSkybox(pTextures, unTextureCount, skyboxChain)) {
++		OOVR_LOGF("Ignoring the skybox override: failed to copy %u texture(s)", unTextureCount);
++		return 0;
++	}
++
++	const XrResult result = xr_ext->xrSetSkyboxCRANVR(xr_session.get(), skyboxChain, layout);
++	if (XR_FAILED(result)) {
++		OOVR_LOGF("The runtime refused the skybox override (%u texture(s), layout %u) with %d",
++		    unTextureCount, layout, (int)result);
+ 	} else {
+-		OOVR_SOFT_ABORT("Unsupported texture count");
++		OOVR_LOGF("Handed skybox override (%u texture(s), layout %u) to the runtime", unTextureCount, layout);
+ 	}
+-
+ 	return 0;
+ }
+ 
+ void XrBackend::ClearSkyboxOverride()
+ {
+-	OOVR_SOFT_ABORT("No implementation");
++	// cranvr: tell the runtime to clear the skybox override and free the static skybox swapchain
++	if (xr_ext && xr_ext->xrSetSkyboxCRANVR_Available() && xr_session.get() != XR_NULL_HANDLE) {
++		const XrResult result = xr_ext->xrSetSkyboxCRANVR(xr_session.get(), XR_NULL_HANDLE, XR_SKYBOX_LAYOUT_NONE_CRANVR);
++		if (XR_FAILED(result))
++			OOVR_LOGF("The runtime refused to clear the skybox override with %d", (int)result);
++		else
++			OOVR_LOG("Cleared skybox override");
++	}
++	skybox_compositor.reset();
+ }
+ 
+ /* Misc compositor */
+diff --git i/OpenOVR/Compositor/compositor.h w/OpenOVR/Compositor/compositor.h
+index 60d7b2c..3eb23fa 100644
+--- i/OpenOVR/Compositor/compositor.h
++++ w/OpenOVR/Compositor/compositor.h
+@@ -29,6 +29,12 @@ public:
+ 
+ 	virtual void InvokeCubemap(const vr::Texture_t* textures) = 0;
+ 
++	/**
++	 * cranvr: copies 1 (equirect), 2 (stereo equirect) or 6 (cube) skybox textures once into a
++	 * static OpenXR swapchain for XR_CRANVR_skybox. Returns true and fills `outChain` on success.
++	 */
++	virtual bool InvokeSkybox(const vr::Texture_t* textures, uint32_t count, XrSwapchain& outChain) { return false; }
++
+ 	/**
+ 	 * cranvr: lets a compositor change the view of the frame after Invoke: one that shows the picture of the frame
+ 	 * before gives that frame's pose and field of view.
+diff --git i/OpenOVR/Compositor/dx11compositor.cpp w/OpenOVR/Compositor/dx11compositor.cpp
+index 1a12fda..9c24116 100644
+--- i/OpenOVR/Compositor/dx11compositor.cpp
++++ w/OpenOVR/Compositor/dx11compositor.cpp
+@@ -664,6 +664,258 @@ void DX11Compositor::InvokeCubemap(const vr::Texture_t* textures)
+ 	tex->Release();
+ }
+ 
++static DXGI_FORMAT skybox_srv_format(DXGI_FORMAT format, vr::EColorSpace colorSpace)
++{
++	const bool preferSrgb = colorSpace == vr::ColorSpace_Gamma;
++	switch (format) {
++	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
++	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
++	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_B8G8R8X8_UNORM_SRGB : DXGI_FORMAT_B8G8R8X8_UNORM;
++	case DXGI_FORMAT_BC1_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
++	case DXGI_FORMAT_BC2_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM;
++	case DXGI_FORMAT_BC3_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
++	case DXGI_FORMAT_BC4_TYPELESS:
++		return DXGI_FORMAT_BC4_UNORM;
++	case DXGI_FORMAT_BC5_TYPELESS:
++		return DXGI_FORMAT_BC5_UNORM;
++	case DXGI_FORMAT_BC6H_TYPELESS:
++		return DXGI_FORMAT_BC6H_UF16;
++	case DXGI_FORMAT_BC7_TYPELESS:
++		return preferSrgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
++	case DXGI_FORMAT_R16G16B16A16_TYPELESS:
++		return DXGI_FORMAT_R16G16B16A16_FLOAT;
++	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
++		return DXGI_FORMAT_R10G10B10A2_UNORM;
++	case DXGI_FORMAT_R32G32B32A32_TYPELESS:
++		return DXGI_FORMAT_R32G32B32A32_FLOAT;
++	default:
++		return format;
++	}
++}
++
++static bool skybox_needs_srgb_target(DXGI_FORMAT srvFormat, vr::EColorSpace colorSpace)
++{
++	if (colorSpace == vr::ColorSpace_Linear)
++		return true;
++	switch (srvFormat) {
++	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
++	case DXGI_FORMAT_BC1_UNORM_SRGB:
++	case DXGI_FORMAT_BC2_UNORM_SRGB:
++	case DXGI_FORMAT_BC3_UNORM_SRGB:
++	case DXGI_FORMAT_BC7_UNORM_SRGB:
++	case DXGI_FORMAT_R16G16B16A16_FLOAT:
++	case DXGI_FORMAT_R16G16B16A16_UNORM:
++	case DXGI_FORMAT_R32G32B32A32_FLOAT:
++	case DXGI_FORMAT_R11G11B10_FLOAT:
++	case DXGI_FORMAT_R10G10B10A2_UNORM:
++	case DXGI_FORMAT_BC6H_UF16:
++	case DXGI_FORMAT_BC6H_SF16:
++		return true;
++	default:
++		return false;
++	}
++}
++
++bool DX11Compositor::InvokeSkybox(const vr::Texture_t* textures, uint32_t count, XrSwapchain& outChain)
++{
++	outChain = XR_NULL_HANDLE;
++	if (!textures || (count != 1 && count != 2 && count != 6))
++		return false;
++	for (uint32_t i = 0; i < count; i++) {
++		if (!textures[i].handle)
++			return false;
++	}
++
++	auto* first = static_cast<ID3D11Texture2D*>(textures[0].handle);
++	D3D11_TEXTURE2D_DESC firstDesc{};
++	first->GetDesc(&firstDesc);
++	if (firstDesc.Width == 0 || firstDesc.Height == 0)
++		return false;
++
++	uint32_t maxW = xr_gbl && xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageWidth
++	    ? xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageWidth
++	    : 4096u;
++	uint32_t maxH = xr_gbl && xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageHeight
++	    ? xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageHeight
++	    : 4096u;
++	uint32_t targetW = firstDesc.Width;
++	uint32_t targetH = firstDesc.Height;
++	if (count == 6) {
++		uint32_t side = std::min({ targetW, targetH, maxW, maxH });
++		targetW = targetH = std::max(1u, side);
++	} else if (targetW > maxW || targetH > maxH) {
++		double scale = std::min(static_cast<double>(maxW) / targetW, static_cast<double>(maxH) / targetH);
++		targetW = std::max(1u, static_cast<uint32_t>(targetW * scale));
++		targetH = std::max(1u, static_cast<uint32_t>(targetH * scale));
++	}
++
++	const DXGI_FORMAT firstSrvFmt = skybox_srv_format(firstDesc.Format, textures[0].eColorSpace);
++	const DXGI_FORMAT targetFormat = skybox_needs_srgb_target(firstSrvFmt, textures[0].eColorSpace)
++	    ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
++	    : DXGI_FORMAT_B8G8R8A8_UNORM;
++
++	if (chain != XR_NULL_HANDLE) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++	}
++	for (auto&& rtv : swapchain_rtvs)
++		rtv->Release();
++	swapchain_rtvs.clear();
++	for (auto&& tex : resolvedMSAATextures)
++		tex->Release();
++	resolvedMSAATextures.clear();
++	ReleaseConvertTexture();
++
++	createInfo = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
++	createInfo.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
++	createInfo.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
++	createInfo.format = targetFormat;
++	createInfo.sampleCount = 1;
++	createInfo.width = targetW;
++	createInfo.height = targetH;
++	createInfo.faceCount = 1;
++	createInfo.arraySize = count;
++	createInfo.mipCount = 1;
++	createInfoFormat = firstDesc.Format;
++
++	XrResult xr = xrCreateSwapchain(xr_session.get(), &createInfo, &chain);
++	if (XR_FAILED(xr)) {
++		OOVR_LOGF("Skybox: xrCreateSwapchain (%ux%u x %u, fmt %d) failed: %d", targetW, targetH, count, (int)targetFormat, (int)xr);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	uint32_t imageCount = 0;
++	if (XR_FAILED(xrEnumerateSwapchainImages(chain, 0, &imageCount, nullptr)) || imageCount == 0) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++	imagesHandles = std::vector<XrSwapchainImageD3D11KHR>(imageCount, { XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR });
++	if (XR_FAILED(xrEnumerateSwapchainImages(chain, imageCount, &imageCount, (XrSwapchainImageBaseHeader*)imagesHandles.data()))) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
++	uint32_t currentIndex = 0;
++	XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
++	waitInfo.timeout = 500000000;
++	if (XR_FAILED(xrAcquireSwapchainImage(chain, &acquireInfo, &currentIndex)) ||
++	    XR_FAILED(xrWaitSwapchainImage(chain, &waitInfo))) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	ID3D11Texture2D* dstTex = imagesHandles[currentIndex].texture;
++	bool allOk = true;
++	for (uint32_t f = 0; f < count; f++) {
++		auto* src = static_cast<ID3D11Texture2D*>(textures[f].handle);
++		D3D11_TEXTURE2D_DESC fDesc{};
++		src->GetDesc(&fDesc);
++		const DXGI_FORMAT srvFmt = skybox_srv_format(fDesc.Format, textures[f].eColorSpace);
++
++		ID3D11Texture2D* sampleTex = src;
++		ID3D11Texture2D* tempTex = nullptr;
++		if (fDesc.SampleDesc.Count > 1) {
++			D3D11_TEXTURE2D_DESC resDesc = fDesc;
++			resDesc.MipLevels = 1;
++			resDesc.ArraySize = 1;
++			resDesc.SampleDesc.Count = 1;
++			resDesc.SampleDesc.Quality = 0;
++			resDesc.Usage = D3D11_USAGE_DEFAULT;
++			resDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++			resDesc.CPUAccessFlags = 0;
++			resDesc.MiscFlags = 0;
++			if (SUCCEEDED(device->CreateTexture2D(&resDesc, nullptr, &tempTex))) {
++				context->ResolveSubresource(tempTex, 0, src, 0, srvFmt);
++				sampleTex = tempTex;
++			}
++		} else if ((fDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
++			D3D11_TEXTURE2D_DESC copyDesc = fDesc;
++			copyDesc.MipLevels = 1;
++			copyDesc.ArraySize = 1;
++			copyDesc.Usage = D3D11_USAGE_DEFAULT;
++			copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++			copyDesc.CPUAccessFlags = 0;
++			copyDesc.MiscFlags = 0;
++			if (SUCCEEDED(device->CreateTexture2D(&copyDesc, nullptr, &tempTex))) {
++				context->CopySubresourceRegion(tempTex, 0, 0, 0, 0, src, 0, nullptr);
++				sampleTex = tempTex;
++			}
++		}
++
++		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
++		srvDesc.Format = srvFmt;
++		if (sampleTex == src && fDesc.ArraySize > 1) {
++			srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
++			srvDesc.Texture2DArray.MostDetailedMip = 0;
++			srvDesc.Texture2DArray.MipLevels = 1;
++			srvDesc.Texture2DArray.FirstArraySlice = 0;
++			srvDesc.Texture2DArray.ArraySize = 1;
++		} else {
++			srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++			srvDesc.Texture2D.MostDetailedMip = 0;
++			srvDesc.Texture2D.MipLevels = 1;
++		}
++		ID3D11ShaderResourceView* faceSrv = nullptr;
++		HRESULT hrSrv = device->CreateShaderResourceView(sampleTex, &srvDesc, &faceSrv);
++
++		D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
++		rtvDesc.Format = targetFormat;
++		if (count == 1) {
++			rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
++			rtvDesc.Texture2D.MipSlice = 0;
++		} else {
++			rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
++			rtvDesc.Texture2DArray.MipSlice = 0;
++			rtvDesc.Texture2DArray.FirstArraySlice = f;
++			rtvDesc.Texture2DArray.ArraySize = 1;
++		}
++		ID3D11RenderTargetView* faceRtv = nullptr;
++		HRESULT hrRtv = device->CreateRenderTargetView(dstTex, &rtvDesc, &faceRtv);
++
++		if (SUCCEEDED(hrSrv) && SUCCEEDED(hrRtv)) {
++			DrawQuad(faceSrv, faceRtv, targetW, targetH);
++		} else {
++			OOVR_LOGF("Skybox: face %u view creation failed (src fmt %d, srv 0x%lx, rtv 0x%lx)",
++			    f, (int)fDesc.Format, (unsigned long)hrSrv, (unsigned long)hrRtv);
++			allOk = false;
++		}
++
++		if (faceSrv)
++			faceSrv->Release();
++		if (faceRtv)
++			faceRtv->Release();
++		if (tempTex)
++			tempTex->Release();
++		if (!allOk)
++			break;
++	}
++
++	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
++	xrReleaseSwapchainImage(chain, &releaseInfo);
++	if (!allOk) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++	OOVR_LOGF("Skybox: copied %u D3D11 texture(s) (%ux%u, src fmt %d -> %ux%u fmt %d)",
++	    count, firstDesc.Width, firstDesc.Height, (int)firstDesc.Format, targetW, targetH, (int)targetFormat);
++	outChain = chain;
++	return true;
++}
++
+ bool DX11Compositor::CheckChainCompatible(D3D11_TEXTURE2D_DESC& inputDesc, vr::EColorSpace colourSpace)
+ {
+ 	bool usable = true;
+diff --git i/OpenOVR/Compositor/dx11compositor.h w/OpenOVR/Compositor/dx11compositor.h
+index 7b7f4d8..6fc6070 100644
+--- i/OpenOVR/Compositor/dx11compositor.h
++++ w/OpenOVR/Compositor/dx11compositor.h
+@@ -12,6 +12,7 @@ public:
+ 	virtual void CopyToSwapchain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, std::optional<XruEye> eye, vr::EVRSubmitFlags submitFlags) override;
+ 
+ 	virtual void InvokeCubemap(const vr::Texture_t* textures) override;
++	virtual bool InvokeSkybox(const vr::Texture_t* textures, uint32_t count, XrSwapchain& outChain) override;
+ 	virtual bool SupportsCubemap() override { return true; }
+ 
+ 	ID3D11Device* GetDevice() { return device; }
+diff --git i/OpenOVR/Compositor/vkcompositor.cpp w/OpenOVR/Compositor/vkcompositor.cpp
+index 58530be..1305f80 100644
+--- i/OpenOVR/Compositor/vkcompositor.cpp
++++ w/OpenOVR/Compositor/vkcompositor.cpp
+@@ -413,6 +413,147 @@ void VkCompositor::InvokeCubemap(const vr::Texture_t* textures)
+ 	OOVR_ABORT("VkCompositor::InvokeCubemap: Not yet supported!");
+ }
+ 
++bool VkCompositor::InvokeSkybox(const vr::Texture_t* textures, uint32_t count, XrSwapchain& outChain)
++{
++	outChain = XR_NULL_HANDLE;
++	if (!textures || (count != 1 && count != 2 && count != 6))
++		return false;
++	for (uint32_t i = 0; i < count; i++) {
++		if (!textures[i].handle)
++			return false;
++	}
++	const auto* first = static_cast<const vr::VRVulkanTextureData_t*>(textures[0].handle);
++	if (first->m_nWidth == 0 || first->m_nHeight == 0)
++		return false;
++
++	uint32_t maxW = xr_gbl && xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageWidth
++	    ? xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageWidth
++	    : 4096u;
++	uint32_t maxH = xr_gbl && xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageHeight
++	    ? xr_gbl->systemProperties.graphicsProperties.maxSwapchainImageHeight
++	    : 4096u;
++	uint32_t targetW = first->m_nWidth;
++	uint32_t targetH = first->m_nHeight;
++	if (count == 6) {
++		uint32_t side = std::min({ targetW, targetH, maxW, maxH });
++		targetW = targetH = std::max(1u, side);
++	} else if (targetW > maxW || targetH > maxH) {
++		double scale = std::min(static_cast<double>(maxW) / targetW, static_cast<double>(maxH) / targetH);
++		targetW = std::max(1u, static_cast<uint32_t>(targetW * scale));
++		targetH = std::max(1u, static_cast<uint32_t>(targetH * scale));
++	}
++
++	if (chain != XR_NULL_HANDLE) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++	}
++	if (!appCommandBuffers.empty()) {
++		vkFreeCommandBuffers(appDevice, appCommandPool, appCommandBuffers.size(), appCommandBuffers.data());
++		appCommandBuffers.clear();
++	}
++	FreeResolveImage();
++
++	createInfo = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
++	createInfo.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
++	createInfo.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
++	createInfo.faceCount = 1;
++	createInfo.width = targetW;
++	createInfo.height = targetH;
++	createInfo.mipCount = 1;
++	createInfo.sampleCount = 1;
++	createInfo.arraySize = count;
++	createInfo.format = bgra_of(static_cast<VkFormat>(first->m_nFormat));
++	chainGameFormat = first->m_nFormat;
++	chainGameSamples = 1;
++	chainColorSpace = textures[0].eColorSpace;
++	convertFormat = true;
++
++	XrResult xr = xrCreateSwapchain(xr_session.get(), &createInfo, &chain);
++	if (XR_FAILED(xr)) {
++		OOVR_LOGF("Skybox: Vulkan xrCreateSwapchain (%ux%u x %u) failed: %d", targetW, targetH, count, (int)xr);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	uint32_t chainLength = 0;
++	if (XR_FAILED(xrEnumerateSwapchainImages(chain, 0, &chainLength, nullptr)) || chainLength == 0) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++	swapchainImages.assign(chainLength, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR });
++	if (XR_FAILED(xrEnumerateSwapchainImages(chain, chainLength, &chainLength, (XrSwapchainImageBaseHeader*)swapchainImages.data()))) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	appCommandBuffers.resize(chainLength);
++	VkCommandBufferAllocateInfo bufInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
++	bufInfo.commandPool = appCommandPool;
++	bufInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++	bufInfo.commandBufferCount = chainLength;
++	if (vkAllocateCommandBuffers(appDevice, &bufInfo, appCommandBuffers.data()) != VK_SUCCESS) {
++		appCommandBuffers.clear();
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
++	uint32_t currentIndex = 0;
++	XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
++	if (XR_FAILED(xrAcquireSwapchainImage(chain, &acquireInfo, &currentIndex)) ||
++	    XR_FAILED(xrWaitSwapchainImage(chain, &waitInfo))) {
++		xrDestroySwapchain(chain);
++		chain = XR_NULL_HANDLE;
++		return false;
++	}
++
++	const VkCommandBuffer cmd = appCommandBuffers[currentIndex];
++	VkCommandBufferBeginInfo beginInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++	vkBeginCommandBuffer(cmd, &beginInfo);
++
++	VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
++	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.image = swapchainImages[currentIndex].image;
++	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, count };
++	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++
++	for (uint32_t f = 0; f < count; f++) {
++		const auto* tex = static_cast<const vr::VRVulkanTextureData_t*>(textures[f].handle);
++		VkImageBlit region{};
++		region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++		region.srcOffsets[1] = { static_cast<int32_t>(tex->m_nWidth), static_cast<int32_t>(tex->m_nHeight), 1 };
++		region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, f, 1 };
++		region.dstOffsets[1] = { static_cast<int32_t>(targetW), static_cast<int32_t>(targetH), 1 };
++		vkCmdBlitImage(cmd, reinterpret_cast<VkImage>(tex->m_nImage), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++		    swapchainImages[currentIndex].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
++	}
++
++	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++	barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++	barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++
++	vkEndCommandBuffer(cmd);
++	VkSubmitInfo submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
++	submitInfo.commandBufferCount = 1;
++	submitInfo.pCommandBuffers = &cmd;
++	vkQueueSubmit(appQueue, 1, &submitInfo, VK_NULL_HANDLE);
++
++	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
++	xrReleaseSwapchainImage(chain, &releaseInfo);
++	OOVR_LOGF("Skybox: copied %u Vulkan texture(s) (%ux%u -> %ux%u)", count, first->m_nWidth, first->m_nHeight, targetW, targetH);
++	outChain = chain;
++	return true;
++}
++
+ // cranvr: the chain fits while the game's image keeps its size, format, sample count and color space
+ bool VkCompositor::CheckChainCompatible(const vr::VRVulkanTextureData_t& tex, vr::EColorSpace colourSpace) const
+ {
+diff --git i/OpenOVR/Compositor/vkcompositor.h w/OpenOVR/Compositor/vkcompositor.h
+index 30948f8..dec9aa7 100644
+--- i/OpenOVR/Compositor/vkcompositor.h
++++ w/OpenOVR/Compositor/vkcompositor.h
+@@ -11,6 +11,7 @@ public:
+ 	void CopyToSwapchain(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, std::optional<XruEye> eye, vr::EVRSubmitFlags submitFlags) override;
+ 
+ 	void InvokeCubemap(const vr::Texture_t* textures) override;
++	bool InvokeSkybox(const vr::Texture_t* textures, uint32_t count, XrSwapchain& outChain) override;
+ 
+ private:
+ 	bool CheckChainCompatible(const vr::VRVulkanTextureData_t& tex, vr::EColorSpace colourSpace) const;
+diff --git i/OpenOVR/Misc/xr_ext.h w/OpenOVR/Misc/xr_ext.h
+index fd7e2e8..5ffd969 100644
+--- i/OpenOVR/Misc/xr_ext.h
++++ w/OpenOVR/Misc/xr_ext.h
+@@ -40,6 +40,7 @@
+ #include "../RuntimeExtensions/XR_FB_display_refresh_rate.h"
+ #include "../RuntimeExtensions/XR_MNDX_xdev_space.h"
+ #include "../RuntimeExtensions/XR_CRANVR_mailbox.h"
++#include "../RuntimeExtensions/XR_CRANVR_skybox.h"
+ #include <openxr/openxr_platform.h>
+ 
+ #include <vector>
+@@ -87,6 +88,14 @@ public:
+ 		return pfnXrSendMailboxMessageCRANVR(instance, address, message);
+ 	}
+ 
++	// cranvr: XR_CRANVR_skybox, which hands a game's skybox override swapchain to cranvr's runtime
++	bool xrSetSkyboxCRANVR_Available() { return pfnXrSetSkyboxCRANVR != nullptr; }
++	XrResult xrSetSkyboxCRANVR(XrSession session, XrSwapchain swapchain, uint32_t layout)
++	{
++		OOVR_FALSE_ABORT(pfnXrSetSkyboxCRANVR);
++		return pfnXrSetSkyboxCRANVR(session, swapchain, layout);
++	}
++
+ 	XrResult xrGetVisibilityMaskKHR(
+ 	    XrSession session,
+ 	    XrViewConfigurationType viewConfigurationType,
+@@ -229,6 +238,7 @@ private:
+ 	PFN_xrGetVisibilityMaskKHR pfnXrGetVisibilityMaskKHR = nullptr;
+ 	PFN_xrGetDisplayRefreshRateFB pfnXrGetDisplayRefreshRateFB = nullptr;
+ 	PFN_xrSendMailboxMessageCRANVR pfnXrSendMailboxMessageCRANVR = nullptr;
++	PFN_xrSetSkyboxCRANVR pfnXrSetSkyboxCRANVR = nullptr;
+ 	PFN_xrCreateHandTrackerEXT pfnXrCreateHandTrackerExt = nullptr;
+ 	PFN_xrDestroyHandTrackerEXT pfnXrDestroyHandTrackerExt = nullptr;
+ 	PFN_xrLocateHandJointsEXT pfnXrLocateHandJointsExt = nullptr;
+diff --git i/OpenOVR/Misc/xrutil.cpp w/OpenOVR/Misc/xrutil.cpp
+index 909a4af..f394dcf 100644
+--- i/OpenOVR/Misc/xrutil.cpp
++++ w/OpenOVR/Misc/xrutil.cpp
+@@ -30,6 +30,7 @@ XrExt::XrExt(XrGraphicsApiSupportedFlags apis, const std::vector<const char*>& e
+ 	bool hasVisMask = false;
+ 	bool hasDisplayRefreshRate = false;
+ 	bool hasMailbox = false;
++	bool hasSkybox = false;
+ 	bool hasHandTracking = false;
+ 	bool xdevSpace = false;
+ 	for (const char* ext : extensions) {
+@@ -39,6 +40,8 @@ XrExt::XrExt(XrGraphicsApiSupportedFlags apis, const std::vector<const char*>& e
+ 			hasDisplayRefreshRate = true;
+ 		if (strcmp(ext, XR_CRANVR_MAILBOX_EXTENSION_NAME) == 0)
+ 			hasMailbox = true;
++		if (strcmp(ext, XR_CRANVR_SKYBOX_EXTENSION_NAME) == 0)
++			hasSkybox = true;
+ 		if (strcmp(ext, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0)
+ 			hasHandTracking = true;
+ 		if (strcmp(ext, XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME) == 0)
+@@ -59,6 +62,9 @@ XrExt::XrExt(XrGraphicsApiSupportedFlags apis, const std::vector<const char*>& e
+ 	if (hasMailbox)
+ 		XR_BIND_OPT(xrSendMailboxMessageCRANVR, pfnXrSendMailboxMessageCRANVR);
+ 
++	if (hasSkybox)
++		XR_BIND_OPT(xrSetSkyboxCRANVR, pfnXrSetSkyboxCRANVR);
++
+ 	if (hasHandTracking) {
+ 		XR_BIND(xrCreateHandTrackerEXT, pfnXrCreateHandTrackerExt);
+ 		XR_BIND(xrDestroyHandTrackerEXT, pfnXrDestroyHandTrackerExt);
+diff --git i/RuntimeExtensions/XR_CRANVR_skybox.h w/RuntimeExtensions/XR_CRANVR_skybox.h
+new file mode 100644
+index 0000000..192c3ca
+--- /dev/null
++++ w/RuntimeExtensions/XR_CRANVR_skybox.h
+@@ -0,0 +1,19 @@
++// cranvr: XR_CRANVR_skybox, an extension of cranvr's OpenXR runtime (BasaltVR with cranvr's patches). OpenComposite
++// copies a game's OpenVR SetSkyboxOverride textures (1 equirect, 2 stereo equirect or 6 cube faces in OpenVR order:
++// Front, Back, Left, Right, Top, Bottom) once into a static swapchain and hands the swapchain to the runtime.
++// cranvr-host then draws the skybox around the head while the game sends no frames during a load.
++#pragma once
++
++#include <openxr/openxr.h>
++
++#ifndef XR_CRANVR_skybox
++#define XR_CRANVR_skybox 1
++#define XR_CRANVR_SKYBOX_EXTENSION_NAME "XR_CRANVR_skybox"
++enum XrSkyboxLayoutCRANVR {
++	XR_SKYBOX_LAYOUT_NONE_CRANVR = 0,
++	XR_SKYBOX_LAYOUT_EQUIRECT_CRANVR = 1,
++	XR_SKYBOX_LAYOUT_EQUIRECT_STEREO_CRANVR = 2,
++	XR_SKYBOX_LAYOUT_CUBE_CRANVR = 3,
++};
++typedef XrResult(XRAPI_PTR* PFN_xrSetSkyboxCRANVR)(XrSession session, XrSwapchain swapchain, uint32_t layout);
++#endif
