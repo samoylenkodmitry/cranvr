@@ -140,9 +140,20 @@ for dll in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
     cp "${fork}/x86_64-windows/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy ${dll} into Wine."
 done
 cp "${fork}/x86_64-unix/winemetal.so" "${wine_root}/lib/wine/x86_64-unix/winemetal.so" || fail "could not copy winemetal.so into Wine."
+# Refresh patched Wine engine libraries before wineboot so upgrades never run an older ntdll.so.
+if [[ -f ${wine_bin}/wined3d.dll ]]; then
+    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll; do
+        cp "${wine_bin}/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy patched ${dll} into Wine."
+    done
+    for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
+        cp "${wine_bin}/${lib}" "${wine_root}/lib/wine/x86_64-unix/${lib}" || fail "could not copy patched ${lib} into Wine."
+    done
+fi
 
 export WINEPREFIX=${prefix} WINEARCH=win64 WINEDEBUG=-all MVK_CONFIG_LOG_LEVEL=0
 if [[ ! -d ${prefix}/drive_c/windows/system32 || ! -f ${prefix}/system.reg ]]; then
+    fresh_prefix=0
+    [[ ! -e ${prefix} ]] && fresh_prefix=1
     print "Creating the Wine prefix ${prefix}"
     boot_timeout=${CRANVR_WINEBOOT_TIMEOUT:-120}
     wait_timeout=${CRANVR_WINESERVER_WAIT_TIMEOUT:-60}
@@ -154,10 +165,12 @@ if [[ ! -d ${prefix}/drive_c/windows/system32 || ! -f ${prefix}/system.reg ]]; t
     rm -f "${boot_log}"
     if (( boot_rc == 124 )); then
         "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+        if (( fresh_prefix )); then rm -rf "${prefix}"; else rm -f "${prefix}/system.reg"; fi
         fail "creating the Wine prefix timed out after ${boot_timeout} seconds."
     fi
     if (( boot_rc != 0 )); then
         "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+        if (( fresh_prefix )); then rm -rf "${prefix}"; else rm -f "${prefix}/system.reg"; fi
         fail "creating the Wine prefix failed (wineboot exited with ${boot_rc})."
     fi
     # wineboot -u can return while wineserver still flushes system.reg to disk; wait only while
@@ -187,16 +200,11 @@ for dll in d3d10core.dll d3d11.dll dxgi.dll winemetal.dll; do
     cp "${fork}/x86_64-windows/${dll}" "${prefix}/drive_c/windows/system32/${dll}" || fail "could not install ${dll} into the Wine prefix."
 done
 
-# Wine's files with cranvr's patches (third_party/wine). The prefix keeps its own copy of each Windows DLL in
-# system32, and the loader takes that one. An engine that exists already is not cloned again, so each file
-# is copied in by name.
+# Refresh patched Windows DLLs and check programs into the prefix (engine copies were already
+# installed above before wineboot ran).
 if [[ -f ${wine_bin}/wined3d.dll ]]; then
     for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll; do
-        cp "${wine_bin}/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy patched ${dll} into Wine."
         cp "${wine_bin}/${dll}" "${prefix}/drive_c/windows/system32/${dll}" || fail "could not install patched ${dll} into the Wine prefix."
-    done
-    for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
-        cp "${wine_bin}/${lib}" "${wine_root}/lib/wine/x86_64-unix/${lib}" || fail "could not copy patched ${lib} into Wine."
     done
     mkdir -p "${prefix}/drive_c/wine-patched" || fail "could not create ${prefix}/drive_c/wine-patched."
     cp "${wine_bin}/hlsl_compile.exe" "${wine_bin}/isnan.hlsl" "${wine_bin}/gl_compat_check.exe" \
