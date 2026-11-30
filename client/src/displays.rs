@@ -115,11 +115,23 @@ impl PointerNow {
 /// gives a button.
 const CLICK_INPUTS: [Control; 5] = [Control::Trigger, Control::Grip, Control::Primary, Control::Secondary, Control::StickClick];
 
+/// Which quad of a display delivered a pointer event: the display panel itself or its magnifying
+/// loupe floating in front of it. Tracking them apart prevents an `Exit` from one quad from
+/// cancelling an active hover on the other during the same frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerSurface {
+    #[default]
+    Panel,
+    Loupe,
+}
+
 /// What one controller does at a display's panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct HandAt {
     /// Where the controller points on the picture as u and v from its top left corner
     hit: Option<[f32; 2]>,
+    /// Which surface delivered the current hover (`Panel` or `Loupe`)
+    surface: PointerSurface,
     /// The inputs that are down, as bits of the position in `CLICK_INPUTS`
     held: u8,
     /// The thumbstick's lean across and forward, as the headset's frame gave it
@@ -157,22 +169,30 @@ impl Pointers {
         &mut self.hands[hand.index()]
     }
 
-    /// One pointer event of the surface. `hand` is the controller whose pointer it is, and `at` is
-    /// the event's place as u and v. The surface sends `Up` before `Exit` when the ray left the
-    /// surface during a press, so an `Exit` always ends with the buttons up.
-    fn on_event(&mut self, hand: Hand, kind: PointerEventKind, at: [f32; 2]) {
+    /// One pointer event of the surface. `hand` is the controller whose pointer it is, `at` is
+    /// the event's place as u and v, and `surface` distinguishes the display panel from its loupe.
+    /// The surface sends `Up` before `Exit` when the ray left the surface during a press, so an
+    /// `Exit` always ends with the buttons up.
+    fn on_event(&mut self, hand: Hand, kind: PointerEventKind, at: [f32; 2], surface: PointerSurface) {
         match kind {
             PointerEventKind::Enter | PointerEventKind::Move => {
-                self.at(hand).hit = Some(at);
+                let slot = self.at(hand);
+                slot.hit = Some(at);
+                slot.surface = surface;
                 if self.owner.is_none_or(|owner| self.hands[owner.index()].hit.is_none()) {
                     self.owner = Some(hand);
                 }
             }
-            PointerEventKind::Down => self.press(hand, Control::Trigger, true, at),
-            PointerEventKind::Up => self.press(hand, Control::Trigger, false, at),
-            PointerEventKind::ButtonDown(button) => self.press(hand, control_of(button), true, at),
-            PointerEventKind::ButtonUp(button) => self.press(hand, control_of(button), false, at),
+            PointerEventKind::Down => self.press(hand, Control::Trigger, true, at, surface),
+            PointerEventKind::Up => self.press(hand, Control::Trigger, false, at, surface),
+            PointerEventKind::ButtonDown(button) => self.press(hand, control_of(button), true, at, surface),
+            PointerEventKind::ButtonUp(button) => self.press(hand, control_of(button), false, at, surface),
             PointerEventKind::Exit => {
+                // If the ray already entered the overlapping loupe or panel in the same frame,
+                // ignore the stale Exit from the previous quad.
+                if self.at(hand).hit.is_some() && self.at(hand).surface != surface {
+                    return;
+                }
                 let lean = self.at(hand).lean;
                 *self.at(hand) = HandAt { lean, ..HandAt::default() };
                 if self.owner == Some(hand) {
@@ -184,9 +204,11 @@ impl Pointers {
         }
     }
 
-    fn press(&mut self, hand: Hand, control: Control, down: bool, at: [f32; 2]) {
-        self.at(hand).hit = Some(at);
-        self.at(hand).set(control, down);
+    fn press(&mut self, hand: Hand, control: Control, down: bool, at: [f32; 2], surface: PointerSurface) {
+        let slot = self.at(hand);
+        slot.hit = Some(at);
+        slot.surface = surface;
+        slot.set(control, down);
         // A controller that holds a button keeps the mouse against a press of the other
         let busy = self.owner.is_some_and(|owner| owner != hand && self.hands[owner.index()].holds());
         if down && !busy {
@@ -256,8 +278,14 @@ struct Quick {
     visible: std::sync::atomic::AtomicBool,
     /// The picture's width over its height, as f32 bits
     aspect: AtomicU32,
+    /// The picture's width and height in pixels as reported by the host
+    width: AtomicU32,
+    height: AtomicU32,
     cursor_in_video: AtomicBool,
-    cursor: Mutex<Option<Cursor>>,
+    /// Latest cursor datagram and when its `[u, v]` last changed while on this display
+    cursor: Mutex<Option<(Cursor, Option<Instant>)>>,
+    /// The display's owning `ExternalSurface`, for borrowed views such as the magnifying loupe
+    surface: Mutex<Option<ExternalSurface>>,
     /// The numbers last made, for when `Inner` is busy
     measured: Mutex<Measured>,
     /// The parameters that the host sent and whether this session shows displays, a copy of what `Inner`
@@ -278,8 +306,11 @@ impl Slot {
             quick: Quick {
                 visible: AtomicBool::new(false),
                 aspect: AtomicU32::new((16.0f32 / 9.0).to_bits()),
+                width: AtomicU32::new(3840),
+                height: AtomicU32::new(2160),
                 cursor_in_video: AtomicBool::new(false),
                 cursor: Mutex::new(None),
+                surface: Mutex::new(None),
                 measured: Mutex::new(Measured::default()),
                 params: Mutex::new(None),
             },
@@ -427,6 +458,8 @@ impl Displays {
         let shown = inner.params.filter(|_| inner.active);
         if let Some(p) = shown {
             slot.quick.aspect.store((p.size[0] as f32 / p.size[1].max(1) as f32).to_bits(), Ordering::Relaxed);
+            slot.quick.width.store(p.size[0].max(1), Ordering::Relaxed);
+            slot.quick.height.store(p.size[1].max(1), Ordering::Relaxed);
         }
         slot.quick.cursor_in_video.store(inner.params.is_some_and(|p| p.cursor_in_video), Ordering::Relaxed);
         slot.quick.visible.store(shown.is_some(), Ordering::Relaxed);
@@ -532,8 +565,18 @@ impl Displays {
     pub fn on_cursor(&self, stream: u8, cursor: Cursor) {
         if let Some(slot) = slot_of(stream).map(|i| &self.slots[i]) {
             let mut newest = slot.quick.cursor.lock().unwrap();
-            if newest.is_none_or(|old| cursor.seq.wrapping_sub(old.seq) < u32::MAX / 2) {
-                *newest = Some(cursor);
+            if newest.is_none_or(|(old, _)| cursor.seq.wrapping_sub(old.seq) < u32::MAX / 2) {
+                let prev_moved = newest.and_then(|(_, at)| at);
+                let moved = cursor.on
+                    && newest.is_some_and(|(old, _)| !old.on || (old.u - cursor.u).abs() > 1e-4 || (old.v - cursor.v).abs() > 1e-4);
+                let moved_at = if !cursor.on {
+                    None
+                } else if moved {
+                    Some(Instant::now())
+                } else {
+                    prev_moved
+                };
+                *newest = Some((cursor, moved_at));
             }
         }
     }
@@ -541,10 +584,28 @@ impl Displays {
     /// The composition makes the surface of a display: its decoder starts when the stream is ready.
     pub fn set_surface(&self, stream: u8, surface: Option<ExternalSurface>) {
         let Some(index) = slot_of(stream) else { return };
+        *self.slots[index].quick.surface.lock().unwrap() = surface.clone();
         let mut inner = self.slots[index].inner.lock().unwrap();
         log::info!("displays: the surface of display {} {}", index + 1, if surface.is_some() { "is there" } else { "is gone" });
         inner.surface = surface;
         inner.rebuild(self, stream);
+    }
+
+    /// The owning `ExternalSurface` of a display, for a borrowed view such as the magnifying loupe.
+    pub fn surface(&self, stream: u8) -> Option<ExternalSurface> {
+        let index = slot_of(stream)?;
+        self.slots[index].quick.surface.lock().unwrap().clone()
+    }
+
+    /// The stream's pixel width and height as reported by the host.
+    pub fn picture_size(&self, stream: u8) -> [u32; 2] {
+        match slot_of(stream) {
+            Some(index) => {
+                let quick = &self.slots[index].quick;
+                [quick.width.load(Ordering::Relaxed), quick.height.load(Ordering::Relaxed)]
+            }
+            None => [3840, 2160],
+        }
     }
 
     /// What the panel of a display needs. It never waits for the decoder.
@@ -561,7 +622,15 @@ impl Displays {
     /// Where the Mac's cursor is on the picture of a display as u and v, when it is on the display.
     pub fn cursor(&self, stream: u8) -> Option<[f32; 2]> {
         let index = slot_of(stream)?;
-        self.slots[index].quick.cursor.lock().unwrap().filter(|c| c.on).map(|c| [c.u, c.v])
+        self.slots[index].quick.cursor.lock().unwrap().filter(|(c, _)| c.on).map(|(c, _)| [c.u, c.v])
+    }
+
+    /// Where the Mac's cursor is on `stream` if it moved within `max_age`.
+    pub fn recent_cursor(&self, stream: u8, max_age: Duration) -> Option<[f32; 2]> {
+        let index = slot_of(stream)?;
+        let (cursor, moved_at) = (*self.slots[index].quick.cursor.lock().unwrap())?;
+        let moved_at = moved_at?;
+        (cursor.on && moved_at.elapsed() <= max_age).then_some([cursor.u, cursor.v])
     }
 
     /// Whether the cursor is part of the pictures of the display. The client then draws none.
@@ -658,13 +727,20 @@ impl Displays {
         }
     }
 
-    /// A controller's ray on the surface of a display. `size` is the surface's width and height in dp,
-    /// the units of the event's position. Cranpose gives the pointer of the left hand the id 1 and the
-    /// pointer of the right hand the id 2.
-    pub fn on_pointer_event(&self, stream: u8, event: &PointerEvent, size: [f32; 2]) {
-        let at = [event.position.x / size[0], event.position.y / size[1]].map(|v| v.clamp(0.0, 1.0));
+    /// A controller's ray on a possibly cropped display surface or its loupe view, returning the
+    /// mapped normalized `[u, v]` on the display.
+    pub fn on_pointer_event_cropped(
+        &self,
+        stream: u8,
+        event: &PointerEvent,
+        size: [f32; 2],
+        source_rect: Option<[f32; 4]>,
+        surface: PointerSurface,
+    ) -> [f32; 2] {
+        let at = crate::loupe::map_pointer([event.position.x, event.position.y], size, source_rect);
         let hand = if event.id.0 == 1 { Hand::Left } else { Hand::Right };
-        self.update_pointers(stream, |pointers| pointers.on_event(hand, event.kind, at));
+        self.update_pointers(stream, |pointers| pointers.on_event(hand, event.kind, at, surface));
+        at
     }
 
     /// The user asks the host to add a display.
@@ -1200,13 +1276,13 @@ mod tests {
     fn a_pointer_goes_to_the_display_that_the_ray_is_on() {
         let owner = fresh();
         owner.uplink.lock().unwrap().pointer_dirty = [false; SLOTS];
-        owner.update_pointers(3, |pointers| pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.5, 0.5]));
+        owner.update_pointers(3, |pointers| pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.5, 0.5], PointerSurface::Panel));
         let uplink = owner.uplink.lock().unwrap();
         assert_eq!(uplink.pointer_dirty, [false, false, true, false]);
         assert_eq!(uplink.pointer[2].hit, Some([0.5, 0.5]));
         drop(uplink);
         // A stream that is no display's changes nothing
-        owner.update_pointers(0, |pointers| pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.1, 0.1]));
+        owner.update_pointers(0, |pointers| pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.1, 0.1], PointerSurface::Panel));
         assert_eq!(owner.uplink.lock().unwrap().pointer_dirty, [false, false, true, false]);
         // A ray that leaves lets the display's pointer go
         owner.reset_pointers(3);
@@ -1219,8 +1295,13 @@ mod tests {
         owner.on_cursor(2, Cursor { seq: 5, u: 0.2, v: 0.3, on: true });
         owner.on_cursor(2, Cursor { seq: 4, u: 0.9, v: 0.9, on: true });
         assert_eq!(owner.cursor(2), Some([0.2, 0.3]));
-        owner.on_cursor(2, Cursor { seq: 6, u: 0.0, v: 0.0, on: false });
+        // Initial cursor position has not moved yet, so it does not claim loupe Priority 2 gaze.
+        assert_eq!(owner.recent_cursor(2, Duration::from_secs(2)), None);
+        owner.on_cursor(2, Cursor { seq: 6, u: 0.25, v: 0.3, on: true });
+        assert_eq!(owner.recent_cursor(2, Duration::from_secs(2)), Some([0.25, 0.3]));
+        owner.on_cursor(2, Cursor { seq: 7, u: 0.0, v: 0.0, on: false });
         assert_eq!(owner.cursor(2), None);
+        assert_eq!(owner.recent_cursor(2, Duration::from_secs(2)), None);
         assert_eq!(owner.cursor(1), None);
     }
 
@@ -1230,10 +1311,24 @@ mod tests {
         pointers.now(&Controls::default())
     }
 
+    fn panel_event(pointers: &mut Pointers, hand: Hand, kind: PointerEventKind, at: [f32; 2]) {
+        pointers.on_event(hand, kind, at, PointerSurface::Panel);
+    }
+
     fn pointing(hand: Hand, at: [f32; 2]) -> Pointers {
         let mut pointers = Pointers::default();
-        pointers.on_event(hand, PointerEventKind::Enter, at);
+        panel_event(&mut pointers, hand, PointerEventKind::Enter, at);
         pointers
+    }
+
+    #[test]
+    fn exit_from_display_panel_does_not_drop_active_hover_on_loupe() {
+        let mut pointers = pointing(Hand::Right, [0.4, 0.4]);
+        pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.45, 0.45], PointerSurface::Loupe);
+        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.4, 0.4], PointerSurface::Panel);
+        assert_eq!(now(&pointers).hit, Some([0.45, 0.45]));
+        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.45, 0.45], PointerSurface::Loupe);
+        assert_eq!(now(&pointers).hit, None);
     }
 
     #[test]
@@ -1241,15 +1336,15 @@ mod tests {
         assert_eq!(now(&Pointers::default()), PointerNow::default());
         let mut pointers = pointing(Hand::Right, AT);
         assert_eq!(now(&pointers), PointerNow { hit: Some(AT), buttons: 0, scroll: [0.0; 2] });
-        pointers.on_event(Hand::Right, PointerEventKind::Move, [0.3, 0.7]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Move, [0.3, 0.7]);
         assert_eq!(now(&pointers).hit, Some([0.3, 0.7]));
         // The trigger is the left button in the standard mapping
-        pointers.on_event(Hand::Right, PointerEventKind::Down, [0.3, 0.7]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Down, [0.3, 0.7]);
         assert_eq!(now(&pointers).buttons, mouse::LEFT);
-        pointers.on_event(Hand::Right, PointerEventKind::Up, [0.3, 0.7]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Up, [0.3, 0.7]);
         assert_eq!((now(&pointers).buttons, now(&pointers).hit), (0, Some([0.3, 0.7])));
         // The ray leaves: nothing points and nothing presses
-        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.3, 0.7]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Exit, [0.3, 0.7]);
         assert_eq!(now(&pointers), PointerNow::default());
         assert!(!PointerNow::default().busy() && PointerNow { hit: Some(AT), ..PointerNow::default() }.busy());
     }
@@ -1257,7 +1352,7 @@ mod tests {
     #[test]
     fn each_input_that_cranpose_reports_is_looked_up_in_the_mapping_of_its_hand() {
         let mut pointers = pointing(Hand::Right, AT);
-        let press = |pointers: &mut Pointers, button| pointers.on_event(Hand::Right, PointerEventKind::ButtonDown(button), AT);
+        let press = |pointers: &mut Pointers, button| panel_event(pointers, Hand::Right, PointerEventKind::ButtonDown(button), AT);
         // A is the right button and the press of the stick is the middle button
         press(&mut pointers, PointerButton::Secondary);
         assert_eq!(now(&pointers).buttons, mouse::RIGHT);
@@ -1267,7 +1362,7 @@ mod tests {
         press(&mut pointers, PointerButton::Back);
         press(&mut pointers, PointerButton::Forward);
         assert_eq!(now(&pointers).buttons, mouse::RIGHT | mouse::MIDDLE);
-        pointers.on_event(Hand::Right, PointerEventKind::ButtonUp(PointerButton::Secondary), AT);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::ButtonUp(PointerButton::Secondary), AT);
         assert_eq!(now(&pointers).buttons, mouse::MIDDLE);
         // The user gives each hand its own mapping: the right trigger is the right button, and the
         // left controller's X is the left button
@@ -1275,10 +1370,10 @@ mod tests {
         controls.set(Hand::Right, Control::Trigger, ControlAction::RightClick);
         controls.set(Hand::Left, Control::Primary, ControlAction::LeftClick);
         let mut right = pointing(Hand::Right, AT);
-        right.on_event(Hand::Right, PointerEventKind::Down, AT);
+        panel_event(&mut right, Hand::Right, PointerEventKind::Down, AT);
         assert_eq!(right.now(&controls).buttons, mouse::RIGHT);
         let mut left = pointing(Hand::Left, AT);
-        left.on_event(Hand::Left, PointerEventKind::ButtonDown(PointerButton::Secondary), AT);
+        panel_event(&mut left, Hand::Left, PointerEventKind::ButtonDown(PointerButton::Secondary), AT);
         assert_eq!(left.now(&controls).buttons, mouse::LEFT);
         assert_eq!(left.now(&Controls::default()).buttons, mouse::RIGHT, "the right hand's mapping did not leak into the left's");
         // An input whose action is not a mouse button presses nothing
@@ -1291,39 +1386,39 @@ mod tests {
     fn the_mac_has_one_mouse_and_one_controller_owns_it() {
         let mut pointers = pointing(Hand::Left, [0.2, 0.2]);
         // The second controller to point does not take it
-        pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.8, 0.8]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Enter, [0.8, 0.8]);
         assert_eq!(now(&pointers).hit, Some([0.2, 0.2]));
-        pointers.on_event(Hand::Right, PointerEventKind::Move, [0.81, 0.8]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Move, [0.81, 0.8]);
         assert_eq!(now(&pointers).hit, Some([0.2, 0.2]));
         // A press takes it
-        pointers.on_event(Hand::Right, PointerEventKind::Down, [0.81, 0.8]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Down, [0.81, 0.8]);
         assert_eq!((now(&pointers).hit, now(&pointers).buttons), (Some([0.81, 0.8]), mouse::LEFT));
         // While the right controller holds a button, a press of the left does not take the mouse
-        pointers.on_event(Hand::Left, PointerEventKind::Down, [0.2, 0.2]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Down, [0.2, 0.2]);
         assert_eq!((now(&pointers).hit, now(&pointers).buttons), (Some([0.81, 0.8]), mouse::LEFT));
         // The right lets go, and the left's next press takes it
-        pointers.on_event(Hand::Right, PointerEventKind::Up, [0.81, 0.8]);
-        pointers.on_event(Hand::Left, PointerEventKind::Up, [0.2, 0.2]);
-        pointers.on_event(Hand::Left, PointerEventKind::Down, [0.2, 0.2]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Up, [0.81, 0.8]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Up, [0.2, 0.2]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Down, [0.2, 0.2]);
         assert_eq!((now(&pointers).hit, now(&pointers).buttons), (Some([0.2, 0.2]), mouse::LEFT));
         // The owner leaves: the other controller that still points takes over, with nothing held
-        pointers.on_event(Hand::Left, PointerEventKind::Up, [0.2, 0.2]);
-        pointers.on_event(Hand::Left, PointerEventKind::Exit, [0.2, 0.2]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Up, [0.2, 0.2]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Exit, [0.2, 0.2]);
         assert_eq!((now(&pointers).hit, now(&pointers).buttons), (Some([0.81, 0.8]), 0));
-        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.81, 0.8]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Exit, [0.81, 0.8]);
         assert_eq!(now(&pointers), PointerNow::default());
     }
 
     #[test]
     fn a_controller_that_leaves_with_a_button_down_lets_it_go() {
         let mut pointers = pointing(Hand::Right, AT);
-        pointers.on_event(Hand::Right, PointerEventKind::Down, AT);
-        pointers.on_event(Hand::Right, PointerEventKind::ButtonDown(PointerButton::Secondary), AT);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Down, AT);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::ButtonDown(PointerButton::Secondary), AT);
         assert_eq!(now(&pointers).buttons, mouse::LEFT | mouse::RIGHT);
-        pointers.on_event(Hand::Right, PointerEventKind::Exit, AT);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Exit, AT);
         assert_eq!(now(&pointers), PointerNow::default());
         // It comes back with nothing held
-        pointers.on_event(Hand::Right, PointerEventKind::Enter, AT);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Enter, AT);
         assert_eq!(now(&pointers).buttons, 0);
     }
 
@@ -1342,10 +1437,10 @@ mod tests {
         let mut away = Pointers::default();
         away.lean(Hand::Right, [0.5, 0.5]);
         assert_eq!(now(&away), PointerNow::default());
-        pointers.on_event(Hand::Right, PointerEventKind::Move, [0.3, 0.3]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Move, [0.3, 0.3]);
         assert_eq!(now(&pointers).scroll, [0.4, -0.8]);
-        pointers.on_event(Hand::Right, PointerEventKind::Exit, [0.3, 0.3]);
-        pointers.on_event(Hand::Right, PointerEventKind::Enter, [0.3, 0.3]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Exit, [0.3, 0.3]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Enter, [0.3, 0.3]);
         assert_eq!(now(&pointers).scroll, [0.4, -0.8]);
     }
 

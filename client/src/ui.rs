@@ -122,6 +122,9 @@ fn Client() {
     // Counts the Recenter actions, from a button or from the hand menu. Each count makes the panels'
     // subspace snap in front of the head again.
     let recenters = rememberMutableStateOf(|| 0u32);
+    // Display magnification mode: Off by default (zero layers and zero work), Loupe (+1 layer),
+    // or Zoom (+0 layers).
+    let loupe = rememberMutableStateOf(crate::loupe::mode_on_launch);
     // Where the hand menu stands: the frame loop follows the controllers (see `menu_place.rs`)
     let place = rememberMutableStateOf(hand_menu::current_place);
     let present = rememberMutableStateOf(|| [true; 2]);
@@ -134,7 +137,7 @@ fn Client() {
     let left_hand = rememberMutableStateOf(|| false);
     let gaze = rememberMutableStateOf(|| false);
     let looking = rememberMutableStateOf(|| false);
-    let hand = HandState { layout, menu_open, place, present, hint, palm, hands: hands_seen, left_hand, gaze, looking, recenter: recenters };
+    let hand = HandState { layout, menu_open, place, present, hint, palm, hands: hands_seen, left_hand, gaze, looking, recenter: recenters, loupe };
     let opened = menu_open.get();
     LaunchedEffect(opened, async move |_| {
         if opened && hint.get_non_reactive() {
@@ -191,7 +194,7 @@ fn Client() {
             }
             for fire in hub().take_fires() {
                 let streaming = snapshot.get_non_reactive().state == LinkState::Streaming;
-                run_fire(fire.action, layout, typing, recenters, menu_open, streaming);
+                run_fire(fire.action, layout, typing, recenters, menu_open, loupe, streaming);
             }
             if hub().take_menu_request() && !menu_open.get_non_reactive() {
                 log::info!("the Mac opens the hand menu {}", hand_menu::current_place().label());
@@ -219,10 +222,10 @@ fn Client() {
             }
             turns = turns.wrapping_add(1);
             if turns.is_multiple_of(20) {
-                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive());
+                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), loupe.get_non_reactive());
                 if hub().headset_page_due(page_read.as_ref() != Some(&read)) {
-                    let (shown, console_open, listed, at) = &read;
-                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None };
+                    let (shown, console_open, listed, at, loupe_mode) = &read;
+                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, loupe: *loupe_mode };
                     hub().send_headset_page(&crate::headset_page::page(&menu_model::rows(&input)));
                 }
                 page_read = Some(read);
@@ -330,7 +333,7 @@ fn Client() {
                 // own slot of the composition: hiding one must not hand its place, its pose and its
                 // surface to another.
                 for stream in layout.displays_shown().into_iter().filter(|stream| layout.pinned() != Some(*stream)) {
-                    key(stream, move || RoomDisplay(stream));
+                    key(stream, move || RoomDisplay(stream, loupe));
                 }
             });
         });
@@ -359,7 +362,15 @@ fn Client() {
 
 /// Does a headset action that a button fired (see `controls.rs`). The console opens in the frame
 /// loop, so it is not here. The frame loop also gave the hand that fired a click.
-fn run_fire(action: ControlAction, layout: MutableState<Layout>, typing: MutableState<bool>, recenters: MutableState<u32>, menu_open: MutableState<bool>, streaming: bool) {
+fn run_fire(
+    action: ControlAction,
+    layout: MutableState<Layout>,
+    typing: MutableState<bool>,
+    recenters: MutableState<u32>,
+    menu_open: MutableState<bool>,
+    loupe: MutableState<crate::loupe::LoupeMode>,
+    streaming: bool,
+) {
     match action {
         ControlAction::Menu => {
             let open = !menu_open.get_non_reactive();
@@ -389,6 +400,16 @@ fn run_fire(action: ControlAction, layout: MutableState<Layout>, typing: Mutable
                 layout.set(next);
                 typing.set(!typing.get());
             }
+        }
+        ControlAction::Loupe => {
+            let next = loupe.get_non_reactive().toggle_loupe();
+            log::info!("a button sets display magnification to {next:?}");
+            loupe.set(next);
+        }
+        ControlAction::Zoom => {
+            let next = loupe.get_non_reactive().toggle_zoom();
+            log::info!("a button sets display magnification to {next:?}");
+            loupe.set(next);
         }
         ControlAction::Recenter => recenters.set(recenters.get().wrapping_add(1)),
         _ => {}
