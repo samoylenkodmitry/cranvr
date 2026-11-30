@@ -1484,7 +1484,7 @@ fn frame_loop(
                 "The stream sent {count} frames in {secs:.0} s and none in its last second; skipped: {no_sample} no new pose, {no_buffer} no buffer, {busy} encoder busy, {missing} unknown images"
             );
             status::emit(json!({
-                "type": "stats", "fps": count as f64 / secs, "game_frames": game_count, "render_ms": 0.0, "encode_ms": 0.0,
+                "type": "stats", "fps": count as f64 / secs, "game_frames": game_count, "render_ms": 0.0, "render_gpu_ms": 0.0, "encode_ms": 0.0,
                 "mbps": bitrate / 1_000_000, "mbps_set": mbps, "audio_s": 0.0, "latency": null, "stopped": true,
                 "waits_for_pose": waits_for_pose(no_sample, no_buffer, busy, missing),
             }));
@@ -1595,7 +1595,7 @@ fn frame_loop(
             if since.elapsed() >= Duration::from_secs(5) {
                 info!("Headset focus: the stream is paused. No frame went out in {:.0} s", since.elapsed().as_secs_f64());
                 status::emit(json!({
-                    "type": "stats", "fps": 0.0, "game_frames": 0, "render_ms": 0.0, "encode_ms": 0.0,
+                    "type": "stats", "fps": 0.0, "game_frames": 0, "render_ms": 0.0, "render_gpu_ms": 0.0, "encode_ms": 0.0,
                     "mbps": bitrate / 1_000_000, "mbps_set": mbps, "audio_s": 0.0, "latency": null, "paused": true,
                 }));
                 (count, game_count, gpu_ms, gpu_exec_ms, since) = (0, 0, 0.0, 0.0, Instant::now());
@@ -1920,6 +1920,7 @@ fn frame_loop(
                 "layer_fps": layer_fps,
                 "game_frames": game_count,
                 "render_ms": gpu_ms / n,
+                "render_gpu_ms": gpu_exec_ms / n,
                 "encode_ms": encode_ms,
                 "encode_p95_ms": encode_p95_ms,
                 "mbps": bitrate / 1_000_000,

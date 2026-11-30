@@ -124,6 +124,8 @@ pub struct Options {
     pub keyboard: Vec<(f32, KeyboardAction)>,
     /// Fixed Ed25519 seed for the probe's client identity, for pairing tests.
     pub identity: Option<[u8; cranvr_proto::identity::KEY_LEN]>,
+    /// When this file appears the probe ends cleanly before `seconds` runs out.
+    pub stop_file: Option<std::path::PathBuf>,
 }
 
 /// The probe's clock runs this far ahead of the process clock, as a headset's clock has its own
@@ -477,7 +479,10 @@ pub fn run(o: Options) -> i32 {
     // Progress lines and the end
     let begin = Instant::now();
     let mut last_report = Duration::ZERO;
-    while begin.elapsed().as_secs_f32() < o.seconds && !shared.stop.load(Ordering::Relaxed) {
+    while begin.elapsed().as_secs_f32() < o.seconds
+        && !shared.stop.load(Ordering::Relaxed)
+        && !o.stop_file.as_ref().is_some_and(|p| p.exists())
+    {
         thread::sleep(Duration::from_millis(50));
         if begin.elapsed().saturating_sub(last_report) >= Duration::from_secs(2) {
             last_report = begin.elapsed();
@@ -492,13 +497,14 @@ pub fn run(o: Options) -> i32 {
             );
         }
     }
+    let elapsed = begin.elapsed().as_secs_f32().min(o.seconds).max(0.1);
     shared.stop.store(true, Ordering::Relaxed);
     shared.link.duplex.send_control(&ClientMsg::Bye).ok();
     thread::sleep(Duration::from_millis(100));
     shared.link.duplex.close();
 
     let r = results.lock().unwrap();
-    let expected = (o.seconds * fps) as u64;
+    let expected = (elapsed * fps) as u64;
     println!(
         "probe: done: {} received, {} decoded ({} good, {} wrong) at {}x{}, expected about {expected}; {} haptic pulses ({} of them with no amplitude, the strongest {:.2})",
         r.received,
@@ -511,7 +517,7 @@ pub fn run(o: Options) -> i32 {
         shared.counters.haptics_zero.load(Ordering::Relaxed),
         f32::from_bits(shared.counters.haptics_max_bits.load(Ordering::Relaxed))
     );
-    print_summary(&shared, &r, o.seconds, expected);
+    print_summary(&shared, &r, elapsed, expected);
     // The frames of the host's own scene, in runs: a game's stall must not show one (see `--game-stall` of scripts/e2e.sh)
     if !r.bad_at.is_empty() {
         let mut runs: Vec<(u128, u128, u32)> = Vec::new();

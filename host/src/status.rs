@@ -10,7 +10,8 @@
 //! - `vr_display`: main (true when the virtual display became the main display at the first
 //!   pose of a connection, false when it stopped at the end), and display
 //! - `audio`: ok, and message when not ok: the capture of the Mac's sound for the headset
-//! - `stats`: fps, game_frames, render_ms, encode_ms, encode_p95_ms (the eye frames' encode time,
+//! - `stats`: fps, game_frames, render_ms (wall time of the render call), render_gpu_ms (GPU
+//!   execution time of the render command buffer), encode_ms, encode_p95_ms (the eye frames' encode time,
 //!   mean and 95th percentile), mbps (the eye stream's target now, which follows the link: see
 //!   bitrate.rs), mbps_set (the bitrate that the user set, the target's ceiling), sent_mbps (what
 //!   the eye stream sent), audio_s: seconds of the Mac's sound
