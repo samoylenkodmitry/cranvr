@@ -82,8 +82,10 @@ client_waiting
 ${adb_cmd} shell am force-stop ${CLIENT_PACKAGE}
 ${adb_cmd} shell am broadcast -a com.oculus.vrpowermanager.prox_close > /dev/null
 ${adb_cmd} logcat -c
+gem_extras=()
+[[ ${GAME:-0} == 1 ]] && gem_extras=(--ez record_gem true)
 client_start ${host_log} --es host 127.0.0.1:${port} --ez connect true --ez usb_network false --es room scene --es theme amber --ez save_choices false \
-    --es panels hidden --ez console false --es forget_host_key ${forget} --es scripted_pointer gem --ei gem_wait_ms 12000
+    --es panels hidden --ez console false --es forget_host_key ${forget} --es scripted_pointer gem --ei gem_wait_ms 12000 "${gem_extras[@]}"
 print "client: ${client_result} ${client_linked}"
 [[ ${client_result} == alive ]] || exit 1
 wait_log "points away: the gem shows its idle look" 10 || print "no idle step"

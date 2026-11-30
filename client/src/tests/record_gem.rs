@@ -1,4 +1,4 @@
-use super::{blocked, look, GREEN, LINK_LOST, RED};
+use super::{blocked, look, should_show, GREEN, LINK_LOST, RED};
 use cranpose::prelude::Color;
 use cranpose_xr::{GemGlow, HologramColors};
 use cranvr_proto::message::Recording;
@@ -45,4 +45,14 @@ fn a_recording_whose_link_ended_stays_red_and_a_press_says_why() {
     let seen = look(Some(&lost), true, GLASS);
     assert_eq!((seen.color, seen.glow), (RED, GemGlow::Pulse));
     assert_eq!(blocked(Some(&lost)).as_deref(), Some(LINK_LOST));
+}
+
+#[test]
+fn in_a_game_the_gem_shows_only_while_a_recording_runs() {
+    assert!(should_show(false, false, None), "outside a game, idle gem shows");
+    assert!(should_show(false, true, None), "outside a game, recording gem shows");
+    assert!(!should_show(true, false, None), "inside a game with no recording, gem hides");
+    assert!(should_show(true, true, None), "inside a game while recording runs, gem shows");
+    assert!(!should_show(false, true, Some(false)), "record_gem=false hides the gem");
+    assert!(should_show(true, false, Some(true)), "record_gem=true forces the gem on");
 }

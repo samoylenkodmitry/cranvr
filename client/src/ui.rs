@@ -390,7 +390,7 @@ fn Client() {
         let ball_3d = interface.is_3d() && (models_drawn || menu_open.get());
         let look = hand_menu::Look { interface, ball_3d, theme: view.theme, room: view.room };
         HandPanels(hand, (view.open, look), view.controls, snapshot.get().state == LinkState::Streaming);
-        crate::record_gem::RecordGem(hand, view.theme);
+        crate::record_gem::RecordGem(hand, view.theme, backdrop.get().game_runs);
     }
 }
 

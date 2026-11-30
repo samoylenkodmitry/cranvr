@@ -13,8 +13,8 @@
 #     the controller;
 #   - the closed menu of both interfaces with that controller while a game runs: the host's fake game
 #     (`cranvr-fake-game`) sends frames through the runtime's protocol.
-# A game case may end in `:nogem`: the gem that records (`record_gem.rs`) stays out, for a measure of
-# what the idle gem costs against the same case with it.
+# A game case may end in `:nogem` or `:gem` to force the gem that records (`record_gem.rs`) off or
+# on, for a measure of what the idle gem costs against the same case without it.
 # A fourth part of a case names the panels that show, as `shown` takes them: with
 # `flat:closed:holding:stats` the stats panel shows, so the beams and the model show while the stream
 # runs. No panel of the user's shows.
@@ -86,6 +86,7 @@ for case in warm:closed:none ${cases}; do
     [[ ${interface} == warm ]] && interface=flat
     extras=(--es host 127.0.0.1:${port} --ez connect true --ez usb_network false --es room scene --es interface ${interface} --ez save_choices false --ez first_start true --es shown ${panels} --es forget_host_key ${forget} --es scripted_pointer ${pointer})
     [[ ${case} == *:nogem ]] && extras+=(--ez record_gem false)
+    [[ ${case} == *:gem ]] && extras+=(--ez record_gem true)
     case ${menu} in
         open) extras+=(--ez console false --es hand_menu open) ;;
         stream) extras+=(--ez console true --es console_page stream) ;;
