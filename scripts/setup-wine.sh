@@ -159,8 +159,8 @@ if [[ ! -d ${prefix}/drive_c/windows/system32 || ! -f ${prefix}/system.reg ]]; t
     wait_timeout=${CRANVR_WINESERVER_WAIT_TIMEOUT:-60}
     boot_log=$(mktemp)
     boot_rc=0
-    # Disable Wine Mono and Gecko hooks during prefix creation so wineboot opens no installer dialogs.
-    run_with_timeout "${boot_timeout}" "${boot_log}" env WINEDLLOVERRIDES="mscoree,mshtml=" "${wine_root}/bin/wineboot" -u || boot_rc=$?
+    # Disable Wine Mono, Gecko, and the macOS driver during prefix creation so wineboot opens no windows.
+    run_with_timeout "${boot_timeout}" "${boot_log}" env WINEDLLOVERRIDES="mscoree,mshtml=;winemac.drv=" "${wine_root}/bin/wineboot" -u || boot_rc=$?
     log_file_output "${boot_log}"
     rm -f "${boot_log}"
     if (( boot_rc == 124 )); then

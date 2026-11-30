@@ -111,6 +111,26 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                     }
                 });
             }
+            Effect::InstallSteamVr => {
+                thread::spawn(|| {
+                    if let Err(e) = steam::install_steamvr() {
+                        backend::notify(e);
+                    }
+                });
+            }
+            Effect::ResetBrokenSettings => match backend::reset_broken_settings() {
+                Ok(fresh) => {
+                    *settings = fresh;
+                    model.settings_problem = None;
+                    model.settings_broken = false;
+                    if backend::host_running() {
+                        if let Err(e) = backend::start_host(settings) {
+                            model.message = Some(e);
+                        }
+                    }
+                }
+                Err(e) => model.note_message(e),
+            },
         }
     }
 }
@@ -127,6 +147,7 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
         model.running = backend::host_running();
     }
     model.settings_problem = backend::settings_problem();
+    model.settings_broken = backend::settings_broken();
     crate::recorder::start_thread();
     model.recording = crate::recorder::view();
     model.recording_seconds = model.recording.since.map_or(0, |since| since.elapsed().as_secs());
@@ -152,6 +173,7 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
         model.permissions = PERMISSIONS.map(Permission::granted);
         model.input_devices = crate::microphone::input_devices();
         model.steam = steam::state();
+        model.steamvr_installed = steam::steamvr().is_some();
         model.rosetta = steam::rosetta_ready();
         model.game_support = steam::game_support_installed();
         model.game_support_outdated = steam::game_support_outdated();

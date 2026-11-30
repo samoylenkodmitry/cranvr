@@ -553,6 +553,17 @@ impl Controls {
     pub fn inputs_of(&self, hand: Hand, action: Action) -> impl Iterator<Item = Control> + '_ {
         Control::ALL.into_iter().filter(move |control| control.exists(hand) && self.action(hand, *control) == action)
     }
+
+    /// Whether any controller input opens the hand menu.
+    pub fn has_menu_button(&self) -> bool {
+        Hand::BOTH.into_iter().any(|hand| self.inputs_of(hand, Action::Menu).next().is_some())
+    }
+
+    /// Assigns Open the menu to the left menu button and B while keeping every other binding.
+    pub fn restore_menu_buttons(&mut self) {
+        self.left.menu = Action::Menu;
+        self.right.secondary = Action::Menu;
+    }
 }
 
 impl fmt::Display for Action {
@@ -705,5 +716,20 @@ mod tests {
         assert_eq!(menus, vec![Control::Menu]);
         assert_eq!(controls.inputs_of(Hand::Right, Action::Console).count(), 0);
         assert_eq!(controls.inputs_of(Hand::Right, Action::Scroll).count(), 2);
+    }
+
+    #[test]
+    fn restore_menu_buttons_adds_menu_without_clearing_other_custom_bindings() {
+        let mut controls = Controls::default();
+        assert!(controls.has_menu_button());
+        assert!(controls.set(Hand::Left, Control::Menu, Action::Console));
+        assert!(controls.set(Hand::Right, Control::Secondary, Action::Panels));
+        assert!(controls.set(Hand::Left, Control::Primary, Action::MiddleClick));
+        assert!(!controls.has_menu_button());
+        controls.restore_menu_buttons();
+        assert!(controls.has_menu_button());
+        assert_eq!(controls.action(Hand::Left, Control::Menu), Action::Menu);
+        assert_eq!(controls.action(Hand::Right, Control::Secondary), Action::Menu);
+        assert_eq!(controls.action(Hand::Left, Control::Primary), Action::MiddleClick);
     }
 }
