@@ -56,12 +56,12 @@ fn stereo_at_44_1_khz_becomes_one_channel_at_48_khz() {
 }
 
 #[test]
-fn preset_selection_defaults_to_voice_performance_and_parses_all_presets() {
-    assert_eq!(preset_from_arg(None), InputPreset::VoicePerformance);
+fn preset_selection_defaults_to_voice_communication_and_parses_all_presets() {
+    assert_eq!(preset_from_arg(None), InputPreset::VoiceCommunication);
+    assert_eq!(preset_from_arg(Some("communication")), InputPreset::VoiceCommunication);
     assert_eq!(preset_from_arg(Some("voice_performance")), InputPreset::VoicePerformance);
     assert_eq!(preset_from_arg(Some("recognition")), InputPreset::VoiceRecognition);
     assert_eq!(preset_from_arg(Some("generic")), InputPreset::Generic);
-    assert_eq!(preset_from_arg(Some("communication")), InputPreset::VoiceCommunication);
 }
 
 #[test]
@@ -124,4 +124,37 @@ fn speaker_click_renderer_publishes_clicks_and_round_trip_subtracts_output_laten
 
     stop.store(true, Ordering::Relaxed);
     assert_eq!(renderer.render(&mut buf), RenderStatus::Idle);
+}
+
+#[test]
+fn matched_filter_detects_quiet_2khz_click_at_low_speaker_volume() {
+    let mut rt = AcousticRoundTrip::new();
+    // 400 ms ambient baseline with quiet low-frequency rumble (peak ~0.0005, no 2 kHz tone)
+    for i in 0..AcousticRoundTrip::CALIBRATE_FRAMES {
+        let rumble = ((i as f32 * 120.0 / 48_000.0) * std::f32::consts::TAU).sin() * 0.0005;
+        assert!(rt.observe((rumble * 32767.0) as i16, i * 20_833).is_none());
+    }
+    let write_ns = 1_000_000_000u64;
+    assert!(rt.note_click(1, write_ns, Some(Duration::from_millis(41))));
+
+    // Feed 56 ms of ambient rumble, then a quiet 5 ms 2 kHz click (0.0006 amplitude = -64 dBFS),
+    // then 20 ms of ambient rumble -> expected onset at +56 ms, net capture 15 ms.
+    let mut detected = None;
+    for i in 0..4800u64 {
+        let t_ns = write_ns + (i * 1_000_000_000) / 48_000;
+        let click_frame = i.checked_sub(2688); // 56.0 ms at 48 kHz
+        let tone = match click_frame {
+            Some(k) if k < 240 => ((k as f32 * 2000.0 / 48_000.0) * std::f32::consts::TAU).sin() * 0.0006,
+            _ => 0.0,
+        };
+        let sample = (tone * 32767.0) as i16;
+        if let Some(m) = rt.observe(sample, t_ns) {
+            detected = Some(m);
+            break;
+        }
+    }
+    let m = detected.expect("quiet 2 kHz click detected");
+    assert_eq!(m.seq, 1);
+    assert!((m.round_trip_ms - 56.0).abs() <= 1.0, "got round_trip {:.2} ms", m.round_trip_ms);
+    assert!((m.net_capture_ms.unwrap() - 15.0).abs() <= 1.0, "got net {:.2} ms", m.net_capture_ms.unwrap());
 }

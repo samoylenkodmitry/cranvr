@@ -4,12 +4,15 @@
 //! microphone" under Wine, and with `false` after it stops. The client records only in between, so
 //! the microphone costs nothing while no game records.
 //!
-//! Cranpose's `backend::open_microphone` records with an AAudio input stream on a Quest, in
-//! low-latency mode (preferring 16-bit PCM, exclusive sharing and 48 kHz, with
-//! `InputPreset::VoicePerformance` by default; `microphone_preset=recognition|generic|communication`
-//! selects another preset). The recorder runs on the input thread, mixes down to mono 48 kHz and
-//! wakes the sender thread lock-freely via `Thread::unpark`. The sender transmits 10 ms datagrams
-//! (`ClientDatagram::Microphone`, 16 bits) carrying the capture timestamp of the first frame.
+//! Cranpose's `backend::open_microphone` opens an AAudio input stream in low-latency mode on a
+//! Quest (negotiating the HAL's native format at 48 kHz with `InputPreset::VoiceCommunication` by
+//! default; `microphone_preset=voice_performance|recognition|generic` selects another preset). On
+//! Quest 3, `VoiceCommunication` routes to the primary input's `FastCapture` track (240-frame /
+//! 5 ms bursts, `PERFORMANCE_MODE_LOW_LATENCY`), whereas the other presets route to the raw input
+//! profile that lacks `FastCapture` and fall back to 960-frame non-fast capture. The recorder runs
+//! on the input thread, mixes down to mono 48 kHz and wakes the sender thread lock-freely via
+//! `Thread::unpark`. The sender transmits 10 ms datagrams (`ClientDatagram::Microphone`, 16 bits)
+//! carrying the capture timestamp of the first frame.
 //!
 //! Test launch arguments (accepted only through `AdbStart`):
 //! - `microphone_test=tone` sends a continuous 1 kHz sine wave (0.5 amplitude) without opening
@@ -84,10 +87,10 @@ impl TestSignal {
 
 pub(crate) fn preset_from_arg(arg: Option<&str>) -> InputPreset {
     match arg {
-        Some("communication") => InputPreset::VoiceCommunication,
+        Some("voice_performance") => InputPreset::VoicePerformance,
         Some("recognition") => InputPreset::VoiceRecognition,
         Some("generic") => InputPreset::Generic,
-        _ => InputPreset::VoicePerformance,
+        _ => InputPreset::VoiceCommunication,
     }
 }
 
@@ -311,20 +314,40 @@ struct PendingClick {
 }
 
 /// Tracks headset speaker clicks against incoming real microphone samples to report
-/// `(round_trip - output_latency)` on one clock with zero clock-sync error.
+/// `(round_trip - output_latency)` on one clock with zero clock-sync error. Uses both a
+/// broadband peak trigger and a 5 ms 2 kHz quadrature matched filter so quiet clicks at low
+/// headset volume are measured accurately without raising speaker level.
 pub(crate) struct AcousticRoundTrip {
     seen_seq: u64,
     calibrating_frames: u64,
     ambient_peak: f32,
+    ambient_tone_peak: f32,
+    ring: [f32; Self::TONE_WINDOW],
+    ring_pos: usize,
     pending: Option<PendingClick>,
+    tone_peak: Option<(f32, u64, u64)>,
 }
 
 impl AcousticRoundTrip {
-    const CALIBRATE_FRAMES: u64 = 19_200; // 400 ms ambient baseline
+    pub(crate) const CALIBRATE_FRAMES: u64 = 19_200; // 400 ms ambient baseline
     const MIN_THRESHOLD: f32 = 0.015;
+    const TONE_WINDOW: usize = 240; // 5 ms at 48 kHz (10 cycles of 2 kHz)
+    const TONE_STEP: usize = 24; // 0.5 ms (1 cycle of 2 kHz)
+    const PEAK_HOLD_FRAMES: u64 = 384; // 8 ms after crossing threshold to locate peak
+    const CLICK_DURATION_NS: u64 = 5_000_000;
+    const MIN_TONE_THRESHOLD: f32 = 0.00012;
 
     pub(crate) fn new() -> Self {
-        Self { seen_seq: 0, calibrating_frames: 0, ambient_peak: 0.0, pending: None }
+        Self {
+            seen_seq: 0,
+            calibrating_frames: 0,
+            ambient_peak: 0.0,
+            ambient_tone_peak: 0.0,
+            ring: [0.0; Self::TONE_WINDOW],
+            ring_pos: 0,
+            pending: None,
+            tone_peak: None,
+        }
     }
 
     pub(crate) fn note_click(&mut self, seq: u64, write_ns: u64, output_latency: Option<Duration>) -> bool {
@@ -332,6 +355,7 @@ impl AcousticRoundTrip {
             return false;
         }
         self.seen_seq = seq;
+        self.tone_peak = None;
         self.pending = Some(PendingClick {
             seq,
             write_ns,
@@ -344,24 +368,74 @@ impl AcousticRoundTrip {
         (self.ambient_peak * 4.0).max(Self::MIN_THRESHOLD)
     }
 
+    pub(crate) fn tone_threshold(&self) -> f32 {
+        (self.ambient_tone_peak * 6.0).max(Self::MIN_TONE_THRESHOLD)
+    }
+
+    fn tone_magnitude(&self) -> f32 {
+        // 2 kHz at 48 kHz has period 24, and TONE_WINDOW (240) is an exact multiple of 24, so
+        // slot `i` always has the same 2 kHz phase regardless of ring wrap.
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, &sample) in self.ring.iter().enumerate() {
+            let angle = (i % Self::TONE_STEP) as f32 * (TAU / Self::TONE_STEP as f32);
+            re += sample * angle.cos();
+            im += sample * angle.sin();
+        }
+        re.hypot(im) * (2.0 / Self::TONE_WINDOW as f32)
+    }
+
+    fn finish_click(&mut self, click: PendingClick, onset_ns: u64, peak: f32) -> ClickMeasurement {
+        self.pending = None;
+        self.tone_peak = None;
+        let round_trip_ms = onset_ns.saturating_sub(click.write_ns) as f64 / 1e6;
+        let output_latency_ms = click.output_latency_ns.map(|ns| ns as f64 / 1e6);
+        let net_capture_ms = output_latency_ms.map(|out| round_trip_ms - out);
+        ClickMeasurement { seq: click.seq, round_trip_ms, output_latency_ms, net_capture_ms, peak }
+    }
+
     pub(crate) fn observe(&mut self, sample: i16, recv_ns: u64) -> Option<ClickMeasurement> {
-        let level = f32::from(sample.unsigned_abs()) / 32768.0;
+        let signed = f32::from(sample) / 32768.0;
+        let level = signed.abs();
+        self.ring[self.ring_pos] = signed;
+        self.ring_pos = (self.ring_pos + 1) % Self::TONE_WINDOW;
+        let at_step = self.ring_pos.is_multiple_of(Self::TONE_STEP);
+
         if self.calibrating_frames < Self::CALIBRATE_FRAMES {
             self.calibrating_frames += 1;
             if level > self.ambient_peak {
                 self.ambient_peak = level;
             }
+            if at_step && self.calibrating_frames >= Self::TONE_WINDOW as u64 {
+                let mag = self.tone_magnitude();
+                if mag > self.ambient_tone_peak {
+                    self.ambient_tone_peak = mag;
+                }
+            }
             return None;
         }
         let click = self.pending?;
-        if recv_ns < click.write_ns || level < self.threshold() {
+        if recv_ns < click.write_ns {
             return None;
         }
-        self.pending = None;
-        let round_trip_ms = (recv_ns - click.write_ns) as f64 / 1e6;
-        let output_latency_ms = click.output_latency_ns.map(|ns| ns as f64 / 1e6);
-        let net_capture_ms = output_latency_ms.map(|out| round_trip_ms - out);
-        Some(ClickMeasurement { seq: click.seq, round_trip_ms, output_latency_ms, net_capture_ms, peak: level })
+        if self.tone_peak.is_none() && level >= self.threshold() {
+            return Some(self.finish_click(click, recv_ns, level));
+        }
+        if !at_step {
+            return None;
+        }
+        let mag = self.tone_magnitude();
+        if let Some((best_mag, best_ns, elapsed)) = self.tone_peak {
+            let (best_mag, best_ns) = if mag > best_mag { (mag, recv_ns) } else { (best_mag, best_ns) };
+            let elapsed = elapsed + Self::TONE_STEP as u64;
+            if elapsed >= Self::PEAK_HOLD_FRAMES {
+                let onset_ns = best_ns.saturating_sub(Self::CLICK_DURATION_NS).max(click.write_ns);
+                return Some(self.finish_click(click, onset_ns, best_mag));
+            }
+            self.tone_peak = Some((best_mag, best_ns, elapsed));
+        } else if mag >= self.tone_threshold() {
+            self.tone_peak = Some((mag, recv_ns, 0));
+        }
+        None
     }
 }
 
@@ -455,7 +529,11 @@ fn record_until(link: &ClientLink, stop: &AtomicBool) {
             let out_lat = clicks.sink.output_latency();
             if round_trip.note_click(seq, write_ns, out_lat) {
                 let out_str = out_lat.map_or("unknown".to_string(), |d| format!("{:.1} ms", d.as_secs_f64() * 1e3));
-                log::info!("microphone: speaker click #{seq} played (output_latency {out_str}, ambient_threshold {:.3})", round_trip.threshold());
+                log::info!(
+                    "microphone: speaker click #{seq} played (output_latency {out_str}, ambient_threshold {:.3}, tone_threshold {:.5})",
+                    round_trip.threshold(),
+                    round_trip.tone_threshold()
+                );
             }
         }
         while let Some(sample) = consumer.pop() {
@@ -465,7 +543,7 @@ fn record_until(link: &ClientLink, stop: &AtomicBool) {
                     let net = m.net_capture_ms.map_or("unknown".to_string(), |v| format!("{v:.1} ms"));
                     let aaudio = source.input_latency().map_or("unknown".to_string(), |d| format!("{:.1} ms", d.as_secs_f64() * 1e3));
                     log::info!(
-                        "microphone: speaker click #{} heard: round_trip {:.1} ms, output_latency {out}, net_capture {net}, aaudio_input_latency {aaudio}, peak {:.3}",
+                        "microphone: speaker click #{} heard: round_trip {:.1} ms, output_latency {out}, net_capture {net}, aaudio_input_latency {aaudio}, peak {:.5}",
                         m.seq,
                         m.round_trip_ms,
                         m.peak
