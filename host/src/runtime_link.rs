@@ -332,6 +332,7 @@ impl RuntimeLink {
         {
             let link = Arc::clone(&link);
             thread::Builder::new().name("runtime-link".into()).spawn(move || {
+                crate::realtime_thread();
                 for stream in listener.incoming().flatten() {
                     if let Err(e) = link.serve(stream, &events, &on_haptic) {
                         warn!("Game runtime connection: {e}");

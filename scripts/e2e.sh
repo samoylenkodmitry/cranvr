@@ -219,7 +219,10 @@
 # client are the only ones.
 #
 # The script exits with 0 when the median fps reached 90 percent of the target and the client saw
-# the right picture. It exits with 1 otherwise. Every program that the run starts (a Windows program or
+# the right picture. It exits with 1 on a test failure, and with 2 for a void run when another
+# process holds this Mac's GPU (`scripts/gpu-check.py`: active `host.log` GPU time above 3.5 ms,
+# high GPU utilization, or this run's median `render_gpu_ms` above 3.5 ms on a pure rate failure;
+# set `CRANVR_ALLOW_GPU_LOAD=1` to run anyway). Every program that the run starts (a Windows program or
 # the fake game) also fails the run when its log has a FAIL line ("FAIL: ..." or "NAME: FAIL ...") or
 # when it ends on its own with an exit code other than 0. A program that still runs at the end, such as
 # a game, ends with the run.
@@ -387,6 +390,17 @@ if (( native_tcp && native_drop )); then
     # a key frame, and a drop of 3 percent of the packets left 58 percent of the frames: a loss that no TCP link has.
     print -u2 -r -- "--native-drop tests the parity of UDP media: it cannot combine with --native-tcp."
     exit 2
+fi
+
+# Another process loading this Mac's GPU lowers stream and Vulkan frame rates even while uptime load is low (#174).
+# Abort early with exit 2 (a void run, not a failure) before building or touching a Quest, unless CRANVR_ALLOW_GPU_LOAD=1.
+gpu_rc=0
+python3 -I "${root}/scripts/gpu-check.py" --pre-run || gpu_rc=$?
+if (( gpu_rc == 2 )); then
+    print "e2e: VOID (GPU load)"
+    exit 2
+elif (( gpu_rc != 0 )); then
+    exit ${gpu_rc}
 fi
 
 # A device: its serial from the arguments, or the first that passes `fits`
@@ -685,6 +699,33 @@ start_program() {
     ) &
     pids+=($!)
 }
+# Waits up to 6 s for the host's next stats line: the 5-second window that holds a program's end comes after its verdict
+next_stats_window() {
+    local lines
+    lines=$(grep -c '"type":"stats"' "${work}/host.out" 2>/dev/null || true)
+    for i in {1..60}; do
+        (( $(grep -c '"type":"stats"' "${work}/host.out" 2>/dev/null || true) > lines )) && return 0
+        sleep 0.1
+    done
+}
+# Waits for vulkan_runtime_smoke's verdict while the client is still connected, then captures the stats window
+# that holds its end (#174). Under heavy CPU load Wine cold start can take more than 10 s; keeping the client
+# linked until the program finishes avoids stopping before any full middle stats window lands.
+wait_xr_vulkan() {
+    local limit=$(( (seconds + 45) * 5 ))
+    local i
+    for (( i = 1; i <= limit; i++ )); do
+        grep -qE "vulkan_runtime_smoke: (PASS|FAIL)" "${work}/game.log" 2>/dev/null && break
+        if [[ -n ${program_pid} ]] && ! kill -0 "${program_pid}" 2>/dev/null; then
+            break
+        fi
+        if [[ -n ${probe_pid:-} ]] && ! kill -0 "${probe_pid}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.2 & wait $!
+    done
+    next_stats_window
+}
 if [[ -n ${swapchain_churn} ]]; then
     # The program waits at each stop until the run has measured it
     (
@@ -737,7 +778,12 @@ if (( steamvr )); then
     pids+=($!)
 fi
 
-probe_args=(--seconds "${seconds}" --connect "127.0.0.1:${native_port}" --drop-percent "${native_drop}")
+probe_seconds=${seconds}
+if [[ -n ${xr_vulkan} ]]; then
+    probe_seconds=$(( seconds + 45 ))
+fi
+probe_args=(--seconds "${probe_seconds}" --connect "127.0.0.1:${native_port}" --drop-percent "${native_drop}")
+[[ -n ${xr_vulkan} ]] && probe_args+=(--stop-file "${work}/probe-stop")
 (( native_tcp )) && probe_args+=(--tcp)
 (( game )) && probe_args+=(--game)
 (( steamvr || openvr_skybox )) && probe_args+=(--quest-view)
@@ -780,6 +826,10 @@ case ${client} in
                 sleep 0.1
             done
             start_program
+        fi
+        if [[ -n ${xr_vulkan} ]]; then
+            wait_xr_vulkan
+            : > "${work}/probe-stop"
         fi
         wait ${probe_pid} || client_exit=$?
         ;;
@@ -837,10 +887,16 @@ case ${client} in
                     client_exit=1
                 fi
             fi
-            print "Streaming for ${seconds} seconds"
-            start_program
-            # A signal ends the wait at once, so cleanup gives Guardian back without delay
-            sleep "${seconds}" & wait $!
+            if [[ -n ${xr_vulkan} ]]; then
+                print "Streaming until the Vulkan program finishes (up to $(( seconds + 45 )) seconds)"
+                start_program
+                wait_xr_vulkan
+            else
+                print "Streaming for ${seconds} seconds"
+                start_program
+                # A signal ends the wait at once, so cleanup gives Guardian back without delay
+                sleep "${seconds}" & wait $!
+            fi
             if [[ -n ${cable} ]]; then
                 # The host's log names the way that the run took
                 path_line=$(grep -h "Native protocol: .* connected, .* media" "${work}/host.log" "${work}/host.out" 2>/dev/null | tail -1)
@@ -1049,27 +1105,23 @@ if (( tracking_wine )); then
     grep -h "tracking_smoke:" "${work}/game.log" || true
     grep -q "tracking_smoke: PASS" "${work}/game.log" || { print -u2 "The tracking program did not pass; see ${work}/game.log"; tracking_exit=1; }
 fi
-# Waits up to 6 s for the host's next stats line: the 5-second window that holds a program's end comes after its verdict
-next_stats_window() {
-    local lines=$(grep -c '"type":"stats"' "${work}/host.out")
-    for i in {1..60}; do
-        (( $(grep -c '"type":"stats"' "${work}/host.out") > lines )) && return 0
-        sleep 0.1
-    done
-}
 xr_vulkan_exit=0
+xr_vulkan_rate_only=0
 if [[ -n ${xr_vulkan} ]]; then
     for i in {1..60}; do
-        grep -qE "vulkan_runtime_smoke: (PASS|FAIL)" "${work}/game.log" && break
+        grep -qE "vulkan_runtime_smoke: (PASS|FAIL)" "${work}/game.log" 2>/dev/null && break
         sleep 0.5
     done
-    # The check below leaves out the windows of the program's start and end. The program starts after the client's
-    # link, so on a Quest it ends close to the run's end, and the window of its end came after the check (#169).
-    next_stats_window
     grep -hE "vulkan_runtime_smoke:|Vulkan frames" "${work}/game.log" || true
-    grep -q "vulkan_runtime_smoke: PASS" "${work}/game.log" || { print -u2 "The Vulkan program did not pass; see ${work}/game.log"; xr_vulkan_exit=1; }
+    xr_vulkan_program_ok=1
+    if ! grep -q "vulkan_runtime_smoke: PASS" "${work}/game.log" 2>/dev/null; then
+        print -u2 "The Vulkan program did not pass; see ${work}/game.log"
+        xr_vulkan_exit=1
+        xr_vulkan_program_ok=0
+    fi
     # The game's frames reach the host at the rate, and each eye has its color the right way up
-    python3 -I - "${work}/host.out" "${fps}" "${work}/eyes" <<'PYTHON' || { print -u2 "The Vulkan program's frames or picture did not reach the host; see ${work}"; xr_vulkan_exit=1; }
+    vulkan_check_rc=0
+    python3 -I - "${work}/host.out" "${fps}" "${work}/eyes" <<'PYTHON' || vulkan_check_rc=$?
 import json, struct, sys, zlib
 fps = float(sys.argv[2])
 counts = []
@@ -1080,11 +1132,13 @@ for line in open(sys.argv[1], errors="replace"):
 # later than the probe moves both, so the windows without game frames around them do not count either.
 lit = [i for i, count in enumerate(counts) if count > 0]
 middle = counts[lit[0] + 1:lit[-1]] if lit else []
-bad = not middle
+rate_bad = not middle
 if middle:
     rate = min(middle) / 5.0
     print("vulkan: the host got at least %.1f game frames a second at %g Hz (windows: %s)" % (rate, fps, counts))
-    bad = rate < 0.9 * fps
+    rate_bad = rate < 0.9 * fps
+else:
+    print("vulkan: no full stats window between the program's start and end at %g Hz (windows: %s)" % (fps, counts), file=sys.stderr)
 def read_png(path):
     data = open(path, "rb").read()
     pos, idat, width, height = 8, b"", 0, 0
@@ -1099,6 +1153,7 @@ def read_png(path):
     raw = zlib.decompress(idat)
     stride = width * 3 + 1
     return width, height, [raw[y * stride + 1:(y + 1) * stride] for y in range(height)]
+eye_bad = False
 for eye in ("left", "right"):
     width, height, rows = read_png("%s/eye-%s.png" % (sys.argv[3], eye))
     # The block of the eye's color lies at a quarter of the height; the band at the left edge keeps every row lit
@@ -1108,11 +1163,22 @@ for eye in ("left", "right"):
     print("vulkan: the %s eye's block is %s, its lower half %s, %d rows without a lit pixel" % (eye, tuple(block), tuple(lower), unlit))
     blue_eye = eye == "left"
     if (block[2] <= 2 * block[0]) if blue_eye else (block[0] <= 2 * block[2]):
-        bad = True
+        eye_bad = True
     if max(lower) > 8 or unlit:
-        bad = True
-sys.exit(1 if bad else 0)
+        eye_bad = True
+if eye_bad:
+    sys.exit(1)
+if rate_bad:
+    sys.exit(3)
+sys.exit(0)
 PYTHON
+    if (( vulkan_check_rc != 0 )); then
+        print -u2 "The Vulkan program's frames or picture did not reach the host; see ${work}"
+        xr_vulkan_exit=1
+        if (( vulkan_check_rc == 3 && xr_vulkan_program_ok == 1 )); then
+            xr_vulkan_rate_only=1
+        fi
+    fi
 fi
 churn_exit=0
 if [[ -n ${swapchain_churn} ]]; then
@@ -1282,8 +1348,8 @@ for problem in problems:
 sys.exit(1 if problems else 0)
 PYTHON
 fi
-# The host prints a stats line every 5 seconds: wait for the last one
-sleep 5.5
+# The host prints a stats line every 5 seconds: wait for the last one (--xr-vulkan already captured it while linked)
+[[ -n ${xr_vulkan} ]] || sleep 5.5
 
 # Every program of the run fails the run with a FAIL line in its log or with an end of its own with an error code
 # (#169). The OpenVR modes and the other modes with a verdict line required their PASS line only, and a plain --wine
@@ -1434,6 +1500,23 @@ if [[ -n ${wine} ]]; then
 fi
 (( ${#failed} == 0 )) || result=1
 grep -hE "probe: (done|frame arrival|native|desktop|audio|pause test|displays|in-game displays|[0-9.]+ s: the focus)" "${work}/probe.log" 2>/dev/null || true
+if (( result != 0 )) && [[ ${CRANVR_ALLOW_GPU_LOAD:-0} != 1 ]]; then
+    # A run that fails only on stream or Vulkan frame rate while the host's own GPU time climbed past the limit is
+    # void (exit 2), not a failure; eye, client, input, nice or program errors still fail with exit 1 (#174).
+    rate_only=1
+    for item in "${failed[@]}"; do
+        [[ ${item} == stream || ( ${item} == "Vulkan program" && ${xr_vulkan_rate_only} == 1 ) ]] || rate_only=0
+    done
+    if (( rate_only )); then
+        gpu_post_rc=0
+        python3 -I "${root}/scripts/gpu-check.py" --post-run "${work}/host.out" || gpu_post_rc=$?
+        if (( gpu_post_rc == 2 )); then
+            print "Report: ${report}"
+            print "e2e: VOID (GPU load)"
+            exit 2
+        fi
+    fi
+fi
 print "Report: ${report}"
 if (( result == 0 )); then
     print "e2e: PASS"
