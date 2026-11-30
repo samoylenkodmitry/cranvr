@@ -50,23 +50,35 @@ client_has_entry() {
     ${adb_cmd} shell cmd package resolve-activity --brief -n ${CLIENT_ACTIVITY} 2> /dev/null | grep -q AdbStart
 }
 
+# Prints how many lines match $1 in file $2 (or stdin when $2 is omitted) and exits 0 even on zero
+# matches, so callers under `set -euo pipefail` do not abort on a fresh log.
+client_count() {
+    local count
+    if (( $# >= 2 )); then
+        count=$(grep -c -- "$1" "$2" 2> /dev/null) || count=0
+    else
+        count=$(grep -c -- "$1" 2> /dev/null) || count=0
+    fi
+    print -r -- "${count:-0}"
+}
+
 head_pose() {
-    client_fps=$(${adb_cmd} logcat -d -s Cranpose 2> /dev/null | sed -nE 's/.*connection: ([0-9.]+) fps received.*/\1/p' | tail -1)
+    client_fps=$({ ${adb_cmd} logcat -d -s Cranpose 2> /dev/null || true; } | sed -nE 's/.*connection: ([0-9.]+) fps received.*/\1/p' | tail -1)
     [[ -n ${client_fps} && ${client_fps} != 0.0 ]] && return 0
-    local dark=$(${adb_cmd} logcat -d -s Tracking 2> /dev/null | grep -c "Images too dark")
-    local unfocused=$(${adb_cmd} logcat -d -s MemoryBroker 2> /dev/null | grep -c "HEAD_TRACKER: client ${CLIENT_PACKAGE} (.*) does not have access")
+    local dark=$({ ${adb_cmd} logcat -d -s Tracking 2> /dev/null || true; } | client_count "Images too dark")
+    local unfocused=$({ ${adb_cmd} logcat -d -s MemoryBroker 2> /dev/null || true; } | client_count "HEAD_TRACKER: client ${CLIENT_PACKAGE} (.*) does not have access")
     print "void: the headset has no head pose: the client received ${client_fps:-no} frames a second; its tracking cameras logged a dark room ${dark} times; the system refused the client the head tracker ${unfocused} times (no VR focus)"
     return 1
 }
 
 client_pid() {
-    ${adb_cmd} shell pidof ${CLIENT_PACKAGE} 2> /dev/null | tr -d '\r'
+    { ${adb_cmd} shell pidof ${CLIENT_PACKAGE} 2> /dev/null || true; } | tr -d '\r'
 }
 
 # The crash log of the client since the device time $1: the fatal signal line and the frames
 client_crash_since() {
-    ${adb_cmd} logcat -b crash -d -T "$1" 2> /dev/null |
-        grep -E "Fatal signal .*\(v\.cranvr\.client\)|^.*DEBUG.*(#0[0-4] pc|Cmdline: dev\.cranvr\.client|Cause: )" |
+    { ${adb_cmd} logcat -b crash -d -T "$1" 2> /dev/null || true; } |
+        { grep -E "Fatal signal .*\(v\.cranvr\.client\)|^.*DEBUG.*(#0[0-4] pc|Cmdline: dev\.cranvr\.client|Cause: )" || true; } |
         sed -E 's/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ [A-Z] //' | head -9
 }
 
@@ -77,21 +89,23 @@ client_start() {
     local links ends since pid later i
     client_result=unlinked client_crash="" client_linked=""
     quest_ready || return 0
-    links=$(grep -c "Headset connected" ${host_log})
+    links=$(client_count "Headset connected" "${host_log}")
     since=$(${adb_cmd} shell date "'+%m-%d %H:%M:%S.000'" | tr -d '\r')
-    if ${adb_cmd} shell am start -n ${CLIENT_ACTIVITY} "$@" 2>&1 | grep -q "does not exist"; then
+    if { ${adb_cmd} shell am start -n ${CLIENT_ACTIVITY} "$@" 2>&1 || true; } | grep -q "does not exist"; then
         print -u2 "client-start: the installed client has no ${CLIENT_ACTIVITY#*/}: install a build from main"
         client_result=old
         return 0
     fi
     for i in {1..${wait_s}}; do
         sleep 1
-        (( $(grep -c "Headset connected" ${host_log}) > links )) && break
-        (( ${+functions[client_waiting]} )) && client_waiting
+        (( $(client_count "Headset connected" "${host_log}") > links )) && break
+        if (( ${+functions[client_waiting]} )); then
+            client_waiting || true
+        fi
     done
-    if (( $(grep -c "Headset connected" ${host_log}) > links )); then
-        client_linked=$(grep "Headset connected" ${host_log} | tail -1 | awk '{ print $2 }')
-        ends=$(grep -c "Headset disconnected" ${host_log})
+    if (( $(client_count "Headset connected" "${host_log}") > links )); then
+        client_linked=$({ grep "Headset connected" "${host_log}" || true; } | tail -1 | awk '{ print $2 }')
+        ends=$(client_count "Headset disconnected" "${host_log}")
         pid=$(client_pid)
         later=${pid}
         for i in {1..${hold}}; do
@@ -99,7 +113,7 @@ client_start() {
             later=$(client_pid)
             [[ ${later} == ${pid} ]] || break
         done
-        if [[ -n ${pid} && ${later} == ${pid} ]] && (( $(grep -c "Headset disconnected" ${host_log}) == ends )); then
+        if [[ -n ${pid} && ${later} == ${pid} ]] && (( $(client_count "Headset disconnected" "${host_log}") == ends )); then
             client_result=alive
             return 0
         fi
