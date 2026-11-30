@@ -809,7 +809,7 @@ fn steam_page(model: &Model) -> Page {
     let (state, tone) = match model.steam {
         SteamState::NoWine => ("Steam waits for the game support", Tone::Muted),
         SteamState::NotInstalled => ("Steam for Windows is not installed", Tone::Warn),
-        SteamState::NeedsSetup => ("Steam's web helper is missing or unknown, so Steam needs a repair", Tone::Warn),
+        SteamState::NeedsSetup => ("Steam needs its 64-bit update or web helper repair", Tone::Warn),
         SteamState::Ready if model.steam_running => ("Steam is running", Tone::Good),
         SteamState::Ready => ("Steam is installed and ready", Tone::Good),
     };

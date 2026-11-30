@@ -7,9 +7,13 @@
 #
 # Steps:
 #   1. silent install of SteamSetup.exe;
-#   2. one start of Steam, so it downloads its current client (about 1.6 GB);
-#   3. Steam's web helper (the Chromium process behind Steam's window) gets BasaltVR's shim.
-#      Under Wine on macOS the helper cannot show its GPU surface; the shim starts it with
+#   2. run Steam through both update stages until the 64-bit client (`steam_client_win64`, PE32+
+#      `steam.exe` and `bin/cef/cef.win64/steamwebhelper.exe`) is installed. Valve's installer
+#      first updates to the 32-bit client (`steam_client_win32`, `cef.win7x64`), which crashes
+#      under Wine 11.10 WoW64 (`wow64cpu.dll`). Starting Steam without `-noverifyfiles` avoids
+#      the "Failed to load steamui.dll" dialog on a fresh install and triggers the 64-bit upgrade;
+#   3. Steam's 64-bit web helper (`cef.win64/steamwebhelper.exe`) gets BasaltVR's shim. Under Wine
+#      on macOS the helper cannot show its GPU surface; the shim starts it with
 #      --disable-gpu --in-process-gpu --no-sandbox (the setup CrossOver uses);
 #   4. Steam no longer starts with Wine by itself.
 #
@@ -21,18 +25,44 @@ home=${CRANVR_HOME:-$HOME/Library/Application Support/cranvr}
 wine_root=${home}/wine/engine
 prefix=${home}/wine/prefix
 steam_dir="${prefix}/drive_c/Program Files (x86)/Steam"
+helper_path="${steam_dir}/bin/cef/cef.win64/steamwebhelper.exe"
 shim=${prefix}/drive_c/basalt/runtime/steamwebhelper_compat.exe
 export WINEPREFIX=${prefix} WINEARCH=win64 WINEDEBUG=-all MVK_CONFIG_LOG_LEVEL=0
 
-# Steam's 64-bit web helper: in cef.win64 in newer clients, in cef.win7x64 in older ones
-find_helper() {
-    local dir
-    for dir in cef.win64 cef.win7x64; do
-        if [[ -f "${steam_dir}/bin/cef/${dir}/steamwebhelper.exe" ]]; then
-            print -r -- "${steam_dir}/bin/cef/${dir}/steamwebhelper.exe"
-            return
-        fi
-    done
+# True when $1 is a 64-bit Windows PE binary (PE32+, optional header magic 0x020b).
+is_pe64() {
+    [[ -f $1 ]] || return 1
+    python3 -I - "$1" <<'PY'
+import struct, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        dos = f.read(64)
+        if len(dos) < 64 or dos[:2] != b"MZ":
+            sys.exit(1)
+        pe_off, = struct.unpack_from("<I", dos, 60)
+        f.seek(pe_off)
+        hdr = f.read(26)
+        if len(hdr) < 26 or hdr[:4] != b"PE\x00\x00":
+            sys.exit(1)
+        magic, = struct.unpack_from("<H", hdr, 24)
+        sys.exit(0 if magic == 0x020b else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+# True when steam.exe from this prefix is running.
+steam_running() {
+    local pids
+    pids=$(pgrep -i -d , -f 'steam\.exe' 2>/dev/null || true)
+    [[ -n ${pids} ]] && lsof -a -t -p "${pids}" "${steam_dir}/steam.exe" >/dev/null 2>&1
+}
+
+# True when the 64-bit Steam client and its web helper are both on disk and committed.
+win64_done() {
+    [[ -f ${helper_path} ]] || return 1
+    is_pe64 "${steam_dir}/steam.exe" || return 1
+    [[ -f ${steam_dir}/package/steam_client_win64.installed || -f ${helper_path:r}.basalt-original.exe ]]
 }
 
 if [[ ! -x ${wine_root}/bin/wine ]]; then
@@ -81,41 +111,33 @@ if [[ ! -f ${steam_dir}/steam.exe ]]; then
     fi
 fi
 
-# 2. First start: Steam updates itself, then gets stopped. The update is done when Steam's log
-# says so, the web helper exists and Steam's folder stops growing. Steam waits about 40 seconds before it starts
-# to download. A first start can also sit idle for good: its log stops after "Verification
-# complete", or at "Downloading manifest" with no request, and the folder stays at a few MB. A
-# second start asks for its update at once. So a start with no growth for two minutes is stopped
-# and started again.
+# 2. Update through Stage 1 (32-bit) and Stage 2 (64-bit). Do not pass -noverifyfiles here:
+# without it Steam checks for updates at startup, downloads its client cleanly without a
+# "Failed to load steamui.dll" dialog, and upgrades from steam_client_win32 to steam_client_win64.
 start_steam() {
-    (cd "${steam_dir}" && "${wine_root}/bin/wine" ./steam.exe -noverifyfiles -no-cef-sandbox >/dev/null 2>&1 &)
+    (cd "${steam_dir}" && "${wine_root}/bin/wine" ./steam.exe -no-cef-sandbox >/dev/null 2>&1 &)
 }
-# The web helper appears early in the update. Steam's own log says when the update ended, so a run
-# that stopped halfway starts Steam again instead of putting the shim into a half-updated client.
-# Steam may rotate its log. A backup of Valve's helper beside the helper shows that an earlier
-# run of this script finished its update and put the shim in.
-update_done() {
-    grep -qs "Update complete, launching Steam" "${steam_dir}/logs/bootstrap_log.txt" && return 0
-    local current
-    current=$(find_helper)
-    [[ -n ${current} && -f ${current:r}.basalt-original.exe ]]
-}
-helper=$(find_helper)
-if [[ -z ${helper} ]] || ! update_done; then
-    print "Starting Steam once to download its current client"
+
+if ! win64_done; then
+    "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+    sleep 1
+    if [[ -f ${steam_dir}/package/steam_client_win32.installed ]]; then
+        print "Starting Steam's 64-bit update"
+    else
+        print "Starting Steam once to download its current client"
+    fi
     start_steam
-    last="" stable=0 idle=0 restarts=0
+    last="" stable=0 idle=0 dead=0 restarts=0
     for i in {1..180}; do
         sleep 5
         # du fails when Steam deletes a file while it counts: keep the last size then
         size=$(du -sk "${steam_dir}" 2>/dev/null | cut -f1) || size=${last}
         size=${size:-0}
-        helper=$(find_helper)
         ended=0
-        update_done && ended=1
-        if [[ -n ${helper} && ${ended} == 1 && ${size} == "${last}" ]]; then
+        win64_done && ended=1
+        if [[ ${ended} == 1 && ${size} == "${last}" ]]; then
             (( stable += 1 ))
-            (( stable >= 4 )) && break
+            (( stable >= 3 )) && break
         else
             stable=0
         fi
@@ -124,26 +146,44 @@ if [[ -z ${helper} ]] || ! update_done; then
         else
             idle=0
         fi
-        if (( idle >= 24 && restarts < 5 )); then
-            print "Steam did not start its download. Starting it again"
-            "${wine_root}/bin/wineserver" -k 2>/dev/null || true
-            sleep 3
-            start_steam
-            (( restarts += 1 ))
-            idle=0
+        if [[ ${ended} == 0 ]] && ! steam_running; then
+            (( dead += 1 ))
+        else
+            dead=0
+        fi
+        if (( ended == 0 && restarts < 8 )); then
+            if (( dead >= 2 )); then
+                print "Steam stopped during its update. Starting it again"
+                "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+                sleep 2
+                start_steam
+                (( restarts += 1 ))
+                idle=0
+                dead=0
+            elif (( idle >= 24 )); then
+                print "Steam did not finish its download. Starting it again"
+                "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+                sleep 3
+                start_steam
+                (( restarts += 1 ))
+                idle=0
+                dead=0
+            fi
         fi
         last=${size}
         (( i % 6 == 0 )) && print "  Steam folder: $(( size / 1024 )) MB"
     done
-    if [[ -z ${helper} ]] || ! update_done; then
+    if ! win64_done; then
         "${wine_root}/bin/wineserver" -k 2>/dev/null || true
-        print -u2 "FAIL: Steam did not finish its update in 15 minutes. Run this script again."
+        print -u2 "FAIL: Steam did not finish its 64-bit update in 15 minutes. Run this script again."
         exit 1
     fi
 fi
 
-# 3. The web helper shim; the newest original Steam helper stays beside it
+# 3. The 64-bit web helper shim; the newest original Steam helper stays beside it
 "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+sleep 1
+helper=${helper_path}
 backup=${helper:r}.basalt-original.exe
 if ! cmp -s "${helper}" "${shim}"; then
     # Only Valve's helper goes to the backup, which the shim starts. After a rebuild of BasaltVR the

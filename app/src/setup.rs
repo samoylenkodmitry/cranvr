@@ -29,7 +29,7 @@ impl Step {
             (Step::Rosetta, _) => "Lets this Mac run Wine's Intel code. macOS asks for your Mac password once.",
             (Step::GameSupport, SteamState::NoWine) => "Wine runs Windows games on a Mac. This adds its graphics layer (DXMT) and the VR runtime (OpenXR). A download of about 320 MB.",
             (Step::GameSupport, _) => "Updates the OpenXR runtime and DXMT in Wine.",
-            (Step::Steam, SteamState::NeedsSetup) => "Steam's web helper is missing or unknown, so Steam needs a repair. This takes a minute.",
+            (Step::Steam, SteamState::NeedsSetup) => "Steam needs its 64-bit update or web helper repair. This takes a minute.",
             (Step::Steam, _) => "Installs Steam and prepares it for this Mac. A download of about 1.6 GB.",
         }
     }
@@ -217,7 +217,7 @@ pub fn plain_progress(line: &str) -> String {
     if backend::is_progress_line(line) {
         return "Downloading".to_owned();
     }
-    let rules: [(&str, &str); 11] = [
+    let rules: [(&str, &str); 12] = [
         ("Downloading the game support", "Downloading"),
         ("Checked the archive", "Checked the download"),
         ("Unpacking", "Unpacking"),
@@ -227,6 +227,7 @@ pub fn plain_progress(line: &str) -> String {
         ("Downloading SteamSetup", "Downloading the Steam installer"),
         ("Installing Steam", "Installing Steam"),
         ("Starting Steam once", "Steam downloads its client. This takes several minutes."),
+        ("Starting Steam's 64-bit update", "Updating Steam to its 64-bit client. This takes a minute."),
         ("Installed the web helper", "Preparing Steam's window"),
         ("Steam is ready", "Steam is ready"),
     ];
