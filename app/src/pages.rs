@@ -458,7 +458,7 @@ const HEADSET_SETTINGS: &[Setting] = &[
         id: "headset_interface",
         label: "Interface",
         restarts: false,
-        hint: |_| "How the headset draws its hand menu and its console: in 3D, where the hand menu and the Stream page float as glowing glass objects and the other pages stand on trays with keys that sink, or as flat panels.",
+        hint: |_| "How the headset draws its menus and panels: in 3D as glowing glass holograms, or as flat panels.",
         kind: Kind::Choice {
             options: |_, _| vec![Opt::new("3d", "3D"), Opt::new("flat", "Flat")],
             get: |s| s.headset_interface.clone().unwrap_or_default(),

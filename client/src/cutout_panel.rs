@@ -11,8 +11,10 @@ use crate::{
     cutout::{cutouts, overlay_geometry, spawn_pose_and_width, SelectionDraft, ShapeMode, CUTOUT_WIDTH_RANGE},
     display_panel::{stick_lean, surface_point_pose, surface_size, RESIZE_SPEED},
     displays::displays,
+    hologram_ui::{GlassButton, Label, PanelStyle, Words},
     hover,
     panel_layout::layer_rank,
+    spatial_ui::KEY_DANGER,
     ui::{text_style, ACCENT_COLOR, KEY_COLOR, PANEL_COLOR, STOP_COLOR, TEXT_COLOR},
 };
 use cranpose::{
@@ -21,8 +23,8 @@ use cranpose::{
     Brush, DrawStyle, Path, Point, PointerEventKind, Stroke, StrokeCap, StrokeJoin,
 };
 use cranpose_xr::{
-    MovePolicy, Pose, ResizeLimits, ResizePolicy, SpatialFrameEffect, SpatialMoveEventType, SpatialPanel,
-    SubspaceModifier, XrFrame, METERS_PER_DP,
+    HologramStage, MovePolicy, Pose, ResizeLimits, ResizePolicy, SpatialFrameEffect, SpatialHologram,
+    SpatialMoveEventType, SpatialPanel, SubspaceModifier, XrFrame, METERS_PER_DP,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -46,6 +48,7 @@ pub fn CutoutOverlay(
     panel_size_m: [f32; 2],
     curve_radius: Option<f32>,
     active: bool,
+    style: PanelStyle,
 ) {
     if !active {
         return;
@@ -172,75 +175,114 @@ pub fn CutoutOverlay(
         .layer_priority(layer_rank::DISPLAY);
     let current_mode = mode.get();
     let clear_draft = draft;
-    SpatialPanel(bar_mod, move || {
-        let hovered = hover::hover_modifier(hover::CUTOUT_BAR);
+    let colors = style.is_3d().then(|| style.colors());
+    key(colors.is_some(), move || {
         let clear_draft = clear_draft.clone();
-        Column(
-            Modifier::empty().fill_max_size().then(hovered).background(PANEL_COLOR).rounded_corners(18.0).padding(12.0),
-            ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        if let Some(colors) = colors {
+            SpatialHologram(bar_mod.clone(), true, colors, HologramStage::NONE, move || {
+                CutoutToolbarBody(current_mode, clear_draft.clone(), preview, mode, Some(colors));
+            });
+        } else {
+            SpatialPanel(bar_mod.clone(), move || {
+                CutoutToolbarBody(current_mode, clear_draft.clone(), preview, mode, None);
+            });
+        }
+    });
+}
+
+#[composable]
+fn CutoutToolbarBody(
+    current_mode: ShapeMode,
+    draft: Rc<RefCell<SelectionDraft>>,
+    preview: MutableState<Vec<[f32; 2]>>,
+    mode: MutableState<ShapeMode>,
+    hologram: Option<cranpose_xr::HologramColors>,
+) {
+    let hovered = hover::hover_modifier(hover::CUTOUT_BAR);
+    let container = match hologram {
+        Some(_) => Modifier::empty().fill_max_size().then(hovered).padding(12.0),
+        None => Modifier::empty().fill_max_size().then(hovered).background(PANEL_COLOR).rounded_corners(18.0).padding(12.0),
+    };
+    let hint = match current_mode {
+        ShapeMode::Freehand => "Hold trigger and draw any shape on the screen",
+        ShapeMode::Rectangle => "Hold trigger and drag a rectangle on the screen",
+    };
+    Column(container, ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)), move || {
+        if hologram.is_some() {
+            // Dark glass backing keeps the hint readable above a bright Mac display.
+            Label(Words { backed: true }, hint.into(), text_style(17.0, TEXT_COLOR, None));
+        } else {
+            Text(hint, Modifier::empty().fill_max_width(), text_style(17.0, TEXT_COLOR, None));
+        }
+        let row_draft = draft.clone();
+        Row(
+            Modifier::empty().fill_max_width().height(46.0),
+            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
             move || {
-                let hint = match current_mode {
-                    ShapeMode::Freehand => "Hold trigger and draw any shape on the screen",
-                    ShapeMode::Rectangle => "Hold trigger and drag a rectangle on the screen",
-                };
-                Text(hint, Modifier::empty().fill_max_width(), text_style(17.0, TEXT_COLOR, None));
-                let row_draft = clear_draft.clone();
-                Row(
-                    Modifier::empty().fill_max_width().height(46.0),
-                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
+                for (label, target_mode) in [("Freehand", ShapeMode::Freehand), ("Rectangle", ShapeMode::Rectangle)] {
+                    let selected = current_mode == target_mode;
+                    let d = row_draft.clone();
+                    CutoutToolbarButton(
+                        label,
+                        Modifier::empty().weight(1.0).fill_max_height(),
+                        if selected { ToolbarTone::Selected } else { ToolbarTone::Normal },
+                        hologram,
+                        move || {
+                            d.borrow_mut().reset_stroke();
+                            preview.set(Vec::new());
+                            mode.set(target_mode);
+                        },
+                    );
+                }
+                let d_cancel = row_draft.clone();
+                CutoutToolbarButton(
+                    "Cancel",
+                    Modifier::empty().width(102.0).fill_max_height(),
+                    ToolbarTone::Danger,
+                    hologram,
                     move || {
-                        let d1 = row_draft.clone();
-                        Button(
-                            Modifier::empty()
-                                .weight(1.0)
-                                .fill_max_height()
-                                .background(if current_mode == ShapeMode::Freehand { ACCENT_COLOR } else { KEY_COLOR })
-                                .rounded_corners(12.0),
-                            ButtonSpec::default(),
-                            move || {
-                                d1.borrow_mut().reset_stroke();
-                                preview.set(Vec::new());
-                                mode.set(ShapeMode::Freehand);
-                            },
-                            || {
-                                Text("Freehand", Modifier::empty(), text_style(19.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                            },
-                        );
-                        let d2 = row_draft.clone();
-                        Button(
-                            Modifier::empty()
-                                .weight(1.0)
-                                .fill_max_height()
-                                .background(if current_mode == ShapeMode::Rectangle { ACCENT_COLOR } else { KEY_COLOR })
-                                .rounded_corners(12.0),
-                            ButtonSpec::default(),
-                            move || {
-                                d2.borrow_mut().reset_stroke();
-                                preview.set(Vec::new());
-                                mode.set(ShapeMode::Rectangle);
-                            },
-                            || {
-                                Text("Rectangle", Modifier::empty(), text_style(19.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                            },
-                        );
-                        let d3 = row_draft.clone();
-                        Button(
-                            Modifier::empty().width(102.0).fill_max_height().background(STOP_COLOR).rounded_corners(12.0),
-                            ButtonSpec::default(),
-                            move || {
-                                d3.borrow_mut().reset_stroke();
-                                preview.set(Vec::new());
-                                cutouts().cancel_selecting();
-                            },
-                            || {
-                                Text("Cancel", Modifier::empty(), text_style(19.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                            },
-                        );
+                        d_cancel.borrow_mut().reset_stroke();
+                        preview.set(Vec::new());
+                        cutouts().cancel_selecting();
                     },
                 );
             },
         );
     });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolbarTone {
+    Normal,
+    Selected,
+    Danger,
+}
+
+#[composable]
+fn CutoutToolbarButton(
+    label: &'static str,
+    modifier: Modifier,
+    tone: ToolbarTone,
+    hologram: Option<cranpose_xr::HologramColors>,
+    on_click: impl Fn() + 'static,
+) {
+    if let Some(colors) = hologram {
+        let color = match tone {
+            ToolbarTone::Normal => colors.glass,
+            ToolbarTone::Selected => colors.chosen,
+            ToolbarTone::Danger => KEY_DANGER,
+        };
+        GlassButton(label.into(), modifier, color, 19.0, on_click);
+    } else {
+        let color = match tone {
+            ToolbarTone::Normal => KEY_COLOR,
+            ToolbarTone::Selected => ACCENT_COLOR,
+            ToolbarTone::Danger => STOP_COLOR,
+        };
+        Button(modifier.background(color).rounded_corners(12.0), ButtonSpec::default(), on_click, move || {
+            Text(label, Modifier::empty(), text_style(19.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+        });
+    }
 }
 
 /// One floating transparent cutout screenshot placed anywhere in the VR room.

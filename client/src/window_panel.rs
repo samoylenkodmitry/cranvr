@@ -18,15 +18,16 @@ use crate::{
     display_filter::{self, DisplayFilter},
     display_panel::{lean_of, stick_lean, surface_point_pose, surface_size, RESIZE_SPEED, WIDTH_RANGE},
     displays::{displays, PointerSurface},
+    hologram_ui::{GlassButton, Label, PanelStyle, Words},
     hover, launch,
     panel_layout::layer_rank,
     ui::{text_style, ACCENT_COLOR, KEY_COLOR, MUTED_COLOR, PANEL_COLOR, TEXT_COLOR},
 };
 use cranpose::{prelude::*, text::FontWeight, PointerEventKind};
 use cranpose_xr::{
-    MovePolicy, Pose, ResizeLimits, ResizePolicy, SpatialExternalSurface, SpatialExternalSurfaceView, SpatialFrameEffect,
-    SpatialMoveEventType, SpatialPanel, StereoMode, SubspaceModifier, SurfacePlacement, XrFrame,
-    METERS_PER_DP,
+    HologramStage, MovePolicy, Pose, ResizeLimits, ResizePolicy, SpatialExternalSurface, SpatialExternalSurfaceView,
+    SpatialFrameEffect, SpatialHologram, SpatialMoveEventType, SpatialPanel, StereoMode, SubspaceModifier,
+    SurfacePlacement, XrFrame, METERS_PER_DP,
 };
 use cranvr_common::controls::Hand as ControlHand;
 use cranvr_proto::message::{window_index, LiftedWindow, WindowTarget};
@@ -144,6 +145,7 @@ pub fn DisplayPointerMenu(
     panel_size_m: [f32; 2],
     curve_radius: Option<f32>,
     menu_at: MutableState<Option<[f32; 2]>>,
+    style: PanelStyle,
 ) {
     let Some(at) = menu_at.get() else {
         return;
@@ -167,59 +169,90 @@ pub fn DisplayPointerMenu(
         .size(POINTER_MENU_WIDTH_DP, height_dp)
         .with_pose(pose)
         .layer_priority(layer_rank::DISPLAY);
-    SpatialPanel(modifier, move || {
-        let hovered = hover::hover_modifier(hover::POINTER_MENU);
+    let colors = style.is_3d().then(|| style.colors());
+    key(colors.is_some(), move || {
         let liftable = liftable.clone();
-        Column(
-            Modifier::empty().fill_max_size().then(hovered).background(PANEL_COLOR).rounded_corners(20.0).padding(16.0),
-            ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        if let Some(colors) = colors {
+            SpatialHologram(modifier.clone(), true, colors, HologramStage::NONE, move || {
+                PointerMenuBody(stream, at, liftable.clone(), menu_at, Some(colors));
+            });
+        } else {
+            SpatialPanel(modifier.clone(), move || {
+                PointerMenuBody(stream, at, liftable.clone(), menu_at, None);
+            });
+        }
+    });
+}
+
+#[composable]
+fn PointerMenuBody(
+    stream: u8,
+    at: [f32; 2],
+    liftable: Option<WindowTarget>,
+    menu_at: MutableState<Option<[f32; 2]>>,
+    hologram: Option<cranpose_xr::HologramColors>,
+) {
+    let hovered = hover::hover_modifier(hover::POINTER_MENU);
+    let container = match hologram {
+        Some(_) => Modifier::empty().fill_max_size().then(hovered).padding(16.0),
+        None => Modifier::empty().fill_max_size().then(hovered).background(PANEL_COLOR).rounded_corners(20.0).padding(16.0),
+    };
+    let lift_window = move || {
+        displays().lift_window(stream, at);
+        displays().clear_window_target();
+        menu_at.set(None);
+    };
+    let start_cutout = move || {
+        displays().clear_window_target();
+        crate::cutout::cutouts().start_selecting(stream);
+        menu_at.set(None);
+    };
+    let close_menu = move || {
+        displays().clear_window_target();
+        menu_at.set(None);
+    };
+    // Dark glass backing keeps hologram text readable in front of a bright Mac display.
+    let words = Words { backed: true };
+    Column(container, ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)), move || {
+        if let Some(win) = liftable.clone() {
+            let size_text = format!("{} x {} px", win.size_px[0], win.size_px[1]);
+            if hologram.is_some() {
+                Label(words, win.title, text_style(22.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+                Label(words, size_text, text_style(18.0, MUTED_COLOR, None));
+            } else {
+                Text(win.title, Modifier::empty().fill_max_width(), text_style(22.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+                Text(size_text, Modifier::empty().fill_max_width(), text_style(18.0, MUTED_COLOR, None));
+            }
+            PointerMenuButton("Lift this window", 48.0, 22.0, true, hologram, lift_window);
+        }
+        PointerMenuButton("Cut out", 46.0, 20.0, true, hologram, start_cutout);
+        PointerMenuButton("Close", 42.0, 20.0, false, hologram, close_menu);
+    });
+}
+
+#[composable]
+fn PointerMenuButton(
+    label: &'static str,
+    height: f32,
+    font_size: f32,
+    primary: bool,
+    hologram: Option<cranpose_xr::HologramColors>,
+    on_click: impl Fn() + 'static,
+) {
+    if let Some(colors) = hologram {
+        let color = if primary { colors.chosen } else { colors.glass };
+        GlassButton(label.into(), Modifier::empty().fill_max_width().height(height), color, font_size, on_click);
+    } else {
+        let color = if primary { ACCENT_COLOR } else { KEY_COLOR };
+        Button(
+            Modifier::empty().fill_max_width().height(height).background(color).rounded_corners(12.0),
+            ButtonSpec::default(),
+            on_click,
             move || {
-                if let Some(win) = liftable.clone() {
-                    Text(win.title.clone(), Modifier::empty().fill_max_width(), text_style(22.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                    Text(
-                        format!("{} x {} px", win.size_px[0], win.size_px[1]),
-                        Modifier::empty().fill_max_width(),
-                        text_style(18.0, MUTED_COLOR, None),
-                    );
-                    Button(
-                        Modifier::empty().fill_max_width().height(48.0).background(ACCENT_COLOR).rounded_corners(12.0),
-                        ButtonSpec::default(),
-                        move || {
-                            displays().lift_window(stream, at);
-                            displays().clear_window_target();
-                            menu_at.set(None);
-                        },
-                        || {
-                            Text("Lift this window", Modifier::empty(), text_style(22.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                        },
-                    );
-                }
-                Button(
-                    Modifier::empty().fill_max_width().height(46.0).background(ACCENT_COLOR).rounded_corners(12.0),
-                    ButtonSpec::default(),
-                    move || {
-                        displays().clear_window_target();
-                        crate::cutout::cutouts().start_selecting(stream);
-                        menu_at.set(None);
-                    },
-                    || {
-                        Text("Cut out", Modifier::empty(), text_style(20.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                    },
-                );
-                Button(
-                    Modifier::empty().fill_max_width().height(42.0).background(KEY_COLOR).rounded_corners(12.0),
-                    ButtonSpec::default(),
-                    move || {
-                        displays().clear_window_target();
-                        menu_at.set(None);
-                    },
-                    || {
-                        Text("Close", Modifier::empty(), text_style(20.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                    },
-                );
+                Text(label, Modifier::empty(), text_style(font_size, TEXT_COLOR, Some(FontWeight::BOLD)));
             },
         );
-    });
+    }
 }
 
 /// Non-reactive state shared between a lifted window's `SpatialFrameEffect` and surface callbacks.
