@@ -991,6 +991,100 @@ const GAME_STALL: Duration = Duration::from_secs(3);
 /// A game that sent no frame this long after it connected gives the desktop back too.
 const GAME_LOAD: Duration = Duration::from_secs(90);
 
+/// The game's skybox override state for the frame loop: what the runtime sent, whether the
+/// renderer needs an upload or clear, whether we already logged that it is drawing, and when
+/// `CRANVR_EYE_DUMP` last wrote a skybox frame.
+#[derive(Default)]
+struct SkyboxState {
+    current: Option<GameSkybox>,
+    dirty: bool,
+    drawing: bool,
+    last_dump: Option<Instant>,
+}
+
+impl SkyboxState {
+    fn is_set(&self) -> bool {
+        self.current.is_some()
+    }
+
+    fn set(&mut self, skybox: Option<GameSkybox>) {
+        self.current = skybox;
+        self.dirty = true;
+        self.drawing = false;
+        self.last_dump = None;
+    }
+
+    fn clear(&mut self) {
+        self.set(None);
+    }
+
+    fn on_swapchain(&mut self, id: u64) {
+        if self.current.is_some_and(|s| s.swapchain == id) {
+            self.dirty = true;
+        }
+    }
+
+    fn on_swapchain_gone(&mut self, id: u64) {
+        if self.current.is_some_and(|s| s.swapchain == id) {
+            self.clear();
+        }
+    }
+
+    fn on_game_frame(&mut self) {
+        self.drawing = false;
+    }
+
+    /// Uploads or clears the renderer's skybox texture when the state changed.
+    fn sync(&mut self, swapchains: &Swapchains, renderer: &mut Renderer) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        match self.current {
+            Some(sky) => {
+                let count = sky.layout.face_count();
+                match swapchains.slice(sky.swapchain, sky.first_image, count) {
+                    Some(images) => match renderer.set_skybox(sky.layout, images) {
+                        Ok(()) => info!(
+                            "Game skybox: loaded {:?} ({}x{}, {} face(s))",
+                            sky.layout,
+                            images[0].width(),
+                            images[0].height(),
+                            count
+                        ),
+                        Err(e) => {
+                            warn!("Game skybox: {e}");
+                            renderer.clear_skybox();
+                        }
+                    },
+                    None => {
+                        warn!("Game skybox: swapchain {} lacks {} face(s) at {}", sky.swapchain, count, sky.first_image);
+                        renderer.clear_skybox();
+                    }
+                }
+            }
+            None => {
+                if renderer.has_skybox() {
+                    info!("Game skybox: cleared");
+                }
+                renderer.clear_skybox();
+            }
+        }
+    }
+
+    fn draw(&mut self, renderer: &mut Renderer, buffer: &PixelBuffer, params: &Params, full_range: bool) -> Result<bool, RenderError> {
+        if !self.drawing {
+            self.drawing = true;
+            info!("Game skybox: drawing");
+        }
+        let result = renderer.render_skybox(buffer, params).map(|()| true);
+        if result.as_ref().is_ok_and(|&ok| ok) {
+            eye_check::dump_skybox(&mut self.last_dump, buffer, params.eye_w, params.eye_h, full_range);
+        }
+        result
+    }
+}
+
 /// What the frame loop knows about the game under Wine.
 #[derive(Default)]
 struct Game {
@@ -1015,13 +1109,7 @@ struct Game {
     /// The helper that holds those modes
     unscaled: Option<display_modes::Unscaled>,
     /// The game's skybox override, shown while the game holds no picture
-    skybox: Option<GameSkybox>,
-    /// True after `skybox` changed and before the renderer has loaded or cleared it
-    skybox_dirty: bool,
-    /// True once we logged that we started drawing the current skybox
-    skybox_drawing: bool,
-    /// When the last skybox frame was sent to `CRANVR_EYE_DUMP`
-    last_skybox_dump: Option<Instant>,
+    skybox: SkyboxState,
 }
 
 impl Game {
@@ -1030,7 +1118,7 @@ impl Game {
     fn hides_desktop(&self, frame_now: bool) -> bool {
         frame_now
             || self.connected
-                && (self.skybox.is_some()
+                && (self.skybox.is_set()
                     || match self.last_frame {
                         Some(at) => at.elapsed() < GAME_STALL,
                         None => self.since.is_some_and(|since| since.elapsed() < GAME_LOAD),
@@ -1045,10 +1133,9 @@ impl Game {
     /// host draws no scene of its own and waits for the next frame. With a skybox override set, the
     /// host switches to the skybox after `GAME_IDLE` instead of waiting `GAME_STALL`.
     fn holds_picture(&self) -> bool {
-        let hold = if self.skybox.is_some() { GAME_IDLE } else { GAME_STALL };
+        let hold = if self.skybox.is_set() { GAME_IDLE } else { GAME_STALL };
         self.connected && self.last_frame.is_some_and(|t| t.elapsed() < hold)
     }
-
 
     /// Applies one event. A frame replaces `newest`; the replaced frame goes back to the game.
     fn apply(&mut self, event: GameEvent, newest: &mut Option<GameFrame>, link: &RuntimeLink, sizes: &game_sizes::Sizes, dropped: &mut u32) {
@@ -1061,10 +1148,7 @@ impl Game {
                 status::emit(json!({"type": "game", "connected": true, "name": renderer, "program": self.program}));
                 self.name = renderer;
                 self.swapchains.clear();
-                self.skybox = None;
-                self.skybox_dirty = true;
-                self.skybox_drawing = false;
-                self.last_skybox_dump = None;
+                self.skybox.clear();
                 self.connected = true;
                 self.since = Some(Instant::now());
                 if self.unscale && self.unscaled.is_none() {
@@ -1076,24 +1160,13 @@ impl Game {
             }
             GameEvent::Swapchain { id, images } => {
                 self.swapchains.insert(id, images);
-                if self.skybox.is_some_and(|s| s.swapchain == id) {
-                    self.skybox_dirty = true;
-                }
+                self.skybox.on_swapchain(id);
             }
             GameEvent::SwapchainGone { id } => {
                 self.swapchains.remove(id);
-                if self.skybox.is_some_and(|s| s.swapchain == id) {
-                    self.skybox = None;
-                    self.skybox_dirty = true;
-                    self.skybox_drawing = false;
-                }
+                self.skybox.on_swapchain_gone(id);
             }
-            GameEvent::Skybox(skybox) => {
-                self.skybox = skybox;
-                self.skybox_dirty = true;
-                self.skybox_drawing = false;
-                self.last_skybox_dump = None;
-            }
+            GameEvent::Skybox(skybox) => self.skybox.set(skybox),
             GameEvent::Frame(frame) => {
                 self.delivered += 1;
                 if let Some(old) = newest.replace(frame) {
@@ -1113,10 +1186,7 @@ impl Game {
                 }
                 *newest = None;
                 self.swapchains.clear();
-                self.skybox = None;
-                self.skybox_dirty = true;
-                self.skybox_drawing = false;
-                self.last_skybox_dump = None;
+                self.skybox.clear();
                 self.connected = false;
                 self.since = None;
                 self.eye_watch = Default::default();
@@ -1124,44 +1194,6 @@ impl Game {
                 self.unscaled = None;
                 self.last_frame = None;
             }
-        }
-    }
-}
-
-/// Uploads or clears the renderer's skybox texture when `Game::skybox` changed.
-fn sync_skybox(game: &mut Game, renderer: &mut Renderer) {
-    if !game.skybox_dirty {
-        return;
-    }
-    game.skybox_dirty = false;
-    match game.skybox {
-        Some(sky) => {
-            let count = sky.layout.face_count();
-            match game.swapchains.slice(sky.swapchain, sky.first_image, count) {
-                Some(images) => match renderer.set_skybox(sky.layout, images) {
-                    Ok(()) => info!(
-                        "Game skybox: loaded {:?} ({}x{}, {} face(s))",
-                        sky.layout,
-                        images[0].width(),
-                        images[0].height(),
-                        count
-                    ),
-                    Err(e) => {
-                        warn!("Game skybox: {e}");
-                        renderer.clear_skybox();
-                    }
-                },
-                None => {
-                    warn!("Game skybox: swapchain {} lacks {} face(s) at {}", sky.swapchain, count, sky.first_image);
-                    renderer.clear_skybox();
-                }
-            }
-        }
-        None => {
-            if renderer.has_skybox() {
-                info!("Game skybox: cleared");
-            }
-            renderer.clear_skybox();
         }
     }
 }
@@ -1342,7 +1374,7 @@ fn frame_loop(
     let (mut no_sample, mut no_buffer, mut busy, mut dropped, mut missing, mut paused_frames) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
 
     loop {
-        sync_skybox(&mut game, &mut renderer);
+        game.skybox.sync(&game.swapchains, &mut renderer);
         // While a game runs its frames set the pace. Otherwise the display lock plans the frame,
         // when the link has one: the frame starts at a time that makes it reach the headset's
         // display on its grid. Without a plan the headset's vsync sets the pace.
@@ -1619,10 +1651,10 @@ fn frame_loop(
         if let Some(c) = &capture {
             c.set_running(!game.connected && game_frame.is_none() && !shared.layer.active.load(Ordering::Relaxed));
         }
-        sync_skybox(&mut game, &mut renderer);
+        game.skybox.sync(&game.swapchains, &mut renderer);
         let drawn = match &game_frame {
             Some(frame) => {
-                game.skybox_drawing = false;
+                game.skybox.on_game_frame();
                 let images = (game.swapchains.image(&frame.views[0]), game.swapchains.image(&frame.views[1]));
                 let result = match images {
                     (Some(left), Some(right)) => {
@@ -1672,15 +1704,7 @@ fn frame_loop(
                     params.head_p = [p.x, p.y, p.z, 0.0];
                 }
                 if game.connected && renderer.has_skybox() {
-                    if !game.skybox_drawing {
-                        game.skybox_drawing = true;
-                        info!("Game skybox: drawing");
-                    }
-                    let result = renderer.render_skybox(&buffer, &params).map(|()| true);
-                    if result.as_ref().is_ok_and(|&ok| ok) {
-                        eye_check::dump_skybox(&mut game.last_skybox_dump, &buffer, eye_w, eye_h, stream.full_range);
-                    }
-                    result
+                    game.skybox.draw(&mut renderer, &buffer, &params, stream.full_range)
                 } else {
                 let mut right_ray = None;
                 // cranvr's Quest app draws the controllers itself while it shows the layer
