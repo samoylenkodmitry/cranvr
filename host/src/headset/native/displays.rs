@@ -31,7 +31,7 @@ use cranvr_proto::message::{
 use log::{info, warn};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     thread,
@@ -45,7 +45,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// How often it checks that the added displays still exist
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often lifted window bounds are polled via `CGWindowListCopyWindowInfo` (only while at least
-/// one window is lifted).
+/// one lifted window is shown: its parent display runs or its crop wish is on).
 const WINDOWS_EVERY: Duration = Duration::from_millis(100);
 /// How often it writes what the displays did into the log. `CRANVR_DISPLAYS_LOG_SECS` changes it, so a
 /// test can look at short windows.
@@ -104,12 +104,83 @@ struct LiftedWindows {
     wishes: [Option<DesktopWish>; MAX_WINDOWS as usize],
 }
 
+impl LiftedWindows {
+    fn is_entry_shown(&self, entry: &TrackedWindow, running_displays: &[u8]) -> bool {
+        running_displays.contains(&entry.parent_stream)
+            || window_index(entry.crop_stream)
+                .and_then(|idx| self.wishes[usize::from(idx)])
+                .is_some_and(|w| w.enabled)
+    }
+
+    fn any_shown(&self, running_displays: &[u8]) -> bool {
+        self.entries.iter().any(|entry| self.is_entry_shown(entry, running_displays))
+    }
+
+    /// Reconciles currently shown lifted windows against a fresh `CGWindowListCopyWindowInfo`
+    /// snapshot, leaving hidden windows untouched until they show again.
+    fn apply_poll(&mut self, all: &[window_list::WindowInfo], displays: &[DisplayRect], running_displays: &[u8]) -> Option<Vec<LiftedWindow>> {
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let entries = std::mem::take(&mut self.entries);
+        for mut entry in entries {
+            if !self.is_entry_shown(&entry, running_displays) {
+                kept.push(entry);
+                continue;
+            }
+            match window_list::locate_window(all, entry.window_id, displays, entry.parent_stream) {
+                Some((win, disp, clipped)) => {
+                    let moved_or_resized = entry.parent_stream != disp.stream
+                        || entry.bounds_uv != clipped.bounds_uv
+                        || entry.size_px != clipped.size_px
+                        || entry.points != clipped.points
+                        || entry.title != win.title;
+                    if moved_or_resized {
+                        entry.parent_stream = disp.stream;
+                        entry.bounds_uv = clipped.bounds_uv;
+                        entry.size_px = clipped.size_px;
+                        entry.points = clipped.points;
+                        entry.title.clone_from(&win.title);
+                        entry.pid = win.pid;
+                        info!(
+                            "Native window {} ({:?}): bounds uv=[{:.3},{:.3},{:.3},{:.3}] px={}x{} pts={}x{} on display {}",
+                            entry.window_id,
+                            entry.title,
+                            entry.bounds_uv[0],
+                            entry.bounds_uv[1],
+                            entry.bounds_uv[2],
+                            entry.bounds_uv[3],
+                            entry.size_px[0],
+                            entry.size_px[1],
+                            entry.points[0],
+                            entry.points[1],
+                            entry.parent_stream - DESKTOP_STREAM + 1,
+                        );
+                        changed = true;
+                    }
+                    kept.push(entry);
+                }
+                None => {
+                    info!("Native window {} ({:?}): closed, removing panel", entry.window_id, entry.title);
+                    if let Some(idx) = window_index(entry.crop_stream).map(usize::from) {
+                        self.wishes[idx] = None;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        self.entries = kept;
+        changed.then(|| self.entries.iter().map(TrackedWindow::to_proto).collect())
+    }
+}
+
 /// The displays of one session.
 pub(super) struct Displays {
     base: Options,
     session: Weak<Session>,
     slots: Mutex<Vec<Slot>>,
     windows: Mutex<LiftedWindows>,
+    /// Number of `CGWindowListCopyWindowInfo` polls done by `refresh_windows`
+    window_polls: AtomicU64,
     /// A request to add a display is in progress
     adding: AtomicBool,
     /// What went wrong with the last request, in plain words, until the next request
@@ -137,6 +208,7 @@ impl Displays {
             session: Arc::downgrade(&session),
             slots: Mutex::new(vec![first]),
             windows: Mutex::new(LiftedWindows::default()),
+            window_polls: AtomicU64::new(0),
             adding: AtomicBool::new(false),
             notice: Mutex::new(None),
             retired: Mutex::new(DisplayCounts::default()),
@@ -160,9 +232,24 @@ impl Displays {
     /// The client asks for the video of a display or standalone lifted-window crop stream, or stops it.
     pub(super) fn on_wish(&self, stream: u8, wish: DesktopWish, session: &Session) {
         if display_index(stream).is_some() {
-            match self.slots.lock().unwrap().iter().find(|slot| slot.desktop.stream() == stream) {
-                Some(slot) => slot.desktop.on_wish(wish, session),
-                None => info!("Native displays: the client wishes the video of stream {stream}, and no display has it"),
+            let turned_on = {
+                let slots = self.slots.lock().unwrap();
+                match slots.iter().find(|slot| slot.desktop.stream() == stream) {
+                    Some(slot) => {
+                        let was_wished = slot.desktop.is_display_wished();
+                        slot.desktop.on_wish(wish, session);
+                        wish.enabled && !was_wished
+                    }
+                    None => {
+                        info!("Native displays: the client wishes the video of stream {stream}, and no display has it");
+                        false
+                    }
+                }
+            };
+            if turned_on {
+                // Refresh lifted windows on this display immediately so panels never show stale
+                // bounds for up to WINDOWS_EVERY after returning from hidden state or a game.
+                self.refresh_windows(session, Some(stream));
             }
             return;
         }
@@ -177,12 +264,17 @@ impl Displays {
                 wish.max_width,
                 wish.max_fps
             );
-            let exists = {
+            let (exists, turned_on) = {
                 let mut windows = self.windows.lock().unwrap();
+                let was_enabled = windows.wishes[idx].is_some_and(|w| w.enabled);
                 windows.wishes[idx] = wish.enabled.then_some(wish);
-                windows.entries.iter().any(|w| w.crop_stream == stream)
+                (windows.entries.iter().any(|w| w.crop_stream == stream), wish.enabled && !was_enabled)
             };
-            if !exists {
+            if turned_on && exists {
+                self.refresh_windows(session, None);
+            }
+            let still_exists = self.windows.lock().unwrap().entries.iter().any(|w| w.crop_stream == stream);
+            if !still_exists {
                 session.link.duplex.send_control(&HostMsg::DisplayStream { stream, params: None }).ok();
             }
             self.sync_crops();
@@ -380,63 +472,35 @@ impl Displays {
         }
     }
 
-    /// Polls `CGWindowListCopyWindowInfo` while at least one window is lifted to follow moves,
-    /// resizes, display changes and closed windows. Does nothing when no windows are lifted.
-    fn refresh_windows(&self, session: &Session) {
-        if self.windows.lock().unwrap().entries.is_empty() {
+    fn running_displays(&self, force_parent: Option<u8>) -> Vec<u8> {
+        let mut streams: Vec<u8> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|slot| slot.desktop.is_running() && slot.desktop.is_display_wished())
+            .map(|slot| slot.desktop.stream())
+            .collect();
+        if let Some(stream) = force_parent {
+            if !streams.contains(&stream) {
+                streams.push(stream);
+            }
+        }
+        streams
+    }
+
+    /// Polls `CGWindowListCopyWindowInfo` only while at least one lifted window is shown (its
+    /// parent display runs or its crop wish is on) to follow moves, resizes, display changes and
+    /// closed windows. Makes zero window-list calls while all lifted windows are hidden.
+    fn refresh_windows(&self, session: &Session, force_parent: Option<u8>) {
+        let running = self.running_displays(force_parent);
+        if !self.windows.lock().unwrap().any_shown(&running) {
             return;
         }
+        self.window_polls.fetch_add(1, Ordering::Relaxed);
         let displays = self.display_rects();
         let all = window_list::on_screen_windows();
-        let mut changed = false;
-        let proto = {
-            let mut windows = self.windows.lock().unwrap();
-            let mut kept = Vec::with_capacity(windows.entries.len());
-            for mut entry in std::mem::take(&mut windows.entries) {
-                match window_list::locate_window(&all, entry.window_id, &displays, entry.parent_stream) {
-                    Some((win, disp, clipped)) => {
-                        let moved_or_resized = entry.parent_stream != disp.stream
-                            || entry.bounds_uv != clipped.bounds_uv
-                            || entry.size_px != clipped.size_px
-                            || entry.points != clipped.points
-                            || entry.title != win.title;
-                        if moved_or_resized {
-                            entry.parent_stream = disp.stream;
-                            entry.bounds_uv = clipped.bounds_uv;
-                            entry.size_px = clipped.size_px;
-                            entry.points = clipped.points;
-                            entry.title.clone_from(&win.title);
-                            entry.pid = win.pid;
-                            info!(
-                                "Native window {} ({:?}): bounds uv=[{:.3},{:.3},{:.3},{:.3}] px={}x{} pts={}x{} on display {}",
-                                entry.window_id,
-                                entry.title,
-                                entry.bounds_uv[0],
-                                entry.bounds_uv[1],
-                                entry.bounds_uv[2],
-                                entry.bounds_uv[3],
-                                entry.size_px[0],
-                                entry.size_px[1],
-                                entry.points[0],
-                                entry.points[1],
-                                entry.parent_stream - DESKTOP_STREAM + 1,
-                            );
-                            changed = true;
-                        }
-                        kept.push(entry);
-                    }
-                    None => {
-                        info!("Native window {} ({:?}): closed, removing panel", entry.window_id, entry.title);
-                        if let Some(idx) = window_index(entry.crop_stream).map(usize::from) {
-                            windows.wishes[idx] = None;
-                        }
-                        changed = true;
-                    }
-                }
-            }
-            windows.entries = kept;
-            changed.then(|| windows.entries.iter().map(TrackedWindow::to_proto).collect::<Vec<_>>())
-        };
+        let proto = self.windows.lock().unwrap().apply_poll(&all, &displays, &running);
         if let Some(proto) = proto {
             self.sync_crops();
             session.link.duplex.send_control(&HostMsg::Windows(proto)).ok();
@@ -645,6 +709,7 @@ fn manage(displays: &Displays, session: &Session) {
     let mut list_sent: Option<DisplayList> = None;
     let (mut alive_at, mut windows_at, mut log_at) = (Instant::now(), Instant::now(), Instant::now());
     let mut seen = DisplayCounts::default();
+    let mut seen_polls = 0u64;
     let log_every = log_every();
     let send = |message: &HostMsg| session.link.duplex.send_control(message).ok();
     while !displays.stop.load(Ordering::Relaxed) && !*session.stopped.lock().unwrap() {
@@ -662,7 +727,7 @@ fn manage(displays: &Displays, session: &Session) {
         }
         if windows_at.elapsed() >= WINDOWS_EVERY {
             windows_at = Instant::now();
-            displays.refresh_windows(session);
+            displays.refresh_windows(session, None);
         }
         if alive_at.elapsed() >= ALIVE_EVERY {
             alive_at = Instant::now();
@@ -671,17 +736,24 @@ fn manage(displays: &Displays, session: &Session) {
         if log_at.elapsed() >= log_every {
             log_at = Instant::now();
             let (now, known, shown) = displays.totals();
+            let polls = displays.window_polls.load(Ordering::Relaxed);
             let d = |a: u64, b: u64| a.saturating_sub(b);
             info!(
-                "Native displays: {known} known, {shown} shown, {}; in the last {:.1} s: {} pictures captured, {} encoded, {} sent, {} cursor datagrams sent",
+                "Native displays: {known} known, {shown} shown, {}; in the last {:.1} s: {} pictures captured, {} encoded, {} sent, {} cursor datagrams sent, {} window polls",
                 if game { "a game runs" } else { "no game runs" },
                 log_every.as_secs_f64(),
                 d(now.captured, seen.captured),
                 d(now.encoded, seen.encoded),
                 d(now.sent, seen.sent),
                 d(now.cursors, seen.cursors),
+                d(polls, seen_polls),
             );
             seen = now;
+            seen_polls = polls;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/native_displays.rs"]
+mod tests;

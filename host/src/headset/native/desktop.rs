@@ -246,6 +246,11 @@ impl Desktop {
         self.inner.options.layer.active.load(Ordering::Relaxed)
     }
 
+    /// Whether the client currently wishes this display's own stream.
+    pub(super) fn is_display_wished(&self) -> bool {
+        self.inner.wish.lock().unwrap().is_some_and(|w| w.enabled)
+    }
+
     /// The stream of this display's pictures.
     pub(super) fn stream(&self) -> u8 {
         self.inner.options.stream
