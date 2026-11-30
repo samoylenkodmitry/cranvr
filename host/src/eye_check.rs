@@ -397,13 +397,21 @@ impl Watch {
     /// Whether the next game frame should be checked: about once a second, and never after the
     /// report or after both eyes showed content, so a game that draws both eyes costs no checks.
     pub fn due(&self) -> bool {
-        !self.detector.done && self.last.is_none_or(|last| last.elapsed() >= INTERVAL)
+        self.due_at(Instant::now())
+    }
+
+    fn due_at(&self, now: Instant) -> bool {
+        !self.detector.done && self.last.is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL)
     }
 
     /// Checks the two eyes of a frame (the images and their rects). Returns the symptom once, when it
     /// has held long enough to report.
     pub fn check(&mut self, images: [&PixelBuffer; 2], rects: [[i32; 4]; 2]) -> Option<Symptom> {
-        self.last = Some(Instant::now());
+        self.check_at(images, rects, Instant::now())
+    }
+
+    fn check_at(&mut self, images: [&PixelBuffer; 2], rects: [[i32; 4]; 2], now: Instant) -> Option<Symptom> {
+        self.last = Some(now);
         if let Some(dumps) = dump_queue() {
             // A dump that is still being written skips this check's eyes
             dumps.try_send([(images[0].clone(), rects[0]), (images[1].clone(), rects[1])]).ok();
@@ -692,40 +700,42 @@ mod tests {
         });
         // The new buffer of the right eye holds zeros: an empty slice
         let rects = [[0, 0, 256, 128]; 2];
+        let start = Instant::now();
         let mut watch = Watch::default();
-        assert!(watch.due());
+        assert!(watch.due_at(start));
         let mut reports = 0;
         for check in 1..=8 {
-            if watch.check([&left, &right], rects) == Some(Symptom::RightEye) {
+            if watch.check_at([&left, &right], rects, start + INTERVAL * (check as u32 - 1)) == Some(Symptom::RightEye) {
                 reports += 1;
                 assert_eq!(check, CHECKS_IN_A_ROW as usize);
             }
         }
         assert_eq!(reports, 1);
         // After the report no frame is due
-        assert!(!watch.due());
+        assert!(!watch.due_at(start + INTERVAL * 100));
     }
 
     #[test]
     fn a_watch_with_two_lit_eyes_stays_quiet_and_waits_between_checks() {
         let mut both = PixelBuffer::new_bgra(64, 64).expect("buffer");
         both.with_bgra_mut(|data, _| data.fill(255));
+        let start = Instant::now();
         let mut watch = Watch::default();
-        assert!(watch.due());
-        assert_eq!(watch.check([&both, &both], [[0, 0, 64, 64]; 2]), None);
+        assert!(watch.due_at(start));
+        assert_eq!(watch.check_at([&both, &both], [[0, 0, 64, 64]; 2], start), None);
         // Both eyes showed content: the run needs no more checks
-        assert!(!watch.due());
+        assert!(!watch.due_at(start + INTERVAL * 100));
     }
 
     #[test]
     fn a_watch_waits_between_checks_while_the_eyes_are_dark() {
         let dark = PixelBuffer::new_bgra(64, 64).expect("buffer");
+        let start = Instant::now();
         let mut watch = Watch::default();
-        assert!(watch.due());
-        assert_eq!(watch.check([&dark, &dark], [[0, 0, 64, 64]; 2]), None);
+        assert!(watch.due_at(start));
+        assert_eq!(watch.check_at([&dark, &dark], [[0, 0, 64, 64]; 2], start), None);
         // The clock gates the next check
-        assert!(!watch.due());
-        watch.last = Some(Instant::now() - INTERVAL);
-        assert!(watch.due());
+        assert!(!watch.due_at(start + INTERVAL - Duration::from_millis(1)));
+        assert!(watch.due_at(start + INTERVAL));
     }
 }

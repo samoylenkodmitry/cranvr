@@ -53,8 +53,9 @@ fn start(name: &str) -> (Arc<RuntimeLink>, mpsc::Receiver<GameEvent>, Receiver<O
 
 #[test]
 fn the_messages_reach_the_headset_in_order_and_the_screen_survives_a_session_restart() {
-    let (link, _events, screens) = start("restart");
+    let (link, events, screens) = start("restart");
     let mut runtime = connect(&link);
+    assert!(matches!(events.recv_timeout(Duration::from_secs(2)), Ok(GameEvent::Connected { .. })));
     runtime.write_all(&mailbox("game/interstitials", BEGIN)).unwrap();
     let shown = next(&screens).expect("the load shows");
     assert_eq!(shown.loading.as_deref(), Some("LOADING"));
@@ -62,7 +63,7 @@ fn the_messages_reach_the_headset_in_order_and_the_screen_survives_a_session_res
     // OpenComposite ends its first session at the game's first frame and makes a new one at once
     runtime.write_all(&message(msg::TEARDOWN, &[])).unwrap();
     drop(runtime);
-    std::thread::sleep(Duration::from_millis(30));
+    assert!(matches!(events.recv_timeout(Duration::from_secs(2)), Ok(GameEvent::Disconnected)));
     let mut runtime = connect(&link);
     runtime.write_all(&mailbox("game/interstitials", MESSAGE)).unwrap();
     let shown = next(&screens).expect("the load shows with its message");
@@ -83,8 +84,8 @@ fn the_screen_hides_when_the_game_is_gone() {
     runtime.write_all(&mailbox("game/interstitials", MESSAGE)).unwrap();
     assert!(next(&screens).is_some());
     assert!(next(&screens).is_some_and(|shown| shown.message.is_some()));
-    drop(runtime);
     let gone = std::time::Instant::now();
+    drop(runtime);
     assert_eq!(next(&screens), None, "nothing shows once the game is gone");
     assert!(gone.elapsed() >= SCREEN_AFTER_DISCONNECT, "the screen waited for a new session");
 }

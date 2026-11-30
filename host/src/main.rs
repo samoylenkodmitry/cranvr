@@ -1116,25 +1116,37 @@ impl Game {
     /// Whether the game hides the desktop: while it sends frames, while it has a skybox override,
     /// and while it loads.
     fn hides_desktop(&self, frame_now: bool) -> bool {
+        self.hides_desktop_at(frame_now, Instant::now())
+    }
+
+    fn hides_desktop_at(&self, frame_now: bool, now: Instant) -> bool {
         frame_now
             || self.connected
                 && (self.skybox.is_set()
                     || match self.last_frame {
-                        Some(at) => at.elapsed() < GAME_STALL,
-                        None => self.since.is_some_and(|since| since.elapsed() < GAME_LOAD),
+                        Some(at) => now.saturating_duration_since(at) < GAME_STALL,
+                        None => self.since.is_some_and(|since| now.saturating_duration_since(since) < GAME_LOAD),
                     })
     }
 
     fn active(&self) -> bool {
-        self.connected && self.last_frame.is_some_and(|t| t.elapsed() < GAME_IDLE)
+        self.active_at(Instant::now())
+    }
+
+    fn active_at(&self, now: Instant) -> bool {
+        self.connected && self.last_frame.is_some_and(|t| now.saturating_duration_since(t) < GAME_IDLE)
     }
 
     /// Whether the game's last picture stays on the headset: the game sent a frame lately, so the
     /// host draws no scene of its own and waits for the next frame. With a skybox override set, the
     /// host switches to the skybox after `GAME_IDLE` instead of waiting `GAME_STALL`.
     fn holds_picture(&self) -> bool {
+        self.holds_picture_at(Instant::now())
+    }
+
+    fn holds_picture_at(&self, now: Instant) -> bool {
         let hold = if self.skybox.is_set() { GAME_IDLE } else { GAME_STALL };
-        self.connected && self.last_frame.is_some_and(|t| t.elapsed() < hold)
+        self.connected && self.last_frame.is_some_and(|t| now.saturating_duration_since(t) < hold)
     }
 
     /// Applies one event. A frame replaces `newest`; the replaced frame goes back to the game.
@@ -2107,34 +2119,38 @@ mod tests {
 
     #[test]
     fn a_stalled_game_gives_the_desktop_back() {
-        let ago = |s: u64| Instant::now() - Duration::from_secs(s);
+        let base = Instant::now();
+        let now = base + Duration::from_secs(120);
+        let ago = |s: u64| now - Duration::from_secs(s);
         let game = |since: u64, last: Option<u64>| Game { connected: true, since: Some(ago(since)), last_frame: last.map(ago), ..Default::default() };
         // loading, running, a frame now
-        assert!(game(10, None).hides_desktop(false));
-        assert!(game(60, Some(1)).hides_desktop(false));
-        assert!(game(60, Some(30)).hides_desktop(true));
+        assert!(game(10, None).hides_desktop_at(false, now));
+        assert!(game(60, Some(1)).hides_desktop_at(false, now));
+        assert!(game(60, Some(30)).hides_desktop_at(true, now));
         // stalled after frames, or no frame long after it connected
-        assert!(!game(60, Some(5)).hides_desktop(false));
-        assert!(!game(120, None).hides_desktop(false));
-        assert!(!Game::default().hides_desktop(false));
+        assert!(!game(60, Some(5)).hides_desktop_at(false, now));
+        assert!(!game(120, None).hides_desktop_at(false, now));
+        assert!(!Game::default().hides_desktop_at(false, now));
     }
 
     #[test]
     fn a_game_that_stalls_holds_the_headsets_picture_until_it_gives_the_desktop_back() {
-        let ago = |ms: u64| Instant::now() - Duration::from_millis(ms);
+        let base = Instant::now();
+        let now = base + Duration::from_secs(10);
+        let ago = |ms: u64| now - Duration::from_millis(ms);
         let game = |connected: bool, last: Option<u64>| Game { connected, last_frame: last.map(ago), ..Default::default() };
         // A frame came lately: the game runs
-        assert!(game(true, Some(100)).active() && game(true, Some(100)).holds_picture());
+        assert!(game(true, Some(100)).active_at(now) && game(true, Some(100)).holds_picture_at(now));
         // No frame for a second, as while a level loads: the stats do not count it as running,
         // and the headset keeps the last picture, with no scene of the host's own
-        assert!(!game(true, Some(1000)).active());
-        assert!(game(true, Some(1000)).holds_picture());
+        assert!(!game(true, Some(1000)).active_at(now));
+        assert!(game(true, Some(1000)).holds_picture_at(now));
         // The picture and the hidden desktop end at the same time
-        assert!(!game(true, Some(3500)).holds_picture());
-        assert_eq!(game(true, Some(1000)).hides_desktop(false), game(true, Some(1000)).holds_picture());
-        assert_eq!(game(true, Some(3500)).hides_desktop(false), game(true, Some(3500)).holds_picture());
+        assert!(!game(true, Some(3500)).holds_picture_at(now));
+        assert_eq!(game(true, Some(1000)).hides_desktop_at(false, now), game(true, Some(1000)).holds_picture_at(now));
+        assert_eq!(game(true, Some(3500)).hides_desktop_at(false, now), game(true, Some(3500)).holds_picture_at(now));
         // A game that has not sent a frame, or is gone, holds nothing
-        assert!(!game(true, None).holds_picture());
-        assert!(!game(false, Some(100)).holds_picture());
+        assert!(!game(true, None).holds_picture_at(now));
+        assert!(!game(false, Some(100)).holds_picture_at(now));
     }
 }

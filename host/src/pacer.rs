@@ -25,7 +25,11 @@ pub struct Pacer {
 
 impl Pacer {
     pub fn new(fps: f32) -> Self {
-        Self { budget: 1.0, last: Instant::now(), fps, ready: READY }
+        Self::new_at(fps, Instant::now())
+    }
+
+    fn new_at(fps: f32, now: Instant) -> Self {
+        Self { budget: 1.0, last: now, fps, ready: READY }
     }
 
     /// Lets a frame draw when the budget holds this share of it, up to 1. A client that sends one
@@ -38,25 +42,36 @@ impl Pacer {
     }
 
     pub fn set_fps(&mut self, fps: f32) {
-        self.refill();
+        self.set_fps_at(fps, Instant::now());
+    }
+
+    fn set_fps_at(&mut self, fps: f32, now: Instant) {
+        self.refill_at(now);
         self.fps = fps;
     }
 
     /// Whether a frame may draw now.
     pub fn ready(&mut self) -> bool {
-        self.refill();
+        self.ready_at(Instant::now())
+    }
+
+    fn ready_at(&mut self, now: Instant) -> bool {
+        self.refill_at(now);
         self.budget >= self.ready
     }
 
     /// Takes one frame from the budget.
     pub fn spend(&mut self) {
-        self.refill();
+        self.spend_at(Instant::now());
+    }
+
+    fn spend_at(&mut self, now: Instant) {
+        self.refill_at(now);
         self.budget -= 1.0;
     }
 
-    fn refill(&mut self) {
-        let now = Instant::now();
-        self.budget = (self.budget + (now - self.last).as_secs_f32() * self.fps).min(CAP);
+    fn refill_at(&mut self, now: Instant) {
+        self.budget = (self.budget + now.saturating_duration_since(self.last).as_secs_f32() * self.fps).min(CAP);
         self.last = now;
     }
 }

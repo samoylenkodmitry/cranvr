@@ -1,12 +1,15 @@
 use super::*;
-use crate::headset::native::{start, Config};
+use crate::headset::{
+    native::{start, Config},
+    Event,
+};
 use cranvr_common::foveation::FoveationConfig;
 use cranvr_proto::{
     link::{ClientLink, Incoming},
     message::{ClientCaps, HostWishes, Views},
     wire::{Codec, Fov, Pose},
 };
-use std::{net::TcpListener, sync::mpsc::channel};
+use std::{net::TcpListener, sync::mpsc::channel, time::Instant};
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -44,7 +47,7 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
             slices: 1,
         },
     };
-    let (_headset, _events) = start(config).unwrap();
+    let (_headset, mut events) = start(config).unwrap();
     let caps = ClientCaps {
         name: "Test headset".into(),
         eye_size: [2064, 2208],
@@ -69,6 +72,12 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
             }
         })
     });
+    // `audio::attach` runs before the session emits `Event::Connected`, so wait for that instead of
+    // retrying `send` on a short timeout (which could send a second copy under CPU load).
+    let connected = Instant::now() + Duration::from_secs(10);
+    while !matches!(events.next(Duration::from_millis(50)), Ok(Event::Connected { .. })) {
+        assert!(Instant::now() < connected, "the host did not attach the audio session");
+    }
 
     // 1000 frames: four datagrams of 240 frames and one of 40. The frames count up, so the test
     // sees their order.
@@ -77,25 +86,17 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
         pcm.extend(i.to_le_bytes());
         pcm.extend((i + 1000).to_le_bytes());
     }
-    // The session attaches after the handshake: wait until it takes the sound
+    send(&pcm);
     let mut got = Vec::new();
-    for _ in 0..100 {
-        send(&pcm);
-        while let Ok(audio) = heard.recv_timeout(Duration::from_millis(100)) {
-            got.push(audio);
-            if got.len() == 5 {
-                break;
-            }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while got.len() < 5 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match heard.recv_timeout(left) {
+            Ok(audio) => got.push(audio),
+            Err(_) => break,
         }
-        if !got.is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
     }
-    // UDP on loopback may lose a datagram on a busy machine; the rest still has to be in order
-    while let Ok(audio) = heard.recv_timeout(Duration::from_millis(300)) {
-        got.push(audio);
-    }
+    assert!(heard.recv_timeout(Duration::from_millis(150)).is_err(), "no extra datagram");
     assert_eq!(got.len(), 5, "{} datagrams", got.len());
     let sizes: Vec<usize> = got.iter().map(|a| a.pcm.len()).collect();
     assert_eq!(sizes, vec![960, 960, 960, 960, 160]);
