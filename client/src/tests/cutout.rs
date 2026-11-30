@@ -108,10 +108,7 @@ fn cutout_store_round_trip_decodes_png_and_manages_lifecycle() {
 }
 
 #[test]
-fn zoomed_crop_remaps_overlay_polygon_and_concentric_overlay_preserves_angle() {
-    let mapped = map_polygon_to_source_rect(&[[0.0, 0.0], [1.0, 0.5], [0.5, 1.0]], Some([0.25, 0.25, 0.75, 0.75]));
-    assert_eq!(mapped, vec![[0.25, 0.25], [0.75, 0.5], [0.5, 0.75]]);
-
+fn concentric_overlay_preserves_angle() {
     let (w, r) = overlay_geometry(3.0, Some(1.5), 0.006);
     let r = r.expect("curved inner radius");
     assert!((r - 1.494).abs() < 1e-5);

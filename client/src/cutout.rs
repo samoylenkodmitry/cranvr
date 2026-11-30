@@ -6,7 +6,7 @@
 //! replies (`HostMsg::ScreenCutout`), this module decodes the PNG into a Cranpose [`ImageBitmap`]
 //! and exposes the floating piece for [`crate::cutout_panel`].
 
-use crate::loupe;
+use crate::display_panel;
 use cranpose::prelude::ImageBitmap;
 use cranpose_xr::Pose;
 use cranvr_proto::message::{CutoutImage, CutoutRequest, MAX_CUTOUT_POINTS};
@@ -234,7 +234,7 @@ pub fn spawn_pose_and_width(
     bounds_uv: [f32; 4],
 ) -> (Pose, f32) {
     let center = [(bounds_uv[0] + bounds_uv[2]) * 0.5, (bounds_uv[1] + bounds_uv[3]) * 0.5];
-    let pose = loupe::surface_point_pose(panel_pose, panel_size_m, center, curve_radius, CUTOUT_SPAWN_LIFT_M);
+    let pose = display_panel::surface_point_pose(panel_pose, panel_size_m, center, curve_radius, CUTOUT_SPAWN_LIFT_M);
     let raw_w = (bounds_uv[2] - bounds_uv[0]).abs() * panel_size_m[0];
     let raw_h = ((bounds_uv[3] - bounds_uv[1]).abs() * panel_size_m[1]).max(1e-4);
     let aspect = (raw_w / raw_h).max(0.15);
@@ -273,20 +273,6 @@ pub fn cutout_on_launch() -> Option<FinishedSelection> {
     }
     let bounds_uv = bounds_of(&poly)?;
     Some(FinishedSelection { polygon_uv: poly, bounds_uv })
-}
-
-/// Maps normalized coordinates on a panel showing `source_rect` (for example while Zoom mode is
-/// active) into full-display normalized UV coordinates.
-pub fn map_polygon_to_source_rect(polygon_uv: &[[f32; 2]], source_rect: Option<[f32; 4]>) -> Vec<[f32; 2]> {
-    let Some([u0, v0, u1, v1]) = source_rect else {
-        return polygon_uv.to_vec();
-    };
-    let du = (u1 - u0).max(0.0);
-    let dv = (v1 - v0).max(0.0);
-    polygon_uv
-        .iter()
-        .map(|&[u, v]| [(u0 + u * du).clamp(0.0, 1.0), (v0 + v * dv).clamp(0.0, 1.0)])
-        .collect()
 }
 
 /// Concentric cylinder radius and arc width for an overlay panel lifted `lift_m` inward in front

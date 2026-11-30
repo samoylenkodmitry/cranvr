@@ -16,10 +16,9 @@
 
 use crate::{
     display_filter::{self, DisplayFilter},
-    display_panel::{lean_of, stick_lean, surface_size, RESIZE_SPEED, WIDTH_RANGE},
+    display_panel::{lean_of, stick_lean, surface_point_pose, surface_size, RESIZE_SPEED, WIDTH_RANGE},
     displays::{displays, PointerSurface},
     hover, launch,
-    loupe::LoupeMode,
     panel_layout::layer_rank,
     ui::{text_style, ACCENT_COLOR, KEY_COLOR, MUTED_COLOR, PANEL_COLOR, TEXT_COLOR},
 };
@@ -86,7 +85,7 @@ pub fn pointer_menu_pose(panel_pose: &Pose, panel_size_m: [f32; 2], curve_radius
         if panel_size_m[0] > 1e-4 { local_x / panel_size_m[0] + 0.5 } else { 0.5 },
         if panel_size_m[1] > 1e-4 { 0.5 - local_y / panel_size_m[1] } else { 0.5 },
     ];
-    crate::loupe::surface_point_pose(panel_pose, panel_size_m, clamped_uv, curve_radius, POINTER_MENU_LIFT_M)
+    surface_point_pose(panel_pose, panel_size_m, clamped_uv, curve_radius, POINTER_MENU_LIFT_M)
 }
 
 /// Optional launch extra `lift_window` (`U,V`) for automated desk headset proofs: lifts the window
@@ -145,7 +144,6 @@ pub fn DisplayPointerMenu(
     panel_size_m: [f32; 2],
     curve_radius: Option<f32>,
     menu_at: MutableState<Option<[f32; 2]>>,
-    loupe_mode: MutableState<LoupeMode>,
 ) {
     let Some(at) = menu_at.get() else {
         return;
@@ -163,13 +161,12 @@ pub fn DisplayPointerMenu(
     });
     let current_target = target.get();
     let liftable = offers_lift(current_target.as_ref(), stream).then_some(current_target).flatten();
-    let height_dp = if liftable.is_some() { 324.0 } else { 212.0 };
+    let height_dp = if liftable.is_some() { 270.0 } else { 158.0 };
     let pose = pointer_menu_pose(&panel_pose, panel_size_m, curve_radius, at);
     let modifier = SubspaceModifier::new()
         .size(POINTER_MENU_WIDTH_DP, height_dp)
         .with_pose(pose)
         .layer_priority(layer_rank::DISPLAY);
-    let current_loupe = loupe_mode.get();
     SpatialPanel(modifier, move || {
         let hovered = hover::hover_modifier(hover::POINTER_MENU);
         let liftable = liftable.clone();
@@ -197,42 +194,6 @@ pub fn DisplayPointerMenu(
                         },
                     );
                 }
-                Row(
-                    Modifier::empty().fill_max_width().height(46.0),
-                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                    move || {
-                        Button(
-                            Modifier::empty()
-                                .weight(1.0)
-                                .fill_max_height()
-                                .background(if current_loupe == LoupeMode::Loupe { ACCENT_COLOR } else { KEY_COLOR })
-                                .rounded_corners(12.0),
-                            ButtonSpec::default(),
-                            move || {
-                                loupe_mode.set(loupe_mode.get_non_reactive().toggle_loupe());
-                                menu_at.set(None);
-                            },
-                            || {
-                                Text("Loupe", Modifier::empty(), text_style(20.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                            },
-                        );
-                        Button(
-                            Modifier::empty()
-                                .weight(1.0)
-                                .fill_max_height()
-                                .background(if current_loupe == LoupeMode::Zoom { ACCENT_COLOR } else { KEY_COLOR })
-                                .rounded_corners(12.0),
-                            ButtonSpec::default(),
-                            move || {
-                                loupe_mode.set(loupe_mode.get_non_reactive().toggle_zoom());
-                                menu_at.set(None);
-                            },
-                            || {
-                                Text("Zoom", Modifier::empty(), text_style(20.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                            },
-                        );
-                    },
-                );
                 Button(
                     Modifier::empty().fill_max_width().height(46.0).background(ACCENT_COLOR).rounded_corners(12.0),
                     ButtonSpec::default(),

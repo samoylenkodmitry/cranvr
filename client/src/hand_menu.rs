@@ -260,8 +260,6 @@ pub struct HandState {
     pub looking: MutableState<bool>,
     /// Counts up at each press on Recenter: the room's panels compose again around the head
     pub recenter: MutableState<u32>,
-    /// Display magnification mode (Off, Loupe, or Zoom)
-    pub loupe: MutableState<crate::loupe::LoupeMode>,
     /// Per-display room width and curve choice, saved per panel
     pub shapes: MutableState<[crate::display_panel::DisplayShape; crate::displays::SLOTS]>,
 }
@@ -567,7 +565,6 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
         pages: &listed,
         costs: true,
         recording: recorded.as_ref(),
-        loupe: state.loupe.get(),
         shapes: state.shapes.get(),
         cutouts: &cutouts_now,
         cutout_notice: note_now.as_deref(),
@@ -731,16 +728,6 @@ pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<Mutab
                 hub().open_page(id);
                 state.menu_open.set(false);
             }
-        }
-        MenuAction::ToggleLoupe => {
-            let next = state.loupe.get_non_reactive().toggle_loupe();
-            log::info!("the hand menu sets display magnification to {next:?}");
-            state.loupe.set(next);
-        }
-        MenuAction::ToggleZoom => {
-            let next = state.loupe.get_non_reactive().toggle_zoom();
-            log::info!("the hand menu sets display magnification to {next:?}");
-            state.loupe.set(next);
         }
         MenuAction::DropWindow(window_id) => {
             displays().drop_window(window_id);

@@ -14,18 +14,17 @@
 # Usage: scripts/sharpness/headset-check.sh SERIAL WORKDIR CAPTURES CASE...
 #   CAPTURES  a folder for the captures that pass capture-check.py, or `-` to delete every capture
 #   CASE      WIDTH,DISTANCE in meters, then `:PIXELS` for the widest picture to ask for, then
-#             any of `+2x`, `+flat`, `+curve`, `+side`, `+loupe`, `+zoom`, `+hidden`, `+window-base`,
+#             any of `+2x`, `+flat`, `+curve`, `+side`, `+hidden`, `+window-base`,
 #             `+window`, `+window-crop`, `+window-hidden` in any order: `+2x` draws the pattern at
 #             macOS 2x HiDPI scale (`pattern.swift --scale 2`); `+flat`/`+curve` force a flat quad
 #             or a curved cylinder; `+side` measures the side of the panel at u = 0.90
-#             (`pattern.swift --side`, `display_look_u=0.9`); `+loupe` or `+zoom` turns on the
-#             magnifying loupe or zoom in place (at u = 0.9 with `+side`, else at the middle);
+#             (`pattern.swift --side`, `display_look_u=0.9`);
 #             `+hidden` launches with no display shown to check hidden cost; `+window-*` tests a
 #             1600 x 1000 window unlifted, lifted (shared swapchain), lifted with parent display
 #             hidden (standalone crop stream) or lifted and hidden (zero cost). Optional `@`
 #             followed by compositor filters (`display_filters`, client/src/display_filter.rs), such
-#             as 1.6,1.5 (the panel's default size and distance), 1.6,1.5+2x, 1.6,1.5+loupe,
-#             1.6,1.5+window, 3.0,1.5+curve+side, 3.0,1.5+curve+side+loupe, 3.0,1.5+curve+zoom,
+#             as 1.6,1.5 (the panel's default size and distance), 1.6,1.5+2x,
+#             1.6,1.5+window, 3.0,1.5+curve+side,
 #             3.0,1.5:2560 or 1.6,1.5@pentagon. A filter is `none` or the words `pentagon`, `normal`
 #             and `quality` joined by `+`. Several filters joined by `/` show in turn in one start
 #             of the client, 6 s each after a first step of the first filter, such as
@@ -72,22 +71,15 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 swift ${here}/pattern.swift ${work}/pattern > /dev/null || exit 1
-need_2x_pattern=0 need_loupe_pattern=0 need_side_pattern=0 need_window_pattern=0
+need_2x_pattern=0 need_side_pattern=0 need_window_pattern=0
 for case in ${cases}; do
     case_spec=+${case%%@*}+
     [[ ${case_spec} == *+2x+* ]] && need_2x_pattern=1
-    if [[ ${case_spec} == *+side+* ]]; then
-        need_side_pattern=1
-    elif [[ ${case_spec} == *+loupe+* || ${case_spec} == *+zoom+* ]]; then
-        need_loupe_pattern=1
-    fi
+    [[ ${case_spec} == *+side+* ]] && need_side_pattern=1
     [[ ${case_spec} == *+window+* || ${case_spec} == *+window-base+* || ${case_spec} == *+window-crop+* || ${case_spec} == *+window-hidden+* ]] && need_window_pattern=1
 done
 if (( need_2x_pattern )); then
     swift ${here}/pattern.swift ${work}/pattern-2x --scale 2 > /dev/null || exit 1
-fi
-if (( need_loupe_pattern )); then
-    swift ${here}/pattern.swift ${work}/pattern-loupe --loupe > /dev/null || exit 1
 fi
 if (( need_side_pattern )); then
     swift ${here}/pattern.swift ${work}/pattern-side --side > /dev/null || exit 1
@@ -178,12 +170,11 @@ for case in ${cases}; do
     filters=(); [[ ${case} == *@* ]] && filters=(${(s:/:)${case##*@}})
     parts=(${(s:+:)spec})
     base=${parts[1]}
-    hidpi="" loupe_mode="" curve_mode="" window_mode="" side_mode=0 hidden_mode=0
+    hidpi="" curve_mode="" window_mode="" side_mode=0 hidden_mode=0
     tags=()
     for mod in ${parts[2,-1]}; do
         case ${mod} in
             2x) hidpi=2x; tags+=(2x) ;;
-            loupe|zoom) loupe_mode=${mod}; tags+=(${mod}) ;;
             flat) curve_mode=off; tags+=(flat) ;;
             curve) curve_mode=on; tags+=(curve) ;;
             side) side_mode=1; tags+=(side) ;;
@@ -201,19 +192,11 @@ for case in ${cases}; do
     shown_panels=display1
     extras=()
     [[ -n ${curve_mode} ]] && extras+=(--es display_curve ${curve_mode})
-    gaze_u=0.5
     if (( side_mode )); then
         pat_dir=${work}/pattern-side
-        gaze_u=0.9
-        extras+=(--es display_look_u ${gaze_u})
+        extras+=(--es display_look_u 0.9)
     fi
-    if [[ ${loupe_mode} == loupe ]]; then
-        (( side_mode )) || pat_dir=${work}/pattern-loupe
-        extras+=(--es loupe on --es loupe_gaze ${gaze_u},0.5)
-    elif [[ ${loupe_mode} == zoom ]]; then
-        (( side_mode )) || pat_dir=${work}/pattern-loupe
-        extras+=(--es loupe zoom --es loupe_gaze ${gaze_u},0.5)
-    elif [[ ${window_mode} == window-base ]]; then
+    if [[ ${window_mode} == window-base ]]; then
         pat_dir=${work}/pattern-window
     elif [[ ${window_mode} == window ]]; then
         pat_dir=${work}/pattern-window
@@ -282,10 +265,6 @@ for case in ${cases}; do
         grep -E "Native display 1: capturing" ${host_log} | tail -1 | sed -E 's/.*capturing/  host: capturing/'
         ${adb_cmd} logcat -d -v time -s VrApi Cranpose > ${work}/${name}-logcat.txt
         grep -E "display 1: " ${work}/${name}-logcat.txt | tail -1 | sed -E 's/.*cranvr_client::display_panel: /  client: /'
-        if [[ ${loupe_mode} == loupe ]]; then
-            loupe_comps=$(grep -c "loupe: composed" ${work}/${name}-logcat.txt)
-            print "  client: loupe composed ${loupe_comps} time(s)"
-        fi
         (( ${#measures} )) && wait ${measures}
         for shot in ${shots}; do
             cat ${work}/${shot}.txt
@@ -345,10 +324,6 @@ for case in ${cases}; do
     if [[ -n ${window_mode} ]]; then
         ${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -E "window panel [0-9]+ " | tail -1 | sed -E 's/.*window_panel: /  client: /'
         grep -E "Native window [0-9]+ " ${host_log} | tail -2 | sed -E 's/.*Native window/  host: Native window/'
-    fi
-    if [[ ${loupe_mode} == loupe ]]; then
-        loupe_comps=$(${adb_cmd} logcat -d -s Cranpose 2> /dev/null | grep -c "loupe: composed")
-        print "  client: loupe composed ${loupe_comps} time(s)"
     fi
     measure ${shot} ${pat_dir}
     grep -E "Native display 1: capturing" ${host_log} | tail -1 | sed -E 's/.*capturing/  host: capturing/'

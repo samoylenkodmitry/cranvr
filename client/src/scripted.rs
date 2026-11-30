@@ -487,7 +487,7 @@ fn desktop_pointers(pitch: f32) {
     let panel = head.then(&Pose::at([0.0, 0.0, -1.0])).then(&start);
     // The picture is 16 by 9, as a Mac's display is
     let size_m = [width, width * 9.0 / 16.0];
-    let on_panel = |u: f32, v: f32| crate::loupe::surface_point_pose(&panel, size_m, [u, v], curve_radius, 0.0).position;
+    let on_panel = |u: f32, v: f32| crate::display_panel::surface_point_pose(&panel, size_m, [u, v], curve_radius, 0.0).position;
     let hand_at = |x: f32| head.then(&Pose::at([x, -0.35, -0.3])).position;
     let rest = ScriptedButtons::default();
     let hold = |controller: ScriptedController, steps: &[(Duration, ScriptedButtons)]| steps.iter().fold(controller, |c, (length, buttons)| c.holding(*length, *buttons));
@@ -538,7 +538,7 @@ fn curve_click_pointer(uv: [f32; 2]) {
     let (start, width, curve_radius) = crate::display_panel::start_panel();
     let panel = Pose::at([0.0, 0.0, -1.0]).then(&start);
     let size_m = [width, width * 9.0 / 16.0];
-    let target = crate::loupe::surface_point_pose(&panel, size_m, uv, curve_radius, 0.0).position;
+    let target = crate::display_panel::surface_point_pose(&panel, size_m, uv, curve_radius, 0.0).position;
     let origin = [0.0, -0.25, -0.2];
     let rest = ScriptedButtons::default();
     let pull = ScriptedButtons { trigger: 1.0, ..rest };
@@ -566,7 +566,7 @@ fn empty_menu_height() -> f32 {
     use crate::{displays::DisplaysView, menu_place::MenuPlace, panel_layout::Layout};
     let layout = Layout::default();
     let displays = DisplaysView::default();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &[], costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off, shapes: Default::default(), cutouts: &[], cutout_notice: None };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &[], costs: true, recording: None, shapes: Default::default(), cutouts: &[], cutout_notice: None };
     menu_model::height(&menu_model::rows(&input), crate::hub::hub().console().interface)
 }
 
@@ -910,7 +910,7 @@ fn pages_script(menu: &crate::console::Menu) -> Option<ScriptedController> {
     let pages = menu.listed();
     let layout = Layout::default();
     let displays_view = displays().menu_view();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off, shapes: Default::default(), cutouts: &[], cutout_notice: None };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: None, shapes: Default::default(), cutouts: &[], cutout_notice: None };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, local.interface);
     // The place of the button of the page `index` in the hand menu
@@ -1028,7 +1028,7 @@ fn ui3d_script(menu: &crate::console::Menu) -> Option<ScriptedController> {
     let pages = menu.listed();
     let layout = Layout::default();
     let displays_view = displays().menu_view();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: true, recording: None, loupe: crate::loupe::LoupeMode::Off, shapes: Default::default(), cutouts: &[], cutout_notice: None };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: true, recording: None, shapes: Default::default(), cutouts: &[], cutout_notice: None };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, local.interface);
     // The left controller holds the menu at its usual distance (`UI3D_LEFT_AT`)
@@ -1130,7 +1130,7 @@ fn record_row_script(menu: &crate::console::Menu) -> Option<ScriptedController> 
     // The row's button in the menu of the Mac's state `state`: the row is taller while a recording
     // runs, and the menu with it
     let button = |state: &Recording| {
-        let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: Some(state), loupe: crate::loupe::LoupeMode::Off, shapes: Default::default(), cutouts: &[], cutout_notice: None };
+        let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: Some(state), shapes: Default::default(), cutouts: &[], cutout_notice: None };
         let rows = menu_model::rows(&input);
         let height = menu_model::height(&rows, Interface::Flat);
         let [x, y] = menu_model::button_center(&rows, menu_model::MenuAction::ToggleRecording, Interface::Flat)?;

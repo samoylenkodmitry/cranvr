@@ -35,17 +35,13 @@ pub enum Action {
     Recenter,
     /// Opens or closes the Mac keyboard while streaming, or the address field while no link runs.
     Keyboard,
-    /// Shows or hides the magnifying loupe over a Mac display.
-    Loupe,
-    /// Zooms the Mac display panel in place to half of the display.
-    Zoom,
-    /// Opens the display panel's pointer menu at the ray, with "Lift this window".
+    /// Opens the display panel's pointer menu at the ray, with "Lift this window" and "Cut out".
     PanelMenu,
     Nothing,
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 11] = [
         Action::LeftClick,
         Action::RightClick,
         Action::MiddleClick,
@@ -55,8 +51,6 @@ impl Action {
         Action::Console,
         Action::Recenter,
         Action::Keyboard,
-        Action::Loupe,
-        Action::Zoom,
         Action::PanelMenu,
         Action::Nothing,
     ];
@@ -73,8 +67,6 @@ impl Action {
             Action::Console => "console",
             Action::Recenter => "recenter",
             Action::Keyboard => "keyboard",
-            Action::Loupe => "loupe",
-            Action::Zoom => "zoom",
             Action::PanelMenu => "panel_menu",
             Action::Nothing => "nothing",
         }
@@ -96,8 +88,6 @@ impl Action {
             Action::Console => "Open the console",
             Action::Recenter => "Recenter",
             Action::Keyboard => "Keyboard",
-            Action::Loupe => "Loupe",
-            Action::Zoom => "Zoom display",
             Action::PanelMenu => "Display menu",
             Action::Nothing => "Nothing",
         }
@@ -115,9 +105,7 @@ impl Action {
             Action::Console => "Opens or closes the console.",
             Action::Recenter => "Brings the panels in front of you.",
             Action::Keyboard => "Opens or closes the Mac keyboard while streaming, or the address field while no link runs.",
-            Action::Loupe => "Shows or hides the magnifying loupe over a Mac display.",
-            Action::Zoom => "Zooms the Mac display panel in place to half of the display.",
-            Action::PanelMenu => "Opens the display panel's pointer menu at the ray, with Lift this window.",
+            Action::PanelMenu => "Opens the display panel's pointer menu at the ray, with Lift this window and Cut out.",
             Action::Nothing => "Does nothing.",
         }
     }
@@ -134,7 +122,7 @@ impl Action {
 
     /// The headset does it with no regard for where the controller points
     pub fn is_headset(self) -> bool {
-        matches!(self, Action::Menu | Action::Panels | Action::Console | Action::Recenter | Action::Keyboard | Action::Loupe | Action::Zoom)
+        matches!(self, Action::Menu | Action::Panels | Action::Console | Action::Recenter | Action::Keyboard)
     }
 }
 
@@ -346,8 +334,8 @@ impl Control {
     /// five other inputs use them (see `client/src/controls.rs`). A button does the rest.
     pub fn offers(self) -> &'static [Action] {
         const AXIS: [Action; 2] = [Action::Scroll, Action::Nothing];
-        const MENU: [Action; 8] = [Action::Menu, Action::Panels, Action::Console, Action::Recenter, Action::Keyboard, Action::Loupe, Action::Zoom, Action::Nothing];
-        const BUTTON: [Action; 12] = [
+        const MENU: [Action; 6] = [Action::Menu, Action::Panels, Action::Console, Action::Recenter, Action::Keyboard, Action::Nothing];
+        const BUTTON: [Action; 10] = [
             Action::LeftClick,
             Action::RightClick,
             Action::MiddleClick,
@@ -357,8 +345,6 @@ impl Control {
             Action::Console,
             Action::Recenter,
             Action::Keyboard,
-            Action::Loupe,
-            Action::Zoom,
             Action::Nothing,
         ];
         if self.is_axis() {

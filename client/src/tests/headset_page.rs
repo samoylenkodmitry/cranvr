@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     displays::{DisplayView, DisplaysView},
     display_wish::Measured,
-    loupe::LoupeMode,
     menu_model::{rows, MenuInput},
     menu_place::MenuPlace,
     panel_layout::Layout,
@@ -22,7 +21,6 @@ fn input_rows(layout: &Layout, displays: &DisplaysView) -> Vec<MenuRow> {
         pages: &pages,
         costs: false,
         recording: None,
-        loupe: LoupeMode::Off,
         shapes: Default::default(),
         cutouts: &[],
         cutout_notice: None,
@@ -48,7 +46,7 @@ fn the_headsets_page_has_its_panels_its_displays_with_their_place_and_its_action
     let rows: Vec<&Buttons> = page.items.iter().filter_map(|item| if let Item::Buttons(row) = item { Some(row) } else { None }).collect();
     let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
     // The pages of the Mac are the Mac's own, so their row stays out
-    assert_eq!(titles, ["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", "Text zoom", "", ""]);
+    assert_eq!(titles, ["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", "", ""]);
     // A display says where it stands and whether it shows, not its cost, which changes every second
     assert_eq!(rows[4].detail, "In the room. Shown");
     assert!(rows[5].buttons[0].runs("headset.curve", Some("1")));
@@ -59,10 +57,8 @@ fn the_headsets_page_has_its_panels_its_displays_with_their_place_and_its_action
     assert!(rows[3].buttons[0].runs("headset.panel", Some("keyboard")));
     assert_eq!(rows[3].buttons[0].label, "Show", "the keyboard starts hidden");
     assert!(rows[6].buttons[2].runs("headset.remove", Some("2")));
-    assert!(rows[7].buttons[0].runs("headset.loupe", None));
-    assert!(rows[7].buttons[1].runs("headset.zoom", None));
-    assert!(rows[8].buttons[0].runs("headset.add_display", None));
-    assert!(rows[9].buttons.iter().any(|button| button.runs("headset.exit", None)));
+    assert!(rows[7].buttons[0].runs("headset.add_display", None));
+    assert!(rows[8].buttons.iter().any(|button| button.runs("headset.exit", None)));
 }
 
 #[test]

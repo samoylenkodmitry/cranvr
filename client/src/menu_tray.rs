@@ -141,7 +141,6 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
         pages: &listed,
         costs: true,
         recording: recorded.as_ref(),
-        loupe: state.loupe.get(),
         shapes: state.shapes.get(),
         cutouts: &cutouts_now,
         cutout_notice: note_now.as_deref(),

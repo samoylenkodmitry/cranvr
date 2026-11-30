@@ -47,7 +47,6 @@ mod microphone;
 mod models;
 mod hub;
 mod launch;
-mod loupe;
 mod palm;
 mod panel_layout;
 mod phone;

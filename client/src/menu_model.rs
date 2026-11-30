@@ -15,7 +15,6 @@ use crate::{
     display_panel::DisplayShape,
     display_wish::{cost_lines, Place},
     displays::DisplaysView,
-    loupe::LoupeMode,
     menu_place::MenuPlace,
     panel_layout::{Layout, PanelId},
 };
@@ -39,10 +38,6 @@ pub enum MenuAction {
     OpenPage(u8),
     /// Starts a recording of what the headset shows on the Mac, or stops the one that runs
     ToggleRecording,
-    /// Toggles the floating magnifying loupe over Mac display panels
-    ToggleLoupe,
-    /// Toggles zoom-in-place on Mac display panels
-    ToggleZoom,
     /// Drops a lifted Mac window panel and any standalone crop stream
     DropWindow(u32),
     /// Toggles cylinder curve on or off for a room display panel
@@ -101,8 +96,6 @@ pub struct MenuInput<'a> {
     /// The Mac's recording of what the headset shows, while a link runs. The menu then has the row
     /// "Record what I see" for a user who works with the right hand only.
     pub recording: Option<&'a Recording>,
-    /// Current display magnification mode (off by default).
-    pub loupe: LoupeMode,
     /// Current width and curve setting for each room display panel.
     pub shapes: [DisplayShape; crate::displays::SLOTS],
     /// Floating transparent screen cutouts currently placed in VR.
@@ -253,24 +246,6 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         };
         rows.push(MenuRow { title: window.info.title.clone(), details, buttons });
     }
-    if !input.displays.displays.is_empty() {
-        rows.push(MenuRow {
-            title: "Text zoom".into(),
-            details: Vec::new(),
-            buttons: vec![
-                MenuButton {
-                    label: "Loupe".into(),
-                    action: MenuAction::ToggleLoupe,
-                    kind: if input.loupe == LoupeMode::Loupe { ButtonKind::On } else { ButtonKind::Normal },
-                },
-                MenuButton {
-                    label: "Zoom".into(),
-                    action: MenuAction::ToggleZoom,
-                    kind: if input.loupe == LoupeMode::Zoom { ButtonKind::On } else { ButtonKind::Normal },
-                },
-            ],
-        });
-    }
     let listed: Vec<MenuButton> = input
         .pages
         .iter()
@@ -389,7 +364,6 @@ mod tests {
             pages: &[],
             costs: true,
             recording: None,
-            loupe: LoupeMode::Off,
             shapes: Default::default(),
             cutouts: &[],
             cutout_notice: None,
@@ -420,7 +394,7 @@ mod tests {
         let displays = view(vec![info(1, "Mac display", false), info(2, "Display 2", true)], true);
         let rows = rows(&input(&layout, &displays));
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", "Text zoom", ""]);
+        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Display 2", ""]);
         // The first display cannot be removed, an added one can
         assert_eq!(rows[4].buttons.len(), 2);
         // The shown room display offers Curve (on by default in a new layout), its size step and Cut out
@@ -434,10 +408,8 @@ mod tests {
         );
         assert_eq!(rows[6].buttons.len(), 3);
         assert_eq!(rows[6].buttons[2].action, MenuAction::RemoveDisplay(2));
-        // The magnification row offers Loupe and Zoom, off by default
-        assert_eq!(rows[7].buttons.iter().map(|b| (b.action, b.kind)).collect::<Vec<_>>(), vec![(MenuAction::ToggleLoupe, ButtonKind::Normal), (MenuAction::ToggleZoom, ButtonKind::Normal)]);
         // The last row adds a display, puts the panels back and opens the controls
-        let actions: Vec<MenuAction> = rows[8].buttons.iter().map(|b| b.action).collect();
+        let actions: Vec<MenuAction> = rows[7].buttons.iter().map(|b| b.action).collect();
         assert_eq!(actions, vec![MenuAction::AddDisplay, MenuAction::Recenter, MenuAction::OpenControls]);
     }
 
@@ -450,12 +422,12 @@ mod tests {
         input.pages = &pages;
         let rows = rows(&input);
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "Text zoom", "", "", ""]);
+        assert_eq!(titles, vec!["Console", "Connection", "Stream numbers", "Keyboard", "Mac display", "", "", "", ""]);
         let words = |row: &MenuRow| row.buttons.iter().map(|b| b.label.clone()).collect::<Vec<_>>();
-        assert_eq!(words(&rows[7]), ["Stream", "Steam", "Connection"]);
-        assert_eq!(words(&rows[8]), ["Desktop"]);
-        assert_eq!(rows[8].buttons[0].action, MenuAction::OpenPage(3));
-        assert_eq!(rows[9].buttons.last().unwrap().action, MenuAction::OpenControls);
+        assert_eq!(words(&rows[6]), ["Stream", "Steam", "Connection"]);
+        assert_eq!(words(&rows[7]), ["Desktop"]);
+        assert_eq!(rows[7].buttons[0].action, MenuAction::OpenPage(3));
+        assert_eq!(rows[8].buttons.last().unwrap().action, MenuAction::OpenControls);
     }
 
     #[test]
@@ -559,7 +531,7 @@ mod tests {
         for interface in [Interface::Flat, Interface::ThreeD] {
             let h = |d: &DisplaysView| height(&rows(&input(&layout, d)), interface);
             assert!(h(&few) < h(&many));
-            // Four displays plus keyboard, text zoom and the shown display's curve/size row stay within reach
+            // Four displays plus keyboard and the shown display's curve/size row stay within reach
             assert!(h(&many) < 920.0, "{}", h(&many));
         }
         assert_eq!(place_of(&layout, 1), Place::Room);
