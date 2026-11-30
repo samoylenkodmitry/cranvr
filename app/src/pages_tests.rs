@@ -540,8 +540,16 @@ fn a_press_on_the_headsets_own_page_goes_to_the_headset() {
     let mut model = Model::default();
     model.apply_status_for_test(&serde_json::json!({"type": "headset_page", "page": {"id": "headset.own", "title": "In the headset", "items": [{"kind": "heading", "text": "Panels"}]}}));
     assert_eq!(model.headset_page.as_ref().map(|page| page.title.as_str()), Some("In the headset"));
+    // The headset's counters page travels on the same status line under its own id without replacing headset_page
+    model.apply_status_for_test(&serde_json::json!({"type": "headset_page", "page": {"id": crate::backend::HEADSET_STATS_PAGE, "title": "Headset counters", "items": [{"kind": "text", "text": "Frames: 120.0 fps decoded"}]}}));
+    assert_eq!(model.headset_page.as_ref().map(|page| page.title.as_str()), Some("In the headset"));
+    assert_eq!(model.headset_stats.as_ref().map(|page| page.title.as_str()), Some("Headset counters"));
+    assert_eq!(apply(&mut settings, &model, &Request::set("headset.counters", ON)).effects, [Effect::SetHeadsetCounters(true)]);
+    assert_eq!(apply(&mut settings, &model, &Request::set("headset.counters", OFF)).effects, [Effect::SetHeadsetCounters(false)]);
+    assert!(apply(&mut settings, &model, &Request::set("headset.counters", "maybe")).refused.is_some());
     model.apply_status_for_test(&serde_json::json!({"type": "headset", "connected": false}));
     assert!(model.headset_page.is_none());
+    assert!(model.headset_stats.is_none());
 }
 
 #[test]

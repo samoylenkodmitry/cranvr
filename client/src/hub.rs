@@ -203,7 +203,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    fn idle() -> Self {
+    pub(crate) fn idle() -> Self {
         Self { state: LinkState::Idle, stream: None, stats: Stats::default(), found: Vec::new(), usb: None, path: None, focus: Focus::Focused }
     }
 }
@@ -388,6 +388,10 @@ pub struct Hub {
     headset_page_sent: Mutex<Option<(u64, String)>>,
     // What the headset's page shows changed since the last page went to the Mac
     headset_page_changed: AtomicBool,
+    /// The connection id for which the Mac's window shows the Headset card and wants counters (0 = none)
+    counters_for: AtomicU64,
+    /// The counters page that went to the Mac last, with the connection that took it
+    counters_sent: Mutex<Option<(u64, String)>>,
     /// The connection for which the headset told the Mac its room and volume
     told_choices: AtomicU64,
     /// The saved settings of the console were loaded. A rebuilt composition must not load them
@@ -422,6 +426,12 @@ fn headset_page_due(id: u64, streaming: bool, changed: bool, sent: Option<u64>) 
     id != 0 && streaming && (changed || sent != Some(id))
 }
 
+/// Whether the headset's counters page should be made and sent for the link `id` (0 for none): only
+/// while the link streams and the Mac's window explicitly asked for counters on this link.
+pub(crate) fn counters_due(id: u64, streaming: bool, wanted_for: u64) -> bool {
+    id != 0 && streaming && wanted_for == id
+}
+
 pub fn hub() -> &'static Hub {
     static HUB: OnceLock<Hub> = OnceLock::new();
     HUB.get_or_init(|| Hub {
@@ -448,6 +458,8 @@ pub fn hub() -> &'static Hub {
         headset_requests: Mutex::new(Vec::new()),
         headset_page_sent: Mutex::new(None),
         headset_page_changed: AtomicBool::new(true),
+        counters_for: AtomicU64::new(0),
+        counters_sent: Mutex::new(None),
         told_choices: AtomicU64::new(0),
         settings_loaded: AtomicBool::new(false),
         recording: Mutex::new(RecordingSlot::default()),
@@ -513,6 +525,8 @@ impl Hub {
 
     fn end_connection(&self) {
         self.current.store(0, Ordering::Release);
+        self.counters_for.store(0, Ordering::Release);
+        *self.counters_sent.lock().unwrap() = None;
         if let Some(connection) = self.connection.lock().unwrap().take() {
             connection.stop();
         }
@@ -941,6 +955,58 @@ impl Hub {
             log::info!("the headset's page goes to the Mac: {} items, {} bytes", page.items.len(), text.len());
             *sent = Some((id, text));
             self.headset_page_changed.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Records whether the Mac's window shows the Headset card and wants the headset's counters on
+    /// the current link. While off, the client makes and sends no counters page.
+    pub fn set_counters_wanted(&self, on: bool) {
+        let id = self.current.load(Ordering::Acquire);
+        let next = if on { id } else { 0 };
+        let prev = self.counters_for.swap(next, Ordering::Release);
+        if on {
+            *self.counters_sent.lock().unwrap() = None;
+            if prev != next && next != 0 {
+                log::info!("the Mac asks for the headset's counters");
+            }
+        } else if prev != 0 {
+            *self.counters_sent.lock().unwrap() = None;
+            log::info!("the Mac hides the headset's counters");
+        }
+    }
+
+    /// Whether the headset's counters page should be made and sent now. Checks atomics first so a
+    /// hidden Mac window costs nothing (no snapshot lock, no formatting, no send).
+    pub fn counters_due(&self) -> bool {
+        let id = self.current.load(Ordering::Acquire);
+        let wanted = self.counters_for.load(Ordering::Acquire);
+        if id == 0 || wanted != id {
+            return false;
+        }
+        counters_due(id, self.snapshot.lock().unwrap().state == LinkState::Streaming, wanted)
+    }
+
+    /// Sends the headset's counters page to the Mac when requested on the current link and its text
+    /// changed since the last send.
+    pub fn send_headset_counters(&self, page: &cranvr_common::menu::Page) {
+        if !self.counters_due() {
+            return;
+        }
+        let id = self.current.load(Ordering::Acquire);
+        let Ok(text) = serde_json::to_string(page) else { return };
+        let mut sent = self.counters_sent.lock().unwrap();
+        if sent.as_ref().is_some_and(|(last_id, last)| *last_id == id && *last == text) {
+            return;
+        }
+        let first = sent.as_ref().is_none_or(|(last_id, _)| *last_id != id);
+        let taken = self.connection.lock().unwrap().as_ref().is_some_and(|connection| connection.send_headset_page(text.clone()));
+        if taken {
+            if first {
+                log::info!("the headset's counters go to the Mac: {} items, {} bytes", page.items.len(), text.len());
+            } else {
+                log::debug!("the headset's counters updated for the Mac: {} bytes", text.len());
+            }
+            *sent = Some((id, text));
         }
     }
 

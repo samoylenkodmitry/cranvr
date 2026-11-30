@@ -106,3 +106,42 @@ fn the_settings_tab_holds_the_connection_the_stream_the_sound_the_headset_and_th
     // The headset's room and volume, which the Mac keeps for the headset
     assert!(texts.iter().any(|text| text == "Room") && texts.iter().any(|text| text == "Volume"), "{texts:?}");
 }
+
+#[test]
+fn the_headset_card_draws_the_headsets_own_counters() {
+    use crate::backend::{Headset, StreamPath, HEADSET_STATS_PAGE};
+    use cranvr_common::menu::Tone;
+
+    let stats_page = Page {
+        id: HEADSET_STATS_PAGE.into(),
+        title: "Headset counters".into(),
+        items: vec![
+            Item::Heading { text: "Headset counters".into() },
+            Item::Text { text: "Frames: 120.0 fps decoded of 120".into(), tone: Tone::Good },
+            Item::Text { text: "FEC: 2 units recovered, 3 packets restored".into(), tone: Tone::Normal },
+            Item::Text { text: "Haptics: 4 pulses received".into(), tone: Tone::Normal },
+        ],
+        ..Default::default()
+    };
+    let model = Model {
+        headset: Some(Headset { eye: (2064, 2208), fps: 120.0, foveation: None, path: Some(StreamPath::Usb) }),
+        headset_stats: Some(stats_page),
+        ..Default::default()
+    };
+    let settings = Settings::default();
+    let mut robot = RobotTestRule::new(1400, 6000, TestRenderer::default(), move || {
+        let (settings, model) = (settings.clone(), model.clone());
+        let settings = rememberMutableStateOf(move || settings.clone());
+        let model = rememberMutableStateOf(move || model.clone());
+        super::HeadsetCard(settings, model);
+    });
+    let texts = robot.get_all_text();
+    for want in [
+        "Headset counters",
+        "Frames: 120.0 fps decoded of 120",
+        "FEC: 2 units recovered, 3 packets restored",
+        "Haptics: 4 pulses received",
+    ] {
+        assert!(texts.iter().any(|text| text == want), "HeadsetCard lacks {want:?} in {texts:?}");
+    }
+}

@@ -145,6 +145,12 @@ fn refresh(settings: MutableState<Settings>, model: MutableState<Model>, slow: b
     let mut now = settings.with(Clone::clone);
     let mut next = model.with(Clone::clone);
     run::tick(&mut now, &mut next, slow);
+    // Ask the headset for its own stream counters only while this window is visible on screen
+    let visible = crate::vr_window::window_visible();
+    backend::set_headset_counters(visible);
+    if !visible {
+        next.headset_stats = None;
+    }
     // A headset that asks to connect has a user who may not look at the Mac: the window comes up
     let waiting = |m: &Model| m.native.iter().flat_map(|n| n.pending.iter().map(|r| r.key.clone())).collect::<Vec<_>>();
     let known = model.with(|m| waiting(m));
@@ -511,6 +517,10 @@ fn HeadsetCard(settings: MutableState<Settings>, model: MutableState<Model>) {
                 // The headset's own page: its panels, its displays and its actions, as it sends them
                 if let Some(page) = model.with(|m| m.headset_page.clone()) {
                     PageItems(page.items, settings, model);
+                }
+                // The headset's own stream counters: sent only while this window shows the card
+                if let Some(stats) = model.with(|m| m.headset_stats.clone()) {
+                    PageItems(stats.items, settings, model);
                 }
             }
             None => {

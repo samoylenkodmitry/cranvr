@@ -137,6 +137,8 @@ struct Shared {
     recording: Mutex<Recording>,
     /// What the game shows between its scenes. A new session gets it at once while it shows.
     game_screen: Mutex<Option<GameScreen>>,
+    /// Whether the Mac's window shows the Headset card and wants the headset's counters.
+    counters: AtomicBool,
 }
 
 /// The most threads that hold a client for the user's answer at once. A device that opens many
@@ -284,7 +286,7 @@ pub fn start(config: Config) -> std::io::Result<(Arc<dyn Headset>, Box<dyn Event
     }
     announce(&config);
     let (events, receiver) = mpsc::channel();
-    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), game_screen: Mutex::new(None) });
+    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false) });
     {
         let shared = Arc::clone(&shared);
         let config = Arc::new(config);
@@ -328,10 +330,16 @@ fn start_discovery(port: u16, config: &Config) {
     thread::Builder::new().name("native-discovery".into()).spawn(move || responder.run(&NEVER, &answer)).ok();
 }
 
+/// The `HostMsg::HeadsetRequest` payloads that ask the headset to send or stop sending its own
+/// stream counters (`client/src/headset_page.rs`).
+const COUNTERS_ON: &str = r#"{"action":"set","id":"headset.counters","value":"on"}"#;
+const COUNTERS_OFF: &str = r#"{"action":"set","id":"headset.counters","value":"off"}"#;
+
 /// Reads the cranvr app's lines from the host's input. `allow KEY` or `deny KEY` is the user's answer
 /// to a headset's request, with the key that the status line shows. `forget KEY` removes a paired
 /// headset from memory and `paired-headsets.txt` without restarting the host. `cable on` or `cable off`
-/// is the user's Connection choice: off for Wi-Fi. `menu open` opens the hand menu of the connected
+/// is the user's Connection choice: off for Wi-Fi. `counters on` or `counters off` tells the headset
+/// whether the Mac's window shows the Headset card. `menu open` opens the hand menu of the connected
 /// headset. `headset JSON` is a press of the app on the headset's own page (`HostMsg::HeadsetRequest`).
 /// `recording JSON` is the state of the app's recording (`HostMsg::Recording`). `screen JSON` shows a
 /// game's screen in the headset (`HostMsg::GameScreen`, `null` hides it), for a check of the headset's
@@ -381,6 +389,7 @@ fn apply_command(
             if on { "the user allowed the USB cable" } else { "the user chose Wi-Fi, so the next headset on the USB cable connects over Wi-Fi" }
         ),
         Command::Cable(_) => {}
+        Command::Counters(on) => headset.set_headset_counters(on),
         Command::OpenMenu => {
             if headset.open_menu() {
                 info!("Native protocol: the user asked the headset to open its hand menu");
@@ -415,6 +424,8 @@ enum Command {
     Forget([u8; KEY_LEN]),
     /// Whether the host takes a link over a USB cable
     Cable(bool),
+    /// Whether the Mac's window shows the Headset card and wants the headset's counters
+    Counters(bool),
     /// The user asks the headset to open its hand menu
     OpenMenu,
     /// A press of the app on the headset's own page, as a JSON object
@@ -426,7 +437,7 @@ enum Command {
 }
 
 /// `allow KEY`, `deny KEY`, `forget KEY` (the key is 64 hex digits), `cable on`, `cable off`,
-/// `menu open`, `headset JSON`, `recording JSON` or `screen JSON`.
+/// `counters on`, `counters off`, `menu open`, `headset JSON`, `recording JSON` or `screen JSON`.
 fn parse_command(line: &str) -> Option<Command> {
     if let Some(state) = line.strip_prefix("recording ") {
         return serde_json::from_str(state.trim()).ok().map(Command::Recording);
@@ -443,6 +454,11 @@ fn parse_command(line: &str) -> Option<Command> {
         word @ ("allow" | "deny") => Command::Answer { allow: word == "allow", key: from_hex(words.next()?)? },
         "forget" => Command::Forget(from_hex(words.next()?)?),
         "cable" => Command::Cable(match words.next()? {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        }),
+        "counters" => Command::Counters(match words.next()? {
             "on" => true,
             "off" => false,
             _ => return None,
@@ -697,6 +713,10 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     let screen = shared.game_screen.lock().unwrap().clone();
     if screen.is_some() {
         session.link.duplex.send_control(&HostMsg::GameScreen(screen)).ok();
+    }
+    // While the Mac's window shows the Headset card, ask the connecting headset for its counters.
+    if shared.counters.load(Ordering::Relaxed) {
+        session.link.duplex.send_control(&HostMsg::HeadsetRequest(COUNTERS_ON.into())).ok();
     }
     let keys_before = crate::keyboard::injected_counts();
     thread::scope(|scope| {
@@ -1831,6 +1851,19 @@ impl Headset for Native {
             Err(e) => {
                 warn!("Native protocol: the app's request to the headset did not go out: {e}");
                 false
+            }
+        }
+    }
+
+    fn set_headset_counters(&self, on: bool) {
+        if self.shared.counters.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        info!("Native protocol: the Mac window {} the headset's counters", if on { "shows" } else { "hides" });
+        let request = if on { COUNTERS_ON } else { COUNTERS_OFF };
+        if let Some(session) = self.shared.session() {
+            if let Err(e) = session.link.duplex.send_control(&HostMsg::HeadsetRequest(request.into())) {
+                warn!("Native protocol: the headset counters wish did not go out: {e}");
             }
         }
     }

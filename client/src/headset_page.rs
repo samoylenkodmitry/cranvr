@@ -9,14 +9,19 @@
 //! does.
 
 use crate::{
+    hub::{Device, Snapshot},
     menu_model::{ButtonKind, MenuAction, MenuRow},
     panel_layout::PanelId,
+    stats_lines,
 };
-use cranvr_common::menu::{Button, Buttons, Item, Page, Request, Style};
+use cranvr_common::menu::{Button, Buttons, Item, Page, Request, Style, OFF, ON};
 use cranvr_proto::message::DESKTOP_STREAM;
 
 /// The page's id
 pub const PAGE: &str = "in_headset";
+/// The page id for the headset's own stream counters, sent only while the Mac's window shows the
+/// Headset card.
+pub const STATS_PAGE: &str = "headset.stats";
 
 /// What a press of the Mac on the headset's page asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +33,8 @@ pub enum Remote {
     Disconnect,
     /// Ends the link and closes the app
     Exit,
+    /// Whether the Mac's window shows the Headset card and wants the headset's counters
+    Counters(bool),
 }
 
 fn panel_key(id: PanelId) -> String {
@@ -94,8 +101,31 @@ pub fn page(rows: &[MenuRow]) -> Page {
     Page { id: PAGE.into(), title: "In the headset".into(), short: "Headset".into(), listed: false, items }
 }
 
-/// What a press of the Mac asks for, when the request names a button of the headset's page.
+/// The headset's own stream counters as a page for the Mac's Headset card: decoder frames, packet
+/// loss, FEC repairs, latency, key frames, sealing, tracking, haptics and any active display or
+/// sound stats.
+pub fn counters_page(snap: &Snapshot, device: Device, extra: &[(&'static str, String)]) -> Page {
+    let mut items = vec![Item::Heading { text: "Headset counters".into() }];
+    for (label, value, level) in stats_lines::counter_lines(snap, device, extra) {
+        items.push(Item::Text { text: format!("{label}: {value}"), tone: level.tone() });
+    }
+    Page { id: STATS_PAGE.into(), title: "Headset counters".into(), short: "Counters".into(), listed: false, items }
+}
+
+/// What a press of the Mac asks for, when the request names a button of the headset's page or the
+/// Mac's wish for the headset's counters.
 pub fn remote(request: &Request) -> Option<Remote> {
+    if let Request::Set { id, subject: None, value } = request {
+        return if id == "headset.counters" {
+            match value.as_str() {
+                ON => Some(Remote::Counters(true)),
+                OFF => Some(Remote::Counters(false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    }
     let Request::Run { id, subject } = request else { return None };
     let display = || subject.as_deref()?.parse::<u8>().ok().filter(|n| (1..=crate::displays::SLOTS as u8).contains(n)).map(|n| DESKTOP_STREAM + n - 1);
     Some(match id.as_str() {

@@ -85,3 +85,80 @@ fn the_cost_of_a_display_does_not_change_what_the_headsets_page_reads() {
     hidden.set_shown(PanelId::Display(DESKTOP_STREAM), false);
     assert_ne!(page(&input_rows(&layout, &before)), page(&input_rows(&hidden, &before)));
 }
+
+#[test]
+fn the_counters_page_carries_the_headsets_own_counters_and_remote_gates_them() {
+    use crate::hub::{self, DecoderView, Device, Snapshot, Stats, StreamInfo};
+    use cranvr_common::menu::Tone;
+
+    assert_eq!(remote(&Request::set("headset.counters", ON)), Some(Remote::Counters(true)));
+    assert_eq!(remote(&Request::set("headset.counters", OFF)), Some(Remote::Counters(false)));
+    assert_eq!(remote(&Request::set("headset.counters", "maybe")), None);
+    assert_eq!(remote(&Request::set("headset.counters", ON).of("1")), None);
+
+    // Gating rule: counters go out only while streaming AND requested on this exact link id.
+    assert!(!hub::counters_due(0, true, 0));
+    assert!(!hub::counters_due(3, true, 0));
+    assert!(!hub::counters_due(3, false, 3));
+    assert!(!hub::counters_due(4, true, 3), "a new link starts with counters off");
+    assert!(hub::counters_due(3, true, 3));
+
+    let mut snap = Snapshot::idle();
+    snap.stream = Some(StreamInfo {
+        eye: [2064, 2208],
+        picture: [1984, 928],
+        foveated: true,
+        codec: "HEVC".into(),
+        refresh_hz: 120.0,
+        udp: true,
+        target_mbps: 100.0,
+    });
+    snap.stats = Stats {
+        decoded_fps: 119.5,
+        received_fps: 119.8,
+        received_mbps: 42.3,
+        decoder: DecoderView::Running,
+        decode_mean_ms: 4.10,
+        decode_last_ms: 3.90,
+        decode_max_ms: 5.20,
+        decoder_dropped: 1,
+        packets_expected: 1000,
+        packets_received: 995,
+        units_recovered: 3,
+        units_lost: 0,
+        packets_recovered: 5,
+        key_requests: 2,
+        open_us_per_frame: 110.0,
+        open_us_per_packet: 1.95,
+        open_core_pct: 1.3,
+        packets_rejected: 0,
+        tracking_live: true,
+        haptic_pulses: 7,
+        shown_fps: 119.5,
+        headset_fps: 120.0,
+        ..Default::default()
+    };
+    let page = counters_page(&snap, Device::Headset, &[("Desktop", "1920x1080".into())]);
+    assert_eq!(page.id, STATS_PAGE);
+    let texts: Vec<(&str, Tone)> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Text { text, tone } => Some((text.as_str(), *tone)),
+            _ => None,
+        })
+        .collect();
+    for want in [
+        "Frames: 119.5 fps decoded of 120",
+        "Decoder: 4.10 ms mean",
+        "Loss: 0.50% of 1000 packets, 0 frames lost",
+        "FEC: 3 units recovered, 5 packets restored",
+        "Key frames: 2 requested",
+        "Sealing: opening took 110 us a frame",
+        "Tracking: from the headset",
+        "Haptics: 7 pulses received",
+        "Desktop: 1920x1080",
+    ] {
+        assert!(texts.iter().any(|(t, _)| t.starts_with(want)), "missing {want:?} in {texts:?}");
+    }
+}

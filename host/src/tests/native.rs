@@ -1334,6 +1334,57 @@ fn a_press_on_the_headsets_page_comes_as_a_line() {
 }
 
 #[test]
+fn the_host_asks_for_headset_counters_only_while_the_mac_window_shows_them() {
+    assert_eq!(parse_command("counters on"), Some(Command::Counters(true)));
+    assert_eq!(parse_command("  counters  off "), Some(Command::Counters(false)));
+    for wrong in ["counters", "counters maybe", "counters on now"] {
+        assert_eq!(parse_command(wrong), None, "{wrong}");
+    }
+
+    let port = free_port();
+    let (headset, mut events) = start(config(port)).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+
+    let connect = || {
+        let client = Arc::new(ClientLink::connect(addr, &caps("Test headset"), &identity(), None, Duration::from_secs(10)).unwrap());
+        let (tx, rx) = channel();
+        let reader = Arc::clone(&client);
+        thread::spawn(move || {
+            reader.duplex.read_tcp(|incoming| {
+                if let Incoming::Control(HostMsg::HeadsetRequest(req)) = incoming {
+                    tx.send(req).ok();
+                }
+            })
+        });
+        (client, rx)
+    };
+
+    // With counters off (default), a new link gets no HeadsetRequest for counters.
+    let (client, rx) = connect();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    assert!(rx.recv_timeout(Duration::from_millis(250)).is_err(), "no counters wish while hidden");
+
+    // Turning counters on tells the connected headset once; repeating on sends nothing extra.
+    headset.set_headset_counters(true);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), COUNTERS_ON);
+    headset.set_headset_counters(true);
+    assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+    // Turning counters off tells the connected headset to stop.
+    headset.set_headset_counters(false);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), COUNTERS_OFF);
+    client.duplex.close();
+    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
+
+    // When counters are already on, a newly connecting headset gets the wish right after connect.
+    headset.set_headset_counters(true);
+    let (client2, rx2) = connect();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    assert_eq!(rx2.recv_timeout(Duration::from_secs(5)).unwrap(), COUNTERS_ON);
+    client2.duplex.close();
+}
+
+#[test]
 fn a_quest_3_link_gives_the_game_the_size_that_the_host_wrote_before_the_link() {
     use crate::game_eye;
     use cranvr_common::foveation::FoveationLevel;

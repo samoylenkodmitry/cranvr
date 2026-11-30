@@ -32,8 +32,9 @@
 //! - `game_eye`: kept [w, h] (the eye size in the control file when the running game started), eye
 //!   [w, h] (the size that a new link wrote) and message: a headset linked with another eye while a
 //!   game ran, and the game keeps the size of its start (see game_eye.rs)
-//! - `headset_page`: page, the headset's own page (`cranvr_common::menu::Page`): its panels, its
-//!   displays and its actions, which the app draws and presses through `headset JSON` on the input
+//! - `headset_page`: page, a page from the headset (`cranvr_common::menu::Page`): either its own
+//!   controls (`in_headset`, pressed through `headset JSON` on the input) or its stream counters
+//!   (`headset.stats`, sent only while the Mac window tells the host `counters on`)
 //! - `vr_request`: a button of the console in VR (see desktop_layer.rs): action "set" with id and
 //!   value, or "run" with id, each with the game's program as subject when the item names a game
 //!   (`cranvr_common::menu::Request`)

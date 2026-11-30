@@ -12,10 +12,55 @@ use objc2::{
     runtime::{AnyClass, AnyObject},
 };
 use objc2_foundation::{NSPoint, NSRect, NSString};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+
+/// NSWindowOcclusionStateVisible (1 << 1)
+const OCCLUSION_VISIBLE: usize = 1 << 1;
+static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// Where the window was before it moved into VR: a display ID and the offset on that display.
 static HOME: Mutex<Option<(u32, f64, f64)>> = Mutex::new(None);
+
+/// Whether this app has a visible, non-miniaturized, unoccluded window on screen. Used to ask the
+/// headset for its own stream counters only while the Mac window shows the Headset card.
+pub fn window_visible() -> bool {
+    unsafe {
+        let is_main = AnyClass::get(c"NSThread").is_some_and(|cls| {
+            let main: bool = msg_send![cls, isMainThread];
+            main
+        });
+        if is_main {
+            let visible = check_window_visible();
+            WINDOW_VISIBLE.store(visible, Ordering::Relaxed);
+            visible
+        } else {
+            DispatchQueue::main().exec_async(|| {
+                WINDOW_VISIBLE.store(check_window_visible(), Ordering::Relaxed);
+            });
+            WINDOW_VISIBLE.load(Ordering::Relaxed)
+        }
+    }
+}
+
+unsafe fn check_window_visible() -> bool {
+    let Some(app_class) = AnyClass::get(c"NSApplication") else { return false };
+    let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+    let Some(app) = app.as_ref() else { return false };
+    let hidden: bool = msg_send![app, isHidden];
+    if hidden {
+        return false;
+    }
+    let Some(window) = app_window() else { return false };
+    let miniaturized: bool = msg_send![window, isMiniaturized];
+    if miniaturized {
+        return false;
+    }
+    let occlusion: usize = msg_send![window, occlusionState];
+    (occlusion & OCCLUSION_VISIBLE) != 0
+}
 
 /// Moves the window to the middle of the virtual display. Runs on the main thread.
 pub fn move_into_vr(vr_display: u32) {

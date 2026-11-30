@@ -543,6 +543,9 @@ pub struct Model {
     /// The connected headset's own page: its panels, its displays and its actions (see
     /// `HostMsg::HeadsetRequest`)
     pub headset_page: Option<cranvr_common::menu::Page>,
+    /// The connected headset's own stream counters, sent only while the Mac window shows the
+    /// Headset card (`HEADSET_STATS_PAGE`).
+    pub headset_stats: Option<cranvr_common::menu::Page>,
     /// The Windows programs that the Mac found and that no game starts (see `steam::found_programs`)
     pub found_programs: Vec<PathBuf>,
     /// The pages carry the newest lines of the log until then: the headset asked to see them
@@ -565,6 +568,10 @@ impl Model {
 }
 
 const LOG_LINES: usize = 200;
+
+/// The page id that identifies the headset's own stream counters page inside `headset_page` status
+/// lines (see `client/src/headset_page.rs`).
+pub const HEADSET_STATS_PAGE: &str = "headset.stats";
 
 /// The console's line in VR for a game that keeps the eye size of its start at a new link
 const GAME_EYE_KEPT: &str = "The game keeps its start size. Start it again for the new size.";
@@ -624,6 +631,7 @@ impl Model {
                     self.stats = None;
                     self.vr_main = false;
                     self.headset_page = None;
+                    self.headset_stats = None;
                 }
             }
             Some("game") => {
@@ -671,7 +679,15 @@ impl Model {
                 });
             }
             Some("vr_request") => self.vr_requests.push(v.clone()),
-            Some("headset_page") => self.headset_page = serde_json::from_value(v["page"].clone()).ok(),
+            Some("headset_page") => {
+                if let Ok(page) = serde_json::from_value::<cranvr_common::menu::Page>(v["page"].clone()) {
+                    if page.id == HEADSET_STATS_PAGE {
+                        self.headset_stats = Some(page);
+                    } else {
+                        self.headset_page = Some(page);
+                    }
+                }
+            }
             Some("black_eye") => self.black_eyes.push(v.clone()),
             // A headset linked with another eye than the one that the running game read at its start (#170)
             Some("game_eye") => {
@@ -897,6 +913,31 @@ pub fn tell_host_connection(connection: Connection) {
     }
 }
 
+/// Whether the Mac window currently wants the headset's own counters. Re-sent on host restart.
+static COUNTERS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The line that tells the host whether the Mac window shows the Headset card and wants the
+/// headset's own stream counters (see host/src/headset/native.rs).
+fn counters_line(on: bool) -> &'static str {
+    if on {
+        "counters on\n"
+    } else {
+        "counters off\n"
+    }
+}
+
+/// Tells the running host whether the Mac window shows the Headset card and wants the headset's
+/// counters. Sends a line only when the desired state changes.
+pub fn set_headset_counters(on: bool) {
+    if COUNTERS_WANTED.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let mut input = HOST_INPUT.lock().unwrap();
+    if let Some(input) = input.as_mut() {
+        input.write_all(counters_line(on).as_bytes()).and_then(|()| input.flush()).ok();
+    }
+}
+
 /// The line that asks the host to open the hand menu of the connected headset (see
 /// host/src/headset/native.rs).
 const OPEN_MENU_LINE: &str = "menu open\n";
@@ -994,8 +1035,13 @@ pub fn start_host(settings: &Settings) -> Result<(), String> {
         watch.ended_at = None;
     }
     *HOST_INPUT.lock().unwrap() = child.stdin.take();
-    // A new host knows nothing of a recording that runs: the gem shows the state again
+    // A new host knows nothing of a recording that runs or whether the window already shows counters
     crate::recorder::announce();
+    if COUNTERS_WANTED.load(Ordering::Relaxed) {
+        if let Some(input) = HOST_INPUT.lock().unwrap().as_mut() {
+            input.write_all(counters_line(true).as_bytes()).and_then(|()| input.flush()).ok();
+        }
+    }
     let sender = channel().0.clone();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -1135,6 +1181,8 @@ pub fn pump(model: &mut Model) {
                 model.game = None;
                 model.game_program = None;
                 model.stats = None;
+                model.headset_page = None;
+                model.headset_stats = None;
                 // The line of an old host can arrive after the first line of its successor
                 if !host_running() {
                     model.native = None;
@@ -1551,6 +1599,8 @@ mod tests {
             assert_eq!(cable_line(cable), "cable on\n");
             assert!(!host_options(&Settings { connection: cable, ..Default::default() }).contains(&"--no-cable".to_string()));
         }
+        assert_eq!(counters_line(true), "counters on\n");
+        assert_eq!(counters_line(false), "counters off\n");
     }
 
     #[test]
