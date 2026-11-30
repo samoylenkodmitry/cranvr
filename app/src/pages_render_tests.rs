@@ -10,7 +10,7 @@ use crate::{
 };
 use cranpose::prelude::*;
 use cranpose_testing::robot::{RobotTestRule, TestRenderer};
-use cranvr_common::menu::{Button, Buttons, Choice, Item, Opt, Page, Style, Toggle};
+use cranvr_common::menu::{Button, Buttons, Choice, Field, Item, Opt, Page, Style, Toggle};
 use std::path::PathBuf;
 
 fn words_of(item: &Item) -> Vec<String> {
@@ -18,6 +18,7 @@ fn words_of(item: &Item) -> Vec<String> {
         Item::Heading { text } | Item::Text { text, .. } => vec![text.clone()],
         Item::Choice(choice) => std::iter::once(choice.label.clone()).chain(choice.options.iter().map(|option| option.label.clone())).collect(),
         Item::Toggle(toggle) => vec![toggle.label.clone()],
+        Item::Field(field) => vec![field.label.clone(), "Save".into()],
         Item::Buttons(row) => std::iter::once(row.title.clone()).chain(row.buttons.iter().map(|button| button.words().to_string())).filter(|words| !words.is_empty()).collect(),
     }
 }
@@ -67,12 +68,13 @@ fn a_made_up_item_shows_in_the_window_with_no_code_of_its_own() {
         items: vec![
             Item::Choice(Choice { id: "new.choice".into(), label: "A setting that no window knows".into(), options: vec![Opt::new("a", "First way"), Opt::new("b", "Second way")], value: "a".into(), ..Default::default() }),
             Item::Toggle(Toggle { id: "new.toggle".into(), label: "A new switch".into(), on: true, ..Default::default() }),
+            Item::Field(Field { id: "new.field".into(), label: "A new text field".into(), value: "hello".into(), ..Default::default() }),
             Item::Buttons(Buttons { title: "A new action".into(), buttons: vec![Button::run("Do it", "new.action").styled(Style::Danger)], ..Default::default() }),
         ],
         ..Default::default()
     };
     let texts = drawn(vec![page], Settings::default(), Model::default());
-    for words in ["A setting that no window knows", "First way", "Second way", "A new switch", "A new action", "Do it"] {
+    for words in ["A setting that no window knows", "First way", "Second way", "A new switch", "A new text field", "Save", "A new action", "Do it"] {
         assert!(texts.iter().any(|text| text == words), "{words:?} in {texts:?}");
     }
 }

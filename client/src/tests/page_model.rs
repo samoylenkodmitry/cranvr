@@ -91,6 +91,46 @@ fn the_selected_option_is_the_value_and_a_press_sends_its_value() {
 }
 
 #[test]
+fn a_typed_field_renders_an_edit_row_shows_pending_and_truncates_long_values() {
+    let page = Page {
+        id: "game:C:\\a.exe".into(),
+        title: "Game".into(),
+        short: "Options".into(),
+        listed: false,
+        items: vec![
+            Item::Field(Field { id: "game.args".into(), subject: Some("C:\\a.exe".into()), label: "Arguments".into(), value: "C:\\Games\\My Mod".into(), hint: String::new() }),
+            Item::Field(Field { id: "game.env".into(), subject: Some("C:\\a.exe".into()), label: "Environment".into(), value: String::new(), hint: String::new() }),
+            Item::Field(Field {
+                id: "game.dll_overrides".into(),
+                subject: Some("C:\\a.exe".into()),
+                label: "Wine DLL overrides".into(),
+                value: "winhttp=n,b;dinput8=n,b;version=n,b;xinput1_3=n,b".into(),
+                hint: String::new(),
+            }),
+        ],
+    };
+    let rows = page_rows(&page, None, Interface::ThreeD);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(find_field_edit(&rows, "game.args", Some("C:\\a.exe")), Some((0, 0)));
+    assert_eq!(find_field_edit(&rows, "game.env", Some("C:\\a.exe")), Some((1, 0)));
+    // Non-empty field shows detail and gets DETAIL_EXTRA; empty field stays compact
+    assert_eq!(rows[0].height, size::BUTTON + DETAIL_EXTRA);
+    assert_eq!(rows[1].height, size::BUTTON);
+    let Line::Keys { name: Name::Title { detail, .. }, keys, .. } = &rows[0].line else { panic!() };
+    assert_eq!(detail, "C:\\Games\\My Mod");
+    assert_eq!(keys[0].label, "Edit");
+    assert!(matches!(&keys[0].press, Press::Edit(edit) if edit.return_page.as_deref() == Some("game:C:\\a.exe") && edit.value == "C:\\Games\\My Mod"));
+    // Long values truncate to a single-line preview with ellipsis
+    let Line::Keys { name: Name::Title { detail, .. }, .. } = &rows[2].line else { panic!() };
+    assert!(detail.ends_with('…') && detail.chars().count() == FIELD_DETAIL_CHARS + 1, "{detail:?}");
+    // While saving, the Edit key reports Saving...
+    let pending = Pending::new(Request::set("game.args", "new").of("C:\\a.exe"), None, Instant::now());
+    let pending_rows = page_rows(&page, Some((&pending, Progress::Running)), Interface::Flat);
+    let Line::Keys { keys, .. } = &pending_rows[0].line else { panic!() };
+    assert_eq!(keys[0].label, "Saving...");
+}
+
+#[test]
 fn a_pressed_option_says_changing_and_a_pressed_action_says_its_running_words() {
     let now = Instant::now();
     let menu = menu();

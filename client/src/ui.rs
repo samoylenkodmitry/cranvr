@@ -15,9 +15,11 @@ use crate::{
     discovery::FoundHost,
     display_panel::RoomDisplay,
     displays::displays,
+    field_edit::{FieldAction, FieldBuffer},
     hand_menu::{self, HandPanels, HandState},
     hands,
     headset_page::Remote,
+    keyboard_panel::{FieldPreview, KeySink, KeyboardBody, KEYBOARD_SIZE},
     menu_model::{self, MenuInput},
     hold::{HoldFrame, PanelHold},
     hover,
@@ -42,7 +44,13 @@ use cranvr_proto::{clock::now_ns, message::GameScreen};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 /// The sizes in dp that the connect and stats panels start at. The user can make them larger.
-pub(crate) const CONNECT_SIZE: [f32; 2] = [760.0, 840.0];
+/// Connect panel inner width (`892 - 2 * 36 = 820 dp`) matches `KEYBOARD_SIZE[0]` so its embedded
+/// address keyboard uses the same key proportions as the console editor and Mac keyboard panel.
+pub(crate) const CONNECT_PADDING: f32 = 36.0;
+pub(crate) const CONNECT_GAP: f32 = 16.0;
+pub(crate) const CONNECT_SIZE: [f32; 2] = [KEYBOARD_SIZE[0] + 2.0 * CONNECT_PADDING, 840.0];
+#[cfg(any(test, all(feature = "scripted-hand", target_os = "android")))]
+pub(crate) const ADDRESS_KEYBOARD_TOP: f32 = CONNECT_PADDING + 52.0 + CONNECT_GAP + 28.0 + CONNECT_GAP + 60.0 + CONNECT_GAP;
 const STATS_SIZE: [f32; 2] = [700.0, 840.0];
 /// How often the UI copies the link's numbers into its state
 const POLL: Duration = Duration::from_millis(250);
@@ -746,13 +754,6 @@ fn Stream(frames: MutableState<Option<DecodedFrames>>) {
 }
 
 /// What the user presses on the keypad.
-#[derive(Clone, Copy, PartialEq)]
-enum KeyPress {
-    Text(&'static str),
-    Back,
-    Clear,
-}
-
 /// Starts or ends the connection, as the button of the panel says. A start connects to the typed
 /// address.
 fn toggle_connection(state: &LinkState, address: TextFieldState) {
@@ -813,23 +814,24 @@ fn ConnectPanel(snapshot: MutableState<Snapshot>, address: TextFieldState, typin
 /// The content of the connect panel. `modifier` gives its size. While no link runs, it lists the
 /// Macs that answered the search. A press on one connects. The address field stays
 /// behind the small button "Enter an address", for a headset on USB and for another network. It
-/// replaces the list while it shows. `keypad` adds the keypad of a headset.
+/// replaces the list while it shows. `drawn_keyboard` uses the shared headset keyboard instead of
+/// a phone's system keyboard.
 #[composable]
-fn ConnectBody(snapshot: MutableState<Snapshot>, address: TextFieldState, modifier: Modifier, keypad: bool, typing: MutableState<bool>) {
+fn ConnectBody(snapshot: MutableState<Snapshot>, address: TextFieldState, modifier: Modifier, drawn_keyboard: bool, typing: MutableState<bool>) {
     let snap = snapshot.get();
     let state = snap.state.clone();
     let found = usb::entries(&snap.found, snap.usb.as_ref());
     let path = snap.path;
     Column(
-        modifier.background(PANEL_COLOR).rounded_corners(24.0).padding(36.0),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(20.0)),
+        modifier.background(PANEL_COLOR).rounded_corners(24.0).padding(CONNECT_PADDING),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(CONNECT_GAP)),
         move || {
-            Text("cranvr", Modifier::empty(), text_style(44.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+            Text("cranvr", Modifier::empty().height(52.0), text_style(44.0, TEXT_COLOR, Some(FontWeight::BOLD)));
             match state.clone() {
                 LinkState::Idle | LinkState::Failed(_) => {
                     // The address entry takes the place of the list: both together would not fit the panel
                     if typing.get() {
-                        AddressEntry(address, state.clone(), keypad);
+                        AddressEntry(address, state.clone(), drawn_keyboard, typing);
                     } else {
                         HostList(found.clone(), address);
                     }
@@ -969,12 +971,14 @@ fn AddressButtons(typing: MutableState<bool>, address: TextFieldState) {
 }
 
 /// The address of a Mac that the search does not find: a headset on USB (`127.0.0.1`) or on another
-/// network. A press on the field opens the keyboard. In a Quest it is the keyboard that Cranpose
-/// draws under the panel, and a press on its keys types. On a phone it is the system's keyboard.
-/// A headset also gets a keypad in the panel, which edits the same text. It stays until the drawn
-/// keyboard has run on a Quest 3, because Cranpose tested it in a window and an emulator only.
+/// network. In a headset it uses the shared `KeyboardBody` and `FieldBuffer` inside this panel so
+/// the client keeps one keyboard everywhere. On a phone it opens the system keyboard.
 #[composable]
-fn AddressEntry(address: TextFieldState, state: LinkState, keypad: bool) {
+fn AddressEntry(address: TextFieldState, state: LinkState, drawn_keyboard: bool, typing: MutableState<bool>) {
+    if drawn_keyboard {
+        HeadsetAddressEntry(address, state, typing);
+        return;
+    }
     Text("Address of the Mac", Modifier::empty(), text_style(22.0, MUTED_COLOR, None));
     Box(
         Modifier::empty().fill_max_width().background(FIELD_COLOR).rounded_corners(14.0).padding(18.0),
@@ -993,61 +997,62 @@ fn AddressEntry(address: TextFieldState, state: LinkState, keypad: bool) {
             );
         },
     );
-    if keypad {
-        Keypad(address);
-    }
     ConnectButton(state, address);
 }
 
 #[composable]
-fn Keypad(address: TextFieldState) {
-    let rows: [&[KeyPress]; 3] = [
-        &[KeyPress::Text("1"), KeyPress::Text("2"), KeyPress::Text("3"), KeyPress::Text("4"), KeyPress::Text("5")],
-        &[KeyPress::Text("6"), KeyPress::Text("7"), KeyPress::Text("8"), KeyPress::Text("9"), KeyPress::Text("0")],
-        &[KeyPress::Text("."), KeyPress::Text(":"), KeyPress::Back, KeyPress::Clear],
-    ];
-    Column(
-        Modifier::empty(),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
-        move || {
-            for row in rows {
-                Row(
-                    Modifier::empty(),
-                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
-                    move || {
-                        for press in row {
-                            Key(*press, address);
-                        }
-                    },
-                );
+pub(crate) fn HeadsetAddressEntry(address: TextFieldState, state: LinkState, typing: MutableState<bool>) {
+    let buffer = rememberMutableStateOf(|| FieldBuffer::new(address.text()));
+    let current_address = address.text();
+    if buffer.get_non_reactive().text() != current_address {
+        let mut next = buffer.get_non_reactive();
+        next.set_text(current_address);
+        buffer.set(next);
+    }
+    let latest_state = rememberMutableStateOf(|| state.clone());
+    if latest_state.get_non_reactive() != state {
+        latest_state.set(state.clone());
+    }
+    let sink = remember(move || {
+        KeySink(Rc::new(move |output| {
+            let mut next = buffer.get_non_reactive();
+            match next.apply(output) {
+                FieldAction::Changed => {
+                    let text = next.text().to_owned();
+                    buffer.set(next);
+                    address.edit(|buf| {
+                        buf.clear();
+                        buf.insert(&text);
+                    });
+                }
+                FieldAction::Submit => toggle_connection(&latest_state.get_non_reactive(), address),
+                FieldAction::Cancel => typing.set(false),
+                FieldAction::None => {}
             }
-        },
-    );
-}
-
-#[composable]
-fn Key(press: KeyPress, address: TextFieldState) {
-    let label = match press {
-        KeyPress::Text(text) => text,
-        KeyPress::Back => "<-",
-        KeyPress::Clear => "clear",
-    };
-    let wide = !matches!(press, KeyPress::Text(_));
-    Button(
-        Modifier::empty()
-            .background(KEY_COLOR)
-            .rounded_corners(12.0)
-            .padding_symmetric(if wide { 26.0 } else { 30.0 }, 14.0),
-        ButtonSpec::default(),
+        }))
+    })
+    .with(Clone::clone);
+    Text("Address of the Mac", Modifier::empty().height(28.0), text_style(22.0, MUTED_COLOR, None));
+    FieldPreview(buffer.get().with_cursor(), Modifier::empty().fill_max_width().height(60.0));
+    KeyboardBody(Modifier::empty().fill_max_width().height(KEYBOARD_SIZE[1]), sink);
+    Row(
+        Modifier::empty(),
+        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(12.0)),
         move || {
-            address.edit(|buffer| match press {
-                KeyPress::Text(text) => buffer.insert(text),
-                KeyPress::Back => buffer.delete_before_cursor(),
-                KeyPress::Clear => buffer.clear(),
-            });
-        },
-        move || {
-            Text(label, Modifier::empty(), text_style(30.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+            ConnectButton(state.clone(), address);
+            Button(
+                Modifier::empty().background(KEY_COLOR).rounded_corners(16.0).padding_symmetric(32.0, 20.0),
+                ButtonSpec::default(),
+                move || {
+                    let mut next = buffer.get_non_reactive();
+                    next.clear();
+                    buffer.set(next);
+                    address.edit(|buf| buf.clear());
+                },
+                move || {
+                    Text("Clear", Modifier::empty(), text_style(32.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+                },
+            );
         },
     );
 }

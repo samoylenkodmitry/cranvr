@@ -24,6 +24,7 @@ mod display_panel;
 mod display_wish;
 mod displays;
 mod discovery;
+mod field_edit;
 mod focus;
 mod game_screen;
 mod gaze;

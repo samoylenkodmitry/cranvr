@@ -121,6 +121,13 @@
 //!   35 cm ahead of the eyes and 15 cm below them, turned to the eyes, and never pinches. The right
 //!   hand points at the ball that shows in front of that palm and pinches every 2 s, which opens and
 //!   closes the menu in turn.
+//! - `scripted_pointer=fields` edits typed fields on a game's Options page (or `walk_page`) with
+//!   the console's keyboard (#138, launch with `console=true`, `default_places` and a host with at
+//!   least one game). The left controller is missing. The right controller opens the first game's
+//!   Options page (unless `console_page` is already set), then for each typed field presses `Edit`,
+//!   clears any old value, types the new text — including a Windows path with a backslash and a
+//!   space (`C:\Games\My Mod`) — on `KeyboardBody` and presses `⏎`. The log names each field and
+//!   its echoed value ("scripted fields:"), and the Mac's `app.json` holds every typed value.
 
 use crate::{hand_menu, menu_model, place, ui};
 use crate::launch;
@@ -129,9 +136,6 @@ use std::{sync::Once, time::Duration};
 
 /// Where the hand's aim pose stands: right of the head's start, below it and ahead of it, in meters
 const HAND_AT: [f32; 3] = [0.15, -0.25, -0.3];
-/// The address field's center from the top of the connect panel, in dp. It follows from the panel's
-/// padding, its title and the label above the field.
-const FIELD_FROM_TOP: f32 = 208.0;
 
 /// The ball in a headset test with `hand_anchor=view`: the subspace's origin lies a meter ahead of
 /// the head at the start, the hand's panels stand 30 cm to the left, 35 cm below it and 60 cm nearer
@@ -212,16 +216,16 @@ pub fn install_once() {
             menu_check(args.string("scripted_hands").unwrap_or("both"));
             return;
         }
+        if args.string("scripted_pointer") == Some("fields") {
+            script_controller(missing(Hand::Left));
+            std::thread::spawn(fields_walk);
+            return;
+        }
         let hand = if args.string("scripted_hand") == Some("left") { Hand::Left } else { Hand::Right };
         let cycle = PinchCycle { rest: Duration::from_millis(1500), closing: Duration::from_millis(150), held: Duration::from_millis(250), opening: Duration::from_millis(150) };
         if let Some(text) = args.string("scripted_text").map(str::to_owned) {
-            // The panel stands in the subspace that follows the head: its origin lies a meter ahead of the
-            // head at the start, and the room's origin is the head at the start
-            let subspace = Pose::at([0.0, 0.0, -1.0]);
-            let panel = subspace.then(&place::start_pose("connect", ui::side_pose(-1.0)));
-            let size = place::start_size("connect", ui::CONNECT_SIZE);
-            log::info!("a scripted {hand:?} hand types {text:?} on the connect panel");
-            script_hand(ScriptedHand::typing(hand, HAND_AT, panel, size, [size[0] / 2.0, FIELD_FROM_TOP], &text, cycle));
+            script_controller(missing(Hand::Left));
+            std::thread::spawn(move || address_keyboard_walk(&text));
         } else if args.string("scripted_point") == Some("ball") {
             log::info!("a scripted {hand:?} hand points at the hand menu's ball");
             script_hand(ScriptedHand::pointing(hand, HAND_AT, BALL_AT, cycle));
@@ -633,6 +637,230 @@ fn console_place(rows: &[crate::page_model::Row], x: f32, y: f32) -> FacePoint {
     let height = crate::page_model::height(rows);
     let console = Pose::at([0.0, 0.0, -1.0]).then(&crate::console_panel::start_place());
     FacePoint::on(&console, [(x - WIDTH / 2.0) / 1000.0, (height / 2.0 - y) / 1000.0])
+}
+
+/// The point `x`, `y` dp from the top left corner of the console while `Shown::Edit` is open.
+fn on_edit_console(x: f32, y: f32) -> [f32; 3] {
+    use crate::console::edit_layout::{HEIGHT, WIDTH};
+    let console = Pose::at([0.0, 0.0, -1.0]).then(&crate::console_panel::start_place());
+    FacePoint::on(&console, [(x - WIDTH / 2.0) / 1000.0, (HEIGHT / 2.0 - y) / 1000.0]).at
+}
+
+/// Types `text` on the connect panel's unified `KeyboardBody` using a scripted right controller.
+fn address_keyboard_walk(text: &str) {
+    use crate::{
+        keyboard_panel::{key_center, KEYBOARD_SIZE},
+        mac_keyboard::{plan_typing, KeyboardState},
+    };
+    let Some(steps) = plan_typing(text) else {
+        log::warn!("scripted text: no key sequence for {text:?}");
+        return;
+    };
+    let panel = Pose::at([0.0, 0.0, -1.0]).then(&place::start_pose("connect", ui::side_pose(-1.0)));
+    let size = place::start_size("connect", ui::CONNECT_SIZE);
+    let at = MENU_RIGHT_AT;
+    let rest = ScriptedButtons::default();
+    let pull = ScriptedButtons { trigger: 1.0, ..rest };
+    let mut right = ScriptedController::new(Hand::Right, at, away_from(at)).holding(Duration::from_millis(2000), rest);
+    let mut keyboard = KeyboardState::default();
+    for (row, col) in steps {
+        if let Some([kx, ky]) = key_center(keyboard.rows(), row, col, KEYBOARD_SIZE) {
+            let x = ui::CONNECT_PADDING + kx;
+            let y = ui::ADDRESS_KEYBOARD_TOP + ky;
+            let target = FacePoint::on(&panel, [(x - size[0] / 2.0) / 1000.0, (size[1] / 2.0 - y) / 1000.0]).at;
+            right = right
+                .moving_to(Duration::from_millis(1), (at, target), rest)
+                .holding(Duration::from_millis(500), rest)
+                .holding(Duration::from_millis(180), pull)
+                .holding(Duration::from_millis(220), rest);
+        }
+        let spec = keyboard.rows()[row][col];
+        keyboard.press(spec);
+    }
+    log::info!("scripted text: typing {text:?} on the connect panel keyboard");
+    script_controller(right.moving_to(Duration::from_millis(1), (at, away_from(at)), rest));
+}
+
+/// Default test value for each typed field during `scripted_pointer=fields`.
+/// Keeps the 4-field game walk well under Horizon OS's ~26 s USB reset window while exercising
+/// backslash, space, shift, colon, equals, digits and letters.
+fn field_test_value(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "game.dll_overrides" => "d3d9=n",
+        "game.steam_app_id" => "620",
+        "game.env" => "a=1",
+        "game.args" => r"C:\My Mod",
+        "game.vulkan_args" => "+gfx_strAPI VLK",
+        "game.direct3d_args" => "-force-d3d11",
+        "wine.dll_overrides" => "d3d9=n",
+        "wine.env" => "a=1",
+        _ => return None,
+    })
+}
+
+/// Plays `scripted_pointer=fields`: opens a game's Options page (or `walk_page`), edits each
+/// requested typed field through `Shown::Edit` using `KeyboardBody`, and verifies each value
+/// arrives back in the host's menu.
+fn fields_walk() {
+    use crate::{
+        console::{Press, Shown},
+        console_panel::{edit_clear_point, edit_key_point},
+        hub::hub,
+        mac_keyboard::{find_special, plan_typing, KeyboardState},
+        page_model::{console_rows, find_field_edit, find_key, key_point, Local},
+    };
+    use cranvr_common::menu::Item;
+    use cranvr_proto::message::KeyCode;
+
+    let since = std::time::Instant::now();
+    let menu = loop {
+        if let Some(menu) = hub().console().menu.filter(|menu| !menu.pages.is_empty()) {
+            break menu;
+        }
+        if since.elapsed() > Duration::from_secs(30) {
+            log::warn!("scripted fields: no menu came from the host in 30 s");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    std::thread::sleep(Duration::from_millis(600));
+    let menu = hub().console().menu.unwrap_or(menu);
+
+    let args = launch::args();
+    let explicit_page = args.string("walk_page").or_else(|| args.string("console_page")).map(str::to_owned);
+    let page_id = match explicit_page.clone() {
+        Some(id) => id,
+        None => {
+            let Some(found) = menu.pages.iter().find(|page| page.id.starts_with("game:")).map(|page| page.id.clone()) else {
+                log::warn!("scripted fields: the menu has no game options page");
+                return;
+            };
+            found
+        }
+    };
+    let at = MENU_RIGHT_AT;
+    let rest = ScriptedButtons::default();
+    let pull = ScriptedButtons { trigger: 1.0, ..rest };
+    let local = Local { link: true, interface: hub().console().interface };
+    let tap = |script: ScriptedController, target: [f32; 3], settle_ms: u64| {
+        script
+            .moving_to(Duration::from_millis(1), (at, target), rest)
+            .holding(Duration::from_millis(settle_ms), rest)
+            .holding(Duration::from_millis(120), pull)
+            .holding(Duration::from_millis(130), rest)
+    };
+
+    // If the console started on the main page, press Options on the game's row first
+    if launch::args().string("console_page").is_none() {
+        let rows = console_rows(Some(&menu), &Shown::Main, local, "", None, std::time::Instant::now());
+        let Some((row, key)) = find_key(&rows, &Press::Open(page_id.clone())) else {
+            log::warn!("scripted fields: main page has no Options key for {page_id}");
+            return;
+        };
+        let Some([x, y]) = key_point(&rows, row, key) else {
+            return;
+        };
+        let target = on_console(&rows, x, y);
+        log::info!("scripted fields: opening {page_id} at {target:?}");
+        let open = tap(ScriptedController::new(Hand::Right, at, away_from(at)).holding(Duration::from_millis(300), rest), target, 700)
+            .moving_to(Duration::from_millis(1), (at, away_from(at)), rest);
+        script_controller(open);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+
+    let wanted: Vec<String> = launch::args()
+        .string("walk_items")
+        .map(|list| list.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_else(|| vec!["game.dll_overrides".into(), "game.steam_app_id".into(), "game.env".into(), "game.args".into()]);
+
+    let Some(page) = menu.page(&page_id) else {
+        log::warn!("scripted fields: page {page_id} missing from menu");
+        return;
+    };
+    let targets: Vec<(String, Option<String>, String)> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Field(field) if wanted.contains(&field.id) => {
+                let value = field_test_value(&field.id)?;
+                Some((field.id.clone(), field.subject.clone(), value.to_owned()))
+            }
+            _ => None,
+        })
+        .collect();
+    if targets.is_empty() {
+        log::warn!("scripted fields: no matching fields on {page_id}");
+        return;
+    }
+
+    for (id, subject, target_value) in targets {
+        let Some(live_menu) = hub().console().menu else {
+            log::warn!("scripted fields: menu vanished before {id}");
+            return;
+        };
+        let current_val = live_menu
+            .page(&page_id)
+            .and_then(|p| p.find(&id, subject.as_deref()))
+            .and_then(Item::value)
+            .unwrap_or("")
+            .to_owned();
+        let rows = console_rows(Some(&live_menu), &Shown::Host(page_id.clone()), local, "", None, std::time::Instant::now());
+        let Some((row, key)) = find_field_edit(&rows, &id, subject.as_deref()) else {
+            log::warn!("scripted fields: no Edit key for {id}");
+            continue;
+        };
+        let Some([ex, ey]) = key_point(&rows, row, key) else {
+            continue;
+        };
+        let Some(steps) = plan_typing(&target_value) else {
+            log::warn!("scripted fields: cannot plan typing {target_value:?}");
+            continue;
+        };
+        let edit_at = on_console(&rows, ex, ey);
+        log::info!("scripted fields: editing {id} (was {current_val:?}) -> {target_value:?} via Edit at {edit_at:?}");
+        let mut right = tap(ScriptedController::new(Hand::Right, at, away_from(at)).holding(Duration::from_millis(250), rest), edit_at, 700);
+        // Let the panel switch to Shown::Edit before aiming at Clear / keys
+        right = right.holding(Duration::from_millis(250), rest);
+        let mut total_ms: u64 = 250 + 950 + 250;
+        if !current_val.is_empty() {
+            let [cx, cy] = edit_clear_point();
+            right = tap(right, on_edit_console(cx, cy), 400);
+            total_ms += 650;
+        }
+        let mut keyboard = KeyboardState::default();
+        for (r, c) in steps {
+            if let Some([kx, ky]) = edit_key_point(keyboard.rows(), r, c) {
+                right = tap(right, on_edit_console(kx, ky), 350);
+                total_ms += 600;
+            }
+            let spec = keyboard.rows()[r][c];
+            keyboard.press(spec);
+        }
+        if let Some((rr, rc)) = find_special(keyboard.rows(), KeyCode::Return) {
+            if let Some([rx, ry]) = edit_key_point(keyboard.rows(), rr, rc) {
+                right = tap(right, on_edit_console(rx, ry), 400);
+                total_ms += 650;
+            }
+        }
+        script_controller(right.moving_to(Duration::from_millis(1), (at, away_from(at)), rest));
+        std::thread::sleep(Duration::from_millis(total_ms + 300));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut echoed = None;
+        while std::time::Instant::now() < deadline {
+            echoed = hub()
+                .console()
+                .menu
+                .and_then(|m| m.page(&page_id).and_then(|p| p.find(&id, subject.as_deref())).and_then(Item::value).map(str::to_owned));
+            if echoed.as_deref() == Some(target_value.as_str()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let ok = echoed.as_deref() == Some(target_value.as_str());
+        log::info!("scripted fields: {id} shows {echoed:?} (expected {target_value:?}: {})", if ok { "changed" } else { "NOT changed" });
+    }
+    log::info!("scripted fields: done");
 }
 
 /// The first change of a page that restarts nothing: its first option, or toggle state, that does not

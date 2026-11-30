@@ -51,6 +51,7 @@ pub enum Item {
     },
     Choice(Choice),
     Toggle(Toggle),
+    Field(Field),
     Buttons(Buttons),
 }
 
@@ -60,16 +61,18 @@ impl Item {
         match self {
             Item::Choice(choice) => choice.id == id && choice.subject.as_deref() == subject,
             Item::Toggle(toggle) => toggle.id == id && toggle.subject.as_deref() == subject,
+            Item::Field(field) => field.id == id && field.subject.as_deref() == subject,
             Item::Buttons(row) => row.buttons.iter().any(|button| button.runs(id, subject)),
             Item::Heading { .. } | Item::Text { .. } => false,
         }
     }
 
-    /// The value of a choice or a toggle ("on" or "off"), as a request sets it.
+    /// The value of a choice, a toggle ("on" or "off"), or a typed field, as a request sets it.
     pub fn value(&self) -> Option<&str> {
         match self {
             Item::Choice(choice) => Some(&choice.value),
             Item::Toggle(toggle) => Some(toggle.value()),
+            Item::Field(field) => Some(&field.value),
             _ => None,
         }
     }
@@ -79,6 +82,7 @@ impl Item {
         match self {
             Item::Choice(choice) => choice.hint.clear(),
             Item::Toggle(toggle) => toggle.hint.clear(),
+            Item::Field(field) => field.hint.clear(),
             Item::Buttons(row) => row.hint.clear(),
             Item::Heading { .. } | Item::Text { .. } => {}
         }
@@ -195,6 +199,21 @@ impl Toggle {
 /// The values of a toggle in a request.
 pub const ON: &str = "on";
 pub const OFF: &str = "off";
+
+/// A text setting that the user types, such as a game's arguments or DLL overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub label: String,
+    /// The typed text that holds now
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    /// What the field takes, for the Mac's window. The headset shows no hints.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+}
 
 /// A row of buttons, with a title and a line of detail beside them, such as a game with Play and
 /// Options. Either may be empty.
@@ -373,66 +392,5 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample() -> Page {
-        Page {
-            id: "stream".into(),
-            title: "Stream".into(),
-            short: "Stream".into(),
-            listed: true,
-            items: vec![
-                Item::Heading { text: "Picture".into() },
-                Item::Choice(Choice {
-                    id: "fps".into(),
-                    label: "Refresh rate".into(),
-                    options: vec![Opt::new("90", "90 Hz"), Opt::new("120", "120 Hz")],
-                    value: "120".into(),
-                    restarts: true,
-                    ..Default::default()
-                }),
-                Item::Toggle(Toggle { id: "game_audio".into(), label: "Game sound".into(), on: true, ..Default::default() }),
-                Item::Text { text: "Steam is running".into(), tone: Tone::Good },
-                Item::Buttons(Buttons {
-                    title: "Beat Saber".into(),
-                    buttons: vec![Button::run("Play", "game.play").of("C:\\Beat Saber.exe").styled(Style::Primary).running("Starting...", true), Button::open("Options", "game:C:\\Beat Saber.exe")],
-                    ..Default::default()
-                }),
-            ],
-        }
-    }
-
-    #[test]
-    fn a_page_goes_through_json_unchanged() {
-        let page = sample();
-        let text = serde_json::to_string(&page).unwrap();
-        assert_eq!(serde_json::from_str::<Page>(&text).unwrap(), page);
-        // Empty hints and false flags stay out of the text, which the host sends with every change
-        assert!(!text.contains("hint") && !text.contains("\"busy\":false"), "{text}");
-    }
-
-    #[test]
-    fn an_item_is_found_by_its_id_and_its_game() {
-        let page = sample();
-        assert_eq!(page.find("fps", None).and_then(Item::value), Some("120"));
-        assert_eq!(page.find("game_audio", None).and_then(Item::value), Some(ON));
-        let play = page.find("game.play", Some("C:\\Beat Saber.exe")).and_then(|item| item.button("game.play", Some("C:\\Beat Saber.exe")));
-        assert_eq!(play.map(Button::words), Some("Starting..."));
-        // A per-game item needs its game
-        assert!(page.find("game.play", None).is_none());
-    }
-
-    #[test]
-    fn a_request_reads_back_from_its_json_and_from_the_hosts_status_line() {
-        for request in [Request::set("fps", "90"), Request::set("game.openvr", "steamvr").of("C:\\a.exe"), Request::run("steam.open"), Request::run("game.play").of("C:\\a.exe")] {
-            assert_eq!(Request::from_json(&request.to_json()), Some(request.clone()));
-            let mut line = request.to_json();
-            line["type"] = "vr_request".into();
-            assert_eq!(Request::from_json(&line), Some(request));
-        }
-        assert_eq!(Request::from_json(&json!({"action": "set", "id": "fps"})), None, "a change needs its value");
-        assert_eq!(Request::from_json(&json!({"action": "play", "game": "Beat Saber"})), None, "the old requests are gone");
-        assert_eq!(Button::open("Options", "game:x").press.request(), None);
-    }
-}
+#[path = "tests/menu.rs"]
+mod tests;
