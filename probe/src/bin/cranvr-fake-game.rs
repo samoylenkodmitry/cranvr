@@ -42,10 +42,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     net::TcpStream,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -663,14 +660,14 @@ fn main() {
     stream.write_all(&message(HELLO, &hello)).unwrap();
 
     // The reader thread keeps the newest pose and view config, and reports acks and consumed frames.
-    let head_ns = Arc::new(AtomicU64::new(0));
-    let fov = Arc::new(Mutex::new([[-0.8f32, 0.8, 0.8, -0.8]; 2]));
+    let head_state = Arc::new(Mutex::new((0u64, [0.0f32, 0.0, 0.0, 1.0], [0.0f32, 1.6, 0.0])));
+    let view_cfg = Arc::new(Mutex::new((0.064f32, [[-0.8f32, 0.8, 0.8, -0.8]; 2])));
     let input = Arc::new(Mutex::new(Input::default()));
     let tracked_data = Arc::new(Mutex::new(Tracked::default()));
     let (acks, ack_rx) = mpsc::channel::<u16>();
     let (consumed, consumed_rx) = mpsc::channel::<u64>();
     {
-        let (head_ns, fov, input, tracked_data) = (Arc::clone(&head_ns), Arc::clone(&fov), Arc::clone(&input), Arc::clone(&tracked_data));
+        let (head_state, view_cfg, input, tracked_data) = (Arc::clone(&head_state), Arc::clone(&view_cfg), Arc::clone(&input), Arc::clone(&tracked_data));
         let tracking_file = tracking_file.clone();
         let mut reader = stream.try_clone().unwrap();
         let mut haptic_stream = stream.try_clone().unwrap();
@@ -680,10 +677,16 @@ fn main() {
                     HELLO_ACK | SWAPCHAIN_ACK => {
                         acks.send(kind).ok();
                     }
-                    HEAD_POSE => head_ns.store(u64_at(&p, 0), Ordering::Relaxed),
-                    VIEW_CONFIG => {
-                        let mut f = fov.lock().unwrap();
-                        for (e, eye) in f.iter_mut().enumerate() {
+                    HEAD_POSE if p.len() >= 8 + 7 * 4 => {
+                        let ts = u64_at(&p, 0);
+                        let q = [f32_at(&p, 8), f32_at(&p, 12), f32_at(&p, 16), f32_at(&p, 20)];
+                        let pos = [f32_at(&p, 24), f32_at(&p, 28), f32_at(&p, 32)];
+                        *head_state.lock().unwrap() = (ts, q, pos);
+                    }
+                    VIEW_CONFIG if p.len() >= 36 => {
+                        let mut cfg = view_cfg.lock().unwrap();
+                        cfg.0 = f32_at(&p, 0);
+                        for (e, eye) in cfg.1.iter_mut().enumerate() {
                             for (i, v) in eye.iter_mut().enumerate() {
                                 *v = f32_at(&p, 4 + (e * 4 + i) * 4);
                             }
@@ -833,7 +836,7 @@ fn main() {
             done += 1;
             in_flight.iter_mut().filter(|f| **f == Some(n)).for_each(|f| *f = None);
         }
-        let tracking = head_ns.load(Ordering::Relaxed);
+        let (tracking, head_q, head_p) = *head_state.lock().unwrap();
         if tracking == 0 {
             no_pose += 1;
             continue;
@@ -855,11 +858,12 @@ fn main() {
             land.paint(&mut swapchains[0][image], x, y);
             land.paint(&mut swapchains[1][image], (x + 8).min(land.width - w as usize), y);
         }
-        let f = *fov.lock().unwrap();
+        let (ipd, f) = *view_cfg.lock().unwrap();
         let mut frame = number.to_le_bytes().to_vec();
         frame.extend_from_slice(&0i64.to_le_bytes());
         frame.extend_from_slice(&tracking.to_le_bytes());
         frame.extend_from_slice(&2u32.to_le_bytes());
+        let [qx, qy, qz, qw] = head_q;
         for (eye, eye_fov) in f.iter().enumerate() {
             frame.extend_from_slice(&(eye as u64 + 1).to_le_bytes());
             frame.extend_from_slice(&(image as u32).to_le_bytes());
@@ -867,7 +871,12 @@ fn main() {
             for v in [0, 0, w as i32, h as i32] {
                 frame.extend_from_slice(&v.to_le_bytes());
             }
-            for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 1.6, 0.0] {
+            // Rotate (±ipd/2, 0, 0) by head_q: q * (dx, 0, 0) * q^-1
+            let dx = if eye == 0 { -ipd * 0.5 } else { ipd * 0.5 };
+            let ox = dx * (1.0 - 2.0 * (qy * qy + qz * qz));
+            let oy = dx * (2.0 * (qx * qy + qw * qz));
+            let oz = dx * (2.0 * (qx * qz - qw * qy));
+            for v in [qx, qy, qz, qw, head_p[0] + ox, head_p[1] + oy, head_p[2] + oz] {
                 frame.extend_from_slice(&v.to_le_bytes());
             }
             for v in eye_fov {

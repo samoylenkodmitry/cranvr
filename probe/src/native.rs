@@ -1387,8 +1387,10 @@ fn eye_pose(head: &Pose, x: f32) -> Pose {
 }
 
 fn same_pose(a: &Pose, b: &Pose, tolerance: f32) -> bool {
-    a.orientation.iter().zip(&b.orientation).all(|(x, y)| (x - y).abs() < tolerance)
-        && a.position.iter().zip(&b.position).all(|(x, y)| (x - y).abs() < tolerance)
+    let pos_ok = a.position.iter().zip(&b.position).all(|(x, y)| (x - y).abs() < tolerance);
+    let same_sign = a.orientation.iter().zip(&b.orientation).all(|(x, y)| (x - y).abs() < tolerance);
+    let opp_sign = a.orientation.iter().zip(&b.orientation).all(|(x, y)| (x + y).abs() < tolerance);
+    pos_ok && (same_sign || opp_sign)
 }
 
 /// The probe's head at `time` on the client's clock: it turns about the vertical axis at 20 degrees

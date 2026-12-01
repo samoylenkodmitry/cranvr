@@ -1,0 +1,296 @@
+diff --git i/runtime/pe/control.cpp w/runtime/pe/control.cpp
+index 7e52170..c01b75f 100644
+--- i/runtime/pe/control.cpp
++++ w/runtime/pe/control.cpp
+@@ -1941,6 +1941,20 @@ bool controlHeadPose(
+     return fresh;
+ }
+ 
++XrPosef controlLocalToHost(
++    XrSession session,
++    XrTime locateTime,
++    const XrPosef& poseInLocal) {
++    XrPosef poseInHost = poseInLocal;
++    AcquireSRWLockShared(&gControlLock);
++    if (session != XR_NULL_HANDLE && gControlSession == session && gLocalOriginValid) {
++        poseInHost = poseCompose(
++            poseInvert(localTransformForTimeLocked(locateTime)), poseInLocal);
++    }
++    ReleaseSRWLockShared(&gControlLock);
++    return poseInHost;
++}
++
+ namespace {
+ // cranvr: defined with the tracking helpers below
+ ControlControllerState aheadOfAim(const ControlControllerState& aim, float meters);
+diff --git i/runtime/pe/control.hpp w/runtime/pe/control.hpp
+index 024f671..8e9c5fb 100644
+--- i/runtime/pe/control.hpp
++++ w/runtime/pe/control.hpp
+@@ -100,6 +100,13 @@ bool controlHeadPose(
+     uint64_t* questTimestampNanoseconds,
+     XrPosef* poseInLocal);
+ 
++// cranvr: converts a pose in LOCAL at locateTime back to host tracking space (the space of
++// HEAD_POSE, before gLocalFromQuest), so FrameReady carries the pose that the headset reprojects.
++XrPosef controlLocalToHost(
++    XrSession session,
++    XrTime locateTime,
++    const XrPosef& poseInLocal);
++
+ enum class ControlHand : uint32_t {
+     kLeft = 0,
+     kRight = 1,
+diff --git i/runtime/pe/frame.cpp w/runtime/pe/frame.cpp
+index b9a4a78..8a23ada 100644
+--- i/runtime/pe/frame.cpp
++++ w/runtime/pe/frame.cpp
+@@ -9,6 +9,7 @@
+ #include <cstring>
+ 
+ #include "control.hpp"
++#include "pose_math.hpp"
+ 
+ namespace {
+ 
+@@ -696,6 +697,7 @@ XrResult XRAPI_CALL endFrame(
+         return XR_ERROR_VALIDATION_FAILURE;
+     }
+     basalt::ControlFrameView frameViews[2]{};
++    XrSpace frameLayerSpace = XR_NULL_HANDLE;
+     bool haveFrameViews = false;
+     for (uint32_t index = 0; index < frameEndInfo->layerCount; ++index) {
+         const XrCompositionLayerBaseHeader* layer = frameEndInfo->layers[index];
+@@ -705,10 +707,15 @@ XrResult XRAPI_CALL endFrame(
+         } else if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+             // The first projection layer feeds the FrameReady handoff; the
+             // native compositor composes additional layers later.
++            const auto* projection =
++                reinterpret_cast<const XrCompositionLayerProjection*>(layer);
+             layerResult = validateProjectionLayer(
+                 session,
+-                reinterpret_cast<const XrCompositionLayerProjection*>(layer),
++                projection,
+                 haveFrameViews ? nullptr : frameViews);
++            if (!haveFrameViews) {
++                frameLayerSpace = projection->space;
++            }
+             haveFrameViews = true;
+         } else {
+             // Quad and extension layers wait for the native compositor.
+@@ -731,9 +738,18 @@ XrResult XRAPI_CALL endFrame(
+         queueStateLocked(XR_SESSION_STATE_FOCUSED);
+     }
+     const uint64_t questTrackingTimestamp = haveFrameViews
+-        ? locatedViewsQuestTimestamp(session, frameEndInfo->displayTime) : 0;
++        ? locatedViewsQuestTimestamp(session, frameEndInfo->displayTime, frameLayerSpace, frameViews[0].pose) : 0;
+     ReleaseSRWLockExclusive(&gLifecycleLock);
+     if (haveFrameViews) {
++        // cranvr: convert submitted projection view poses from layer->space into host tracking
++        // space (before gLocalFromQuest), so the host passes the game's render pose to TimeWarp.
++        XrPosef spaceInLocal = identityPose();
++        getSpacePoseInLocal(frameLayerSpace, frameEndInfo->displayTime, nullptr, &spaceInLocal);
++        for (uint32_t index = 0; index < 2; ++index) {
++            const XrPosef eyeInLocal = poseCompose(spaceInLocal, frameViews[index].pose);
++            frameViews[index].pose =
++                controlLocalToHost(session, frameEndInfo->displayTime, eyeInLocal);
++        }
+         controlFrameReady(
+             frameEndInfo->displayTime,
+             questTrackingTimestamp,
+diff --git i/runtime/pe/runtime.hpp w/runtime/pe/runtime.hpp
+index e1e7aa3..3730c99 100644
+--- i/runtime/pe/runtime.hpp
++++ w/runtime/pe/runtime.hpp
+@@ -368,7 +368,8 @@ XrResult XRAPI_CALL createReferenceSpace(
+     XrSpace* space);
+ XrResult XRAPI_CALL destroySpace(XrSpace space);
+ void invalidateSpacesForSession(XrSession session);
+-uint64_t locatedViewsQuestTimestamp(XrSession session, XrTime displayTime);
++uint64_t locatedViewsQuestTimestamp(
++    XrSession session, XrTime displayTime, XrSpace layerSpace, const XrPosef& leftEyePose);
+ bool getReferenceSpace(
+     XrSpace space,
+     XrSession* session,
+diff --git i/runtime/pe/space.cpp w/runtime/pe/space.cpp
+index a20bb9d..7f59454 100644
+--- i/runtime/pe/space.cpp
++++ w/runtime/pe/space.cpp
+@@ -55,24 +55,59 @@ SRWLOCK gSpaceLock = SRWLOCK_INIT;
+ struct LocatedViewsSample {
+     XrSession session = XR_NULL_HANDLE;
+     XrTime displayTime = 0;
++    XrSpace baseSpace = XR_NULL_HANDLE;
+     uint64_t questTimestamp = 0;
++    XrPosef leftEyePose{};
++    bool hasPose = false;
+ };
+ constexpr size_t kLocatedViewsSampleCapacity = 16;
+ std::array<LocatedViewsSample, kLocatedViewsSampleCapacity> gLocatedViewsSamples{};
+ size_t gNextLocatedViewsSample = 0;
+ 
++bool posesClose(const XrPosef& a, const XrPosef& b) {
++    constexpr float kPosTol = 1e-3f;
++    constexpr float kRotTol = 1e-3f;
++    if (std::fabs(a.position.x - b.position.x) > kPosTol ||
++        std::fabs(a.position.y - b.position.y) > kPosTol ||
++        std::fabs(a.position.z - b.position.z) > kPosTol) {
++        return false;
++    }
++    const bool same =
++        std::fabs(a.orientation.x - b.orientation.x) <= kRotTol &&
++        std::fabs(a.orientation.y - b.orientation.y) <= kRotTol &&
++        std::fabs(a.orientation.z - b.orientation.z) <= kRotTol &&
++        std::fabs(a.orientation.w - b.orientation.w) <= kRotTol;
++    const bool opp =
++        std::fabs(a.orientation.x + b.orientation.x) <= kRotTol &&
++        std::fabs(a.orientation.y + b.orientation.y) <= kRotTol &&
++        std::fabs(a.orientation.z + b.orientation.z) <= kRotTol &&
++        std::fabs(a.orientation.w + b.orientation.w) <= kRotTol;
++    return same || opp;
++}
++
+ void recordLocatedViewsSample(
+-    XrSession session, XrTime displayTime, uint64_t questTimestamp) {
++    XrSession session, XrTime displayTime, XrSpace baseSpace, uint64_t questTimestamp,
++    bool hasPose, const XrPosef& leftEyePose) {
+     AcquireSRWLockExclusive(&gSpaceLock);
++    // Keep each (displayTime, baseSpace) entry separate so a later xrLocateViews on another
++    // space (such as OpenComposite querying FOV on LOCAL while submitting STAGE) does not
++    // overwrite the render pose's Quest timestamp.
+     for (LocatedViewsSample& sample : gLocatedViewsSamples) {
+-        if (sample.session == session && sample.displayTime == displayTime) {
++        if (sample.session == session && sample.displayTime == displayTime &&
++            sample.baseSpace == baseSpace) {
++            if (!hasPose && sample.hasPose) {
++                ReleaseSRWLockExclusive(&gSpaceLock);
++                return;
++            }
+             sample.questTimestamp = questTimestamp;
++            sample.hasPose = hasPose;
++            sample.leftEyePose = leftEyePose;
+             ReleaseSRWLockExclusive(&gSpaceLock);
+             return;
+         }
+     }
+     gLocatedViewsSamples[gNextLocatedViewsSample] = {
+-        session, displayTime, questTimestamp};
++        session, displayTime, baseSpace, questTimestamp, leftEyePose, hasPose};
+     gNextLocatedViewsSample =
+         (gNextLocatedViewsSample + 1) % kLocatedViewsSampleCapacity;
+     ReleaseSRWLockExclusive(&gSpaceLock);
+@@ -580,8 +615,8 @@ XrResult XRAPI_CALL locateViews(
+     *viewCountOutput = kViewCount;
+     if (viewCapacityInput == 0) {
+         recordLocatedViewsSample(
+-            session, viewLocateInfo->displayTime,
+-            headTracked ? headQuestTimestamp : 0);
++            session, viewLocateInfo->displayTime, viewLocateInfo->space,
++            headTracked ? headQuestTimestamp : 0, false, identityPose());
+         return XR_SUCCESS;
+     }
+     if (views == nullptr) {
+@@ -618,8 +653,8 @@ XrResult XRAPI_CALL locateViews(
+         views[index].fov = calibratedFov[index];
+     }
+     recordLocatedViewsSample(
+-        session, viewLocateInfo->displayTime,
+-        headTracked ? headQuestTimestamp : 0);
++        session, viewLocateInfo->displayTime, viewLocateInfo->space,
++        headTracked ? headQuestTimestamp : 0, viewsTracked, views[0].pose);
+     return XR_SUCCESS;
+ }
+ 
+@@ -675,21 +710,39 @@ void invalidateSpacesForSession(XrSession session) {
+     ReleaseSRWLockExclusive(&gSpaceLock);
+ }
+ 
+-uint64_t locatedViewsQuestTimestamp(XrSession session, XrTime displayTime) {
++uint64_t locatedViewsQuestTimestamp(
++    XrSession session, XrTime displayTime, XrSpace layerSpace, const XrPosef& leftEyePose) {
+     AcquireSRWLockShared(&gSpaceLock);
+-    uint64_t timestamp = 0;
++    uint64_t byPose = 0;
++    uint64_t bySpace = 0;
++    uint64_t byTime = 0;
+     for (size_t offset = 0; offset < kLocatedViewsSampleCapacity; ++offset) {
+         const size_t index =
+             (gNextLocatedViewsSample + kLocatedViewsSampleCapacity - 1 - offset) %
+             kLocatedViewsSampleCapacity;
+         const LocatedViewsSample& sample = gLocatedViewsSamples[index];
+-        if (sample.session == session && sample.displayTime == displayTime) {
+-            timestamp = sample.questTimestamp;
++        if (sample.session != session) {
++            continue;
++        }
++        if (byPose == 0 && sample.hasPose && sample.baseSpace == layerSpace &&
++            posesClose(sample.leftEyePose, leftEyePose)) {
++            byPose = sample.questTimestamp;
+             break;
+         }
++        if (sample.displayTime == displayTime) {
++            if (bySpace == 0 && sample.baseSpace == layerSpace) {
++                bySpace = sample.questTimestamp;
++            }
++            if (byTime == 0) {
++                byTime = sample.questTimestamp;
++            }
++        }
+     }
+     ReleaseSRWLockShared(&gSpaceLock);
+-    return timestamp;
++    if (byPose != 0) {
++        return byPose;
++    }
++    return bySpace != 0 ? bySpace : byTime;
+ }
+ 
+ bool isSpaceForSession(XrSpace space, XrSession session) {
+diff --git i/runtime/tests/native/basalt_control_test_daemon.c w/runtime/tests/native/basalt_control_test_daemon.c
+index f3c1b62..0152a2f 100644
+--- i/runtime/tests/native/basalt_control_test_daemon.c
++++ w/runtime/tests/native/basalt_control_test_daemon.c
+@@ -430,22 +430,33 @@ static bool handle_frame_ready(int fd, const uint8_t* payload, size_t length) {
+             fprintf(stderr, "FAIL: FrameReady image index %u out of range\n", image_index);
+             return false;
+         }
+-        const float expected_x = i == 0 ? -0.032f : 0.032f;
+-        const float expected_z = 0.0f;
++        const float half_ipd = i == 0 ? -0.032f : 0.032f;
++        /* initial_pose: 90 deg yaw (+Y) at (0.25, 1.5, -0.5) -> eye offset goes along -Z.
++         * turned_pose: 180 deg yaw (+Y) at (0.5, 1.5, -0.25) -> eye offset goes along -X. */
++        const float expected_qy = g_head_turned ? 1.0f : 0.707106781f;
++        const float expected_qw = g_head_turned ? 0.0f : 0.707106781f;
++        const float expected_x = g_head_turned ? (0.5f - half_ipd) : 0.25f;
++        const float expected_z = g_head_turned ? -0.25f : (-0.5f - half_ipd);
++        const float orientation_x = read_f32(view + 32);
+         const float orientation_y = read_f32(view + 36);
++        const float orientation_z = read_f32(view + 40);
+         const float orientation_w = read_f32(view + 44);
+         const float position_x = read_f32(view + 48);
+         const float position_y = read_f32(view + 52);
+         const float position_z = read_f32(view + 56);
+-        if (__builtin_fabsf(orientation_y) > 0.0001f ||
+-            __builtin_fabsf(orientation_w - 1.0f) > 0.0001f ||
+-            __builtin_fabsf(position_x - expected_x) > 0.0001f ||
+-            __builtin_fabsf(position_y - 1.5f) > 0.0001f ||
+-            __builtin_fabsf(position_z - expected_z) > 0.0001f) {
++        const float q_dot = __builtin_fabsf(
++            orientation_y * expected_qy + orientation_w * expected_qw);
++        if (__builtin_fabsf(orientation_x) > 0.0005f ||
++            __builtin_fabsf(orientation_z) > 0.0005f ||
++            q_dot < 0.9999f ||
++            __builtin_fabsf(position_x - expected_x) > 0.0005f ||
++            __builtin_fabsf(position_y - 1.5f) > 0.0005f ||
++            __builtin_fabsf(position_z - expected_z) > 0.0005f) {
+             fprintf(stderr,
+-                    "FAIL: FrameReady view %u did not carry injected head pose "
+-                    "(w %.4f, position %.4f %.4f %.4f)\n",
+-                    i, orientation_w, position_x, position_y, position_z);
++                    "FAIL: FrameReady view %u did not carry injected host head pose "
++                    "(q %.4f %.4f %.4f %.4f, position %.4f %.4f %.4f)\n",
++                    i, orientation_x, orientation_y, orientation_z, orientation_w,
++                    position_x, position_y, position_z);
+             return false;
+         }
+         if (g_verify_clears) {

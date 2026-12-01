@@ -10,8 +10,8 @@
 #     app/src/openvr.rs); this script writes no such file.
 #   - Wine's files with cranvr's patches (scripts/build-wine.sh): wined3d.dll, whose HLSL compiler
 #     (vkd3d-shader) a game that compiles its shaders at run time uses through d3dcompiler_47.dll;
-#     winemac.so and opengl32.so, which give an OpenGL game that asks for the compatibility profile a core
-#     context and compile its legacy GLSL; wininet.dll, whose handles a game with requests on several
+#     winemac.so, opengl32.dll and opengl32.so, which give OpenGL games a core context, compile legacy GLSL,
+#     share GLsync handles across contexts and bind IOSurfaces to OpenGL textures; wininet.dll, whose handles a game with requests on several
 #     threads closed in a race; ntdll.so, which gives a program with high-entropy addresses its memory above
 #     4 GB as Windows does, so MonoMod's detours in Unity mods find free pages near their code; wtsapi32.dll,
 #     which reports the session as unlocked, so SteamVR's compositor shows the picture; user32.dll, which exports
@@ -142,7 +142,7 @@ done
 cp "${fork}/x86_64-unix/winemetal.so" "${wine_root}/lib/wine/x86_64-unix/winemetal.so" || fail "could not copy winemetal.so into Wine."
 # Refresh patched Wine engine libraries before wineboot so upgrades never run an older ntdll.so.
 if [[ -f ${wine_bin}/wined3d.dll ]]; then
-    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll; do
+    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll; do
         cp "${wine_bin}/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy patched ${dll} into Wine."
     done
     for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
@@ -203,7 +203,7 @@ done
 # Refresh patched Windows DLLs and check programs into the prefix (engine copies were already
 # installed above before wineboot ran).
 if [[ -f ${wine_bin}/wined3d.dll ]]; then
-    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll; do
+    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll; do
         cp "${wine_bin}/${dll}" "${prefix}/drive_c/windows/system32/${dll}" || fail "could not install patched ${dll} into the Wine prefix."
     done
     mkdir -p "${prefix}/drive_c/wine-patched" || fail "could not create ${prefix}/drive_c/wine-patched."

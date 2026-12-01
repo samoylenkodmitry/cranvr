@@ -1,10 +1,10 @@
 # Wine patches
 
-cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces nine files of it with files built from the same Wine tag and cranvr's patches:
+cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces ten files of it with files built from the same Wine tag and cranvr's patches:
 
 - `wined3d.dll` holds vkd3d-shader, the HLSL compiler (LGPL 2.1 or later, like Wine). A game that compiles its shaders at run time calls `D3DCompile` in `d3dcompiler_47.dll`, which calls vkd3d-shader in `wined3d.dll`. A game ships its own `d3dcompiler_47.dll` too. Wine loads its own copy first, so every game's HLSL goes through vkd3d-shader.
-- `winemac.so` is the Mac side of Wine's Mac driver. It makes the OpenGL contexts of a Windows program.
-- `opengl32.so` is the Mac side of Wine's `opengl32.dll`. Every OpenGL call of a program goes through it.
+- `winemac.so` is the Mac side of Wine's Mac driver. It creates OpenGL contexts for Windows programs and binds IOSurface IDs to `GL_TEXTURE_RECTANGLE` textures.
+- `opengl32.dll` and `opengl32.so` form Wine's OpenGL library. Every OpenGL call of a Windows program goes through them.
 - `wininet.dll` is Wine's HTTP client of the WinINet API.
 - `wtsapi32.dll` answers questions about the Windows session, such as whether the screen is locked.
 - `user32.dll` holds the window functions of Windows.
@@ -12,7 +12,7 @@ cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces nine f
 - `winecoreaudio.so` is the Mac side of Wine's CoreAudio driver. It gives a Windows program the Mac's sound devices.
 - `winevulkan.so` is the Mac side of Wine's `vulkan-1.dll`. It passes each Vulkan call of a Windows program to MoltenVK, which runs Vulkan on Metal.
 
-`scripts/build-wine.sh` clones Wine at the tag `wine-11.10` (commit `2cac6ccf33c0807f374dc96f5a20e35a2da86157`) into `third_party/wine/src` (not committed), applies the patches in this folder and builds the nine files into `third_party/wine/build/bin`: the DLLs with MinGW-w64, the Mac libraries with Xcode's clang for x86_64 and macOS 10.15 and newer, as Gcenx's build has. The build runs under Rosetta 2, because Wine's configure wants a 64-bit Intel host. `CFLAGS` and `CROSSCFLAGS` map the source folder to `wine` and the build folder to `build` (`-ffile-prefix-map`), so a source path in an assert or a critical section's name starts at `wine/` (issue #200). `scripts/setup-wine.sh` copies the DLLs into the engine and into the prefix's `system32`, where the loader takes them, and the libraries into the engine. The wine tree is not used otherwise. `package-game-support.sh` packs the pinned source tree and the patches as `SOURCE/wine-source.tar.xz` and as `cranvr-wine-source.tar.xz` in the release.
+`scripts/build-wine.sh` clones Wine at the tag `wine-11.10` (commit `2cac6ccf33c0807f374dc96f5a20e35a2da86157`) into `third_party/wine/src` (not committed). It applies the patches in this folder and builds the ten files into `third_party/wine/build/bin`. MinGW-w64 builds the DLLs. Xcode clang builds the Mac libraries for x86_64 and macOS 10.15 or newer, as Gcenx's build has. The build runs under Rosetta 2, because Wine's configure wants a 64-bit Intel host. `CFLAGS` and `CROSSCFLAGS` map the source folder to `wine` and the build folder to `build` (`-ffile-prefix-map`), so a source path in an assert or a critical section's name starts at `wine/` (issue #200). `scripts/setup-wine.sh` copies the DLLs into the engine and into the prefix's `system32`, where the loader takes them, and the libraries into the engine. The wine tree is not used otherwise. `package-game-support.sh` packs the pinned source tree and the patches as `SOURCE/wine-source.tar.xz` and as `cranvr-wine-source.tar.xz` in the release.
 
 ## patches
 
@@ -92,11 +92,23 @@ cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces nine f
 - When a 3.2+ core profile context becomes current, `opengl32` creates and binds a hidden default VAO and keeps it bound whenever the program binds VAO 0, while reporting 0 for `GL_VERTEX_ARRAY_BINDING`. Client-side vertex pointers and client-side index arrays are staged into per-context scratch buffers right before `glDrawArrays` and `glDrawElements`. Normal draws with VBOs and named VAOs take a fast path with no GL queries.
 - When a program calls fixed-function `glBegin` or `glMatrixMode` on a core profile context, `opengl32` writes one hint line per context to stderr naming the "Legacy OpenGL (2.1)" setting.
 
+`0012-winemac-opengl-iosurface-binding.patch`
+
+- BasaltVR gives an OpenGL game swapchain images backed by IOSurfaces through `winemetal.dll` (runtime patch 0027). Stock Wine has no WGL call to attach a macOS IOSurface to an OpenGL texture.
+- The patch hooks `macdrv_glTexImage2D` in `dlls/winemac.drv/opengl.c` and links `-framework IOSurface`. A call to `glTexImage2D` with target `GL_TEXTURE_RECTANGLE`, format `0x494F5352`, type `0x4352414E`, and `pixels` holding the IOSurface ID calls `IOSurfaceLookup` and `CGLTexImageIOSurface2D`. It passes `GL_BGRA` and `GL_UNSIGNED_INT_8_8_8_8_REV` and releases the temporary `IOSurfaceRef`.
+- Ordinary `glTexImage2D` calls pass straight through to macOS OpenGL.
+
+`0013-opengl32-share-sync-handles.patch`
+
+- BasaltVR waits for each OpenGL frame fence (`glFenceSync`) on a shared WGL context on its worker thread so the game render thread never blocks. Wine 11.10 stored `GLsync` client handles in a per-context table inside `dlls/opengl32/wgl.c`. A second context in the same WGL share group then failed to resolve the sync handle in `glClientWaitSync` and `glDeleteSync`.
+- The patch moves the `GLsync` handle table to a process-wide table guarded by `wgl_cs` inside `dlls/opengl32/wgl.c`. Both `opengl32.dll` and `opengl32.so` ship with the game support stack now.
+- macOS CGL also requires two contexts in a share group to use the exact same CGL profile version (`kCGLOGLPVersion_GL3_Core` vs `kCGLOGLPVersion_GL4_Core`). A game that asked for OpenGL 3.2 compatibility received `GL3_Core`, while a shared context created without an explicit version requested `GL4_Core` and failed `CGLCreateContext` with `kCGLBadMatch`. The patch records `profile_major` on `struct macdrv_context` in `dlls/winemac.drv/opengl.c` and matches `share_context->profile_major` when creating a shared core context.
+
 ## tests
 
 `tests/hlsl_compile.cpp` loads a `d3dcompiler_47.dll` and compiles one HLSL file with `D3DCompile`. It prints `hlsl_compile: PASS` or `FAIL` with the compiler's messages. `tests/isnan.hlsl` calls `isnan` on a scalar and on a vector.
 
-`tests/gl_compat_check.cpp` runs in two modes. By default it checks a plain `wglCreateContext` (OpenGL 3.2+ core profile, `glGetString(GL_EXTENSIONS)` with `GL_ARB_texture_multisample` and `glTexImage2DMultisample`), compiles a vertex and a fragment shader of GLSL 1.10 (the vertex shader in two strings with lengths and no terminating zero, the fragment shader with a parameter named `texture`), draws a quad with a named VAO and VBO, draws again with VAO 0 and client-side vertex arrays (`glDrawArrays`), draws again with client-side index arrays (`glDrawElements`), checks that `glBegin` returns `GL_INVALID_OPERATION` and logs the hint naming "Legacy OpenGL (2.1)", and repeats the modern checks on Earth VR's explicit 3.2 compatibility context request. With `--legacy` and `CRANVR_GL_LEGACY=1` it checks that a plain `wglCreateContext` gets OpenGL 2.1 and draws a quad with fixed-function `glMatrixMode` and `glBegin`. It prints `gl_compat_check: PASS` when every check holds.
+`tests/gl_compat_check.cpp` runs in two modes. The default mode checks a plain `wglCreateContext` (OpenGL 3.2+ core profile, `glGetString(GL_EXTENSIONS)` with `GL_ARB_texture_multisample` and `glTexImage2DMultisample`). It compiles a vertex shader and a fragment shader of GLSL 1.10 (the vertex shader in two strings with lengths and no terminating zero, the fragment shader with a parameter named `texture`). It draws quads with a named VAO and VBO. It also draws with VAO 0 and client-side vertex arrays (`glDrawArrays`) and client-side index arrays (`glDrawElements`). It verifies that `glBegin` returns `GL_INVALID_OPERATION` and logs the hint naming "Legacy OpenGL (2.1)". It tests IOSurface binding through `winemetal.dll` and `glTexImage2D` plus a Y-flipped `GL_SRGB8_ALPHA8` blit with raw byte preservation. It also tests cross-thread shared WGL `glClientWaitSync` and `glDeleteSync`. It repeats all modern checks on an explicit 3.2 compatibility context request. The `--legacy` mode with `CRANVR_GL_LEGACY=1` checks that a plain `wglCreateContext` gets OpenGL 2.1 and draws a quad with fixed-function `glMatrixMode` and `glBegin`. It prints `gl_compat_check: PASS` when every check holds.
 
 `tests/far_jump_check.cpp` builds MonoMod's case. It allocates code as Mono does, reserves every free page within 2 GB of it, allocates a target beyond, finds the cell with MonoMod 1.3.3's walk, writes the jump and calls it. It prints `far_jump_check: PASS` when the call reaches the target. It prints `FAIL` with the address that the jump read otherwise. Under Wine without patch 0005 the code lands at 0x7e0000, the walk takes page 0, the cell lands at 0x80800000 and the jump faults. The program is linked with high-entropy addresses, as Unity's players are.
 

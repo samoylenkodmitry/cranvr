@@ -1,0 +1,220 @@
+diff --git i/dlls/opengl32/wgl.c w/dlls/opengl32/wgl.c
+index f4ca0e9..cf7a302 100644
+--- i/dlls/opengl32/wgl.c
++++ w/dlls/opengl32/wgl.c
+@@ -139,6 +139,9 @@ struct handle_table
+ 
+ static struct handle_table pbuffers;
+ static struct handle_table contexts;
++/* cranvr: OpenGL sync objects are shared across contexts in a share group, so keep client
++ * sync handles in a process-wide table guarded by wgl_cs instead of per-context. */
++static struct handle_table syncs;
+ 
+ static struct handle_entry *alloc_handle( struct handle_table *table, void *user_data )
+ {
+@@ -262,7 +265,6 @@ BOOL WINAPI wglDestroyPbufferARB( HPBUFFERARB handle )
+ struct context
+ {
+     struct opengl_client_context base;
+-    struct handle_table syncs;
+ };
+ 
+ static struct context *context_from_opengl_client_context( struct opengl_client_context *base )
+@@ -312,13 +314,6 @@ static void free_client_context( struct handle_entry *ptr )
+ {
+     struct context *context = context_from_opengl_client_context( ptr->context );
+ 
+-    for (int i = 0; i < context->syncs.count; i++)
+-    {
+-        struct handle_entry *entry = context->syncs.handles + i;
+-        if (LOWORD(entry->handle) == 0xffff) continue;
+-        free( entry->user_data );
+-    }
+-
+     EnterCriticalSection( &wgl_cs );
+     free_handle( &contexts, ptr );
+     LeaveCriticalSection( &wgl_cs );
+@@ -1920,11 +1915,12 @@ GLint WINAPI glDebugEntry( GLint unknown1, GLint unknown2 )
+ static GLsync sync_from_handle( GLsync handle )
+ {
+     struct handle_entry *ptr;
+-    struct context *ctx;
+ 
+-    if (!(ctx = context_from_handle( NtCurrentTeb()->glCurrentRC ))) return NULL;
+-    if (!(ptr = get_handle_ptr( &ctx->syncs, handle ))) return NULL;
+-    return ptr->user_data;
++    if (!context_from_handle( NtCurrentTeb()->glCurrentRC )) return NULL;
++    EnterCriticalSection( &wgl_cs );
++    ptr = get_handle_ptr( &syncs, handle );
++    LeaveCriticalSection( &wgl_cs );
++    return ptr ? ptr->user_data : NULL;
+ }
+ 
+ BOOL get_sync_from_handle( GLsync handle, GLsync *obj )
+@@ -1933,13 +1929,16 @@ BOOL get_sync_from_handle( GLsync handle, GLsync *obj )
+     return *obj || !handle;
+ }
+ 
+-static struct handle_entry *alloc_client_sync( struct context *ctx )
++static struct handle_entry *alloc_client_sync(void)
+ {
+     struct handle_entry *ptr;
+     GLsync sync;
+ 
+     if (!(sync = calloc( 1, sizeof(*sync) ))) return NULL;
+-    if (!(ptr = alloc_handle( &ctx->syncs, sync )))
++    EnterCriticalSection( &wgl_cs );
++    ptr = alloc_handle( &syncs, sync );
++    LeaveCriticalSection( &wgl_cs );
++    if (!ptr)
+     {
+         free( sync );
+         return NULL;
+@@ -1948,10 +1947,12 @@ static struct handle_entry *alloc_client_sync( struct context *ctx )
+     return ptr;
+ }
+ 
+-static void free_client_sync( struct context *ctx, struct handle_entry *ptr )
++static void free_client_sync( struct handle_entry *ptr )
+ {
+     GLsync sync = ptr->user_data;
+-    free_handle( &ctx->syncs, ptr );
++    EnterCriticalSection( &wgl_cs );
++    free_handle( &syncs, ptr );
++    LeaveCriticalSection( &wgl_cs );
+     free( sync );
+ }
+ 
+@@ -1960,20 +1961,19 @@ GLsync WINAPI glCreateSyncFromCLeventARB( struct _cl_context *context, struct _c
+     TEB *teb = NtCurrentTeb();
+     struct glCreateSyncFromCLeventARB_params args = { .teb = teb, .context = context, .event = event, .flags = flags };
+     struct handle_entry *ptr;
+-    struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "context %p, event %p, flags %d\n", context, event, flags );
+ 
+-    if (!(ctx = context_from_handle( teb->glCurrentRC ))) return NULL;
+-    if (!(ptr = alloc_client_sync( ctx ))) return NULL;
++    if (!context_from_handle( teb->glCurrentRC )) return NULL;
++    if (!(ptr = alloc_client_sync())) return NULL;
+     args.ret = ptr->user_data;
+ 
+     if ((status = UNIX_CALL( glCreateSyncFromCLeventARB, &args ))) WARN( "glCreateSyncFromCLeventARB returned %#lx\n", status );
+     assert( args.ret == ptr->user_data || !args.ret );
+ 
+     if (!status && args.ret) return UlongToHandle( ptr->handle );
+-    free_client_sync( ctx, ptr );
++    free_client_sync( ptr );
+     return NULL;
+ }
+ 
+@@ -1982,17 +1982,30 @@ void WINAPI glDeleteSync( GLsync sync )
+     TEB *teb = NtCurrentTeb();
+     struct glDeleteSync_params args = { .teb = teb };
+     struct handle_entry *ptr;
+-    struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "sync %p\n", sync );
+ 
+-    if (!(ctx = context_from_handle( teb->glCurrentRC ))) return;
+-    if (!(ptr = get_handle_ptr( &ctx->syncs, sync ))) return set_gl_error( GL_INVALID_VALUE );
+-    args.sync = ptr->user_data;
++    if (!context_from_handle( teb->glCurrentRC )) return;
++    EnterCriticalSection( &wgl_cs );
++    ptr = get_handle_ptr( &syncs, sync );
++    if (ptr) args.sync = ptr->user_data;
++    LeaveCriticalSection( &wgl_cs );
++    if (!ptr) return set_gl_error( GL_INVALID_VALUE );
+ 
+     if ((status = UNIX_CALL( glDeleteSync, &args ))) WARN( "glDeleteSync returned %#lx\n", status );
+-    if (!status) free_client_sync( ctx, ptr );
++    if (!status)
++    {
++        GLsync to_free = NULL;
++        EnterCriticalSection( &wgl_cs );
++        if ((ptr = get_handle_ptr( &syncs, sync )))
++        {
++            to_free = ptr->user_data;
++            free_handle( &syncs, ptr );
++        }
++        LeaveCriticalSection( &wgl_cs );
++        free( to_free );
++    }
+ }
+ 
+ GLsync WINAPI glFenceSync( GLenum condition, GLbitfield flags )
+@@ -2000,20 +2013,19 @@ GLsync WINAPI glFenceSync( GLenum condition, GLbitfield flags )
+     TEB *teb = NtCurrentTeb();
+     struct glFenceSync_params args = { .teb = teb, .condition = condition, .flags = flags };
+     struct handle_entry *ptr;
+-    struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "condition %d, flags %d\n", condition, flags );
+ 
+-    if (!(ctx = context_from_handle( teb->glCurrentRC ))) return NULL;
+-    if (!(ptr = alloc_client_sync( ctx ))) return NULL;
++    if (!context_from_handle( teb->glCurrentRC )) return NULL;
++    if (!(ptr = alloc_client_sync())) return NULL;
+     args.ret = ptr->user_data;
+ 
+     if ((status = UNIX_CALL( glFenceSync, &args ))) WARN( "glFenceSync returned %#lx\n", status );
+     assert( args.ret == ptr->user_data || !args.ret );
+ 
+     if (!status && args.ret) return UlongToHandle( ptr->handle );
+-    free_client_sync( ctx, ptr );
++    free_client_sync( ptr );
+     return NULL;
+ }
+ 
+@@ -2022,20 +2034,19 @@ GLsync WINAPI glImportSyncEXT( GLenum external_sync_type, GLintptr external_sync
+     TEB *teb = NtCurrentTeb();
+     struct glImportSyncEXT_params args = { .teb = teb, .external_sync_type = external_sync_type, .external_sync = external_sync, .flags = flags };
+     struct handle_entry *ptr;
+-    struct context *ctx;
+     NTSTATUS status;
+ 
+     TRACE( "external_sync_type %d, external_sync %Id, flags %d\n", external_sync_type, external_sync, flags );
+ 
+-    if (!(ctx = context_from_handle( teb->glCurrentRC ))) return NULL;
+-    if (!(ptr = alloc_client_sync( ctx ))) return NULL;
++    if (!context_from_handle( teb->glCurrentRC )) return NULL;
++    if (!(ptr = alloc_client_sync())) return NULL;
+     args.ret = ptr->user_data;
+ 
+     if ((status = UNIX_CALL( glImportSyncEXT, &args ))) WARN( "glImportSyncEXT returned %#lx\n", status );
+     assert( args.ret == ptr->user_data || !args.ret );
+ 
+     if (!status && args.ret) return UlongToHandle( ptr->handle );
+-    free_client_sync( ctx, ptr );
++    free_client_sync( ptr );
+     return NULL;
+ }
+ 
+diff --git i/dlls/winemac.drv/opengl.c w/dlls/winemac.drv/opengl.c
+index 83bd00f..9e25db9 100644
+--- i/dlls/winemac.drv/opengl.c
++++ w/dlls/winemac.drv/opengl.c
+@@ -59,6 +59,7 @@ struct macdrv_context
+ {
+     int                     format;
+     GLint                   renderer_id;
++    unsigned int            profile_major;
+     macdrv_opengl_context   context;
+     CGLContextObj           cglcontext;
+     HWND                    draw_hwnd;
+@@ -2275,6 +2276,12 @@ static BOOL macdrv_context_create(int format, void *shared, const int *attrib_li
+ 
+     context->format = format;
+     context->renderer_id = renderer_id;
++    /* macOS CGL requires shared contexts to use the same OpenGL profile enum (GL3_Core vs
++     * GL4_Core), even though Apple Silicon reports GL_MAJOR_VERSION 4 on both. Match the
++     * shared context's profile when both contexts are core. */
++    if (share_context && core && share_context->profile_major >= 3)
++        major = share_context->profile_major;
++    context->profile_major = major;
+     if (!create_context(context, share_context ? share_context->cglcontext : NULL, major))
+     {
+         free(context);
