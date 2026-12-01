@@ -1,0 +1,101 @@
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -9,6 +9,7 @@
+ 	-framework CoreVideo \
+ 	-framework Foundation \
+ 	-framework IOKit \
++	-framework IOSurface \
+ 	-framework Metal \
+ 	-framework OpenGL \
+ 	-framework QuartzCore \
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -39,6 +39,7 @@
+ #include <OpenGL/OpenGL.h>
+ #include <OpenGL/glu.h>
+ #include <OpenGL/CGLRenderers.h>
++#include <IOSurface/IOSurface.h>
+ #include <dlfcn.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wgl);
+@@ -95,6 +96,9 @@
+ static PFN_glGetIntegerv pglGetIntegerv;
+ static void (*pglReadPixels)(GLint x, GLint y, GLsizei width, GLsizei height,
+                              GLenum format, GLenum type, void *pixels);
++static void (*pglTexImage2D)(GLenum target, GLint level, GLint internalformat,
++                             GLsizei width, GLsizei height, GLint border,
++                             GLenum format, GLenum type, const void *pixels);
+ 
+ 
+ struct color_mode {
+@@ -2067,6 +2071,54 @@
+ 
+     if (context->read_view || context->read_pbuffer)
+         make_context_current(context, FALSE);
++}
++
++
++/* cranvr: binds a macOS global IOSurface to the currently bound GL_TEXTURE_RECTANGLE texture
++ * through CGLTexImageIOSurface2D so an OpenGL VR runtime shares swapchain images with
++ * cranvr-host zero-copy without changing opengl32.dll's PE exports. */
++#define CRANVR_GL_IOSURFACE_FORMAT 0x494F5352u
++#define CRANVR_GL_IOSURFACE_TYPE   0x4352414Eu
++
++static void macdrv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
++                                GLsizei width, GLsizei height, GLint border,
++                                GLenum format, GLenum type, const void *pixels)
++{
++    if (target == GL_TEXTURE_RECTANGLE && format == CRANVR_GL_IOSURFACE_FORMAT &&
++        type == CRANVR_GL_IOSURFACE_TYPE && border == 0)
++    {
++        struct macdrv_context *context = NtCurrentTeb()->glReserved2;
++        CGLContextObj cgl = CGLGetCurrentContext();
++        IOSurfaceID surface_id = (IOSurfaceID)(uintptr_t)pixels;
++        IOSurfaceRef surface;
++        CGLError err;
++
++        if (!cgl && context) cgl = context->cglcontext;
++        if (!cgl || !surface_id || width <= 0 || height <= 0 || level < 0)
++        {
++            pglTexImage2D(GL_TEXTURE_RECTANGLE, 0, GL_RGBA, -1, -1, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
++            return;
++        }
++        surface = IOSurfaceLookup(surface_id);
++        if (!surface)
++        {
++            WARN("IOSurfaceLookup(%u) failed\n", (unsigned)surface_id);
++            pglTexImage2D(GL_TEXTURE_RECTANGLE, 0, GL_RGBA, -1, -1, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
++            return;
++        }
++        err = CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, internalformat,
++                                     width, height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
++                                     surface, (GLuint)level);
++        CFRelease(surface);
++        if (err != kCGLNoError)
++        {
++            WARN("CGLTexImageIOSurface2D(%u, %dx%d) failed: %d %s\n",
++                 (unsigned)surface_id, width, height, err, CGLErrorString(err));
++            pglTexImage2D(GL_TEXTURE_RECTANGLE, 0, GL_RGBA, -1, -1, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
++        }
++        return;
++    }
++    pglTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+ }
+ 
+ 
+@@ -2630,6 +2682,7 @@
+     LOAD_FUNCPTR(glGetIntegerv);
+     LOAD_FUNCPTR(glGetString);
+     LOAD_FUNCPTR(glReadPixels);
++    LOAD_FUNCPTR(glTexImage2D);
+     LOAD_FUNCPTR(glCopyColorTable);
+ 
+     if (!init_gl_info())
+@@ -2753,6 +2806,7 @@
+     if (!strcmp(name, "glCopyPixels")) return macdrv_glCopyPixels;
+     if (!strcmp(name, "glGetString")) return macdrv_glGetString;
+     if (!strcmp(name, "glReadPixels")) return macdrv_glReadPixels;
++    if (!strcmp(name, "glTexImage2D")) return macdrv_glTexImage2D;
+ 
+     /* redirect some OpenGL extension functions */
+     if (!strcmp(name, "glCopyColorTable")) return macdrv_glCopyColorTable;

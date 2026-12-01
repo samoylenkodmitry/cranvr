@@ -1854,8 +1854,13 @@ fn frame_loop(
             bitrate: new_bitrate.take(),
         };
         let eye_poses = if headset.wants_eye_poses() {
-            let head = motion_of(Device::Head).map(|m| m.pose).unwrap_or_default();
-            headset::eye_poses(&head, views.eye_q, views.eye_p)
+            match game_frame.as_ref().and_then(|frame| Some([frame.views[0].pose?, frame.views[1].pose?])) {
+                Some(poses) => poses,
+                None => {
+                    let head = motion_of(Device::Head).map(|m| m.pose).unwrap_or_default();
+                    headset::eye_poses(&head, views.eye_q, views.eye_p)
+                }
+            }
         } else {
             Default::default()
         };

@@ -4,9 +4,8 @@
 #   - wined3d.dll holds vkd3d-shader, the HLSL compiler that Wine's d3dcompiler_47.dll calls. A game that compiles
 #     HLSL at run time (most Direct3D 11 games do) goes through it, so a missing intrinsic there makes the game's
 #     shader fail.
-#   - winemac.so, the Mac side of Wine's Mac driver: it makes a core context of OpenGL when a program asks for the
-#     compatibility profile of 3.2 or newer, which macOS does not have.
-#   - opengl32.so, the Mac side of Wine's opengl32: it compiles the legacy GLSL of such a program in a core context.
+#   - winemac.so, the Mac side of Wine's Mac driver: it creates a core OpenGL context for compatibility requests and binds an IOSurface ID to a GL_TEXTURE_RECTANGLE texture.
+#   - opengl32.dll and opengl32.so, Wine's OpenGL library: they compile legacy GLSL in a core context and share GLsync handles across contexts in a share group.
 #   - wininet.dll: it closes the handles of a program with requests on several threads without a race.
 #   - wtsapi32.dll: it reports the program's session as the console, unlocked and local. SteamVR's compositor hides
 #     the headset's picture while it takes the session as locked.
@@ -25,11 +24,11 @@
 # Then:  scripts/package-game-support.sh
 #
 # It clones Wine at the tag wine-11.10 (commit pinned below) into DIR, applies cranvr's patches from
-# third_party/wine/patches and builds the nine files. Windows files are 64-bit PE files from the MinGW-w64 cross
+# third_party/wine/patches and builds the ten files. Windows files are 64-bit PE files from the MinGW-w64 cross
 # compiler that builds BasaltVR's runtime. Mac files are x86_64 libraries for Rosetta 2 with macOS 10.15 as the
 # oldest system, as Gcenx's build has. Wine's build needs a 64-bit Intel host to configure, so the script runs
 # configure and make under Rosetta 2 (arch -x86_64). The build goes to the build folder beside DIR. The results are
-# in build/bin: wined3d.dll, wininet.dll, wtsapi32.dll and user32.dll (stripped), winemac.so, opengl32.so, ntdll.so, winecoreaudio.so,
+# in build/bin: wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll and opengl32.dll (stripped), winemac.so, opengl32.so, ntdll.so, winecoreaudio.so,
 # winevulkan.so, and cranvr's
 # test programs hlsl_compile.exe (the HLSL compiler), gl_compat_check.exe (an OpenGL program like Google Earth VR),
 # far_jump_check.exe (MonoMod's far jump), stack_sample_check.exe (a sampling profiler's stack copy),
@@ -117,7 +116,7 @@ if [[ ! -f ${build}/wine/Makefile || $(cat "${build}/wine/configure-line.txt" 2>
     rm -rf "${build}/wine"
     mkdir -p "${build}/wine"
     print "Configuring Wine"
-    # Only the nine files of this build are used: the game support keeps the rest of Gcenx's Wine. So every
+    # Only the ten files of this build are used: the game support keeps the rest of Gcenx's Wine. So every
     # optional library is off. winemac.so and opengl32.so need none of them. ntdll.so unwinds with the system's
     # unwinder, as Gcenx's does, so configure keeps it.
     (cd "${build}/wine" && env "${configure_env[@]}" CC="clang -arch x86_64" CXX="clang++ -arch x86_64" CFLAGS=${cflags} \
@@ -126,7 +125,7 @@ if [[ ! -f ${build}/wine/Makefile || $(cat "${build}/wine/configure-line.txt" 2>
     print -r -- "${configure_line}" > "${build}/wine/configure-line.txt"
 fi
 
-print "Building wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so (under Rosetta 2)"
+print "Building wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so (under Rosetta 2)"
 (cd "${build}/wine" && arch -x86_64 make -j"$(sysctl -n hw.ncpu)" dlls/wined3d/all dlls/wininet/all dlls/wtsapi32/all dlls/user32/all \
     dlls/winemac.drv/all dlls/opengl32/all dlls/ntdll/all dlls/winecoreaudio.drv/all dlls/winevulkan/all > make.log 2>&1) || { tail -30 "${build}/wine/make.log" >&2; exit 1; }
 
@@ -135,6 +134,7 @@ x86_64-w64-mingw32-strip -o "${build}/bin/wined3d.dll" "${build}/wine/dlls/wined
 x86_64-w64-mingw32-strip -o "${build}/bin/wininet.dll" "${build}/wine/dlls/wininet/x86_64-windows/wininet.dll"
 x86_64-w64-mingw32-strip -o "${build}/bin/wtsapi32.dll" "${build}/wine/dlls/wtsapi32/x86_64-windows/wtsapi32.dll"
 x86_64-w64-mingw32-strip -o "${build}/bin/user32.dll" "${build}/wine/dlls/user32/x86_64-windows/user32.dll"
+x86_64-w64-mingw32-strip -o "${build}/bin/opengl32.dll" "${build}/wine/dlls/opengl32/x86_64-windows/opengl32.dll"
 cp "${build}/wine/dlls/winemac.drv/winemac.so" "${build}/wine/dlls/opengl32/opengl32.so" "${build}/wine/dlls/ntdll/ntdll.so" \
     "${build}/wine/dlls/winecoreaudio.drv/winecoreaudio.so" "${build}/wine/dlls/winevulkan/winevulkan.so" "${build}/bin/"
 # ntdll.so unwinds through the Mac side with the system's unwinder, as the ntdll.so of Gcenx's build does

@@ -38,7 +38,7 @@
 use crate::{
     game_screen::{self, Screen},
     hand_interaction::HandInteraction,
-    pose::DeviceMotion,
+    pose::{DeviceMotion, Pose, Quat, Vec3},
 };
 use cranvr_proto::message::GameScreen;
 use cranvr_proto::tracking::{Body, Eyes, Face, Features, Joint, BODY_JOINTS, FACE_CONFIDENCES, FACE_WEIGHTS, FULL_BODY_JOINTS, HAND_JOINTS};
@@ -129,6 +129,8 @@ pub struct GameView {
     pub layer: u32,
     /// x, y, width, height in pixels of the swapchain image
     pub rect: [i32; 4],
+    /// Valid eye pose in host space (floor at y = 0) used by the game for this view.
+    pub pose: Option<Pose>,
     /// tangents of the left, right, up and down angles the game rendered with
     pub fov_tan: [f32; 4],
 }
@@ -484,16 +486,17 @@ impl RuntimeLink {
                     if count != 2 {
                         return Err(format!("frame with {count} views; only stereo is supported"));
                     }
-                    let mut views = [GameView { swapchain: 0, image: 0, layer: 0, rect: [0; 4], fov_tan: [0.0; 4] }; 2];
+                    let mut views = [GameView { swapchain: 0, image: 0, layer: 0, rect: [0; 4], pose: None, fov_tan: [0.0; 4] }; 2];
                     for v in &mut views {
                         v.swapchain = r.u64()?;
                         v.image = r.u32()?;
                         v.layer = r.u32()?;
                         v.rect = [r.i32()?, r.i32()?, r.i32()?, r.i32()?];
-                        // pose: 4 + 3 floats; the frame shows the pose of tracking_ns already
-                        for _ in 0..7 {
-                            r.f32()?;
-                        }
+                        let q = Quat::from_xyzw(r.f32()?, r.f32()?, r.f32()?, r.f32()?);
+                        let p = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
+                        let norm = q.length();
+                        v.pose = (q.is_finite() && p.is_finite() && (0.5..=1.5).contains(&norm))
+                            .then(|| Pose { orientation: q / norm, position: p });
                         v.fov_tan = [r.f32()?.tan(), r.f32()?.tan(), r.f32()?.tan(), r.f32()?.tan()];
                     }
                     events.send(GameEvent::Frame(GameFrame { number, tracking_ns, views })).ok();
@@ -934,6 +937,10 @@ mod mailbox_tests;
 #[cfg(test)]
 #[path = "tests/runtime_skybox.rs"]
 mod skybox_tests;
+
+#[cfg(test)]
+#[path = "tests/runtime_pose.rs"]
+mod pose_tests;
 
 #[cfg(test)]
 mod tests {

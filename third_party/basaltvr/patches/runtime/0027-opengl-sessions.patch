@@ -1,0 +1,1955 @@
+diff --git i/runtime/pe/CMakeLists.txt w/runtime/pe/CMakeLists.txt
+index 9c142ab..f484bc3 100644
+--- i/runtime/pe/CMakeLists.txt
++++ w/runtime/pe/CMakeLists.txt
+@@ -7,6 +7,7 @@ add_library(
+     frame.cpp
+     graphics.cpp
+     input.cpp
++    opengl.cpp
+     path.cpp
+     runtime.cpp
+     space.cpp
+@@ -14,15 +15,18 @@ add_library(
+     system.cpp
+     tracking.cpp
+     vulkan.cpp
++    winemetal.cpp
+ )
+ 
+ target_include_directories(basalt_openxr PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+-target_link_libraries(basalt_openxr PRIVATE OpenXR::headers basalt_vulkan_headers d3d11 dxgi dxguid ws2_32)
++target_link_libraries(basalt_openxr PRIVATE OpenXR::headers basalt_vulkan_headers d3d11 dxgi dxguid gdi32 user32 ws2_32)
+ target_compile_definitions(
+     basalt_openxr
+     PRIVATE
+         XR_NO_PROTOTYPES
++        XR_USE_PLATFORM_WIN32
+         XR_USE_GRAPHICS_API_D3D11
++        XR_USE_GRAPHICS_API_OPENGL
+         XR_USE_GRAPHICS_API_VULKAN
+ )
+ target_compile_options(
+diff --git i/runtime/pe/graphics.cpp w/runtime/pe/graphics.cpp
+index ba35fb2..29702d1 100644
+--- i/runtime/pe/graphics.cpp
++++ w/runtime/pe/graphics.cpp
+@@ -23,7 +23,8 @@ uintptr_t gNextSessionHandle = kFirstSessionHandle;
+ XrSession gLiveSession = XR_NULL_HANDLE;
+ XrInstance gSessionInstance = XR_NULL_HANDLE;
+ ID3D11Device* gSessionDevice = nullptr;
+-// cranvr: the Vulkan state of a live Vulkan session
++// cranvr: the OpenGL or Vulkan state of a live session
++basalt::OpenGLSession* gSessionOpenGL = nullptr;
+ basalt::VulkanSession* gSessionVulkan = nullptr;
+ 
+ INIT_ONCE gCapabilityOnce = INIT_ONCE_STATIC_INIT;
+@@ -277,6 +278,33 @@ XrResult XRAPI_CALL getD3D11GraphicsRequirements(
+     return XR_SUCCESS;
+ }
+ 
++// cranvr: a session on an OpenGL context
++XrResult createOpenGLSessionHandle(
++    XrInstance instance,
++    const XrGraphicsBindingOpenGLWin32KHR* binding,
++    XrSession* session) {
++    OpenGLSession* opengl = nullptr;
++    const XrResult result = createOpenGLSession(instance, binding, &opengl);
++    if (XR_FAILED(result)) {
++        return result;
++    }
++    AcquireSRWLockExclusive(&gGraphicsLock);
++    if (gLiveSession != XR_NULL_HANDLE || gNextSessionHandle > UINTPTR_MAX - kSessionHandleStride) {
++        ReleaseSRWLockExclusive(&gGraphicsLock);
++        destroyOpenGLSession(opengl);
++        return XR_ERROR_LIMIT_REACHED;
++    }
++    gLiveSession = reinterpret_cast<XrSession>(gNextSessionHandle);
++    gNextSessionHandle += kSessionHandleStride;
++    gSessionInstance = instance;
++    gSessionOpenGL = opengl;
++    *session = gLiveSession;
++    ReleaseSRWLockExclusive(&gGraphicsLock);
++    initializeSessionLifecycle(instance, *session);
++    openglControlSessionCreated(*session, opengl);
++    return XR_SUCCESS;
++}
++
+ // cranvr: a session on a Vulkan device
+ XrResult createVulkanSessionHandle(
+     XrInstance instance,
+@@ -322,9 +350,16 @@ XrResult XRAPI_CALL createSession(
+     if (createInfo->systemId != kSystemId) {
+         return XR_ERROR_SYSTEM_INVALID;
+     }
+-    // cranvr: a Vulkan game binds its device with XR_KHR_vulkan_enable or XR_KHR_vulkan_enable2
++    const XrGraphicsBindingD3D11KHR* d3d11Binding = findD3D11Binding(createInfo->next);
++    const XrGraphicsBindingOpenGLWin32KHR* openglBinding = findOpenGLBinding(createInfo->next);
+     const XrGraphicsBindingVulkanKHR* vulkanBinding = findVulkanBinding(createInfo->next);
+-    if (vulkanBinding != nullptr && findD3D11Binding(createInfo->next) == nullptr &&
++    // cranvr: an OpenGL game binds its WGL context with XR_KHR_opengl_enable
++    if (openglBinding != nullptr && d3d11Binding == nullptr && vulkanBinding == nullptr &&
++        isOpenGLEnableEnabled(instance)) {
++        return createOpenGLSessionHandle(instance, openglBinding, session);
++    }
++    // cranvr: a Vulkan game binds its device with XR_KHR_vulkan_enable or XR_KHR_vulkan_enable2
++    if (vulkanBinding != nullptr && d3d11Binding == nullptr && openglBinding == nullptr &&
+         (isVulkanEnableEnabled(instance) || isVulkanEnable2Enabled(instance))) {
+         return createVulkanSessionHandle(instance, vulkanBinding, session);
+     }
+@@ -340,7 +375,7 @@ XrResult XRAPI_CALL createSession(
+         return XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
+     }
+ 
+-    const XrGraphicsBindingD3D11KHR* binding = findD3D11Binding(createInfo->next);
++    const XrGraphicsBindingD3D11KHR* binding = d3d11Binding;
+     if (binding == nullptr || binding->device == nullptr) {
+         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+     }
+@@ -393,10 +428,12 @@ XrResult XRAPI_CALL destroySession(XrSession session) {
+         return XR_ERROR_HANDLE_INVALID;
+     }
+     ID3D11Device* device = gSessionDevice;
++    OpenGLSession* opengl = gSessionOpenGL;
+     VulkanSession* vulkan = gSessionVulkan;
+     gLiveSession = XR_NULL_HANDLE;
+     gSessionInstance = XR_NULL_HANDLE;
+     gSessionDevice = nullptr;
++    gSessionOpenGL = nullptr;
+     gSessionVulkan = nullptr;
+     ReleaseSRWLockExclusive(&gGraphicsLock);
+     controlSessionDestroyed(session);
+@@ -406,7 +443,8 @@ XrResult XRAPI_CALL destroySession(XrSession session) {
+     invalidateInputForSession(session);
+     invalidateTrackersForSession(session);
+     release(device);
+-    // The swapchains' images are gone, and the game still holds its device
++    // The swapchains' images are gone, and the game still holds its device/context
++    destroyOpenGLSession(opengl);
+     destroyVulkanSession(vulkan);
+     return XR_SUCCESS;
+ }
+@@ -435,15 +473,18 @@ ID3D11Device* retainSessionDevice(XrSession session) {
+ void invalidateSessionForInstance(XrInstance instance) {
+     XrSession session = XR_NULL_HANDLE;
+     ID3D11Device* device = nullptr;
++    OpenGLSession* opengl = nullptr;
+     VulkanSession* vulkan = nullptr;
+     AcquireSRWLockExclusive(&gGraphicsLock);
+     if (gSessionInstance == instance) {
+         session = gLiveSession;
+         device = gSessionDevice;
++        opengl = gSessionOpenGL;
+         vulkan = gSessionVulkan;
+         gLiveSession = XR_NULL_HANDLE;
+         gSessionInstance = XR_NULL_HANDLE;
+         gSessionDevice = nullptr;
++        gSessionOpenGL = nullptr;
+         gSessionVulkan = nullptr;
+     }
+     if (gRequirementsInstance == instance) {
+@@ -460,9 +501,18 @@ void invalidateSessionForInstance(XrInstance instance) {
+         invalidateTrackersForSession(session);
+     }
+     release(device);
++    destroyOpenGLSession(opengl);
++    invalidateOpenGLForInstance(instance);
+     destroyVulkanSession(vulkan);
+ }
+ 
++OpenGLSession* sessionOpenGL(XrSession session) {
++    AcquireSRWLockShared(&gGraphicsLock);
++    OpenGLSession* opengl = session != XR_NULL_HANDLE && session == gLiveSession ? gSessionOpenGL : nullptr;
++    ReleaseSRWLockShared(&gGraphicsLock);
++    return opengl;
++}
++
+ VulkanSession* sessionVulkan(XrSession session) {
+     AcquireSRWLockShared(&gGraphicsLock);
+     VulkanSession* vulkan = session != XR_NULL_HANDLE && session == gLiveSession ? gSessionVulkan : nullptr;
+diff --git i/runtime/pe/opengl.cpp w/runtime/pe/opengl.cpp
+new file mode 100644
+index 0000000..87700e4
+--- /dev/null
++++ w/runtime/pe/opengl.cpp
+@@ -0,0 +1,968 @@
++// cranvr: OpenGL sessions (XR_KHR_opengl_enable).
++//
++// An OpenGL game under Wine renders into standard GL_TEXTURE_2D (or GL_TEXTURE_2D_ARRAY)
++// swapchain images created by this runtime. Each slice is paired with a GL_TEXTURE_RECTANGLE
++// bound to a global BGRA IOSurface through Wine patch 0012 (CGLTexImageIOSurface2D) and
++// winemetal.dll. At xrEndFrame, a hardware Y-flipped glBlitFramebuffer copies the submitted
++// imageRect into the IOSurface texture with GL_FRAMEBUFFER_SRGB disabled so raw color bytes
++// reach cranvr-host without CPU readback or a 1-frame delay.
++//
++// Frame handoff: xrEndFrame inserts a GLsync fence and flushes on the game's context; the
++// control waiter thread waits on that fence on a shared WGL context (using Wine patch 0013)
++// before sending FrameReady to cranvr-host.
++
++#include "runtime.hpp"
++
++#include "control.hpp"
++
++#include <windows.h>
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <new>
++
++namespace {
++
++// OpenGL constants beyond Windows GL 1.1 headers
++constexpr GLenum kGlSrgb8Alpha8 = 0x8C43;
++constexpr GLenum kGlRgba8 = 0x8058;
++constexpr GLenum kGlClampToEdge = 0x812F;
++constexpr GLenum kGlTexture2DArray = 0x8C1A;
++constexpr GLenum kGlTextureRectangle = 0x84F5;
++constexpr GLenum kGlTextureBinding2DArray = 0x8C1D;
++constexpr GLenum kGlTextureBindingRectangle = 0x84F6;
++constexpr GLenum kGlReadFramebuffer = 0x8CA8;
++constexpr GLenum kGlDrawFramebuffer = 0x8CA9;
++constexpr GLenum kGlReadFramebufferBinding = 0x8CAA;
++constexpr GLenum kGlDrawFramebufferBinding = 0x8CA6;
++constexpr GLenum kGlColorAttachment0 = 0x8CE0;
++constexpr GLenum kGlFramebufferSrgb = 0x8DB9;
++constexpr GLenum kGlMajorVersion = 0x821B;
++constexpr GLenum kGlMinorVersion = 0x821C;
++constexpr GLenum kGlSyncGpuCommandsComplete = 0x9117;
++constexpr GLbitfield kGlSyncFlushCommandsBit = 0x00000001;
++constexpr GLenum kGlAlreadySignaled = 0x911A;
++constexpr GLenum kGlConditionSatisfied = 0x911C;
++
++// WGL_ARB_create_context constants
++constexpr int kWglContextMajorVersionArb = 0x2091;
++constexpr int kWglContextMinorVersionArb = 0x2092;
++constexpr int kWglContextFlagsArb = 0x2094;
++constexpr int kWglContextForwardCompatibleBitArb = 0x0002;
++constexpr int kWglContextProfileMaskArb = 0x9126;
++constexpr int kWglContextCoreProfileBitArb = 0x0001;
++
++// Wine patch 0012 sentinel format/type for CGLTexImageIOSurface2D binding
++constexpr GLenum kCranvrIOSurfaceFormat = 0x494F5352u;
++constexpr GLenum kCranvrIOSurfaceType = 0x4352414Eu;
++
++typedef struct __GLsync* GLsync;
++
++typedef HGLRC(WINAPI* PFN_wglGetCurrentContext)();
++typedef HDC(WINAPI* PFN_wglGetCurrentDC)();
++typedef BOOL(WINAPI* PFN_wglMakeCurrent)(HDC, HGLRC);
++typedef BOOL(WINAPI* PFN_wglDeleteContext)(HGLRC);
++typedef PROC(WINAPI* PFN_wglGetProcAddress)(LPCSTR);
++typedef HGLRC(WINAPI* PFN_wglCreateContextAttribsARB)(HDC, HGLRC, const int*);
++
++typedef void(APIENTRY* PFN_glGenTextures)(GLsizei, GLuint*);
++typedef void(APIENTRY* PFN_glDeleteTextures)(GLsizei, const GLuint*);
++typedef void(APIENTRY* PFN_glBindTexture)(GLenum, GLuint);
++typedef void(APIENTRY* PFN_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
++typedef void(APIENTRY* PFN_glTexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
++typedef void(APIENTRY* PFN_glTexParameteri)(GLenum, GLenum, GLint);
++typedef void(APIENTRY* PFN_glGetIntegerv)(GLenum, GLint*);
++typedef GLboolean(APIENTRY* PFN_glIsEnabled)(GLenum);
++typedef void(APIENTRY* PFN_glEnable)(GLenum);
++typedef void(APIENTRY* PFN_glDisable)(GLenum);
++typedef void(APIENTRY* PFN_glFlush)();
++typedef void(APIENTRY* PFN_glFinish)();
++typedef GLenum(APIENTRY* PFN_glGetError)();
++typedef const GLubyte*(APIENTRY* PFN_glGetString)(GLenum);
++typedef void(APIENTRY* PFN_glGenFramebuffers)(GLsizei, GLuint*);
++typedef void(APIENTRY* PFN_glDeleteFramebuffers)(GLsizei, const GLuint*);
++typedef void(APIENTRY* PFN_glBindFramebuffer)(GLenum, GLuint);
++typedef void(APIENTRY* PFN_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
++typedef void(APIENTRY* PFN_glFramebufferTextureLayer)(GLenum, GLenum, GLuint, GLint, GLint);
++typedef void(APIENTRY* PFN_glBlitFramebuffer)(
++    GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
++typedef GLsync(APIENTRY* PFN_glFenceSync)(GLenum, GLbitfield);
++typedef GLenum(APIENTRY* PFN_glClientWaitSync)(GLsync, GLbitfield, uint64_t);
++typedef void(APIENTRY* PFN_glDeleteSync)(GLsync);
++
++struct OpenGLBase {
++    HMODULE module = nullptr;
++    PFN_wglGetCurrentContext wglGetCurrentContext = nullptr;
++    PFN_wglGetCurrentDC wglGetCurrentDC = nullptr;
++    PFN_wglMakeCurrent wglMakeCurrent = nullptr;
++    PFN_wglDeleteContext wglDeleteContext = nullptr;
++    PFN_wglGetProcAddress wglGetProcAddress = nullptr;
++    PFN_glGenTextures glGenTextures = nullptr;
++    PFN_glDeleteTextures glDeleteTextures = nullptr;
++    PFN_glBindTexture glBindTexture = nullptr;
++    PFN_glTexImage2D glTexImage2D = nullptr;
++    PFN_glTexParameteri glTexParameteri = nullptr;
++    PFN_glGetIntegerv glGetIntegerv = nullptr;
++    PFN_glIsEnabled glIsEnabled = nullptr;
++    PFN_glEnable glEnable = nullptr;
++    PFN_glDisable glDisable = nullptr;
++    PFN_glFlush glFlush = nullptr;
++    PFN_glFinish glFinish = nullptr;
++    PFN_glGetError glGetError = nullptr;
++    PFN_glGetString glGetString = nullptr;
++};
++
++INIT_ONCE gOpenGLLoadOnce = INIT_ONCE_STATIC_INIT;
++bool gOpenGLLoaded = false;
++OpenGLBase gGl;
++
++template <typename Fn>
++bool loadDllProc(HMODULE module, const char* name, Fn* out) {
++    *out = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, name)));
++    return *out != nullptr;
++}
++
++template <typename Fn>
++bool loadWglProc(const char* name, Fn* out) {
++    PROC proc = gGl.wglGetProcAddress(name);
++    if (proc == nullptr) {
++        proc = GetProcAddress(gGl.module, name);
++    }
++    *out = reinterpret_cast<Fn>(reinterpret_cast<void*>(proc));
++    return *out != nullptr;
++}
++
++BOOL CALLBACK loadOpenGLLibraries(PINIT_ONCE, PVOID, PVOID*) {
++    if (!basalt::ensureWineMetalLoaded()) {
++        return TRUE;
++    }
++    HMODULE gl = LoadLibraryA("opengl32.dll");
++    if (gl == nullptr) {
++        std::fprintf(stderr, "Basalt OpenXR: opengl32.dll is missing\n");
++        return TRUE;
++    }
++    gGl.module = gl;
++    const bool ok =
++        loadDllProc(gl, "wglGetCurrentContext", &gGl.wglGetCurrentContext) &&
++        loadDllProc(gl, "wglGetCurrentDC", &gGl.wglGetCurrentDC) &&
++        loadDllProc(gl, "wglMakeCurrent", &gGl.wglMakeCurrent) &&
++        loadDllProc(gl, "wglDeleteContext", &gGl.wglDeleteContext) &&
++        loadDllProc(gl, "wglGetProcAddress", &gGl.wglGetProcAddress) &&
++        loadDllProc(gl, "glGenTextures", &gGl.glGenTextures) &&
++        loadDllProc(gl, "glDeleteTextures", &gGl.glDeleteTextures) &&
++        loadDllProc(gl, "glBindTexture", &gGl.glBindTexture) &&
++        loadDllProc(gl, "glTexImage2D", &gGl.glTexImage2D) &&
++        loadDllProc(gl, "glTexParameteri", &gGl.glTexParameteri) &&
++        loadDllProc(gl, "glGetIntegerv", &gGl.glGetIntegerv) &&
++        loadDllProc(gl, "glIsEnabled", &gGl.glIsEnabled) &&
++        loadDllProc(gl, "glEnable", &gGl.glEnable) &&
++        loadDllProc(gl, "glDisable", &gGl.glDisable) &&
++        loadDllProc(gl, "glFlush", &gGl.glFlush) &&
++        loadDllProc(gl, "glFinish", &gGl.glFinish) &&
++        loadDllProc(gl, "glGetError", &gGl.glGetError) &&
++        loadDllProc(gl, "glGetString", &gGl.glGetString);
++    if (!ok) {
++        std::fprintf(stderr, "Basalt OpenXR: opengl32.dll is missing core exports\n");
++        return TRUE;
++    }
++    gOpenGLLoaded = true;
++    return TRUE;
++}
++
++bool openglLibrariesLoaded() {
++    InitOnceExecuteOnce(&gOpenGLLoadOnce, loadOpenGLLibraries, nullptr, nullptr);
++    return gOpenGLLoaded;
++}
++
++SRWLOCK gOpenGLLock = SRWLOCK_INIT;
++XrInstance gOpenGLRequirementsInstance = XR_NULL_HANDLE;
++
++constexpr std::array<int64_t, 2> kOpenGLSwapchainFormats = {
++    static_cast<int64_t>(kGlSrgb8Alpha8),
++    static_cast<int64_t>(kGlRgba8),
++};
++
++struct OpenGLFrameSync;
++
++}  // namespace
++
++namespace basalt {
++
++struct OpenGLSession {
++    HDC hDC = nullptr;
++    HGLRC hGLRC = nullptr;
++    GLint majorVersion = 3;
++    GLint minorVersion = 2;
++    char renderer[256]{};
++
++    PFN_glTexImage3D glTexImage3D = nullptr;
++    PFN_glGenFramebuffers glGenFramebuffers = nullptr;
++    PFN_glDeleteFramebuffers glDeleteFramebuffers = nullptr;
++    PFN_glBindFramebuffer glBindFramebuffer = nullptr;
++    PFN_glFramebufferTexture2D glFramebufferTexture2D = nullptr;
++    PFN_glFramebufferTextureLayer glFramebufferTextureLayer = nullptr;
++    PFN_glBlitFramebuffer glBlitFramebuffer = nullptr;
++    PFN_glFenceSync glFenceSync = nullptr;
++    PFN_glClientWaitSync glClientWaitSync = nullptr;
++    PFN_glDeleteSync glDeleteSync = nullptr;
++    PFN_wglCreateContextAttribsARB wglCreateContextAttribsARB = nullptr;
++
++    SRWLOCK syncLock = SRWLOCK_INIT;
++    OpenGLFrameSync* sync = nullptr;
++};
++
++struct OpenGLSwapchainImages {
++    OpenGLSession* session = nullptr;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t imageCount = kVulkanSwapchainImageCount;
++    uint32_t arraySize = 1;
++    GLenum format = kGlRgba8;
++    // Game-facing GL_TEXTURE_2D (arraySize == 1) or GL_TEXTURE_2D_ARRAY (arraySize > 1)
++    std::array<GLuint, kVulkanSwapchainImageCount> images{};
++    // Per-slice GL_TEXTURE_RECTANGLE bound to a global IOSurface (image * arraySize + slice)
++    std::array<GLuint, kMaxExportTextures> ioTextures{};
++    // Owning winemetal Metal textures for the IOSurfaces
++    std::array<MetalObject, kMaxExportTextures> metalTextures{};
++    uint32_t metalCount = 0;
++};
++
++}  // namespace basalt
++
++namespace {
++
++// Plain C helpers (no C++ destructor, so GCC emits no EH personality / libwinpthread dependency).
++struct SavedGLContext {
++    HDC prevDc;
++    HGLRC prevRc;
++    bool switched;
++};
++
++bool enterSessionContext(const basalt::OpenGLSession* session, SavedGLContext* saved) {
++    *saved = {nullptr, nullptr, false};
++    if (session == nullptr) {
++        return false;
++    }
++    const HGLRC currentRc = gGl.wglGetCurrentContext();
++    if (currentRc == session->hGLRC) {
++        return true;
++    }
++    saved->prevDc = gGl.wglGetCurrentDC();
++    saved->prevRc = currentRc;
++    if (gGl.wglMakeCurrent(session->hDC, session->hGLRC)) {
++        saved->switched = true;
++        return true;
++    }
++    return false;
++}
++
++void leaveSessionContext(const SavedGLContext* saved) {
++    if (saved->switched) {
++        gGl.wglMakeCurrent(saved->prevDc, saved->prevRc);
++    }
++}
++
++struct OpenGLFrameSlot {
++    GLsync fence;
++    bool submitted;
++    volatile LONG waited;
++    uint64_t frameNumber;
++    LARGE_INTEGER signaledAt;
++};
++
++constexpr uint32_t kOpenGLFrameSlots = 8;
++
++struct OpenGLFrameSync {
++    basalt::FrameSync base;
++    basalt::OpenGLSession* session;
++    GLuint readFbo;
++    GLuint drawFbo;
++    // Shared WGL context for the control waiter thread (created once at session start)
++    HWND waiterHwnd;
++    HDC waiterDc;
++    HGLRC waiterRc;
++    bool waiterBound;
++    OpenGLFrameSlot slots[kOpenGLFrameSlots];
++    uint64_t next;
++    uint64_t waitedFrames;
++    double submitSeconds;
++    double gpuSum;
++    double gpuMax;
++};
++
++LARGE_INTEGER glCounterNow() {
++    LARGE_INTEGER counter{};
++    QueryPerformanceCounter(&counter);
++    return counter;
++}
++
++double glSecondsBetween(LARGE_INTEGER from, LARGE_INTEGER to) {
++    LARGE_INTEGER frequency{};
++    QueryPerformanceFrequency(&frequency);
++    return static_cast<double>(to.QuadPart - from.QuadPart) / static_cast<double>(frequency.QuadPart);
++}
++
++bool glSlotReusable(OpenGLFrameSlot& slot) {
++    return !slot.submitted || InterlockedCompareExchange(&slot.waited, 0, 0) != 0;
++}
++
++bool ensureBlitFbos(OpenGLFrameSync* sync) {
++    if (sync->readFbo != 0 && sync->drawFbo != 0) {
++        return true;
++    }
++    GLuint fbos[2] = {};
++    sync->session->glGenFramebuffers(2, fbos);
++    sync->readFbo = fbos[0];
++    sync->drawFbo = fbos[1];
++    return sync->readFbo != 0 && sync->drawFbo != 0;
++}
++
++// Blits one sub-rectangle of `srcTexture` (2D or 2D_ARRAY slice) into `dstIoTexture`
++// (GL_TEXTURE_RECTANGLE on an IOSurface) with a vertical flip from bottom-left OpenGL
++// coordinates into top-left Metal coordinates, preserving exact color bytes.
++void blitSliceToIOSurface(
++    const basalt::OpenGLSession* session,
++    GLuint readFbo,
++    GLuint drawFbo,
++    const basalt::OpenGLSwapchainImages& images,
++    uint32_t image,
++    uint32_t slice,
++    GLint sx0,
++    GLint sy0,
++    GLint sx1,
++    GLint sy1) {
++    GLint prevReadFbo = 0;
++    GLint prevDrawFbo = 0;
++    gGl.glGetIntegerv(kGlReadFramebufferBinding, &prevReadFbo);
++    gGl.glGetIntegerv(kGlDrawFramebufferBinding, &prevDrawFbo);
++    const GLboolean prevScissor = gGl.glIsEnabled(GL_SCISSOR_TEST);
++    const GLboolean prevSrgb = gGl.glIsEnabled(kGlFramebufferSrgb);
++
++    if (prevScissor) {
++        gGl.glDisable(GL_SCISSOR_TEST);
++    }
++    if (prevSrgb) {
++        gGl.glDisable(kGlFramebufferSrgb);
++    }
++
++    session->glBindFramebuffer(kGlReadFramebuffer, readFbo);
++    if (images.arraySize == 1) {
++        session->glFramebufferTexture2D(
++            kGlReadFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, images.images[image], 0);
++    } else {
++        session->glFramebufferTextureLayer(
++            kGlReadFramebuffer, kGlColorAttachment0, images.images[image], 0, static_cast<GLint>(slice));
++    }
++
++    const uint32_t flat = image * images.arraySize + slice;
++    session->glBindFramebuffer(kGlDrawFramebuffer, drawFbo);
++    session->glFramebufferTexture2D(
++        kGlDrawFramebuffer, kGlColorAttachment0, kGlTextureRectangle, images.ioTextures[flat], 0);
++
++    const GLint height = static_cast<GLint>(images.height);
++    session->glBlitFramebuffer(
++        sx0, sy0, sx1, sy1,
++        sx0, height - sy0, sx1, height - sy1,
++        GL_COLOR_BUFFER_BIT, GL_NEAREST);
++
++    session->glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prevReadFbo));
++    session->glBindFramebuffer(kGlDrawFramebuffer, static_cast<GLuint>(prevDrawFbo));
++    if (prevSrgb) {
++        gGl.glEnable(kGlFramebufferSrgb);
++    }
++    if (prevScissor) {
++        gGl.glEnable(GL_SCISSOR_TEST);
++    }
++}
++
++bool openglPrepareView(basalt::FrameSync* base, basalt::ControlFrameView* view) {
++    auto* sync = reinterpret_cast<OpenGLFrameSync*>(base);
++    basalt::OpenGLSwapchainImages* images = nullptr;
++    uint32_t image = 0;
++    uint32_t slice = 0;
++    if (!basalt::openglSwapchainViewForExport(view, &images, &image, &slice) || images == nullptr) {
++        return false;
++    }
++    SavedGLContext saved{};
++    if (!enterSessionContext(sync->session, &saved)) {
++        return false;
++    }
++    if (!ensureBlitFbos(sync)) {
++        leaveSessionContext(&saved);
++        return false;
++    }
++    const LARGE_INTEGER start = glCounterNow();
++    const GLint sx0 = view->rect.offset.x;
++    const GLint sy0 = view->rect.offset.y;
++    const GLint sx1 = sx0 + view->rect.extent.width;
++    const GLint sy1 = sy0 + view->rect.extent.height;
++    blitSliceToIOSurface(sync->session, sync->readFbo, sync->drawFbo, *images, image, slice, sx0, sy0, sx1, sy1);
++    // The IOSurface is top-down: flip imageRect's Y origin to match cranvr-host's top-left UV origin.
++    view->rect.offset.y = static_cast<int32_t>(images->height) - sy1;
++    sync->submitSeconds += glSecondsBetween(start, glCounterNow());
++    leaveSessionContext(&saved);
++    return true;
++}
++
++bool openglSignal(basalt::FrameSync* base, uint64_t frameNumber) {
++    auto* sync = reinterpret_cast<OpenGLFrameSync*>(base);
++    basalt::OpenGLSession* session = sync->session;
++    if (frameNumber != sync->next) {
++        return false;
++    }
++    OpenGLFrameSlot& slot = sync->slots[sync->next % kOpenGLFrameSlots];
++    if (!glSlotReusable(slot)) {
++        return false;
++    }
++    SavedGLContext saved{};
++    if (!enterSessionContext(session, &saved)) {
++        return false;
++    }
++    const LARGE_INTEGER start = glCounterNow();
++    GLsync fence = nullptr;
++    if (sync->waiterRc != nullptr && session->glFenceSync != nullptr) {
++        fence = session->glFenceSync(kGlSyncGpuCommandsComplete, 0);
++        gGl.glFlush();
++        if (fence == nullptr) {
++            leaveSessionContext(&saved);
++            return false;
++        }
++    } else {
++        // Fallback when no shared waiter context exists (for example OpenGL 2.1 legacy mode).
++        gGl.glFinish();
++    }
++    const LARGE_INTEGER now = glCounterNow();
++    leaveSessionContext(&saved);
++    AcquireSRWLockExclusive(&session->syncLock);
++    slot.fence = fence;
++    slot.submitted = true;
++    slot.frameNumber = frameNumber;
++    slot.signaledAt = now;
++    InterlockedExchange(&slot.waited, 0);
++    ReleaseSRWLockExclusive(&session->syncLock);
++    sync->submitSeconds += glSecondsBetween(start, now);
++    ++sync->next;
++    return true;
++}
++
++bool openglWait(basalt::FrameSync* base, uint64_t frameNumber, DWORD milliseconds) {
++    auto* sync = reinterpret_cast<OpenGLFrameSync*>(base);
++    basalt::OpenGLSession* session = sync->session;
++    OpenGLFrameSlot& slot = sync->slots[frameNumber % kOpenGLFrameSlots];
++
++    AcquireSRWLockExclusive(&session->syncLock);
++    if (!slot.submitted || slot.frameNumber != frameNumber) {
++        ReleaseSRWLockExclusive(&session->syncLock);
++        return false;
++    }
++    GLsync fence = slot.fence;
++    slot.fence = nullptr;
++    const LARGE_INTEGER signaledAt = slot.signaledAt;
++    ReleaseSRWLockExclusive(&session->syncLock);
++
++    bool ok = true;
++    if (fence != nullptr) {
++        if (!sync->waiterBound) {
++            if (!gGl.wglMakeCurrent(sync->waiterDc, sync->waiterRc)) {
++                InterlockedExchange(&slot.waited, 1);
++                return false;
++            }
++            sync->waiterBound = true;
++        }
++        const GLenum waitResult = session->glClientWaitSync(
++            fence, kGlSyncFlushCommandsBit, static_cast<uint64_t>(milliseconds) * 1000000ull);
++        session->glDeleteSync(fence);
++        ok = waitResult == kGlAlreadySignaled || waitResult == kGlConditionSatisfied;
++    }
++    const double gpuSeconds = glSecondsBetween(signaledAt, glCounterNow());
++    InterlockedExchange(&slot.waited, 1);
++    if (!ok) {
++        return false;
++    }
++    sync->gpuSum += gpuSeconds;
++    sync->gpuMax = gpuSeconds > sync->gpuMax ? gpuSeconds : sync->gpuMax;
++    if (++sync->waitedFrames % 600 == 0) {
++        basalt::note(
++            "Basalt OpenXR: OpenGL frames: %llu sent; in the last 600 the blit and fence took %.3f ms on average, and the GPU "
++            "finished a frame %.2f ms after xrEndFrame on average (%.2f ms at most)\n",
++            static_cast<unsigned long long>(sync->waitedFrames), sync->submitSeconds / 600.0 * 1000.0,
++            sync->gpuSum / 600.0 * 1000.0, sync->gpuMax * 1000.0);
++        sync->submitSeconds = 0.0;
++        sync->gpuSum = 0.0;
++        sync->gpuMax = 0.0;
++    }
++    return true;
++}
++
++bool openglExportSwapchain(
++    basalt::FrameSync* base, XrSwapchain swapchain, uint32_t imageIndex, uint32_t arraySize) {
++    auto* sync = reinterpret_cast<OpenGLFrameSync*>(base);
++    SavedGLContext saved{};
++    if (!enterSessionContext(sync->session, &saved)) {
++        return false;
++    }
++    if (!ensureBlitFbos(sync)) {
++        leaveSessionContext(&saved);
++        return false;
++    }
++    bool ok = true;
++    for (uint32_t slice = 0; slice < arraySize; ++slice) {
++        basalt::ControlFrameView view{};
++        view.swapchainId = reinterpret_cast<uintptr_t>(swapchain);
++        view.imageIndex = imageIndex;
++        view.imageArrayIndex = slice;
++        basalt::OpenGLSwapchainImages* images = nullptr;
++        uint32_t srcImage = 0;
++        uint32_t srcSlice = 0;
++        if (!basalt::openglSwapchainViewForExport(&view, &images, &srcImage, &srcSlice) || images == nullptr) {
++            ok = false;
++            break;
++        }
++        blitSliceToIOSurface(
++            sync->session, sync->readFbo, sync->drawFbo, *images, srcImage, srcSlice,
++            0, 0, static_cast<GLint>(images->width), static_cast<GLint>(images->height));
++    }
++    if (ok) {
++        gGl.glFinish();
++    }
++    leaveSessionContext(&saved);
++    return ok;
++}
++
++void openglDestroy(basalt::FrameSync* base) {
++    auto* sync = reinterpret_cast<OpenGLFrameSync*>(base);
++    basalt::OpenGLSession* session = sync->session;
++    AcquireSRWLockExclusive(&session->syncLock);
++    if (session->sync == sync) {
++        session->sync = nullptr;
++    }
++    ReleaseSRWLockExclusive(&session->syncLock);
++
++    // Delete any queued fences that the waiter exited before consuming.
++    bool hasPendingFence = false;
++    for (OpenGLFrameSlot& slot : sync->slots) {
++        if (slot.fence != nullptr) {
++            hasPendingFence = true;
++            break;
++        }
++    }
++    if ((hasPendingFence && session->glDeleteSync != nullptr) ||
++        sync->readFbo != 0 || sync->drawFbo != 0) {
++        SavedGLContext saved{};
++        if (enterSessionContext(session, &saved)) {
++            if (hasPendingFence && session->glDeleteSync != nullptr) {
++                for (OpenGLFrameSlot& slot : sync->slots) {
++                    if (slot.fence != nullptr) {
++                        session->glDeleteSync(slot.fence);
++                        slot.fence = nullptr;
++                    }
++                }
++            }
++            if ((sync->readFbo != 0 || sync->drawFbo != 0) && session->glDeleteFramebuffers != nullptr) {
++                GLuint fbos[2] = {sync->readFbo, sync->drawFbo};
++                session->glDeleteFramebuffers(2, fbos);
++            }
++            leaveSessionContext(&saved);
++        }
++    }
++    if (sync->waiterRc != nullptr) {
++        gGl.wglDeleteContext(sync->waiterRc);
++    }
++    if (sync->waiterDc != nullptr && sync->waiterHwnd != nullptr) {
++        ReleaseDC(sync->waiterHwnd, sync->waiterDc);
++    }
++    if (sync->waiterHwnd != nullptr) {
++        DestroyWindow(sync->waiterHwnd);
++    }
++    std::free(sync);
++}
++
++void createSharedWaiterContext(basalt::OpenGLSession* session, OpenGLFrameSync* sync) {
++    if (session->wglCreateContextAttribsARB == nullptr || session->glFenceSync == nullptr ||
++        session->glClientWaitSync == nullptr || session->glDeleteSync == nullptr ||
++        session->majorVersion < 3) {
++        return;
++    }
++    static bool classRegistered = false;
++    if (!classRegistered) {
++        WNDCLASSA wc{};
++        wc.lpfnWndProc = DefWindowProcA;
++        wc.hInstance = GetModuleHandleA(nullptr);
++        wc.lpszClassName = "BasaltOpenGLWaiter";
++        RegisterClassA(&wc);
++        classRegistered = true;
++    }
++    HWND hwnd = CreateWindowA(
++        "BasaltOpenGLWaiter", "BasaltOpenGLWaiter", WS_POPUP, 0, 0, 16, 16,
++        nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
++    HDC dc = hwnd != nullptr ? GetDC(hwnd) : nullptr;
++    if (dc == nullptr) {
++        if (hwnd != nullptr) {
++            DestroyWindow(hwnd);
++        }
++        return;
++    }
++    PIXELFORMATDESCRIPTOR pfd{};
++    pfd.nSize = sizeof(pfd);
++    pfd.nVersion = 1;
++    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
++    pfd.iPixelType = PFD_TYPE_RGBA;
++    pfd.cColorBits = 32;
++    const int chosen = ChoosePixelFormat(dc, &pfd);
++    HGLRC rc = nullptr;
++    if (chosen != 0 && SetPixelFormat(dc, chosen, &pfd)) {
++        const int attribs[] = {
++            kWglContextMajorVersionArb, session->majorVersion,
++            kWglContextMinorVersionArb, session->minorVersion,
++            kWglContextFlagsArb, kWglContextForwardCompatibleBitArb,
++            kWglContextProfileMaskArb, kWglContextCoreProfileBitArb,
++            0,
++        };
++        rc = session->wglCreateContextAttribsARB(dc, session->hGLRC, attribs);
++    }
++    if (rc == nullptr) {
++        basalt::note("Basalt OpenXR: shared OpenGL waiter context unavailable; falling back to glFinish\n");
++        ReleaseDC(hwnd, dc);
++        DestroyWindow(hwnd);
++        return;
++    }
++    sync->waiterHwnd = hwnd;
++    sync->waiterDc = dc;
++    sync->waiterRc = rc;
++}
++
++basalt::FrameSync* makeOpenGLFrameSync(basalt::OpenGLSession* session) {
++    auto* sync = static_cast<OpenGLFrameSync*>(std::calloc(1, sizeof(OpenGLFrameSync)));
++    if (sync == nullptr) {
++        return nullptr;
++    }
++    sync->base = {openglPrepareView, openglSignal, openglWait, openglExportSwapchain, openglDestroy};
++    sync->session = session;
++    sync->next = 1;
++    for (OpenGLFrameSlot& slot : sync->slots) {
++        slot.waited = 1;
++    }
++    createSharedWaiterContext(session, sync);
++    AcquireSRWLockExclusive(&session->syncLock);
++    session->sync = sync;
++    ReleaseSRWLockExclusive(&session->syncLock);
++    return &sync->base;
++}
++
++}  // namespace
++
++namespace basalt {
++
++bool isOpenGLRuntimeOffered() {
++    char path[MAX_PATH];
++    return SearchPathA(nullptr, "opengl32.dll", nullptr, MAX_PATH, path, nullptr) != 0 &&
++           isWineMetalAvailable();
++}
++
++const int64_t* openglSwapchainFormats(uint32_t* count) {
++    *count = static_cast<uint32_t>(kOpenGLSwapchainFormats.size());
++    return kOpenGLSwapchainFormats.data();
++}
++
++bool isOpenGLSwapchainFormat(int64_t format) {
++    for (int64_t supported : kOpenGLSwapchainFormats) {
++        if (format == supported) {
++            return true;
++        }
++    }
++    return false;
++}
++
++XrResult XRAPI_CALL getOpenGLGraphicsRequirements(
++    XrInstance instance, XrSystemId systemId, XrGraphicsRequirementsOpenGLKHR* requirements) {
++    if (!isValidInstance(instance)) {
++        return XR_ERROR_HANDLE_INVALID;
++    }
++    if (!isOpenGLEnableEnabled(instance)) {
++        return XR_ERROR_FUNCTION_UNSUPPORTED;
++    }
++    if (systemId != kSystemId) {
++        return XR_ERROR_SYSTEM_INVALID;
++    }
++    if (requirements == nullptr || requirements->type != XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR) {
++        return XR_ERROR_VALIDATION_FAILURE;
++    }
++    if (!openglLibrariesLoaded()) {
++        return XR_ERROR_RUNTIME_FAILURE;
++    }
++    requirements->minApiVersionSupported = XR_MAKE_VERSION(3, 2, 0);
++    requirements->maxApiVersionSupported = XR_MAKE_VERSION(4, 6, 0);
++    AcquireSRWLockExclusive(&gOpenGLLock);
++    gOpenGLRequirementsInstance = instance;
++    ReleaseSRWLockExclusive(&gOpenGLLock);
++    return XR_SUCCESS;
++}
++
++const XrGraphicsBindingOpenGLWin32KHR* findOpenGLBinding(const void* next) {
++    const auto* structure = static_cast<const XrBaseInStructure*>(next);
++    while (structure != nullptr) {
++        if (structure->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR) {
++            return reinterpret_cast<const XrGraphicsBindingOpenGLWin32KHR*>(structure);
++        }
++        structure = structure->next;
++    }
++    return nullptr;
++}
++
++XrResult createOpenGLSession(
++    XrInstance instance, const XrGraphicsBindingOpenGLWin32KHR* binding, OpenGLSession** session) {
++    *session = nullptr;
++    AcquireSRWLockShared(&gOpenGLLock);
++    const bool requirementsQueried = gOpenGLRequirementsInstance == instance;
++    ReleaseSRWLockShared(&gOpenGLLock);
++    if (!requirementsQueried) {
++        return XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
++    }
++    if (binding == nullptr || binding->hDC == nullptr || binding->hGLRC == nullptr ||
++        !openglLibrariesLoaded()) {
++        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
++    }
++
++    auto* state = static_cast<OpenGLSession*>(std::calloc(1, sizeof(OpenGLSession)));
++    if (state != nullptr) {
++        ::new (state) OpenGLSession();
++    }
++    if (state == nullptr) {
++        return XR_ERROR_OUT_OF_MEMORY;
++    }
++    state->hDC = binding->hDC;
++    state->hGLRC = binding->hGLRC;
++
++    SavedGLContext saved{};
++    if (!enterSessionContext(state, &saved)) {
++        std::free(state);
++        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
++    }
++    const bool loaded =
++        loadWglProc("glTexImage3D", &state->glTexImage3D) &&
++        loadWglProc("glGenFramebuffers", &state->glGenFramebuffers) &&
++        loadWglProc("glDeleteFramebuffers", &state->glDeleteFramebuffers) &&
++        loadWglProc("glBindFramebuffer", &state->glBindFramebuffer) &&
++        loadWglProc("glFramebufferTexture2D", &state->glFramebufferTexture2D) &&
++        loadWglProc("glFramebufferTextureLayer", &state->glFramebufferTextureLayer) &&
++        loadWglProc("glBlitFramebuffer", &state->glBlitFramebuffer);
++    if (!loaded) {
++        leaveSessionContext(&saved);
++        std::fprintf(stderr, "Basalt OpenXR: OpenGL context lacks required framebuffer/blit functions\n");
++        std::free(state);
++        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
++    }
++    loadWglProc("glFenceSync", &state->glFenceSync);
++    loadWglProc("glClientWaitSync", &state->glClientWaitSync);
++    loadWglProc("glDeleteSync", &state->glDeleteSync);
++    loadWglProc("wglCreateContextAttribsARB", &state->wglCreateContextAttribsARB);
++
++    while (gGl.glGetError() != GL_NO_ERROR) {}
++    GLint major = 0;
++    GLint minor = 0;
++    gGl.glGetIntegerv(kGlMajorVersion, &major);
++    gGl.glGetIntegerv(kGlMinorVersion, &minor);
++    if (gGl.glGetError() == GL_NO_ERROR && major >= 3) {
++        state->majorVersion = major;
++        state->minorVersion = minor;
++    } else {
++        state->majorVersion = 2;
++        state->minorVersion = 1;
++    }
++    const auto* version = reinterpret_cast<const char*>(gGl.glGetString(GL_VERSION));
++    const auto* renderer = reinterpret_cast<const char*>(gGl.glGetString(GL_RENDERER));
++    std::snprintf(
++        state->renderer, sizeof(state->renderer), "OpenGL %s on %s (IOSurface images)",
++        version != nullptr ? version : "?", renderer != nullptr ? renderer : "?");
++    leaveSessionContext(&saved);
++
++    *session = state;
++    return XR_SUCCESS;
++}
++
++void destroyOpenGLSession(OpenGLSession* session) {
++    std::free(session);
++}
++
++void invalidateOpenGLForInstance(XrInstance instance) {
++    AcquireSRWLockExclusive(&gOpenGLLock);
++    if (gOpenGLRequirementsInstance == instance) {
++        gOpenGLRequirementsInstance = XR_NULL_HANDLE;
++    }
++    ReleaseSRWLockExclusive(&gOpenGLLock);
++}
++
++void openglControlSessionCreated(XrSession session, OpenGLSession* state) {
++    FrameSync* sync = makeOpenGLFrameSync(state);
++    if (sync != nullptr) {
++        controlSessionCreatedWith(session, sync, state->renderer);
++    }
++}
++
++XrResult createOpenGLSwapchainImages(
++    OpenGLSession* session,
++    const XrSwapchainCreateInfo* createInfo,
++    OpenGLSwapchainImages** imagesOutput,
++    uint32_t* iosurfaceIds) {
++    *imagesOutput = nullptr;
++    auto* images = static_cast<OpenGLSwapchainImages*>(std::calloc(1, sizeof(OpenGLSwapchainImages)));
++    if (images != nullptr) {
++        ::new (images) OpenGLSwapchainImages();
++    }
++    if (images == nullptr) {
++        return XR_ERROR_OUT_OF_MEMORY;
++    }
++    images->session = session;
++    images->width = createInfo->width;
++    images->height = createInfo->height;
++    images->imageCount = createInfo->createFlags == XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT ? 1u : kVulkanSwapchainImageCount;
++    images->arraySize = createInfo->arraySize;
++    images->format = static_cast<GLenum>(createInfo->format);
++
++    SavedGLContext saved{};
++    if (!enterSessionContext(session, &saved)) {
++        std::free(images);
++        return XR_ERROR_RUNTIME_FAILURE;
++    }
++
++    GLint prevTex2D = 0;
++    GLint prevTex2DArray = 0;
++    GLint prevTexRect = 0;
++    gGl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
++    if (images->arraySize > 1) {
++        gGl.glGetIntegerv(kGlTextureBinding2DArray, &prevTex2DArray);
++    }
++    gGl.glGetIntegerv(kGlTextureBindingRectangle, &prevTexRect);
++    while (gGl.glGetError() != GL_NO_ERROR) {}
++
++    bool ok = true;
++    constexpr uint32_t kMetalUsage = kMetalUsageShaderRead | kMetalUsageRenderTarget | kMetalUsagePixelFormatView;
++    for (uint32_t image = 0; image < images->imageCount && ok; ++image) {
++        GLuint tex = 0;
++        gGl.glGenTextures(1, &tex);
++        images->images[image] = tex;
++        if (tex == 0) {
++            ok = false;
++            break;
++        }
++        if (images->arraySize == 1) {
++            gGl.glBindTexture(GL_TEXTURE_2D, tex);
++            gGl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            gGl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            gGl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kGlClampToEdge);
++            gGl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kGlClampToEdge);
++            gGl.glTexImage2D(
++                GL_TEXTURE_2D, 0, static_cast<GLint>(images->format),
++                static_cast<GLsizei>(images->width), static_cast<GLsizei>(images->height),
++                0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        } else {
++            gGl.glBindTexture(kGlTexture2DArray, tex);
++            gGl.glTexParameteri(kGlTexture2DArray, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            gGl.glTexParameteri(kGlTexture2DArray, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            gGl.glTexParameteri(kGlTexture2DArray, GL_TEXTURE_WRAP_S, kGlClampToEdge);
++            gGl.glTexParameteri(kGlTexture2DArray, GL_TEXTURE_WRAP_T, kGlClampToEdge);
++            session->glTexImage3D(
++                kGlTexture2DArray, 0, static_cast<GLint>(images->format),
++                static_cast<GLsizei>(images->width), static_cast<GLsizei>(images->height),
++                static_cast<GLsizei>(images->arraySize), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        }
++        if (gGl.glGetError() != GL_NO_ERROR) {
++            ok = false;
++            break;
++        }
++        for (uint32_t slice = 0; slice < images->arraySize && ok; ++slice) {
++            const uint32_t flat = image * images->arraySize + slice;
++            uint32_t surfaceId = 0;
++            const MetalObject metal = createIOSurfaceTexture(
++                images->width, images->height, kMetalPixelFormatBgra8Unorm, kMetalUsage, &surfaceId);
++            if (metal == 0) {
++                ok = false;
++                break;
++            }
++            images->metalTextures[images->metalCount++] = metal;
++            iosurfaceIds[flat] = surfaceId;
++
++            GLuint ioTex = 0;
++            gGl.glGenTextures(1, &ioTex);
++            images->ioTextures[flat] = ioTex;
++            if (ioTex == 0) {
++                ok = false;
++                break;
++            }
++            gGl.glBindTexture(kGlTextureRectangle, ioTex);
++            gGl.glTexParameteri(kGlTextureRectangle, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            gGl.glTexParameteri(kGlTextureRectangle, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            gGl.glTexImage2D(
++                kGlTextureRectangle, 0, GL_RGBA,
++                static_cast<GLsizei>(images->width), static_cast<GLsizei>(images->height),
++                0, kCranvrIOSurfaceFormat, kCranvrIOSurfaceType,
++                reinterpret_cast<const void*>(static_cast<uintptr_t>(surfaceId)));
++            if (gGl.glGetError() != GL_NO_ERROR) {
++                std::fprintf(
++                    stderr,
++                    "Basalt OpenXR: failed to bind IOSurface %u to GL_TEXTURE_RECTANGLE (missing Wine patch 0012?)\n",
++                    surfaceId);
++                ok = false;
++            }
++        }
++    }
++
++    gGl.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2D));
++    if (images->arraySize > 1) {
++        gGl.glBindTexture(kGlTexture2DArray, static_cast<GLuint>(prevTex2DArray));
++    }
++    gGl.glBindTexture(kGlTextureRectangle, static_cast<GLuint>(prevTexRect));
++    leaveSessionContext(&saved);
++
++    if (!ok) {
++        destroyOpenGLSwapchainImages(images);
++        return XR_ERROR_RUNTIME_FAILURE;
++    }
++    *imagesOutput = images;
++    return XR_SUCCESS;
++}
++
++void destroyOpenGLSwapchainImages(OpenGLSwapchainImages* images) {
++    if (images == nullptr) {
++        return;
++    }
++    OpenGLSession* session = images->session;
++    bool finished = false;
++    SavedGLContext saved{};
++    if (enterSessionContext(session, &saved)) {
++        // Drain any in-flight GPU blits referencing these swapchain textures before deleting
++        // them and releasing their backing IOSurfaces.
++        gGl.glFinish();
++        finished = true;
++        for (GLuint tex : images->images) {
++            if (tex != 0) {
++                gGl.glDeleteTextures(1, &tex);
++            }
++        }
++        for (GLuint tex : images->ioTextures) {
++            if (tex != 0) {
++                gGl.glDeleteTextures(1, &tex);
++            }
++        }
++        leaveSessionContext(&saved);
++    }
++    if (finished) {
++        for (uint32_t index = 0; index < images->metalCount; ++index) {
++            releaseMetalObject(images->metalTextures[index]);
++        }
++    } else {
++        basalt::note(
++            "Basalt OpenXR: OpenGL context was unavailable during swapchain teardown; %u IOSurfaces stay until exit\n",
++            images->metalCount);
++    }
++    std::free(images);
++}
++
++uint32_t openglSwapchainImage(const OpenGLSwapchainImages* images, uint32_t index) {
++    return static_cast<uint32_t>(images->images[index]);
++}
++
++}  // namespace basalt
+diff --git i/runtime/pe/runtime.cpp w/runtime/pe/runtime.cpp
+index b6ca937..1becb9a 100644
+--- i/runtime/pe/runtime.cpp
++++ w/runtime/pe/runtime.cpp
+@@ -18,6 +18,8 @@ SRWLOCK gInstanceLock = SRWLOCK_INIT;
+ uintptr_t gNextInstanceHandle = kFirstInstanceHandle;
+ XrInstance gLiveInstance = XR_NULL_HANDLE;
+ bool gD3D11ExtensionEnabled = false;
++// cranvr: XR_KHR_opengl_enable
++bool gOpenGLEnableEnabled = false;
+ // cranvr: XR_KHR_vulkan_enable and XR_KHR_vulkan_enable2
+ bool gVulkanEnableEnabled = false;
+ bool gVulkanEnable2Enabled = false;
+@@ -39,9 +41,11 @@ XrResult XRAPI_CALL basaltEnumerateInstanceExtensionProperties(
+     }
+ 
+     const bool d3d11Available = basalt::isD3D11RuntimeAvailable();
++    // cranvr: OpenGL through winemac IOSurface binding and winemetal.dll
++    const bool openglAvailable = basalt::isOpenGLRuntimeOffered();
+     // cranvr: Vulkan through winevulkan, MoltenVK and the IOSurface textures of cranvr's DXMT fork
+     const bool vulkanAvailable = basalt::isVulkanRuntimeOffered();
+-    const bool graphicsAvailable = d3d11Available || vulkanAvailable;
++    const bool graphicsAvailable = d3d11Available || openglAvailable || vulkanAvailable;
+     // cranvr: the tracking extensions that the headset's features allow. Without a headset's
+     // file this adds none, and the list is the one of the stock runtime.
+     const uint32_t trackingCount = basalt::offeredTrackingExtensionCount();
+@@ -57,9 +61,10 @@ XrResult XRAPI_CALL basaltEnumerateInstanceExtensionProperties(
+     const uint32_t mailboxCount = graphicsAvailable ? 1u : 0u;
+     // cranvr: XR_CRANVR_skybox carries a game's OpenVR SetSkyboxOverride swapchain to cranvr-host.
+     const uint32_t skyboxCount = graphicsAvailable ? 1u : 0u;
++    const uint32_t openglCount = openglAvailable ? 1u : 0u;
+     const uint32_t vulkanCount = vulkanAvailable ? 2u : 0u;
+     const uint32_t total =
+-        (d3d11Available ? 1u : 0u) + vulkanCount + trackingCount + displayCount + handInteractionCount + mailboxCount + skyboxCount;
++        (d3d11Available ? 1u : 0u) + openglCount + vulkanCount + trackingCount + displayCount + handInteractionCount + mailboxCount + skyboxCount;
+     *propertyCountOutput = total;
+     if (propertyCapacityInput == 0) {
+         return XR_SUCCESS;
+@@ -88,6 +93,15 @@ XrResult XRAPI_CALL basaltEnumerateInstanceExtensionProperties(
+         properties[next].extensionVersion = XR_KHR_D3D11_enable_SPEC_VERSION;
+         ++next;
+     }
++    if (openglAvailable) {
++        std::strncpy(
++            properties[next].extensionName,
++            XR_KHR_OPENGL_ENABLE_EXTENSION_NAME,
++            XR_MAX_EXTENSION_NAME_SIZE - 1);
++        properties[next].extensionName[XR_MAX_EXTENSION_NAME_SIZE - 1] = '\0';
++        properties[next].extensionVersion = XR_KHR_opengl_enable_SPEC_VERSION;
++        ++next;
++    }
+     if (vulkanAvailable) {
+         std::strncpy(properties[next].extensionName, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_MAX_EXTENSION_NAME_SIZE - 1);
+         properties[next].extensionName[XR_MAX_EXTENSION_NAME_SIZE - 1] = '\0';
+@@ -191,6 +205,7 @@ XrResult XRAPI_CALL basaltCreateInstance(
+         return XR_ERROR_API_VERSION_UNSUPPORTED;
+     }
+     bool enableD3D11 = false;
++    bool enableOpenGL = false;
+     bool enableVulkan = false;
+     bool enableVulkan2 = false;
+     bool enableDisplayRefreshRate = false;
+@@ -198,6 +213,10 @@ XrResult XRAPI_CALL basaltCreateInstance(
+     bool enableMailbox = false;
+     bool enableSkybox = false;
+     uint32_t enabledTracking = 0;
++    const auto anyGraphicsOffered = []() {
++        return basalt::isD3D11RuntimeAvailable() || basalt::isOpenGLRuntimeOffered() ||
++               basalt::isVulkanRuntimeOffered();
++    };
+     for (uint32_t index = 0; index < createInfo->enabledExtensionCount; ++index) {
+         const char* extensionName = createInfo->enabledExtensionNames[index];
+         if (extensionName == nullptr) {
+@@ -214,21 +233,26 @@ XrResult XRAPI_CALL basaltCreateInstance(
+             enableDisplayRefreshRate = true;
+             continue;
+         }
+-        if (std::strcmp(extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME) == 0 &&
+-            (basalt::isD3D11RuntimeAvailable() || basalt::isVulkanRuntimeOffered())) {
++        if (std::strcmp(extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME) == 0 && anyGraphicsOffered()) {
+             enableHandInteraction = true;
+             continue;
+         }
+-        if (std::strcmp(extensionName, XR_CRANVR_MAILBOX_EXTENSION_NAME) == 0 &&
+-            (basalt::isD3D11RuntimeAvailable() || basalt::isVulkanRuntimeOffered())) {
++        if (std::strcmp(extensionName, XR_CRANVR_MAILBOX_EXTENSION_NAME) == 0 && anyGraphicsOffered()) {
+             enableMailbox = true;
+             continue;
+         }
+-        if (std::strcmp(extensionName, XR_CRANVR_SKYBOX_EXTENSION_NAME) == 0 &&
+-            (basalt::isD3D11RuntimeAvailable() || basalt::isVulkanRuntimeOffered())) {
++        if (std::strcmp(extensionName, XR_CRANVR_SKYBOX_EXTENSION_NAME) == 0 && anyGraphicsOffered()) {
+             enableSkybox = true;
+             continue;
+         }
++        if (std::strcmp(extensionName, XR_KHR_OPENGL_ENABLE_EXTENSION_NAME) == 0) {
++            if (!basalt::isOpenGLRuntimeOffered()) {
++                std::fprintf(stderr, "Basalt OpenXR: OpenGL needs opengl32.dll and winemetal.dll\n");
++                return XR_ERROR_EXTENSION_NOT_PRESENT;
++            }
++            enableOpenGL = true;
++            continue;
++        }
+         if (std::strcmp(extensionName, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME) == 0 ||
+             std::strcmp(extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME) == 0) {
+             if (!basalt::isVulkanRuntimeOffered()) {
+@@ -260,6 +284,7 @@ XrResult XRAPI_CALL basaltCreateInstance(
+     }
+     gLiveInstance = reinterpret_cast<XrInstance>(gNextInstanceHandle);
+     gD3D11ExtensionEnabled = enableD3D11;
++    gOpenGLEnableEnabled = enableOpenGL;
+     gVulkanEnableEnabled = enableVulkan;
+     gVulkanEnable2Enabled = enableVulkan2;
+     gDisplayRefreshRateEnabled = enableDisplayRefreshRate;
+@@ -285,6 +310,7 @@ XrResult XRAPI_CALL basaltDestroyInstance(XrInstance instance) {
+     }
+     gLiveInstance = XR_NULL_HANDLE;
+     gD3D11ExtensionEnabled = false;
++    gOpenGLEnableEnabled = false;
+     gVulkanEnableEnabled = false;
+     gVulkanEnable2Enabled = false;
+     gHandInteractionEnabled = false;
+@@ -501,6 +527,16 @@ bool isD3D11ExtensionEnabled(XrInstance instance) {
+     return enabled;
+ }
+ 
++bool isOpenGLEnableEnabled(XrInstance instance) {
++    if (instance == XR_NULL_HANDLE) {
++        return false;
++    }
++    AcquireSRWLockShared(&gInstanceLock);
++    const bool enabled = instance == gLiveInstance && gOpenGLEnableEnabled;
++    ReleaseSRWLockShared(&gInstanceLock);
++    return enabled;
++}
++
+ bool isVulkanEnableEnabled(XrInstance instance) {
+     if (instance == XR_NULL_HANDLE) {
+         return false;
+@@ -608,6 +644,9 @@ XrResult XRAPI_CALL getInstanceProcAddr(
+     } else if (std::strcmp(name, "xrGetD3D11GraphicsRequirementsKHR") == 0 &&
+                isD3D11ExtensionEnabled(instance)) {
+         *function = asVoidFunction(getD3D11GraphicsRequirements);
++    } else if (std::strcmp(name, "xrGetOpenGLGraphicsRequirementsKHR") == 0 &&
++               isOpenGLEnableEnabled(instance)) {
++        *function = asVoidFunction(getOpenGLGraphicsRequirements);
+     } else if (std::strcmp(name, "xrGetVulkanInstanceExtensionsKHR") == 0 && isVulkanEnableEnabled(instance)) {
+         *function = asVoidFunction(getVulkanInstanceExtensions);
+     } else if (std::strcmp(name, "xrGetVulkanDeviceExtensionsKHR") == 0 && isVulkanEnableEnabled(instance)) {
+diff --git i/runtime/pe/runtime.hpp w/runtime/pe/runtime.hpp
+index 3730c99..3b33476 100644
+--- i/runtime/pe/runtime.hpp
++++ w/runtime/pe/runtime.hpp
+@@ -6,7 +6,9 @@
+ 
+ #include <cstdint>
+ 
+-// cranvr: Vulkan sessions (vulkan.cpp). The runtime loads Vulkan's functions at run time.
++// cranvr: Vulkan sessions (vulkan.cpp) and OpenGL sessions (opengl.cpp). The runtime loads
++// Vulkan's and OpenGL's functions at run time.
++#include <GL/gl.h>
+ #include <vulkan/vulkan.h>
+ 
+ #include <openxr/openxr.h>
+@@ -78,11 +80,47 @@ bool getSpacePoseInLocal(XrSpace space, XrTime time, XrSession* session, XrPosef
+ 
+ bool isValidInstance(XrInstance instance);
+ bool isD3D11ExtensionEnabled(XrInstance instance);
++// cranvr: shared winemetal.dll IOSurface allocation (winemetal.cpp)
++using MetalObject = uint64_t;
++constexpr uint32_t kMetalPixelFormatBgra8Unorm = 80;
++constexpr uint32_t kMetalPixelFormatBgra8UnormSrgb = 81;
++constexpr uint32_t kMetalUsageShaderRead = 1;
++constexpr uint32_t kMetalUsageShaderWrite = 2;
++constexpr uint32_t kMetalUsageRenderTarget = 4;
++constexpr uint32_t kMetalUsagePixelFormatView = 16;
++bool isWineMetalAvailable();
++bool ensureWineMetalLoaded();
++MetalObject createIOSurfaceTexture(
++    uint32_t width, uint32_t height, uint32_t pixelFormat, uint32_t usage, uint32_t* iosurfaceId);
++void releaseMetalObject(MetalObject object);
++// cranvr: XR_KHR_opengl_enable (opengl.cpp)
++struct ControlFrameView;
++bool isOpenGLEnableEnabled(XrInstance instance);
++bool isOpenGLRuntimeOffered();
++struct OpenGLSession;
++struct OpenGLSwapchainImages;
++XrResult XRAPI_CALL getOpenGLGraphicsRequirements(
++    XrInstance instance, XrSystemId systemId, XrGraphicsRequirementsOpenGLKHR* requirements);
++const XrGraphicsBindingOpenGLWin32KHR* findOpenGLBinding(const void* next);
++XrResult createOpenGLSession(
++    XrInstance instance, const XrGraphicsBindingOpenGLWin32KHR* binding, OpenGLSession** session);
++void destroyOpenGLSession(OpenGLSession* session);
++void invalidateOpenGLForInstance(XrInstance instance);
++void openglControlSessionCreated(XrSession session, OpenGLSession* state);
++OpenGLSession* sessionOpenGL(XrSession session);
++const int64_t* openglSwapchainFormats(uint32_t* count);
++bool isOpenGLSwapchainFormat(int64_t format);
++XrResult createOpenGLSwapchainImages(
++    OpenGLSession* session, const XrSwapchainCreateInfo* createInfo, OpenGLSwapchainImages** images,
++    uint32_t* iosurfaceIds);
++void destroyOpenGLSwapchainImages(OpenGLSwapchainImages* images);
++uint32_t openglSwapchainImage(const OpenGLSwapchainImages* images, uint32_t index);
++bool openglSwapchainViewForExport(
++    ControlFrameView* view, OpenGLSwapchainImages** images, uint32_t* image, uint32_t* slice);
+ // cranvr: XR_KHR_vulkan_enable and XR_KHR_vulkan_enable2 (vulkan.cpp)
+ bool isVulkanEnableEnabled(XrInstance instance);
+ bool isVulkanEnable2Enabled(XrInstance instance);
+ bool isVulkanRuntimeOffered();
+-struct ControlFrameView;
+ struct VulkanSession;
+ struct VulkanSwapchainImages;
+ constexpr uint32_t kVulkanSwapchainImageCount = 3;
+diff --git i/runtime/pe/swapchain.cpp w/runtime/pe/swapchain.cpp
+index 429818e..930366b 100644
+--- i/runtime/pe/swapchain.cpp
++++ w/runtime/pe/swapchain.cpp
+@@ -63,7 +63,8 @@ struct SwapchainRecord {
+     uint32_t arraySize = 0;
+     bool everReleased = false;
+     uint32_t lastReleasedIndex = 0;
+-    // cranvr: the images of a Vulkan session's swapchain (vulkan.cpp); null for Direct3D 11
++    // cranvr: the images of an OpenGL or Vulkan session's swapchain; null for Direct3D 11
++    basalt::OpenGLSwapchainImages* opengl = nullptr;
+     basalt::VulkanSwapchainImages* vulkan = nullptr;
+ };
+ 
+@@ -130,24 +131,19 @@ namespace basalt {
+ 
+ namespace {
+ 
+-// cranvr: a swapchain of a Vulkan session. Its images lie on IOSurfaces (vulkan.cpp).
+-XrResult createVulkanSwapchain(
++// cranvr: registers a newly created OpenGL or Vulkan swapchain record and announces its
++// IOSurfaces to the daemon.
++XrResult registerExternalSwapchain(
+     XrSession session,
+-    VulkanSession* vulkanSession,
+     const XrSwapchainCreateInfo* createInfo,
+     uint32_t imageCount,
++    OpenGLSwapchainImages* openglImages,
++    VulkanSwapchainImages* vulkanImages,
++    const uint32_t* iosurfaceIds,
+     XrSwapchain* swapchain) {
+-    VulkanSwapchainImages* images = nullptr;
+-    std::array<uint32_t, basalt::kMaxExportTextures> iosurfaceIds{};
+-    const XrResult result = createVulkanSwapchainImages(vulkanSession, createInfo, &images, iosurfaceIds.data());
+-    if (XR_FAILED(result)) {
+-        return result;
+-    }
+-
+     AcquireSRWLockExclusive(&gSwapchainLock);
+     if (!isValidSession(session)) {
+         ReleaseSRWLockExclusive(&gSwapchainLock);
+-        destroyVulkanSwapchainImages(images);
+         return XR_ERROR_HANDLE_INVALID;
+     }
+     SwapchainRecord* available = nullptr;
+@@ -160,13 +156,13 @@ XrResult createVulkanSwapchain(
+     if (available == nullptr ||
+         gNextSwapchainHandle > UINTPTR_MAX - kSwapchainHandleStride) {
+         ReleaseSRWLockExclusive(&gSwapchainLock);
+-        destroyVulkanSwapchainImages(images);
+         return XR_ERROR_LIMIT_REACHED;
+     }
+     available->handle = reinterpret_cast<XrSwapchain>(gNextSwapchainHandle);
+     gNextSwapchainHandle += kSwapchainHandleStride;
+     available->session = session;
+-    available->vulkan = images;
++    available->opengl = openglImages;
++    available->vulkan = vulkanImages;
+     available->imageStates.fill(ImageState::Available);
+     available->imageCount = imageCount;
+     available->nextAcquireIndex = 0;
+@@ -184,12 +180,53 @@ XrResult createVulkanSwapchain(
+             createInfo->width,
+             createInfo->height,
+             createInfo->format,
+-            iosurfaceIds.data(),
++            iosurfaceIds,
+             imageCount * createInfo->arraySize);
+     }
+     return XR_SUCCESS;
+ }
+ 
++XrResult createOpenGLSwapchain(
++    XrSession session,
++    OpenGLSession* openglSession,
++    const XrSwapchainCreateInfo* createInfo,
++    uint32_t imageCount,
++    XrSwapchain* swapchain) {
++    OpenGLSwapchainImages* images = nullptr;
++    std::array<uint32_t, basalt::kMaxExportTextures> iosurfaceIds{};
++    const XrResult created = createOpenGLSwapchainImages(openglSession, createInfo, &images, iosurfaceIds.data());
++    if (XR_FAILED(created)) {
++        return created;
++    }
++    const XrResult registered = registerExternalSwapchain(
++        session, createInfo, imageCount, images, nullptr, iosurfaceIds.data(), swapchain);
++    if (XR_FAILED(registered)) {
++        destroyOpenGLSwapchainImages(images);
++    }
++    return registered;
++}
++
++// cranvr: a swapchain of a Vulkan session. Its images lie on IOSurfaces (vulkan.cpp).
++XrResult createVulkanSwapchain(
++    XrSession session,
++    VulkanSession* vulkanSession,
++    const XrSwapchainCreateInfo* createInfo,
++    uint32_t imageCount,
++    XrSwapchain* swapchain) {
++    VulkanSwapchainImages* images = nullptr;
++    std::array<uint32_t, basalt::kMaxExportTextures> iosurfaceIds{};
++    const XrResult created = createVulkanSwapchainImages(vulkanSession, createInfo, &images, iosurfaceIds.data());
++    if (XR_FAILED(created)) {
++        return created;
++    }
++    const XrResult registered = registerExternalSwapchain(
++        session, createInfo, imageCount, nullptr, images, iosurfaceIds.data(), swapchain);
++    if (XR_FAILED(registered)) {
++        destroyVulkanSwapchainImages(images);
++    }
++    return registered;
++}
++
+ }  // namespace
+ 
+ XrResult XRAPI_CALL enumerateSwapchainFormats(
+@@ -204,6 +241,25 @@ XrResult XRAPI_CALL enumerateSwapchainFormats(
+         return XR_ERROR_VALIDATION_FAILURE;
+     }
+ 
++    if (sessionOpenGL(session) != nullptr) {
++        uint32_t count = 0;
++        const int64_t* openglFormats = openglSwapchainFormats(&count);
++        *formatCountOutput = count;
++        if (formatCapacityInput == 0) {
++            return XR_SUCCESS;
++        }
++        if (formats == nullptr) {
++            return XR_ERROR_VALIDATION_FAILURE;
++        }
++        if (formatCapacityInput < count) {
++            return XR_ERROR_SIZE_INSUFFICIENT;
++        }
++        for (uint32_t index = 0; index < count; ++index) {
++            formats[index] = openglFormats[index];
++        }
++        return XR_SUCCESS;
++    }
++
+     if (sessionVulkan(session) != nullptr) {
+         uint32_t count = 0;
+         const VkFormat* vulkanFormats = vulkanSwapchainFormats(&count);
+@@ -267,14 +323,21 @@ XrResult XRAPI_CALL createSwapchain(
+         return XR_ERROR_VALIDATION_FAILURE;
+     }
+     const uint32_t imageCount = staticImage ? 1u : kSwapchainImageCount;
++    OpenGLSession* openglSession = sessionOpenGL(session);
+     VulkanSession* vulkanSession = sessionVulkan(session);
+-    if (vulkanSession != nullptr ? !isVulkanSwapchainFormat(createInfo->format)
+-                                 : !isSupportedFormat(createInfo->format)) {
++    const bool formatOk = openglSession != nullptr
++        ? isOpenGLSwapchainFormat(createInfo->format)
++        : (vulkanSession != nullptr ? isVulkanSwapchainFormat(createInfo->format)
++                                    : isSupportedFormat(createInfo->format));
++    if (!formatOk) {
+         return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+     }
+     if ((createInfo->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) {
+         return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+     }
++    if (openglSession != nullptr) {
++        return createOpenGLSwapchain(session, openglSession, createInfo, imageCount, swapchain);
++    }
+     if (vulkanSession != nullptr) {
+         return createVulkanSwapchain(session, vulkanSession, createInfo, imageCount, swapchain);
+     }
+@@ -411,6 +474,7 @@ XrResult XRAPI_CALL destroySwapchain(XrSwapchain swapchain) {
+     }
+     textures = record->textures;
+     exportTextures = record->exportTextures;
++    OpenGLSwapchainImages* openglImages = record->opengl;
+     VulkanSwapchainImages* vulkanImages = record->vulkan;
+     record->textures.fill(nullptr);
+     record->exportTextures.fill(nullptr);
+@@ -421,6 +485,7 @@ XrResult XRAPI_CALL destroySwapchain(XrSwapchain swapchain) {
+     controlUnregisterSwapchain(swapchain);
+     releaseTextures(textures);
+     releaseExportTextures(exportTextures);
++    destroyOpenGLSwapchainImages(openglImages);
+     destroyVulkanSwapchainImages(vulkanImages);
+     return XR_SUCCESS;
+ }
+@@ -455,6 +520,21 @@ XrResult XRAPI_CALL enumerateSwapchainImages(
+         return XR_ERROR_SIZE_INSUFFICIENT;
+     }
+ 
++    if (record->opengl != nullptr) {
++        auto* openglImages = reinterpret_cast<XrSwapchainImageOpenGLKHR*>(images);
++        for (uint32_t index = 0; index < imageCount; ++index) {
++            if (openglImages[index].type != XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR) {
++                ReleaseSRWLockShared(&gSwapchainLock);
++                return XR_ERROR_VALIDATION_FAILURE;
++            }
++        }
++        for (uint32_t index = 0; index < imageCount; ++index) {
++            openglImages[index].image = openglSwapchainImage(record->opengl, index);
++        }
++        ReleaseSRWLockShared(&gSwapchainLock);
++        return XR_SUCCESS;
++    }
++
+     if (record->vulkan != nullptr) {
+         auto* vulkanImages = reinterpret_cast<XrSwapchainImageVulkanKHR*>(images);
+         for (uint32_t index = 0; index < imageCount; ++index) {
+@@ -615,8 +695,8 @@ bool prepareSwapchainViewForExport(
+         reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(view->swapchainId));
+     AcquireSRWLockShared(&gSwapchainLock);
+     const SwapchainRecord* record = findSwapchainLocked(swapchain);
+-    if (record == nullptr || record->vulkan != nullptr || view->imageIndex >= record->imageCount ||
+-        view->imageArrayIndex >= record->arraySize) {
++    if (record == nullptr || record->opengl != nullptr || record->vulkan != nullptr ||
++        view->imageIndex >= record->imageCount || view->imageArrayIndex >= record->arraySize) {
+         ReleaseSRWLockShared(&gSwapchainLock);
+         return false;
+     }
+@@ -640,6 +720,32 @@ bool prepareSwapchainViewForExport(
+     return true;
+ }
+ 
++bool openglSwapchainViewForExport(
++    ControlFrameView* view,
++    OpenGLSwapchainImages** images,
++    uint32_t* image,
++    uint32_t* slice) {
++    if (view == nullptr || view->imageIndex >= kSwapchainImageCount) {
++        return false;
++    }
++    const XrSwapchain swapchain =
++        reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(view->swapchainId));
++    AcquireSRWLockShared(&gSwapchainLock);
++    const SwapchainRecord* record = findSwapchainLocked(swapchain);
++    if (record == nullptr || record->opengl == nullptr || view->imageIndex >= record->imageCount ||
++        view->imageArrayIndex >= record->arraySize) {
++        ReleaseSRWLockShared(&gSwapchainLock);
++        return false;
++    }
++    *images = record->opengl;
++    *image = view->imageIndex;
++    *slice = view->imageArrayIndex;
++    view->imageIndex = view->imageIndex * record->arraySize + view->imageArrayIndex;
++    view->imageArrayIndex = 0;
++    ReleaseSRWLockShared(&gSwapchainLock);
++    return true;
++}
++
+ bool vulkanSwapchainViewForExport(
+     ControlFrameView* view,
+     VulkanSwapchainImages** images,
+@@ -677,6 +783,7 @@ void invalidateSwapchainForSession(XrSession session) {
+         kMaxSwapchains>
+         exportTextures{};
+     std::array<XrSwapchain, kMaxSwapchains> handles{};
++    std::array<OpenGLSwapchainImages*, kMaxSwapchains> openglImages{};
+     std::array<VulkanSwapchainImages*, kMaxSwapchains> vulkanImages{};
+     size_t textureSetCount = 0;
+     AcquireSRWLockExclusive(&gSwapchainLock);
+@@ -685,6 +792,7 @@ void invalidateSwapchainForSession(XrSession session) {
+             textures[textureSetCount] = record.textures;
+             exportTextures[textureSetCount] = record.exportTextures;
+             handles[textureSetCount] = record.handle;
++            openglImages[textureSetCount] = record.opengl;
+             vulkanImages[textureSetCount] = record.vulkan;
+             ++textureSetCount;
+             record.textures.fill(nullptr);
+@@ -699,6 +807,7 @@ void invalidateSwapchainForSession(XrSession session) {
+         controlUnregisterSwapchain(handles[index]);
+         releaseTextures(textures[index]);
+         releaseExportTextures(exportTextures[index]);
++        destroyOpenGLSwapchainImages(openglImages[index]);
+         destroyVulkanSwapchainImages(vulkanImages[index]);
+     }
+ }
+diff --git i/runtime/pe/vulkan.cpp w/runtime/pe/vulkan.cpp
+index cc9889d..4e81790 100644
+--- i/runtime/pe/vulkan.cpp
++++ w/runtime/pe/vulkan.cpp
+@@ -37,89 +37,29 @@ T vkStruct(VkStructureType type) {
+     return value;
+ }
+ 
+-// --- winemetal.dll of cranvr's DXMT fork ------------------------------------------------------
+-
+-typedef uint64_t ObjHandle;
+-
+-// Mirrors struct WMTTextureInfo of DXMT v0.80 (src/winemetal/winemetal.h). The DXMT fork and
+-// this runtime ship together in cranvr's game support.
+-struct WmtTextureInfo {
+-    uint32_t pixelFormat;
+-    uint32_t width;
+-    uint32_t height;
+-    uint32_t depth;
+-    uint32_t arrayLength;
+-    uint32_t type : 8;
+-    uint32_t mipmapLevelCount : 8;
+-    uint32_t sampleCount : 8;
+-    uint32_t usage : 8;
+-    uint64_t options;
+-    uint32_t reserved;  // out: the global IOSurfaceID
+-    uint32_t machPort;  // in: 0 makes a new IOSurface
+-    uint64_t gpuResourceId;
+-};
+-static_assert(sizeof(WmtTextureInfo) == 48, "WMTTextureInfo of DXMT v0.80");
+-static_assert(offsetof(WmtTextureInfo, options) == 24, "WMTTextureInfo of DXMT v0.80");
+-static_assert(offsetof(WmtTextureInfo, reserved) == 32, "WMTTextureInfo of DXMT v0.80");
+-
+-constexpr uint32_t kWmtPixelFormatBgra8Unorm = 80;
+-constexpr uint32_t kWmtPixelFormatBgra8UnormSrgb = 81;
+-constexpr uint32_t kWmtTextureType2D = 2;
+-constexpr uint32_t kWmtUsageShaderRead = 1;
+-constexpr uint32_t kWmtUsageShaderWrite = 2;
+-constexpr uint32_t kWmtUsageRenderTarget = 4;
+-constexpr uint32_t kWmtUsagePixelFormatView = 16;
+-constexpr uint64_t kWmtStorageModeShared = 0;
+-
+-struct WineMetal {
+-    ObjHandle (*copyAllDevices)() = nullptr;
+-    ObjHandle (*arrayObject)(ObjHandle, uint64_t) = nullptr;
+-    uint64_t (*arrayCount)(ObjHandle) = nullptr;
+-    ObjHandle (*newTextureFromIOSurface)(ObjHandle, WmtTextureInfo*) = nullptr;
+-    void (*release)(ObjHandle) = nullptr;
+-    ObjHandle device = 0;
+-};
++// --- vulkan-1.dll and winemetal.dll -----------------------------------------------------------
+ 
+ INIT_ONCE gLoadOnce = INIT_ONCE_STATIC_INIT;
+ bool gLoaded = false;
+ PFN_vkGetInstanceProcAddr gGetInstanceProcAddr = nullptr;
+-WineMetal gMetal;
+ 
+ // Loads vulkan-1.dll and winemetal.dll at the first Vulkan call, so a Direct3D 11 game loads
+ // neither.
+ BOOL CALLBACK loadLibraries(PINIT_ONCE, PVOID, PVOID*) {
+     HMODULE vulkan = LoadLibraryA("vulkan-1.dll");
+-    HMODULE metal = LoadLibraryA("winemetal.dll");
+-    if (vulkan == nullptr || metal == nullptr) {
+-        std::fprintf(stderr, "Basalt OpenXR: Vulkan needs vulkan-1.dll and winemetal.dll (%s missing)\n",
+-                     vulkan == nullptr ? "vulkan-1.dll" : "winemetal.dll");
++    if (vulkan == nullptr || !basalt::ensureWineMetalLoaded()) {
++        if (vulkan == nullptr) {
++            std::fprintf(stderr, "Basalt OpenXR: Vulkan needs vulkan-1.dll and winemetal.dll (vulkan-1.dll missing)\n");
++        }
+         return TRUE;
+     }
+     gGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+         reinterpret_cast<void*>(GetProcAddress(vulkan, "vkGetInstanceProcAddr")));
+-    gMetal.copyAllDevices = reinterpret_cast<ObjHandle (*)()>(
+-        reinterpret_cast<void*>(GetProcAddress(metal, "WMTCopyAllDevices")));
+-    gMetal.arrayObject = reinterpret_cast<ObjHandle (*)(ObjHandle, uint64_t)>(
+-        reinterpret_cast<void*>(GetProcAddress(metal, "NSArray_object")));
+-    gMetal.arrayCount = reinterpret_cast<uint64_t (*)(ObjHandle)>(
+-        reinterpret_cast<void*>(GetProcAddress(metal, "NSArray_count")));
+-    gMetal.newTextureFromIOSurface = reinterpret_cast<ObjHandle (*)(ObjHandle, WmtTextureInfo*)>(
+-        reinterpret_cast<void*>(GetProcAddress(metal, "MTLDevice_newTextureFromIOSurface")));
+-    gMetal.release = reinterpret_cast<void (*)(ObjHandle)>(
+-        reinterpret_cast<void*>(GetProcAddress(metal, "NSObject_release")));
+-    if (gGetInstanceProcAddr == nullptr || gMetal.copyAllDevices == nullptr || gMetal.arrayObject == nullptr ||
+-        gMetal.arrayCount == nullptr || gMetal.newTextureFromIOSurface == nullptr || gMetal.release == nullptr) {
+-        std::fprintf(stderr, "Basalt OpenXR: winemetal.dll is not cranvr's DXMT fork, or vulkan-1.dll is broken\n");
++    if (gGetInstanceProcAddr == nullptr) {
++        std::fprintf(stderr, "Basalt OpenXR: vulkan-1.dll is broken\n");
+         return TRUE;
+     }
+-    // A Mac with Apple silicon has one GPU: MoltenVK's device and DXMT's device are the same Metal device
+-    const ObjHandle devices = gMetal.copyAllDevices();
+-    if (devices == 0 || gMetal.arrayCount(devices) == 0) {
+-        std::fprintf(stderr, "Basalt OpenXR: no Metal device\n");
+-        return TRUE;
+-    }
+-    gMetal.device = gMetal.arrayObject(devices, 0);
+-    gLoaded = gMetal.device != 0;
++    gLoaded = true;
+     return TRUE;
+ }
+ 
+@@ -271,7 +211,7 @@ struct VulkanSwapchainImages {
+     std::array<VkImage, kMaxExportTextures> exports{};
+     std::array<VkDeviceMemory, kMaxExportTextures> exportMemory{};
+     // The Metal textures that the IOSurface images lie on: the swapchain owns them
+-    std::array<ObjHandle, kMaxExportTextures> textures{};
++    std::array<MetalObject, kMaxExportTextures> textures{};
+     uint32_t textureCount = 0;
+ };
+ 
+@@ -281,38 +221,7 @@ namespace {
+ 
+ // --- IOSurface textures -----------------------------------------------------------------------
+ //
+-// Each IOSurface image has a Metal texture of its own on a new IOSurface. The texture is the surface's
+-// only owner in the game's process (cranvr's DXMT patch 0019 gives the surface no Mach port), so the
+-// surface goes when the swapchain releases the texture. cranvr-host keeps its own reference to the
+-// surface while it reads it, until it learns that the swapchain is gone.
+-//
+-// The runtime once kept every texture in a pool for the next swapchain of the same size, because the
+-// surfaces never went. The pool saved no time: a swapchain of three images of one size that a test made
+-// and destroyed 1000 times took 1.6 to 2.3 ms with the pool and 1.0 to 1.5 ms without it. It also failed
+-// a game that made swapchains of ever new sizes once it held 64 textures.
+-
+-// A texture on a new IOSurface, or 0. Writes the surface's global ID.
+-ObjHandle newSurfaceTexture(uint32_t width, uint32_t height, uint32_t pixelFormat, uint32_t usage, uint32_t* iosurfaceId) {
+-    WmtTextureInfo info{};
+-    info.pixelFormat = pixelFormat;
+-    info.width = width;
+-    info.height = height;
+-    info.depth = 1;
+-    info.arrayLength = 1;
+-    info.type = kWmtTextureType2D;
+-    info.mipmapLevelCount = 1;
+-    info.sampleCount = 1;
+-    info.usage = usage;
+-    info.options = kWmtStorageModeShared;
+-    // reserved 0: a new surface
+-    const ObjHandle texture = gMetal.newTextureFromIOSurface(gMetal.device, &info);
+-    if (texture != 0 && info.reserved == 0) {
+-        gMetal.release(texture);
+-        return 0;
+-    }
+-    *iosurfaceId = info.reserved;
+-    return texture;
+-}
++// Each IOSurface image has a Metal texture of its own on a new IOSurface (winemetal.cpp).
+ 
+ template <typename Function>
+ bool loadDevice(PFN_vkGetDeviceProcAddr getDeviceProcAddr, VkDevice device, const char* name, Function* function) {
+@@ -377,14 +286,16 @@ bool createSurfaceImage(
+     VkImage* image,
+     VkDeviceMemory* memory,
+     uint32_t* iosurfaceId) {
+-    uint32_t metalUsage = kWmtUsageShaderRead | kWmtUsageRenderTarget | kWmtUsagePixelFormatView;
++    uint32_t metalUsage = basalt::kMetalUsageShaderRead | basalt::kMetalUsageRenderTarget |
++                          basalt::kMetalUsagePixelFormatView;
+     if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
+-        metalUsage |= kWmtUsageShaderWrite;
++        metalUsage |= basalt::kMetalUsageShaderWrite;
+     }
+     const uint32_t pixelFormat = createInfo->format == VK_FORMAT_B8G8R8A8_SRGB
+-        ? kWmtPixelFormatBgra8UnormSrgb : kWmtPixelFormatBgra8Unorm;
++        ? basalt::kMetalPixelFormatBgra8UnormSrgb : basalt::kMetalPixelFormatBgra8Unorm;
+     uint32_t surfaceId = 0;
+-    const ObjHandle texture = newSurfaceTexture(createInfo->width, createInfo->height, pixelFormat, metalUsage, &surfaceId);
++    const basalt::MetalObject texture = basalt::createIOSurfaceTexture(
++        createInfo->width, createInfo->height, pixelFormat, metalUsage, &surfaceId);
+     if (texture == 0) {
+         return false;
+     }
+@@ -748,7 +659,7 @@ bool isVulkanRuntimeOffered() {
+     // A file check only: the libraries load at the first Vulkan call
+     char path[MAX_PATH];
+     return SearchPathA(nullptr, "vulkan-1.dll", nullptr, MAX_PATH, path, nullptr) != 0 &&
+-           SearchPathA(nullptr, "winemetal.dll", nullptr, MAX_PATH, path, nullptr) != 0;
++           isWineMetalAvailable();
+ }
+ 
+ const VkFormat* vulkanSwapchainFormats(uint32_t* count) {
+@@ -1052,7 +963,7 @@ void destroyVulkanSwapchainImages(VulkanSwapchainImages* images) {
+     // The textures go after their images, so MoltenVK's images never point at a released texture
+     if (finished) {
+         for (uint32_t index = 0; index < images->textureCount; ++index) {
+-            gMetal.release(images->textures[index]);
++            releaseMetalObject(images->textures[index]);
+         }
+     } else {
+         // A texture that the GPU may still use stays, with its IOSurface, until the game ends
+diff --git i/runtime/pe/winemetal.cpp w/runtime/pe/winemetal.cpp
+new file mode 100644
+index 0000000..5682334
+--- /dev/null
++++ w/runtime/pe/winemetal.cpp
+@@ -0,0 +1,131 @@
++// cranvr: shared winemetal.dll IOSurface texture allocation for Vulkan and OpenGL sessions.
++//
++// Each IOSurface-backed Metal texture owns its global IOSurface in the game's process (cranvr's
++// DXMT patch 0019 gives the surface no Mach port), so the IOSurface goes when the swapchain
++// releases the Metal texture. cranvr-host retains its own reference to the surface by global ID
++// until the swapchain is unregistered.
++
++#include "runtime.hpp"
++
++#include <windows.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++
++namespace {
++
++// Mirrors struct WMTTextureInfo of DXMT v0.80 (src/winemetal/winemetal.h).
++struct WmtTextureInfo {
++    uint32_t pixelFormat;
++    uint32_t width;
++    uint32_t height;
++    uint32_t depth;
++    uint32_t arrayLength;
++    uint32_t type : 8;
++    uint32_t mipmapLevelCount : 8;
++    uint32_t sampleCount : 8;
++    uint32_t usage : 8;
++    uint64_t options;
++    uint32_t reserved;  // out: the global IOSurfaceID
++    uint32_t machPort;  // in: 0 makes a new IOSurface
++    uint64_t gpuResourceId;
++};
++static_assert(sizeof(WmtTextureInfo) == 48, "WMTTextureInfo of DXMT v0.80");
++static_assert(offsetof(WmtTextureInfo, options) == 24, "WMTTextureInfo of DXMT v0.80");
++static_assert(offsetof(WmtTextureInfo, reserved) == 32, "WMTTextureInfo of DXMT v0.80");
++
++constexpr uint32_t kWmtTextureType2D = 2;
++constexpr uint64_t kWmtStorageModeShared = 0;
++
++struct WineMetal {
++    basalt::MetalObject (*copyAllDevices)() = nullptr;
++    basalt::MetalObject (*arrayObject)(basalt::MetalObject, uint64_t) = nullptr;
++    uint64_t (*arrayCount)(basalt::MetalObject) = nullptr;
++    basalt::MetalObject (*newTextureFromIOSurface)(basalt::MetalObject, WmtTextureInfo*) = nullptr;
++    void (*release)(basalt::MetalObject) = nullptr;
++    basalt::MetalObject device = 0;
++};
++
++INIT_ONCE gWineMetalOnce = INIT_ONCE_STATIC_INIT;
++bool gWineMetalReady = false;
++WineMetal gWineMetal;
++
++BOOL CALLBACK loadWineMetal(PINIT_ONCE, PVOID, PVOID*) {
++    HMODULE metal = LoadLibraryA("winemetal.dll");
++    if (metal == nullptr) {
++        std::fprintf(stderr, "Basalt OpenXR: winemetal.dll is missing\n");
++        return TRUE;
++    }
++    gWineMetal.copyAllDevices = reinterpret_cast<basalt::MetalObject (*)()>(
++        reinterpret_cast<void*>(GetProcAddress(metal, "WMTCopyAllDevices")));
++    gWineMetal.arrayObject = reinterpret_cast<basalt::MetalObject (*)(basalt::MetalObject, uint64_t)>(
++        reinterpret_cast<void*>(GetProcAddress(metal, "NSArray_object")));
++    gWineMetal.arrayCount = reinterpret_cast<uint64_t (*)(basalt::MetalObject)>(
++        reinterpret_cast<void*>(GetProcAddress(metal, "NSArray_count")));
++    gWineMetal.newTextureFromIOSurface = reinterpret_cast<basalt::MetalObject (*)(basalt::MetalObject, WmtTextureInfo*)>(
++        reinterpret_cast<void*>(GetProcAddress(metal, "MTLDevice_newTextureFromIOSurface")));
++    gWineMetal.release = reinterpret_cast<void (*)(basalt::MetalObject)>(
++        reinterpret_cast<void*>(GetProcAddress(metal, "NSObject_release")));
++    if (gWineMetal.copyAllDevices == nullptr || gWineMetal.arrayObject == nullptr ||
++        gWineMetal.arrayCount == nullptr || gWineMetal.newTextureFromIOSurface == nullptr ||
++        gWineMetal.release == nullptr) {
++        std::fprintf(stderr, "Basalt OpenXR: winemetal.dll is not cranvr's DXMT fork\n");
++        return TRUE;
++    }
++    const basalt::MetalObject devices = gWineMetal.copyAllDevices();
++    if (devices == 0 || gWineMetal.arrayCount(devices) == 0) {
++        std::fprintf(stderr, "Basalt OpenXR: no Metal device\n");
++        return TRUE;
++    }
++    gWineMetal.device = gWineMetal.arrayObject(devices, 0);
++    gWineMetalReady = gWineMetal.device != 0;
++    return TRUE;
++}
++
++}  // namespace
++
++namespace basalt {
++
++bool isWineMetalAvailable() {
++    char path[MAX_PATH];
++    return SearchPathA(nullptr, "winemetal.dll", nullptr, MAX_PATH, path, nullptr) != 0;
++}
++
++bool ensureWineMetalLoaded() {
++    InitOnceExecuteOnce(&gWineMetalOnce, loadWineMetal, nullptr, nullptr);
++    return gWineMetalReady;
++}
++
++MetalObject createIOSurfaceTexture(
++    uint32_t width, uint32_t height, uint32_t pixelFormat, uint32_t usage, uint32_t* iosurfaceId) {
++    if (!ensureWineMetalLoaded() || iosurfaceId == nullptr) {
++        return 0;
++    }
++    WmtTextureInfo info{};
++    info.pixelFormat = pixelFormat;
++    info.width = width;
++    info.height = height;
++    info.depth = 1;
++    info.arrayLength = 1;
++    info.type = kWmtTextureType2D;
++    info.mipmapLevelCount = 1;
++    info.sampleCount = 1;
++    info.usage = usage;
++    info.options = kWmtStorageModeShared;
++    const MetalObject texture = gWineMetal.newTextureFromIOSurface(gWineMetal.device, &info);
++    if (texture != 0 && info.reserved == 0) {
++        gWineMetal.release(texture);
++        return 0;
++    }
++    *iosurfaceId = info.reserved;
++    return texture;
++}
++
++void releaseMetalObject(MetalObject object) {
++    if (object != 0 && gWineMetal.release != nullptr) {
++        gWineMetal.release(object);
++    }
++}
++
++}  // namespace basalt

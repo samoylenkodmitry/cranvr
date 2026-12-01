@@ -324,6 +324,38 @@ applies these patches and builds both parts.
   from the frame waiter thread and `gNextFrameNumber`), and sends control message 26 (`BASALT_MSG_SKYBOX`: swapchain ID,
   layout, first image index) to `cranvr-host`. Clearing sends swapchain 0 / layout 0.
 
+`0026-projection-view-poses-in-host-space.patch`
+
+- `endFrame` previously forwarded submitted projection view poses in `layer->space` (`LOCAL` or `STAGE` after
+  `gLocalFromQuest`), while `cranvr-host` ignored `view.pose` and re-derived eye poses from the latest head pose. A
+  frame submitted with an older render pose then reached Quest TimeWarp with the wrong pose.
+- `endFrame` now converts each submitted projection view pose from `layer->space` into host tracking space via
+  `controlLocalToHost` before `controlFrameReady`. `cranvr-host` uses those two eye poses for `OutFrame::eye_poses`
+  when both are valid.
+- `space.cpp` now stores `(session, displayTime, baseSpace, questTimestamp, leftEyePose)` per `LocatedViewsSample`.
+  `locatedViewsQuestTimestamp` matches `(session, baseSpace, leftEyePose)` before falling back to `displayTime`. A
+  mid-frame `xrLocateViews` query on another space (such as OpenComposite calling `GetProjectionMatrix` on `LOCAL`
+  while submitting `STAGE`) no longer overwrites the render pose timestamp.
+- `tests/native/basalt_control_test_daemon.c` validates that submitted eye poses match host tracking space.
+
+`0027-opengl-sessions.patch`
+
+- The runtime offers `XR_KHR_opengl_enable` when `opengl32.dll` and `winemetal.dll` are available. It loads both
+  dynamically at the first OpenGL call so Direct3D 11 and Vulkan games load neither. `runtime/pe/winemetal.cpp` shares
+  the IOSurface allocation helper between Vulkan and OpenGL.
+- `xrGetOpenGLGraphicsRequirementsKHR` reports OpenGL 3.2 to 4.6. `xrCreateSession` accepts
+  `XrGraphicsBindingOpenGLWin32KHR` with the game's `hDC` and `hGLRC` and creates a shared WGL context on a hidden
+  window for asynchronous fence waits.
+- OpenGL swapchains offer `GL_SRGB8_ALPHA8` and `GL_RGBA8`. Each swapchain image allocates a `GL_TEXTURE_2D` (or
+  `GL_TEXTURE_2D_ARRAY` when `arraySize > 1`) for the game plus one `GL_TEXTURE_RECTANGLE` per slice bound directly to
+  a `winemetal.dll` IOSurface through Wine patch 0012.
+- `openglPrepareView` runs a hardware Y-flipped `glBlitFramebuffer` of `imageRect` into the exported
+  `GL_TEXTURE_RECTANGLE` IOSurface at `xrEndFrame` with `GL_FRAMEBUFFER_SRGB` disabled so raw bytes stay exact.
+  `openglSignal` inserts a `glFenceSync` and flushes. The frame waiter thread runs `glClientWaitSync` and
+  `glDeleteSync` on the shared WGL context (Wine patch 0013) without stalling the game render thread.
+- `openglExportSwapchain` implements `XR_CRANVR_skybox` for OpenGL sessions. Teardown finishes GPU work and deletes the
+  GL textures. It then releases every `winemetal.dll` Metal texture so IOSurfaces free cleanly.
+
 ## patches/dxmt
 
 `0005-public-atomic-for-new-metal-compiler.patch`: DXMT 0.80 calls a private Metal builtin
