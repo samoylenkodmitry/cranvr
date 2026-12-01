@@ -434,40 +434,44 @@ pub(crate) fn counters_due(id: u64, streaming: bool, wanted_for: u64) -> bool {
 
 pub fn hub() -> &'static Hub {
     static HUB: OnceLock<Hub> = OnceLock::new();
-    HUB.get_or_init(|| Hub {
-        snapshot: Mutex::new(Snapshot::idle()),
-        headset: Mutex::new(None),
-        is_phone: AtomicBool::new(false),
-        phone: Mutex::new(None),
-        screen: Mutex::new(None),
-        stream: Mutex::new(StreamSlot::default()),
-        table: Mutex::new(StreamTable::default()),
-        next_metadata: AtomicU64::new(1),
-        feed: Feed::default(),
-        stream_stats: StreamStats::new(),
-        current: AtomicU64::new(0),
-        last_id: AtomicU64::new(0),
-        connection: Mutex::new(None),
-        wanted: Mutex::new(None),
-        found: Mutex::new(Vec::new()),
-        usb: Mutex::new(None),
-        console: Mutex::new(Console::default()),
-        runner: Mutex::new(Runner::default()),
-        fires: Mutex::new(Vec::new()),
-        menu_asked: AtomicBool::new(false),
-        headset_requests: Mutex::new(Vec::new()),
-        headset_page_sent: Mutex::new(None),
-        headset_page_changed: AtomicBool::new(true),
-        counters_for: AtomicU64::new(0),
-        counters_sent: Mutex::new(None),
-        told_choices: AtomicU64::new(0),
-        settings_loaded: AtomicBool::new(false),
-        recording: Mutex::new(RecordingSlot::default()),
-        game_screen: Mutex::new(GameScreenSlot::default()),
-    })
+    HUB.get_or_init(Hub::new)
 }
 
 impl Hub {
+    pub(crate) fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(Snapshot::idle()),
+            headset: Mutex::new(None),
+            is_phone: AtomicBool::new(false),
+            phone: Mutex::new(None),
+            screen: Mutex::new(None),
+            stream: Mutex::new(StreamSlot::default()),
+            table: Mutex::new(StreamTable::default()),
+            next_metadata: AtomicU64::new(1),
+            feed: Feed::default(),
+            stream_stats: StreamStats::new(),
+            current: AtomicU64::new(0),
+            last_id: AtomicU64::new(0),
+            connection: Mutex::new(None),
+            wanted: Mutex::new(None),
+            found: Mutex::new(Vec::new()),
+            usb: Mutex::new(None),
+            console: Mutex::new(Console::default()),
+            runner: Mutex::new(Runner::default()),
+            fires: Mutex::new(Vec::new()),
+            menu_asked: AtomicBool::new(false),
+            headset_requests: Mutex::new(Vec::new()),
+            headset_page_sent: Mutex::new(None),
+            headset_page_changed: AtomicBool::new(true),
+            counters_for: AtomicU64::new(0),
+            counters_sent: Mutex::new(None),
+            told_choices: AtomicU64::new(0),
+            settings_loaded: AtomicBool::new(false),
+            recording: Mutex::new(RecordingSlot::default()),
+            game_screen: Mutex::new(GameScreenSlot::default()),
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let mut snapshot = self.snapshot.lock().unwrap().clone();
         snapshot.found = self.found.lock().unwrap().clone();
@@ -532,6 +536,26 @@ impl Hub {
         }
         self.console.lock().unwrap().clear();
         *self.snapshot.lock().unwrap() = Snapshot::idle();
+    }
+
+    /// Clears the live state of a session that ended on its own, so the headset leaves any game
+    /// scene and returns to the room at once.
+    pub(crate) fn session_ended(&self, id: u64) {
+        if self.current.load(Ordering::Acquire) != id {
+            return;
+        }
+        self.counters_for.store(0, Ordering::Release);
+        *self.counters_sent.lock().unwrap() = None;
+        self.console.lock().unwrap().clear();
+        let mut screen = self.game_screen.lock().unwrap();
+        if screen.link == id && screen.screen.take().is_some() {
+            screen.changes += 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activate_for_test(&self, id: u64) {
+        self.current.store(id, Ordering::Release);
     }
 
     /// Connects again when a link that streamed has ended and a pause has passed, unless the user
