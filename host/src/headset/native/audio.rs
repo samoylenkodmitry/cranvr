@@ -7,8 +7,9 @@
 //! decode delay and needs no codec on the Quest.
 //!
 //! Each datagram carries the host's clock for its first sample, so the client can tell how old the
-//! sound is when it plays it. The capture hands over a buffer of 10 ms at once. The datagrams of
-//! one buffer therefore leave together. The client's jitter buffer absorbs it.
+//! sound is when it plays it. The capture hands over a buffer of 5 ms at once, which leaves in one
+//! datagram. Larger buffers split into chunks of `FRAMES_PER_DATAGRAM` frames. The client's jitter
+//! buffer absorbs the remaining jitter.
 
 use super::Session;
 use log::info;
@@ -84,7 +85,15 @@ pub fn send(pcm: &[u8]) {
     LAST_BUFFER_FRAMES.store(total_frames as u64, Ordering::Relaxed);
     BUFFERS.fetch_add(1, Ordering::Relaxed);
     let mut first_frame = 0;
-    for chunk in pcm.chunks(FRAMES_PER_DATAGRAM * BYTES_PER_FRAME) {
+    // A single capture callback up to MAX_AUDIO_BYTES (300 frames = 6.25 ms, covering 240-frame,
+    // 256-frame and resampled 44.1 kHz callbacks) leaves in one datagram so no runt packet splits
+    // off. Larger buffers chunk into 5 ms datagrams.
+    let chunk_bytes = if total_frames > 0 && total_frames * BYTES_PER_FRAME <= MAX_AUDIO_BYTES {
+        total_frames * BYTES_PER_FRAME
+    } else {
+        FRAMES_PER_DATAGRAM * BYTES_PER_FRAME
+    };
+    for chunk in pcm.chunks(chunk_bytes) {
         let frames = chunk.len() / BYTES_PER_FRAME;
         if frames == 0 {
             break;

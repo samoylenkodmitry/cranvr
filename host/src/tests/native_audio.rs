@@ -107,6 +107,19 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
         let gap = pair[1].host_time.saturating_sub(pair[0].host_time);
         assert!((4_900_000..=5_100_000).contains(&gap), "{gap}");
     }
+
+    // A single 256-frame (5.33 ms) callback fits in MAX_AUDIO_BYTES and leaves in one datagram
+    // instead of splitting off a 16-frame runt.
+    let mut one_callback = Vec::with_capacity(256 * 4);
+    for i in 0..256u16 {
+        one_callback.extend(i.to_le_bytes());
+        one_callback.extend(i.to_le_bytes());
+    }
+    send(&one_callback);
+    let single = heard.recv_timeout(Duration::from_secs(2)).expect("single 256-frame datagram");
+    assert_eq!(single.pcm.len(), 256 * 4);
+    assert_eq!(single.pcm, one_callback);
+    assert!(heard.recv_timeout(Duration::from_millis(100)).is_err(), "no runt second datagram");
 }
 
 #[test]
