@@ -49,15 +49,17 @@ use std::sync::{
     Arc, Mutex,
 };
 
-/// The buffer's target fill. A burst of the host's capture is about 20 ms, so the target holds
-/// one burst and a little more.
-pub const TARGET_MS: f32 = 30.0;
+/// The minimum buffer target fill. The host captures 5 ms callbacks over Core Audio, so 12 ms
+/// holds two full callbacks plus network jitter while keeping rhythm-game latency low. Devices
+/// whose output callback burst is larger raise their floor to `burst_ms + BURST_HEADROOM_MS`.
+pub const TARGET_MS: f32 = 12.0;
+/// Margin kept above one output callback burst so a larger device burst never underruns on start.
+const BURST_HEADROOM_MS: f32 = 8.0;
 /// What one underrun adds to the target
-const TARGET_STEP_MS: f32 = 10.0;
+const TARGET_STEP_MS: f32 = 6.0;
 /// The highest target. It stays below `MAX_MS`, so a buffer at its target keeps its samples.
 const MAX_TARGET_MS: f32 = 60.0;
-/// How fast the target falls back while the sound plays: 10 ms in 200 s. On a Quest 3 over Wi-Fi
-/// the fill dipped 27 ms below a target of 34 ms, so a target back at 30 ms soon runs dry again.
+/// How fast the target falls back while the sound plays: 6 ms in 120 s.
 const TARGET_FALL_MS_PER_S: f32 = 0.05;
 /// A buffer that holds more than this loses its oldest samples down to the target.
 const MAX_MS: f32 = 90.0;
@@ -498,8 +500,12 @@ impl Output {
         let out_frames = out.len() / channels;
         self.shared.callback_frames.store(out_frames as u32, Ordering::Relaxed);
         out.fill(0.0);
-        if self.primed && self.target_ms > TARGET_MS {
-            self.set_target((self.target_ms - out_frames as f32 / self.device_rate * TARGET_FALL_MS_PER_S).max(TARGET_MS));
+        let burst_ms = out_frames as f32 * 1000.0 / self.device_rate;
+        let floor_ms = TARGET_MS.max(burst_ms + BURST_HEADROOM_MS).min(MAX_TARGET_MS);
+        if self.target_ms < floor_ms {
+            self.set_target(floor_ms);
+        } else if self.primed && self.target_ms > floor_ms {
+            self.set_target((self.target_ms - out_frames as f32 / self.device_rate * TARGET_FALL_MS_PER_S).max(floor_ms));
         }
         let target = (self.target_ms * self.source_rate / 1000.0) as u64;
         let fill = self.fill();
@@ -611,25 +617,45 @@ mod tests {
     #[test]
     fn it_stays_silent_until_the_buffer_holds_the_target() {
         let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
-        let mut buffer = [1.0f32; 480];
-        push(&out, &mut queue, (0..1000).map(|_| [0.5, 0.5]));
+        // 192 frames = 4 ms (Quest AAudio burst), so floor_ms stays at TARGET_MS (12 ms = 576 frames)
+        let mut buffer = [1.0f32; 2 * 192];
+        push(&out, &mut queue, (0..400).map(|_| [0.5, 0.5]));
         out.render(&mut buffer);
         assert!(buffer.iter().all(|s| *s == 0.0));
         assert!(!out.shared.playing.load(Ordering::Relaxed));
-        // 1440 frames are 30 ms: with them the renderer starts
-        push(&out, &mut queue, (0..500).map(|_| [0.5, 0.5]));
+        // 576 frames are 12 ms: with them the renderer starts
+        push(&out, &mut queue, (0..200).map(|_| [0.5, 0.5]));
         out.render(&mut buffer);
         assert!(out.shared.playing.load(Ordering::Relaxed));
         assert!(buffer.iter().all(|s| (*s - 0.5).abs() < 1e-6));
     }
 
     #[test]
+    fn a_large_device_burst_raises_the_floor_above_one_callback() {
+        let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
+        // 960 frames = 20 ms callback raises the floor to 28 ms (1344 frames) so the first
+        // callback cannot underrun immediately after priming.
+        let mut buffer = [1.0f32; 2 * 960];
+        push(&out, &mut queue, (0..1000).map(|_| [0.5, 0.5]));
+        out.render(&mut buffer);
+        assert!(!out.shared.playing.load(Ordering::Relaxed));
+        assert!((stats_target(&out) - 28.0).abs() < 0.05, "{}", stats_target(&out));
+        push(&out, &mut queue, (0..400).map(|_| [0.5, 0.5]));
+        out.render(&mut buffer);
+        assert!(out.shared.playing.load(Ordering::Relaxed));
+        assert_eq!(out.shared.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn a_dry_buffer_counts_an_underrun_and_waits_for_the_target_again() {
         let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
-        push(&out, &mut queue, (0..1500).map(|_| [0.25, -0.25]));
-        let mut buffer = [0.0f32; 2 * 960];
-        out.render(&mut buffer);
-        // 1500 frames minus the 960 played leave 540: the next callback of 960 frames runs dry
+        // 192 frames = 4 ms callback: target is 12 ms (576 frames)
+        push(&out, &mut queue, (0..600).map(|_| [0.25, -0.25]));
+        let mut buffer = [0.0f32; 2 * 192];
+        for _ in 0..3 {
+            out.render(&mut buffer);
+        }
+        // 600 - 576 = 24 frames left: the 4th callback of 192 frames runs dry
         out.render(&mut buffer);
         assert_eq!(out.shared.underruns.load(Ordering::Relaxed), 1);
         assert!(!out.shared.playing.load(Ordering::Relaxed));
@@ -644,17 +670,18 @@ mod tests {
     #[test]
     fn an_underrun_raises_the_target_and_playing_lowers_it_slowly() {
         let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
-        push(&out, &mut queue, (0..1500).map(|_| [0.25, -0.25]));
-        let mut buffer = [0.0f32; 2 * 960];
-        out.render(&mut buffer);
-        out.render(&mut buffer);
+        push(&out, &mut queue, (0..600).map(|_| [0.25, -0.25]));
+        let mut buffer = [0.0f32; 2 * 192];
+        for _ in 0..4 {
+            out.render(&mut buffer);
+        }
         assert_eq!(out.shared.underruns.load(Ordering::Relaxed), 1);
-        assert_eq!(stats_target(&out), 40.0);
-        // 30 ms no longer start the sound; 40 ms do
-        push(&out, &mut queue, (0..1440).map(|_| [0.25, -0.25]));
+        assert_eq!(stats_target(&out), TARGET_MS + TARGET_STEP_MS);
+        // 12 ms no longer starts the sound; 18 ms (864 frames) does
+        push(&out, &mut queue, (0..600).map(|_| [0.25, -0.25]));
         out.render(&mut buffer);
         assert!(!out.shared.playing.load(Ordering::Relaxed));
-        push(&out, &mut queue, (0..480).map(|_| [0.25, -0.25]));
+        push(&out, &mut queue, (0..300).map(|_| [0.25, -0.25]));
         let mut small = [0.0f32; 2 * 48];
         out.render(&mut small);
         assert!(out.shared.playing.load(Ordering::Relaxed));
@@ -664,11 +691,11 @@ mod tests {
             out.render(&mut small);
         }
         assert_eq!(out.shared.underruns.load(Ordering::Relaxed), 1);
-        assert!((stats_target(&out) - 39.5).abs() < 0.05, "{}", stats_target(&out));
+        assert!((stats_target(&out) - (TARGET_MS + TARGET_STEP_MS - 0.5)).abs() < 0.05, "{}", stats_target(&out));
         // Underruns raise it no higher than the highest target
-        for _ in 0..5 {
+        for _ in 0..10 {
             out.render(&mut buffer);
-            push(&out, &mut queue, (0..4000).map(|_| [0.25, -0.25]));
+            push(&out, &mut queue, (0..3200).map(|_| [0.25, -0.25]));
             out.render(&mut buffer);
             while out.fill() > 0 {
                 out.render(&mut buffer);
@@ -696,7 +723,7 @@ mod tests {
     #[test]
     fn the_renderer_reports_the_peak_of_what_it_played() {
         let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
-        push(&out, &mut queue, (0..2000).map(|i| if i == 700 { [0.0, -0.8] } else { [0.25, 0.1] }));
+        push(&out, &mut queue, (0..2000).map(|i| if (700..=701).contains(&i) { [0.0, -0.8] } else { [0.25, 0.1] }));
         let mut buffer = [0.0f32; 2 * 960];
         out.render(&mut buffer);
         let peak = f32::from_bits(out.shared.peak.load(Ordering::Relaxed));
@@ -756,14 +783,14 @@ mod tests {
     #[test]
     fn the_rate_follows_the_average_fill_and_not_each_tooth_of_the_saw() {
         let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
-        // The buffer starts at the target. Then 20 ms of sound arrives every 20 ms while the device
-        // takes 4 ms at a time: the fill saws between about 20 and 40 ms around the target.
-        push(&out, &mut queue, (0..1440).map(|_| [0.1, 0.1]));
+        // The buffer starts at the target. Then 5 ms of sound arrives every 5 ms while the device
+        // takes 4 ms at a time: the fill saws around the target.
+        push(&out, &mut queue, (0..600).map(|_| [0.1, 0.1]));
         let mut buffer = [0.0f32; 2 * 192];
         let mut rates = Vec::new();
         for callback in 0..400 {
-            if callback % 5 == 0 {
-                push(&out, &mut queue, (0..960).map(|_| [0.1, 0.1]));
+            if callback % 5 != 0 {
+                push(&out, &mut queue, (0..240).map(|_| [0.1, 0.1]));
             }
             out.render(&mut buffer);
             rates.push(f32::from_bits(out.shared.rate_ppm.load(Ordering::Relaxed)));
@@ -776,12 +803,12 @@ mod tests {
     #[test]
     fn an_overfull_buffer_drops_down_to_the_target() {
         let (mut queue, mut out) = output(48_000.0, 48_000.0, 2);
-        // 150 ms: past the 90 ms maximum
+        // 150 ms: past the 90 ms maximum (192-frame callback -> 12 ms = 576-frame target)
         push(&out, &mut queue, (0..7200).map(|_| [0.1, 0.1]));
-        let mut buffer = [0.0f32; 2 * 480];
+        let mut buffer = [0.0f32; 2 * 192];
         out.render(&mut buffer);
-        assert!(out.shared.dropped_frames.load(Ordering::Relaxed) > 5000);
-        assert!(out.fill() < 1440);
+        assert!(out.shared.dropped_frames.load(Ordering::Relaxed) > 6000);
+        assert!(out.fill() < 576);
     }
 
     #[test]

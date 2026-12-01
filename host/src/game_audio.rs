@@ -52,8 +52,8 @@ use std::{
 
 const CHANNELS: usize = 2;
 const SAMPLE_RATE: u32 = cranvr_proto::message::AudioFormat::HOST_CAPTURE.sample_rate;
-/// The device's buffer: 10 ms, two datagrams of 5 ms. ScreenCaptureKit handed over 20 ms at once.
-const BUFFER_SECONDS: f64 = 0.01;
+/// The device's buffer: 5 ms, one datagram per callback.
+const BUFFER_SECONDS: f64 = 0.005;
 
 // Stereo frames captured since the last `take_counts`. Buffers that the host could not read.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
