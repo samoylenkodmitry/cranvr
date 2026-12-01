@@ -52,6 +52,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the client reports its loss. A unit may wait this long for its packets.
 const REPORT_EVERY: Duration = Duration::from_millis(100);
 const UNIT_TIMEOUT: Duration = Duration::from_millis(100);
+/// The client ends the session after five seconds without a packet from the host. The host sends
+/// a ping every 200 ms.
+const HOST_SILENCE: Duration = Duration::from_secs(5);
 /// Pings at the start of a session, until the clock estimate has a few exchanges, and after that.
 /// The host ends a session after five seconds without a packet.
 const FAST_PING: Duration = Duration::from_millis(50);
@@ -211,30 +214,36 @@ impl Connection {
         Self { stop, link }
     }
 
+    /// Sends a control message over TCP. A failed write closes the dead link at once.
+    fn send_control(&self, msg: &ClientMsg) -> bool {
+        let Some(link) = self.link.lock().unwrap().clone() else { return false };
+        if let Err(e) = link.duplex.send_control(msg) {
+            log::warn!("control send failed ({e}): the client closes the link");
+            self.stop.store(true, Ordering::Relaxed);
+            link.duplex.close();
+            return false;
+        }
+        true
+    }
+
     /// Sends a console request to the host. It goes nowhere while the handshake runs.
     pub fn send_console(&self, request: String) {
-        if let Some(link) = self.link.lock().unwrap().as_ref() {
-            link.duplex.send_control(&ClientMsg::Console(request)).ok();
-        }
+        self.send_control(&ClientMsg::Console(request));
     }
 
     /// Sends the headset's own page to the host, for the cranvr app on the Mac. False without a link.
     pub fn send_headset_page(&self, page: String) -> bool {
-        self.link.lock().unwrap().as_ref().is_some_and(|link| link.duplex.send_control(&ClientMsg::HeadsetPage(page)).is_ok())
+        self.send_control(&ClientMsg::HeadsetPage(page))
     }
 
     /// Sends Unicode text to type into the focused Mac window. Ignored without a link.
     pub fn send_key_text(&self, text: String) {
-        if let Some(link) = self.link.lock().unwrap().as_ref() {
-            link.duplex.send_control(&ClientMsg::KeyText(text)).ok();
-        }
+        self.send_control(&ClientMsg::KeyText(text));
     }
 
     /// Sends a physical key press with modifiers to the focused Mac window. Ignored without a link.
     pub fn send_key(&self, code: cranvr_proto::message::KeyCode, modifiers: cranvr_proto::message::KeyModifiers) {
-        if let Some(link) = self.link.lock().unwrap().as_ref() {
-            link.duplex.send_control(&ClientMsg::Key { code, modifiers }).ok();
-        }
+        self.send_control(&ClientMsg::Key { code, modifiers });
     }
 
     /// Tells the host goodbye and ends the threads. A handshake that still runs ends within its
@@ -587,6 +596,12 @@ struct Shared<'a> {
     /// The orientation of the left eye in the newest frame that arrived. It is the pose for which
     /// the host rendered the frame.
     rendered: Mutex<Option<[f32; 4]>>,
+    /// Client clock reading (`now_ns`) when the last valid host packet arrived
+    last_heard: AtomicU64,
+    /// Maximum time without any host packet before `upkeep` closes the link
+    silence: Duration,
+    /// Set by `upkeep` when host silence closes the link
+    timed_out: AtomicBool,
 }
 
 impl Shared<'_> {
@@ -612,6 +627,18 @@ impl Shared<'_> {
 
 /// Runs a session until the link ends and returns the reason.
 fn session(hub: &'static Hub, id: u64, link: &Arc<ClientLink>, device: Device, hello_views: Views, stop: &AtomicBool) -> Error {
+    session_with_silence(hub, id, link, device, hello_views, stop, HOST_SILENCE)
+}
+
+fn session_with_silence(
+    hub: &'static Hub,
+    id: u64,
+    link: &Arc<ClientLink>,
+    device: Device,
+    hello_views: Views,
+    stop: &AtomicBool,
+    silence: Duration,
+) -> Error {
     let stream = link.welcome.stream.clone();
     let layout = StreamLayout::new(stream.eye_size, stream.foveation);
     let picture = layout.frame();
@@ -674,6 +701,9 @@ fn session(hub: &'static Hub, id: u64, link: &Arc<ClientLink>, device: Device, h
         decoder_frames: Mutex::new(None),
         device,
         rendered: Mutex::new(None),
+        last_heard: AtomicU64::new(now_ns()),
+        silence,
+        timed_out: AtomicBool::new(false),
     };
     shared.set_stream(&stream);
     let shared = &shared;
@@ -716,16 +746,19 @@ fn session(hub: &'static Hub, id: u64, link: &Arc<ClientLink>, device: Device, h
         link.duplex.close();
         reason
     });
+    hub.session_ended(id);
     crate::displays::displays().session_end();
     crate::audio::close();
     crate::microphone::close();
     hub.feed.set_wish(cranvr_proto::tracking::Features::NONE);
-    reason
+    if shared.timed_out.load(Ordering::Relaxed) { Error::Timeout } else { reason }
 }
 
 /// Reads the host's packets until the connection ends. UDP and TCP each have a loop.
 fn read_loop(s: &Shared<'_>, units: mpsc::Sender<Received>, udp: bool) -> Error {
-    let handler = |incoming: Incoming<'_, ClientSide>| match incoming {
+    let handler = |incoming: Incoming<'_, ClientSide>| {
+        s.last_heard.store(now_ns(), Ordering::Relaxed);
+        match incoming {
         Incoming::Media(packet) => on_media(s, packet, &units),
         Incoming::Datagram(HostDatagram::Ping(p)) => {
             let now = now_ns();
@@ -788,6 +821,7 @@ fn read_loop(s: &Shared<'_>, units: mpsc::Sender<Received>, udp: bool) -> Error 
             s.link.duplex.close();
         }
         Incoming::Control(_) => {}
+        }
     };
     if udp {
         s.link.duplex.read_udp(handler)
@@ -836,7 +870,15 @@ fn upkeep(s: &Shared<'_>) {
     let mut next_ping = Instant::now();
     let mut ping_id = 0u32;
     let mut last_report = Instant::now();
+    let silence_ns = s.silence.as_nanos() as u64;
     while !s.stopped() {
+        if now_ns().saturating_sub(s.last_heard.load(Ordering::Relaxed)) > silence_ns {
+            log::warn!("no packet from the host for {:.1} s: the client closes the link", s.silence.as_secs_f32());
+            s.timed_out.store(true, Ordering::Relaxed);
+            s.stop.store(true, Ordering::Relaxed);
+            s.link.duplex.close();
+            return;
+        }
         if Instant::now() >= next_ping {
             s.link.duplex.send_datagram(&ClientDatagram::Ping(Ping { id: ping_id, sent: now_ns() })).ok();
             next_ping += if ping_id < FAST_PINGS { FAST_PING } else { SLOW_PING };
@@ -1305,139 +1347,5 @@ fn stats_loop(s: &Shared<'_>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cranvr_proto::message::Haptics as Pulse;
-
-    #[test]
-    fn a_pulse_becomes_a_vibration_of_the_same_hand() {
-        let (hand, vibration) = pulse_vibration(&Pulse { hand: 1, duration_ns: 40_000_000, frequency: 160.0, amplitude: 0.5 });
-        assert_eq!(hand, Hand::Right);
-        assert_eq!((vibration.amplitude(), vibration.frequency(), vibration.duration()), (0.5, Some(160.0), Duration::from_millis(40)));
-        let (hand, vibration) = pulse_vibration(&Pulse { hand: 0, duration_ns: 0, frequency: 0.0, amplitude: 3.0 });
-        // A pulse with no length is a click, a frequency of 0 leaves the choice to the controller,
-        // and a strength beyond 1 is the strongest
-        assert_eq!((hand, vibration.duration(), vibration.frequency(), vibration.amplitude()), (Hand::Left, MIN_PULSE, None, 1.0));
-    }
-
-    #[test]
-    fn a_failure_says_which_side_to_update() {
-        let host = SocketAddr::from(([192, 168, 1, 20], 9950)).to_string();
-        // A Mac with a lower version
-        let old_mac = failure_text(&Error::Version { ours: 8, theirs: 7 }, &host);
-        assert!(old_mac.ends_with("Update cranvr on the Mac."), "{old_mac}");
-        // A newer Mac
-        let new_mac = failure_text(&Error::Version { ours: 8, theirs: 9 }, &host);
-        assert!(new_mac.ends_with("Update the cranvr app on the headset."), "{new_mac}");
-    }
-
-    #[test]
-    fn a_refusal_tells_the_user_what_to_press() {
-        let host = SocketAddr::from(([192, 168, 1, 20], 9950)).to_string();
-        assert_eq!(failure_text(&Error::Rejected(RejectReason::Denied), &host), "The Mac denied this headset. Press the Mac to ask again.");
-        assert_eq!(failure_text(&Error::Rejected(RejectReason::NoAnswer), &host), "Nobody answered on the Mac. Press the Mac to ask again.");
-        assert!(failure_text(&Error::Timeout, &host).contains("Is cranvr open on the Mac?"));
-        assert!(failure_text(&Error::HostKeyChanged, &host).contains("Forget host key"));
-    }
-
-    /// The whole way of a new headset to a Mac, against a real host process on this machine: the
-    /// search finds the host, a press connects, the headset waits with a code, the host's user
-    /// allows it and frames arrive. The window is not a headset, so nothing decodes, but the frames
-    /// reach the client whole. It needs a built host (`CRANVR_HOST_BIN`, else `target/debug`) and an
-    /// address of this Mac on a network, because the host asks about no client on loopback.
-    ///
-    /// `cargo test --manifest-path client/Cargo.toml -- --ignored finds_a_host`
-    #[test]
-    #[ignore = "starts a host process on port 9962"]
-    fn a_new_headset_finds_a_host_process_waits_for_the_user_and_gets_frames() {
-        use crate::hub::hub;
-        use cranvr_proto::discovery::{broadcast_targets, find, DEFAULT_PORT};
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::{Command, Stdio};
-
-        const PORT: u16 = 9962;
-        cranpose::set_platform_preferences(Arc::new(cranpose::MemoryPreferences::default()));
-        let host_bin = std::env::var_os("CRANVR_HOST_BIN")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/cranvr-host"));
-        let dir = std::env::temp_dir().join(format!("cranvr-find-mac-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut host = Command::new(&host_bin)
-            .args(["--native-port", &PORT.to_string(), "--status", "--fps", "60", "--no-game-audio", "--config-dir"])
-            .arg(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|e| panic!("cannot start {}: {e}", host_bin.display()));
-        let (lines, status) = mpsc::channel();
-        let stdout = host.stdout.take().unwrap();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(json) = line.strip_prefix("@cranvr ").and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok()) {
-                    lines.send(json).ok();
-                }
-            }
-        });
-        let cleanup_dir = dir.clone();
-        let finish = |host: &mut std::process::Child| {
-            hub().disconnect();
-            host.kill().ok();
-            host.wait().ok();
-            std::fs::remove_dir_all(&cleanup_dir).ok();
-        };
-
-        // The search: the Mac answers on its LAN address. A query to this machine would give loopback.
-        let found = (0..5)
-            .find_map(|_| {
-                find(broadcast_targets(DEFAULT_PORT), Duration::from_secs(1))
-                    .unwrap()
-                    .into_iter()
-                    .find(|host| host.answer.port == PORT && !host.from.ip().is_loopback())
-            })
-            .expect("a host on port 9962 answers the search from a network address of this Mac");
-        assert!(!found.answer.name.is_empty());
-        assert_eq!(found.answer.version, cranvr_proto::PROTOCOL_VERSION);
-
-        // The press
-        hub().connect(found.socket_addr().to_string(), Some(found.answer.fingerprint), MediaChoice::Auto);
-        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
-            for _ in 0..400 {
-                if done() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            panic!("{what} did not happen: {:?}", hub().snapshot().state);
-        };
-        let mut shown = String::new();
-        wait_for("the wait for the Mac", &mut || match hub().snapshot().state {
-            LinkState::Waiting { code, .. } => {
-                shown = code;
-                true
-            }
-            _ => false,
-        });
-        // The host lists the same code with the headset's key
-        let request = loop {
-            let line = status.recv_timeout(Duration::from_secs(10)).expect("a status line");
-            if let Some(request) = line["pending"].as_array().and_then(|list| list.first()).cloned() {
-                break request;
-            }
-        };
-        assert_eq!(request["code"].as_str(), Some(shown.as_str()), "the host and the headset show one code");
-        assert_eq!(request["key"].as_str().map(str::len), Some(64));
-
-        // The user presses Allow
-        let key = request["key"].as_str().unwrap().to_owned();
-        writeln!(host.stdin.as_mut().unwrap(), "allow {key}").unwrap();
-        wait_for("the stream", &mut || hub().snapshot().state == LinkState::Streaming);
-        let mut best = 0.0f32;
-        wait_for("frames", &mut || {
-            best = best.max(hub().snapshot().stats.received_fps);
-            best > 10.0
-        });
-        println!("frames received: {best:.1} a second");
-        finish(&mut host);
-    }
-}
+#[path = "tests/connection.rs"]
+mod tests;

@@ -1433,6 +1433,9 @@ fn frame_loop(
                     }
                     next = game_events.try_recv().ok();
                 }
+                // Update the desktop-hiding flag at once. A turn without a rendered frame still
+                // clears it when a game ends.
+                shared.layer.game.store(game.hides_desktop(game_frame.is_some()), Ordering::Relaxed);
                 // Without a game the host's own scene draws as soon as a pose arrives: waiting
                 // for the next vsync would add up to a frame between the pose and the picture.
                 // The pacer keeps it to the headset's refresh rate.
@@ -1453,6 +1456,7 @@ fn frame_loop(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                shared.layer.game.store(game.hides_desktop(false), Ordering::Relaxed);
                 // The plan holds the frame to the display's grid, so the pacer's budget does not
                 // refuse it.
                 if game.holds_picture() || (planned.is_none() && !pacer.ready()) {
