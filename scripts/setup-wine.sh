@@ -257,14 +257,18 @@ else
     print "No SteamVR driver in ${steamvr_driver}: games run without SteamVR (scripts/build-steamvr-driver.sh builds it)."
 fi
 
-# A crash should end the program, not wait in Wine's debugger
-aedebug_rc=0
-aedebug_out=$("${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' \
-    /v Debugger /t REG_SZ /d '' /f 2>&1) || aedebug_rc=$?
-if (( aedebug_rc != 0 )); then
-    [[ -n ${aedebug_out} ]] && print -r -- "${aedebug_out}"
-    fail "could not configure Wine crash handling in the registry (reg.exe exited with ${aedebug_rc})."
-fi
+# A crash ends the process without Wine's debugger or crash dialog (both 64-bit and 32-bit programs)
+set_crash_reg() {
+    local rc=0 out=""
+    out=$("${wine_root}/bin/wine" reg.exe add "$@" 2>&1) || rc=$?
+    if (( rc != 0 )); then
+        [[ -n ${out} ]] && print -r -- "${out}"
+        fail "could not configure Wine crash handling in the registry (reg.exe exited with ${rc})."
+    fi
+}
+set_crash_reg 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Debugger /t REG_SZ /d '' /f /reg:64
+set_crash_reg 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Debugger /t REG_SZ /d '' /f /reg:32
+set_crash_reg 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f
 
 print "Checking the OpenXR runtime through the Khronos loader"
 loader_rc=0

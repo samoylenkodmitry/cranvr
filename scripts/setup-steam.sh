@@ -58,10 +58,17 @@ steam_running() {
     [[ -n ${pids} ]] && lsof -a -t -p "${pids}" "${steam_dir}/steam.exe" >/dev/null 2>&1
 }
 
+# Ends every Wine process in this prefix and waits until wineserver exits.
+stop_wine() {
+    "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+    "${wine_root}/bin/wineserver" -w 2>/dev/null || true
+}
+
 # True when the 64-bit Steam client and its web helper are both on disk and committed.
 win64_done() {
     [[ -f ${helper_path} ]] || return 1
     is_pe64 "${steam_dir}/steam.exe" || return 1
+    is_pe64 "${steam_dir}/SteamUI.dll" || return 1
     [[ -f ${steam_dir}/package/steam_client_win64.installed || -f ${helper_path:r}.basalt-original.exe ]]
 }
 
@@ -73,8 +80,10 @@ if [[ ! -f ${shim} ]]; then
     print -u2 "Missing ${shim}. Run scripts/setup-wine.sh again."
     exit 1
 fi
-# A crash should end the program, not wait in Wine's debugger
-"${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Debugger /t REG_SZ /d '' /f >/dev/null
+# A crash ends the process without Wine's debugger or crash dialog (both 64-bit and 32-bit programs)
+"${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Debugger /t REG_SZ /d '' /f /reg:64 >/dev/null
+"${wine_root}/bin/wine" reg.exe add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Debugger /t REG_SZ /d '' /f /reg:32 >/dev/null
+"${wine_root}/bin/wine" reg.exe add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null
 
 # 1. Install. The installer copies Steam.exe, then may crash under Wine on its last step: wait
 # for the file instead of the installer, then end the installer.
@@ -103,7 +112,7 @@ if [[ ! -f ${steam_dir}/steam.exe ]]; then
         [[ -f ${steam_dir}/steam.exe ]] && break
     done
     sleep 5
-    "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+    stop_wine
     wait 2>/dev/null || true
     if [[ ! -f ${steam_dir}/steam.exe ]]; then
         print -u2 "FAIL: the installer finished without steam.exe"
@@ -115,12 +124,12 @@ fi
 # without it Steam checks for updates at startup, downloads its client cleanly without a
 # "Failed to load steamui.dll" dialog, and upgrades from steam_client_win32 to steam_client_win64.
 start_steam() {
+    rm -f "${steam_dir}/.crash"
     (cd "${steam_dir}" && "${wine_root}/bin/wine" ./steam.exe -no-cef-sandbox >/dev/null 2>&1 &)
 }
 
 if ! win64_done; then
-    "${wine_root}/bin/wineserver" -k 2>/dev/null || true
-    sleep 1
+    stop_wine
     if [[ -f ${steam_dir}/package/steam_client_win32.installed ]]; then
         print "Starting Steam's 64-bit update"
     else
@@ -154,16 +163,14 @@ if ! win64_done; then
         if (( ended == 0 && restarts < 8 )); then
             if (( dead >= 2 )); then
                 print "Steam stopped during its update. Starting it again"
-                "${wine_root}/bin/wineserver" -k 2>/dev/null || true
-                sleep 2
+                stop_wine
                 start_steam
                 (( restarts += 1 ))
                 idle=0
                 dead=0
             elif (( idle >= 24 )); then
                 print "Steam did not finish its download. Starting it again"
-                "${wine_root}/bin/wineserver" -k 2>/dev/null || true
-                sleep 3
+                stop_wine
                 start_steam
                 (( restarts += 1 ))
                 idle=0
@@ -174,15 +181,14 @@ if ! win64_done; then
         (( i % 6 == 0 )) && print "  Steam folder: $(( size / 1024 )) MB"
     done
     if ! win64_done; then
-        "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+        stop_wine
         print -u2 "FAIL: Steam did not finish its 64-bit update in 15 minutes. Run this script again."
         exit 1
     fi
 fi
 
 # 3. The 64-bit web helper shim; the newest original Steam helper stays beside it
-"${wine_root}/bin/wineserver" -k 2>/dev/null || true
-sleep 1
+stop_wine
 helper=${helper_path}
 backup=${helper:r}.basalt-original.exe
 if ! cmp -s "${helper}" "${shim}"; then
@@ -200,8 +206,10 @@ if ! cmp -s "${helper}" "${shim}"; then
     print "Installed the web helper shim in ${helper:h:t}"
 fi
 
-# 4. No autorun
+# 4. Disable autorun and flush the registry before the app opens Steam
+rm -f "${steam_dir}/.crash"
 "${wine_root}/bin/wine" reg.exe add 'HKCU\Software\Valve\Steam' /v SuppressAutoRun /t REG_DWORD /d 1 /f >/dev/null
 "${wine_root}/bin/wine" reg.exe delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Steam /f >/dev/null 2>&1 || true
+"${wine_root}/bin/wineserver" -w 2>/dev/null || true
 
 print "Steam is ready. Open it from the cranvr app, or: scripts/run-game.sh --steam"
