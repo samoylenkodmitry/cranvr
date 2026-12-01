@@ -3,7 +3,7 @@
 use crate::{
     appinfo,
     backend::{self, config_dir},
-    game_run, launch, openvr, steam_cloud,
+    game_run, launch, openvr, steam_cloud, wine_crash,
 };
 use std::{
     fs,
@@ -102,7 +102,7 @@ pub fn state() -> SteamState {
     if !exe.exists() {
         return SteamState::NotInstalled;
     }
-    if !is_pe64(&exe) {
+    if !is_pe64(&exe) || !is_pe64(&dir.join("SteamUI.dll")) {
         return SteamState::NeedsSetup;
     }
     let Some(helper) = web_helper(&dir) else {
@@ -469,6 +469,7 @@ pub fn wine(program: &str) -> Command {
 /// before the program's own. `engine` gives the arguments of the graphics choice. Returns the command and the
 /// run's number, which [`spawn_game`] takes.
 fn game_wine(program: &str, steam_args: &[String], engine: Option<launch::Engine>) -> (Command, Option<u64>) {
+    ensure_crash_dialogs_off();
     let settings = backend::Settings::load();
     let options = settings.launch.get(program).cloned().unwrap_or_default();
     let choice = launch::openvr(&settings.wine, &options);
@@ -546,6 +547,14 @@ fn log_file(name: &str) -> Stdio {
     fs::File::create(config_dir().join(name)).map(Stdio::from).unwrap_or(Stdio::null())
 }
 
+fn ensure_crash_dialogs_off() {
+    match wine_crash::ensure_disabled(&prefix(), &engine()) {
+        Ok(true) => backend::log("cranvr disabled Wine crash dialogs in the prefix registry.".into()),
+        Ok(false) => {}
+        Err(e) => backend::log(format!("cranvr could not update Wine crash handling in the registry: {e}")),
+    }
+}
+
 /// Starts Steam with the flags BasaltVR found to work under Wine on macOS: no update at start
 /// (an update would replace the web helper shim), no file check, no CEF sandbox. Before the start
 /// the shim takes the place of the web helper again, if Valve's helper or an older shim stands
@@ -569,12 +578,15 @@ pub fn start() -> Result<(), String> {
             Err(e) => backend::notify(format!("cranvr could not check the OpenVR path file: {e}")),
         }
     }
+    ensure_crash_dialogs_off();
     let dir = steam_dir();
     if let Some(helper) = web_helper(&dir) {
         if let Some(line) = repair_helper(&helper, &shim())? {
             backend::log(line);
         }
     }
+    // Remove Steam's crash marker left by wineserver -k so Steam does not enter recovery on launch.
+    let _ = fs::remove_file(dir.join(".crash"));
     wine("steam.exe")
         .args(STEAM_FLAGS)
         .current_dir(&dir)

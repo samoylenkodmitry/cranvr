@@ -20,6 +20,7 @@ mod ui;
 mod usb;
 mod vr_system;
 mod vr_window;
+mod wine_crash;
 
 use cranpose::AppLauncher;
 
