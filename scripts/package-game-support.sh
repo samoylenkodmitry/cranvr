@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Packs cranvr's game support into one archive that another Mac can install without building:
 # Wine 11.10 with cranvr's DXMT fork and cranvr's patched Wine files (wined3d.dll, wininet.dll, wtsapi32.dll,
-# user32.dll, opengl32.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so), BasaltVR's OpenXR runtime with cranvr's patches, OpenComposite, which runs
+# user32.dll, opengl32.dll, wow64cpu.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so), BasaltVR's OpenXR runtime with cranvr's patches, OpenComposite, which runs
 # OpenVR games on that runtime, and cranvr's SteamVR driver, which runs OpenVR games in SteamVR for Windows.
 #
 # Usage: scripts/package-game-support.sh [OUT_DIR]
@@ -32,15 +32,16 @@
 #                OpenVR test program
 #   steamvr-driver/  cranvr's SteamVR driver as SteamVR loads it: driver.vrdrivermanifest, bin/win64/driver_cranvr.dll
 #                and resources/settings/default.vrsettings
-#   wine-patched/  Wine's wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, winemac.so, opengl32.so, ntdll.so,
-#                winecoreaudio.so and winevulkan.so with cranvr's patches,
+#   wine-patched/  Wine's wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, wow64cpu.dll, winemac.so,
+#                opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so with cranvr's patches,
 #                hlsl_compile.exe (cranvr's test program for the HLSL compiler) with the shader that it compiles,
 #                gl_compat_check.exe (cranvr's test program for an OpenGL program like Google Earth VR),
 #                far_jump_check.exe (cranvr's test program for the far jump of MonoMod's detours),
 #                stack_sample_check.exe (cranvr's test program for a sampling profiler's stack copy),
 #                session_check.exe (cranvr's test program for the session's state, as SteamVR asks for it),
-#                microphone_check.exe (cranvr's test program for the microphone that games hear) and
-#                metal_texture_check.exe (cranvr's test program for a Vulkan image on a Metal texture of an IOSurface)
+#                microphone_check.exe (cranvr's test program for the microphone that games hear),
+#                metal_texture_check.exe (cranvr's test program for a Vulkan image on a Metal texture of an IOSurface) and
+#                wow64cpu_smc_check.exe (cranvr's test program for 32-bit WoW64 transitions under Rosetta 2)
 #   SOURCE/      opencomposite-source.tar.xz and wine-source.tar.xz: the sources of those files (see below)
 #   LICENSES/    the licenses of Wine, DXMT, BasaltVR, the OpenXR SDK and OpenComposite with its parts
 #   SOURCES.md   where each part comes from and which patches it carries
@@ -104,9 +105,9 @@ if [[ ${oc_support}/tests/openvr_smoke.cpp -nt ${oc_build}/bin/openvr_smoke.exe 
     exit 1
 fi
 
-wine_files=(wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so
+wine_files=(wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll wow64cpu.dll winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so
     hlsl_compile.exe isnan.hlsl gl_compat_check.exe far_jump_check.exe stack_sample_check.exe session_check.exe microphone_check.exe
-    metal_texture_check.exe)
+    metal_texture_check.exe wow64cpu_smc_check.exe)
 for f in "${wine_files[@]/#/${wine_build}/bin/}" "${wine_src}/.git"; do
     if [[ ! -e ${f} ]]; then
         print -u2 "Missing ${f}. Run scripts/build-wine.sh first."
@@ -114,7 +115,7 @@ for f in "${wine_files[@]/#/${wine_build}/bin/}" "${wine_src}/.git"; do
     fi
 done
 # A file older than the patches, the build or its test program was built before the last change
-for file in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
+for file in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll wow64cpu.dll winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
     for source in "${wine_support}"/patches/*.patch "${cranvr}/scripts/build-wine.sh"; do
         if [[ ${source} -nt ${wine_build}/bin/${file} ]]; then
             print -u2 "${source:t} is newer than ${file}. Run scripts/build-wine.sh first."
@@ -124,7 +125,8 @@ for file in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll winemac
 done
 for pair in hlsl_compile.cpp:hlsl_compile.exe isnan.hlsl:hlsl_compile.exe gl_compat_check.cpp:gl_compat_check.exe \
     far_jump_check.cpp:far_jump_check.exe stack_sample_check.cpp:stack_sample_check.exe session_check.cpp:session_check.exe \
-    microphone_check.cpp:microphone_check.exe metal_texture_check.cpp:metal_texture_check.exe; do
+    microphone_check.cpp:microphone_check.exe metal_texture_check.cpp:metal_texture_check.exe \
+    wow64cpu_smc_check.cpp:wow64cpu_smc_check.exe; do
     if [[ ${wine_support}/tests/${pair%%:*} -nt ${wine_build}/bin/${pair##*:} ]]; then
         print -u2 "${pair%%:*} is newer than ${pair##*:}. Run scripts/build-wine.sh first."
         exit 1
@@ -184,7 +186,7 @@ for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
     fi
 done
 cp "${wine_build}/bin/wined3d.dll" "${wine_build}/bin/wininet.dll" "${wine_build}/bin/wtsapi32.dll" "${wine_build}/bin/user32.dll" \
-    "${wine_build}/bin/opengl32.dll" "${root}/engine/lib/wine/x86_64-windows/"
+    "${wine_build}/bin/opengl32.dll" "${wine_build}/bin/wow64cpu.dll" "${root}/engine/lib/wine/x86_64-windows/"
 cp "${wine_build}/bin/winemac.so" "${wine_build}/bin/opengl32.so" "${wine_build}/bin/ntdll.so" "${wine_build}/bin/winecoreaudio.so" \
     "${wine_build}/bin/winevulkan.so" "${root}/engine/lib/wine/x86_64-unix/"
 # The patched files are Wine's (LGPL 2.1 or later; wined3d.dll holds vkd3d-shader). Their source goes with them:
@@ -198,11 +200,11 @@ cp -R "${wine_support}/patches" "${wine_tree}/cranvr/"
 cp "${wine_support}/tests/hlsl_compile.cpp" "${wine_support}/tests/isnan.hlsl" "${wine_support}/tests/gl_compat_check.cpp" \
     "${wine_support}/tests/far_jump_check.cpp" "${wine_support}/tests/stack_sample_check.cpp" \
     "${wine_support}/tests/session_check.cpp" "${wine_support}/tests/microphone_check.cpp" \
-    "${wine_support}/tests/metal_texture_check.cpp" "${wine_tree}/cranvr/tests/"
+    "${wine_support}/tests/metal_texture_check.cpp" "${wine_support}/tests/wow64cpu_smc_check.cpp" "${wine_tree}/cranvr/tests/"
 cp "${cranvr}/scripts/build-wine.sh" "${wine_tree}/cranvr/scripts/"
 {
-    print "Source of wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, winemac.so, opengl32.so, ntdll.so,"
-    print "winecoreaudio.so and winevulkan.so"
+    print "Source of wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, wow64cpu.dll, winemac.so,"
+    print "opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so"
     print "in cranvr's game support"
     print "(Wine 11.10, LGPL 2.1 or later, see Wine/COPYING.LIB and Wine/libs/vkd3d/COPYING)"
     print
@@ -237,13 +239,14 @@ cp "${cranvr}/scripts/build-wine.sh" "${wine_tree}/cranvr/scripts/"
     print "                 0012 hooks macdrv_glTexImage2D so a GL_TEXTURE_RECTANGLE call with format 0x494F5352 and type"
     print "                 0x4352414E binds an IOSurface ID directly via CGLTexImageIOSurface2D,"
     print "                 0013 moves opengl32 GLsync handles into a process-wide table guarded by wgl_cs so shared WGL"
-    print "                 contexts can wait on sync objects and makes winemac match the shared context CGL profile."
+    print "                 contexts can wait on sync objects and makes winemac match the shared context CGL profile,"
+    print "                 0014 makes wow64cpu use lcall and lretq mode transitions under Rosetta 2 to avoid far-jump crashes."
     print "cranvr/tests     hlsl_compile.cpp, gl_compat_check.cpp, far_jump_check.cpp, stack_sample_check.cpp, session_check.cpp,"
-    print "                 microphone_check.cpp and metal_texture_check.cpp, the test"
+    print "                 microphone_check.cpp, metal_texture_check.cpp and wow64cpu_smc_check.cpp, the test"
     print "                 programs that are next to the files (they are not part of Wine). isnan.hlsl is the shader that"
     print "                 hlsl_compile.exe compiles."
     print "cranvr/scripts/build-wine.sh  the build: git apply, configure (under Rosetta 2 on an Apple Silicon Mac, with"
-    print "                 MinGW-w64 for the Windows files and macOS 10.15 as the oldest system), then make for the ten"
+    print "                 MinGW-w64 for the Windows files and macOS 10.15 as the oldest system), then make for the eleven"
     print "                 files. They appear under dlls/ in the build folder. It needs flex, bison 3 or later and mingw-w64"
     print "                 (Homebrew), and Xcode's command line tools. metal_texture_check.cpp needs the Vulkan headers, which"
     print "                 the build downloads from https://github.com/KhronosGroup/Vulkan-Headers (Apache 2.0 or MIT)."
@@ -366,8 +369,8 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
     print "# Sources of cranvr's game support"
     print
     print -r -- "- Wine 11.10: Gcenx's macOS build, https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.10 (LGPL 2.1 or later; source at https://gitlab.winehq.org/wine/wine/-/tags/wine-11.10). Unchanged, apart from DXMT's DLLs and the patched Wine files (next line)."
-    print -r -- "- wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so of Wine 11.10 (LGPL 2.1 or later), built from https://gitlab.winehq.org/wine/wine at the tag wine-11.10, commit ${wine_commit}, with cranvr's patches 0001 (the HLSL intrinsic isnan in vkd3d-shader), 0002 (a core OpenGL context for a request of the compatibility profile), 0003 (legacy GLSL in a core context), 0004 (wininet's handles closed on several threads), 0005 (memory above 4 GB for a program with high-entropy addresses on macOS), 0006 (an unlocked local session for SteamVR), 0007 (DwmGetDxSharedSurface for SteamVR's dashboard), 0008 (the capture device \"cranvr microphone\", which records the headset's microphone, a Mac input device or silence), 0009 (a Vulkan image on a Metal texture of an IOSurface), 0010 (a core context for a versionless wglCreateContext, with CRANVR_GL_LEGACY=1 to keep legacy OpenGL 2.1), 0011 (core-profile GL_EXTENSIONS, default VAO 0, client-side vertex/index arrays and a fixed-function hint), 0012 (direct CGLTexImageIOSurface2D binding of an IOSurface ID to GL_TEXTURE_RECTANGLE) and 0013 (shared GLsync handles across WGL share groups and matching CGL core profiles). They replace the files in the engine, and the DLLs also in the Wine prefix. Their source, the patches and the build are in SOURCE/wine-source.tar.xz of this archive and in the file cranvr-wine-source.tar.xz of the release. wine-patched/hlsl_compile.exe, wine-patched/gl_compat_check.exe, wine-patched/far_jump_check.exe, wine-patched/stack_sample_check.exe, wine-patched/session_check.exe, wine-patched/microphone_check.exe and wine-patched/metal_texture_check.exe are cranvr's own test programs (MIT)."
-    print -r -- "- DXMT v0.80 (MIT), https://github.com/3Shain/dxmt, with BasaltVR's patches 0001 to 0004 and cranvr's patches 0005 to 0025. Tree commit ${dxmt_commit}."
+    print -r -- "- wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, wow64cpu.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so of Wine 11.10 (LGPL 2.1 or later), built from https://gitlab.winehq.org/wine/wine at the tag wine-11.10, commit ${wine_commit}, with cranvr's patches 0001 (the HLSL intrinsic isnan in vkd3d-shader), 0002 (a core OpenGL context for a request of the compatibility profile), 0003 (legacy GLSL in a core context), 0004 (wininet's handles closed on several threads), 0005 (memory above 4 GB for a program with high-entropy addresses on macOS), 0006 (an unlocked local session for SteamVR), 0007 (DwmGetDxSharedSurface for SteamVR's dashboard), 0008 (the capture device \"cranvr microphone\", which records the headset's microphone, a Mac input device or silence), 0009 (a Vulkan image on a Metal texture of an IOSurface), 0010 (a core context for a versionless wglCreateContext, with CRANVR_GL_LEGACY=1 to keep legacy OpenGL 2.1), 0011 (core-profile GL_EXTENSIONS, default VAO 0, client-side vertex/index arrays and a fixed-function hint), 0012 (direct CGLTexImageIOSurface2D binding of an IOSurface ID to GL_TEXTURE_RECTANGLE), 0013 (shared GLsync handles across WGL share groups and matching CGL core profiles) and 0014 (lcall and lretq WoW64 transitions under Rosetta 2). They replace the files in the engine, and the DLLs also in the Wine prefix. Their source, the patches and the build are in SOURCE/wine-source.tar.xz of this archive and in the file cranvr-wine-source.tar.xz of the release. wine-patched/hlsl_compile.exe, wine-patched/gl_compat_check.exe, wine-patched/far_jump_check.exe, wine-patched/stack_sample_check.exe, wine-patched/session_check.exe, wine-patched/microphone_check.exe, wine-patched/metal_texture_check.exe and wine-patched/wow64cpu_smc_check.exe are cranvr's own test programs (MIT)."
+    print -r -- "- DXMT v0.80 (MIT), https://github.com/3Shain/dxmt, with BasaltVR's patches 0001 to 0004 and cranvr's patches 0005 to 0027. Tree commit ${dxmt_commit}."
     print -r -- "- steamvr-driver/: cranvr's SteamVR driver (MIT), built from steamvr/driver_cranvr.cpp of cranvr with MinGW-w64. It includes Valve's openvr_driver.h of OpenVR 2.15.6 (BSD 3-Clause, LICENSES/SteamVR-driver-OpenVR-headers-BSD-3-Clause.txt). SteamVR itself is not part of this archive: it comes from the user's Steam library."
     print -r -- "- BasaltVR (MIT), https://github.com/Stooovie/BasaltVR at ${basalt_commit}, with cranvr's runtime patches."
     print -r -- "- The OpenXR SDK loader in the runtime's checks (Apache 2.0)."
@@ -386,7 +389,10 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
     print "the flushed writes of a shared texture without a keyed mutex. Patch 0023 keeps a shared resource's device for its"
     print "allocation, so a resource that outlives its device frees the allocation through it. Patch 0024 writes the Metal"
     print "shaders' metadata without the paths of the Mac that built them. Patch 0025 compiles DXMT's internal command shaders"
-    print "for Metal 3.1 on macOS 14.0 so builds on newer macOS run on macOS 14 and 15. cranvr's runtime patches add the headset's refresh rate,"
+    print "for Metal 3.1 on macOS 14.0 so builds on newer macOS run on macOS 14 and 15. Patch 0026 matches fallback Metal views"
+    print "to the WineWindow of the target HWND, enables subview resizing and marks stand-in windows click-through. Patch 0027"
+    print "syncs visible cross-process swapchain stand-in windows with their foreign HWND while keeping offscreen panels hidden."
+    print "cranvr's runtime patches add the headset's refresh rate,"
     print "a view size per game, an optional limit of one slice per swapchain, a separate aim pose for each"
     print "controller and the tracking of hands, body, face and eyes (XR_EXT_hand_tracking, XR_FB_body_tracking,"
     print "XR_META_body_tracking_full_body, XR_FB_face_tracking2 and XR_EXT_eye_gaze_interaction). Patch 0006"

@@ -1,6 +1,6 @@
 # Wine patches
 
-cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces ten files of it with files built from the same Wine tag and cranvr's patches:
+cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces eleven files of it with files built from the same Wine tag and cranvr's patches:
 
 - `wined3d.dll` holds vkd3d-shader, the HLSL compiler (LGPL 2.1 or later, like Wine). A game that compiles its shaders at run time calls `D3DCompile` in `d3dcompiler_47.dll`, which calls vkd3d-shader in `wined3d.dll`. A game ships its own `d3dcompiler_47.dll` too. Wine loads its own copy first, so every game's HLSL goes through vkd3d-shader.
 - `winemac.so` is the Mac side of Wine's Mac driver. It creates OpenGL contexts for Windows programs and binds IOSurface IDs to `GL_TEXTURE_RECTANGLE` textures.
@@ -11,8 +11,9 @@ cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces ten fi
 - `ntdll.so` is the Mac side of `ntdll.dll`. It manages the memory of a Windows program, among other things.
 - `winecoreaudio.so` is the Mac side of Wine's CoreAudio driver. It gives a Windows program the Mac's sound devices.
 - `winevulkan.so` is the Mac side of Wine's `vulkan-1.dll`. It passes each Vulkan call of a Windows program to MoltenVK, which runs Vulkan on Metal.
+- `wow64cpu.dll` switches a 32-bit Windows program between 32-bit x86 code and 64-bit Wine code.
 
-`scripts/build-wine.sh` clones Wine at the tag `wine-11.10` (commit `2cac6ccf33c0807f374dc96f5a20e35a2da86157`) into `third_party/wine/src` (not committed). It applies the patches in this folder and builds the ten files into `third_party/wine/build/bin`. MinGW-w64 builds the DLLs. Xcode clang builds the Mac libraries for x86_64 and macOS 10.15 or newer, as Gcenx's build has. The build runs under Rosetta 2, because Wine's configure wants a 64-bit Intel host. `CFLAGS` and `CROSSCFLAGS` map the source folder to `wine` and the build folder to `build` (`-ffile-prefix-map`), so a source path in an assert or a critical section's name starts at `wine/` (issue #200). `scripts/setup-wine.sh` copies the DLLs into the engine and into the prefix's `system32`, where the loader takes them, and the libraries into the engine. The wine tree is not used otherwise. `package-game-support.sh` packs the pinned source tree and the patches as `SOURCE/wine-source.tar.xz` and as `cranvr-wine-source.tar.xz` in the release.
+`scripts/build-wine.sh` clones Wine at the tag `wine-11.10` (commit `2cac6ccf33c0807f374dc96f5a20e35a2da86157`) into `third_party/wine/src` (not committed). It applies the patches in this folder and builds the eleven files into `third_party/wine/build/bin`. MinGW-w64 builds the DLLs. Xcode clang builds the Mac libraries for x86_64 and macOS 10.15 or newer, as Gcenx's build has. The build runs under Rosetta 2, because Wine's configure wants a 64-bit Intel host. `CFLAGS` and `CROSSCFLAGS` map the source folder to `wine` and the build folder to `build` (`-ffile-prefix-map`), so a source path in an assert or a critical section's name starts at `wine/` (issue #200). `scripts/setup-wine.sh` copies the DLLs into the engine and into the prefix's `system32`, where the loader takes them, and the libraries into the engine. The wine tree is not used otherwise. `package-game-support.sh` packs the pinned source tree and the patches as `SOURCE/wine-source.tar.xz` and as `cranvr-wine-source.tar.xz` in the release.
 
 ## patches
 
@@ -104,6 +105,11 @@ cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces ten fi
 - The patch moves the `GLsync` handle table to a process-wide table guarded by `wgl_cs` inside `dlls/opengl32/wgl.c`. Both `opengl32.dll` and `opengl32.so` ship with the game support stack now.
 - macOS CGL also requires two contexts in a share group to use the exact same CGL profile version (`kCGLOGLPVersion_GL3_Core` vs `kCGLOGLPVersion_GL4_Core`). A game that asked for OpenGL 3.2 compatibility received `GL3_Core`, while a shared context created without an explicit version requested `GL4_Core` and failed `CGLCreateContext` with `kCGLBadMatch`. The patch records `profile_major` on `struct macdrv_context` in `dlls/winemac.drv/opengl.c` and matches `share_context->profile_major` when creating a shared core context.
 
+`0014-wow64cpu-rosetta2-lcall-lretq.patch`
+
+- Stock Wine 11.10 switches between 32-bit x86 code and 64-bit x86_64 code in `dlls/wow64cpu/cpu.c` with far jumps (`ljmp`). Apple Rosetta 2 hits a `SIGUSR1` race and self-modifying code crashes across those far jumps. 32-bit Windows programs such as `.NET` tools and launchers crashed during startup or execution.
+- The patch checks `SystemProcessorBrandString` for `VirtualApple`. The 32-to-64 thunks use an indirect far call (`lcall`) under Rosetta 2. The 64-to-32 returns use `lretq` (CodeWeavers workaround 20760). Intel Macs keep the upstream `ljmp` path.
+
 ## tests
 
 `tests/hlsl_compile.cpp` loads a `d3dcompiler_47.dll` and compiles one HLSL file with `D3DCompile`. It prints `hlsl_compile: PASS` or `FAIL` with the compiler's messages. `tests/isnan.hlsl` calls `isnan` on a scalar and on a vector.
@@ -120,4 +126,6 @@ cranvr keeps Gcenx's macOS build of Wine 11.10 as its engine. It replaces ten fi
 
 `tests/metal_texture_check.cpp` does what the runtime does for a Vulkan game. It makes an IOSurface with a Metal texture through `winemetal.dll`, writes a pattern into the texture, creates a Vulkan image on the texture with `VkImportMetalTextureInfoEXT` and copies the image into a buffer with Vulkan. It prints `metal_texture_check: PASS` when the buffer holds the pattern. Under Wine without patch 0009 it prints `FAIL` with the first pixel that differs.
 
-`scripts/setup-wine.sh` runs the seven programs in the prefix after each install and stops when one fails. It runs `microphone_check.exe --list` with a config dir of its own that chooses `off`.
+`tests/wow64cpu_smc_check.cpp` builds as a 32-bit x86 Windows program (`i686-w64-mingw32-g++`). Worker threads emit and execute self-modifying x86 code stubs while making Win32 system calls. The main thread suspends and resumes those workers to deliver `SIGUSR1` across WoW64 transitions. The program prints `wow64cpu_smc_check: PASS` when every worker completes with the expected values.
+
+`scripts/setup-wine.sh` runs the eight programs in the prefix after each install and stops when one fails. It runs `microphone_check.exe --list` with a config dir of its own that chooses `off`.

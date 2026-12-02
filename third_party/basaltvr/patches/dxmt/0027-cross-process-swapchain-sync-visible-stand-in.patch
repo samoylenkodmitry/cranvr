@@ -1,0 +1,161 @@
+Subject: [PATCH] d3d11: sync visible cross-process swapchain stand-in window with foreign HWND (cranvr)
+
+Patch 0017 creates a hidden stand-in window when Chromium's GPU process builds
+a swapchain for a window owned by the browser process. Offscreen SteamVR panels
+share textures and never display the foreign window. Desktop Chromium windows
+such as launchers show the foreign window on screen and present directly to the
+swapchain. Those windows stayed blank while the stand-in window remained hidden.
+
+Track the foreign HWND on `MTLD3D11SwapChain` and sync the stand-in window in
+`Present1`. Keep the stand-in hidden when the foreign window is hidden,
+minimized, destroyed, or zero-sized so offscreen panels stay invisible. When
+the foreign window is visible, position and show the click-through stand-in
+window over its client area and keep it above the active browser window. Hide
+the stand-in window when the swapchain is destroyed.
+
+---
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -120,15 +120,17 @@
+   MTLD3D11SwapChain(
+       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
+        HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+-      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
++      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
++      HWND foreign_hwnd = nullptr
+   ) :
+       MTLDXGISubObject(pDevice),
+       factory_(pFactory),
+       dxgi_device_(pDXGIDevice),
+       presentation_count_(0),
+       desc_(*pDesc),
+       device_context_(pDevice->GetImmediateContextPrivate()),
+       hWnd(hWnd),
++      foreign_hwnd_(foreign_hwnd),
+       monitor_(wsi::getWindowMonitor(hWnd)),
+       hud(WMT::DeveloperHUDProperties::instance()) {
+ 
+@@ -206,6 +208,9 @@
+   };
+ 
+   ~MTLD3D11SwapChain() {
++    if (foreign_hwnd_ && IsWindow(hWnd)) {
++      ShowWindowAsync(hWnd, SW_HIDE);
++    }
+     device_context_->WaitUntilGPUIdle();
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+@@ -728,12 +733,56 @@
+     return SyncFrameState();
+   };
+ 
++  void SyncStandInWindow() {
++    if (!foreign_hwnd_)
++      return;
++    HWND root = GetAncestor(foreign_hwnd_, GA_ROOT);
++    bool visible = IsWindow(foreign_hwnd_) && IsWindowVisible(foreign_hwnd_) && (!root || !IsIconic(root));
++    RECT client = {};
++    POINT tl = {0, 0};
++    LONG w = 0, h = 0;
++    if (visible) {
++      GetClientRect(foreign_hwnd_, &client);
++      w = client.right - client.left;
++      h = client.bottom - client.top;
++      if (w <= 0 || h <= 0) {
++        visible = false;
++      } else {
++        tl.x = client.left;
++        tl.y = client.top;
++        ClientToScreen(foreign_hwnd_, &tl);
++      }
++    }
++    if (!visible) {
++      if (last_foreign_visible_) {
++        ShowWindowAsync(hWnd, SW_HIDE);
++        last_foreign_visible_ = false;
++      }
++      return;
++    }
++    bool fg = (root && GetForegroundWindow() == root);
++    bool moved = !last_foreign_visible_ || tl.x != last_foreign_rect_.left || tl.y != last_foreign_rect_.top ||
++                 w != (last_foreign_rect_.right - last_foreign_rect_.left) ||
++                 h != (last_foreign_rect_.bottom - last_foreign_rect_.top);
++    ULONGLONG now = GetTickCount64();
++    bool need_raise = fg && (now - last_foreign_raise_ms_ >= 100);
++    if (moved || need_raise) {
++      UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
++      if (!moved) flags |= SWP_NOMOVE | SWP_NOSIZE;
++      SetWindowPos(hWnd, HWND_TOP, tl.x, tl.y, w, h, flags);
++      last_foreign_rect_ = {tl.x, tl.y, tl.x + w, tl.y + h};
++      last_foreign_visible_ = true;
++      last_foreign_raise_ms_ = now;
++    }
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   Present1(UINT SyncInterval, UINT PresentFlags,
+            const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+     if (SyncInterval > 4)
+       return DXGI_ERROR_INVALID_CALL;
+ 
++    SyncStandInWindow();
+     HRESULT hr = S_OK;
+     bool window_minimized = wsi::isMinimized(hWnd);
+@@ -1077,6 +1126,10 @@
+   HANDLE present_semaphore_;
+   std::unique_ptr<CpuFence> frame_latency_fence_;
+   HWND hWnd;
++  HWND foreign_hwnd_ = nullptr;
++  RECT last_foreign_rect_ = {};
++  bool last_foreign_visible_ = false;
++  ULONGLONG last_foreign_raise_ms_ = 0;
+   HMONITOR monitor_;
+   Com<IDXGIOutput1> target_;
+   wsi::DXMTWindowState window_state_;
+@@ -1124,7 +1177,7 @@
+   RECT client = {};
+   GetClientRect(foreign, &client);
+   HWND own = CreateWindowExW(
+-      WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DXMTStandInWindow", L"", WS_POPUP, 0, 0,
++      WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"DXMTStandInWindow", L"DXMTStandInWindow", WS_POPUP, 0, 0,
+       std::max<LONG>(client.right - client.left, 1), std::max<LONG>(client.bottom - client.top, 1), nullptr, nullptr,
+       GetModuleHandleW(nullptr), nullptr
+   );
+@@ -1144,6 +1197,7 @@
+     return DXGI_ERROR_INVALID_CALL;
+   InitReturnPtr(ppSwapChain);
+ 
++  HWND foreign_hwnd = nullptr;
+   DWORD window_process_id;
+   GetWindowThreadProcessId(hWnd, &window_process_id);
+   if (GetProcessId(GetCurrentProcess()) != window_process_id) {
+@@ -1155,8 +1209,9 @@
+     static bool told = false;
+     if (!told) {
+       told = true;
+-      WARN("CreateSwapChain: the window belongs to process ", window_process_id, "; a hidden window of this process takes its swapchain");
++      WARN("CreateSwapChain: the window belongs to process ", window_process_id, "; a stand-in window of this process takes its swapchain");
+     }
++    foreign_hwnd = hWnd;
+     hWnd = stand_in;
+   }
+ 
+@@ -1173,14 +1228,14 @@
+   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
+     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+       *ppSwapChain = new MTLD3D11SwapChain<true>(
+-          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
++          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, foreign_hwnd
+       );
+       return S_OK;
+     } else {
+       WARN("MetalFX spatial scaler is not supported on this device");
+     }
+   }
+   *ppSwapChain = new MTLD3D11SwapChain<false>(
+-      pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
++      pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, foreign_hwnd
+   );
+   return S_OK;

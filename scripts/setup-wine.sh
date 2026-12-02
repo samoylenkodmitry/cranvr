@@ -18,7 +18,7 @@
 #     the function that SteamVR's dashboard needs to start; winecoreaudio.so, which gives games the capture
 #     device "cranvr microphone" (the headset's microphone, a Mac input device or silence, as cranvr's
 #     microphone.txt says); winevulkan.so, which lets the runtime put a Vulkan game's swapchain images on
-#     IOSurfaces
+#     IOSurfaces; wow64cpu.dll, which switches 32-bit/64-bit modes with lcall and lretq under Rosetta 2
 #
 # The BasaltVR checkout must have run, in this order:
 #   runtime/scripts/test-dxmt.zsh          (downloads Wine 11.10 and stock DXMT)
@@ -142,7 +142,7 @@ done
 cp "${fork}/x86_64-unix/winemetal.so" "${wine_root}/lib/wine/x86_64-unix/winemetal.so" || fail "could not copy winemetal.so into Wine."
 # Refresh patched Wine engine libraries before wineboot so upgrades never run an older ntdll.so.
 if [[ -f ${wine_bin}/wined3d.dll ]]; then
-    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll; do
+    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll wow64cpu.dll; do
         cp "${wine_bin}/${dll}" "${wine_root}/lib/wine/x86_64-windows/${dll}" || fail "could not copy patched ${dll} into Wine."
     done
     for lib in winemac.so opengl32.so ntdll.so winecoreaudio.so winevulkan.so; do
@@ -159,8 +159,8 @@ if [[ ! -d ${prefix}/drive_c/windows/system32 || ! -f ${prefix}/system.reg ]]; t
     wait_timeout=${CRANVR_WINESERVER_WAIT_TIMEOUT:-60}
     boot_log=$(mktemp)
     boot_rc=0
-    # Disable Wine Mono, Gecko, and the macOS driver during prefix creation so wineboot opens no windows.
-    run_with_timeout "${boot_timeout}" "${boot_log}" env WINEDLLOVERRIDES="mscoree,mshtml=;winemac.drv=" "${wine_root}/bin/wineboot" -u || boot_rc=$?
+    # Disable Wine Gecko and the macOS driver during prefix creation so wineboot registers bundled Wine Mono offline with no windows.
+    run_with_timeout "${boot_timeout}" "${boot_log}" env WINEDLLOVERRIDES="mshtml=;winemac.drv=" "${wine_root}/bin/wineboot" -u || boot_rc=$?
     log_file_output "${boot_log}"
     rm -f "${boot_log}"
     if (( boot_rc == 124 )); then
@@ -203,16 +203,44 @@ done
 # Refresh patched Windows DLLs and check programs into the prefix (engine copies were already
 # installed above before wineboot ran).
 if [[ -f ${wine_bin}/wined3d.dll ]]; then
-    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll; do
+    for dll in wined3d.dll wininet.dll wtsapi32.dll user32.dll opengl32.dll wow64cpu.dll; do
         cp "${wine_bin}/${dll}" "${prefix}/drive_c/windows/system32/${dll}" || fail "could not install patched ${dll} into the Wine prefix."
     done
     mkdir -p "${prefix}/drive_c/wine-patched" || fail "could not create ${prefix}/drive_c/wine-patched."
     cp "${wine_bin}/hlsl_compile.exe" "${wine_bin}/isnan.hlsl" "${wine_bin}/gl_compat_check.exe" \
         "${wine_bin}/far_jump_check.exe" "${wine_bin}/stack_sample_check.exe" "${wine_bin}/session_check.exe" \
-        "${wine_bin}/microphone_check.exe" "${wine_bin}/metal_texture_check.exe" "${prefix}/drive_c/wine-patched/" \
+        "${wine_bin}/microphone_check.exe" "${wine_bin}/metal_texture_check.exe" \
+        "${wine_bin}/wow64cpu_smc_check.exe" "${prefix}/drive_c/wine-patched/" \
         || fail "could not copy Wine check programs into the prefix."
 else
     print "No patched Wine files in ${wine_bin}: Wine's HLSL compiler lacks isnan, OpenGL games get no compatibility profile, and MonoMod's far detours can miss."
+fi
+
+# Register bundled Wine Mono offline for existing prefixes created before Mono registration ran at wineboot.
+if [[ -d ${wine_root}/share/wine/mono ]] && \
+   [[ ! -f ${prefix}/drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll || \
+      ! -f ${prefix}/drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll ]]; then
+    print "Registering bundled Wine Mono in ${prefix}"
+    mono_timeout=${CRANVR_WINEBOOT_TIMEOUT:-120}
+    for regsvr_cmd in regsvr32 'C:\windows\syswow64\regsvr32.exe'; do
+        mono_log=$(mktemp)
+        mono_rc=0
+        run_with_timeout "${mono_timeout}" "${mono_log}" env WINEDLLOVERRIDES="mshtml=;winemac.drv=" \
+            "${wine_root}/bin/wine" "${regsvr_cmd}" /s mscoree.dll || mono_rc=$?
+        log_file_output "${mono_log}"
+        rm -f "${mono_log}"
+        if (( mono_rc == 124 )); then
+            "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+            fail "registering Wine Mono timed out after ${mono_timeout} seconds."
+        fi
+        if (( mono_rc != 0 )); then
+            fail "registering Wine Mono failed (${regsvr_cmd} exited with ${mono_rc})."
+        fi
+    done
+    if [[ ! -f ${prefix}/drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll || \
+          ! -f ${prefix}/drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll ]]; then
+        fail "Wine Mono registration finished without Framework mscorlib.dll."
+    fi
 fi
 
 runtime_dir=${prefix}/drive_c/basalt/runtime
@@ -357,6 +385,14 @@ if [[ -f ${prefix}/drive_c/wine-patched/metal_texture_check.exe ]]; then
     if [[ ${metal_out} != *"metal_texture_check: PASS"* ]]; then
         [[ -n ${metal_out} ]] && print -r -- "${metal_out}"
         fail "Wine Vulkan-Metal check (metal_texture_check.exe) failed."
+    fi
+fi
+if [[ -f ${prefix}/drive_c/wine-patched/wow64cpu_smc_check.exe ]]; then
+    print "Checking 32-bit WoW64 transitions with self-modifying code and thread suspension"
+    wow64_out=$(cd "${prefix}/drive_c/wine-patched" && "${wine_root}/bin/wine" ./wow64cpu_smc_check.exe 2>&1 || true)
+    if [[ ${wow64_out} != *"wow64cpu_smc_check: PASS"* ]]; then
+        [[ -n ${wow64_out} ]] && print -r -- "${wow64_out}"
+        fail "Wine 32-bit WoW64 check (wow64cpu_smc_check.exe) failed."
     fi
 fi
 # The stamp comes last: a stack that failed a step above has none
