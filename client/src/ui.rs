@@ -237,7 +237,7 @@ fn Client() {
                 let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries, desktop_off);
                 if hub().headset_page_due(page_read.as_ref() != Some(&read)) {
                     let (shown, console_open, listed, at, display_shapes, cutout_summaries, desktop_off) = &read;
-                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None, desktop_off: *desktop_off, enabling_desktop: false };
+                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, screenshot: None, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None, desktop_off: *desktop_off, enabling_desktop: false };
                     hub().send_headset_page(&crate::headset_page::page(&menu_model::rows(&input)));
                 }
                 page_read = Some(read);

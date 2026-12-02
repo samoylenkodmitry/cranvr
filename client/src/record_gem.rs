@@ -1,22 +1,25 @@
-//! The gem on the left hand that records what the headset shows (the Mac's recording, see
-//! app/src/recorder.rs): a 3D rhombus of glowing glass, an octahedron 25 mm across, a few
-//! centimeters above the back of the left controller or of the left hand. It turns slowly
+//! The gems on the left hand: one records what the headset shows, and one right beside it takes a
+//! headset screenshot (see app/src/recorder.rs). Each is a 3D rhombus of glowing glass, an
+//! octahedron 25 mm across, a few centimeters above the back of the left controller or left hand
 //! (Cranpose's `SpatialGem`).
 //!
-//! Its color says what a press does:
-//! - the theme's glass (blue in the cyan theme, violet in the amber one) while nothing points at it;
-//! - green while the ray or the hand's pointer rests on it: a press starts a recording;
-//! - red with a slow pulse while a recording runs, pointed at or not: a press stops it;
-//! - the theme's glass, dim, while no recording can start, such as with no USB cable. A press then
-//!   shows the reason beside the gem for 3 s.
+//! Recorder gem colors:
+//! - the theme's glass (blue in cyan, violet in amber) while nothing points at it;
+//! - green while hovered: a press starts a recording;
+//! - red with a slow pulse while a recording runs: a press stops it;
+//! - dim while blocked, such as with no USB cable.
 //!
-//! A line beside the gem also shows the Mac's notes for 3 s, such as "Saved: NAME", and "Starting..."
-//! or "Stopping..." after a press until the Mac's state changes. A link that ends while a recording
-//! runs leaves the headset's recorder recording: the gem stays red, and a press says that the Mac
-//! saves the recording once the link is back. During a game the gem hides unless a recording is
-//! running, so an idle game keeps zero gem layers and zero GPU work; it also hides while neither
-//! the left controller nor the left hand is tracked. A hidden gem composes nothing. The hand menu's
-//! row "Record what I see" and the Mac window's Record button share the state.
+//! Screenshot gem colors:
+//! - amber-gold (in cyan theme) or ice-cyan (in amber theme) while idle, contrasting with the
+//!   recorder gem so both are unmistakable at a glance;
+//! - green while hovered: a press takes a headset screenshot and pulls it to `~/Pictures/cranvr/`;
+//! - pulsing bright ice-white while capturing and pulling;
+//! - dim while blocked.
+//!
+//! A line to the left of the pair shows Mac notes for 3 s ("Saved: NAME", errors, or blocked
+//! reasons), or a hover label ("Record" / "Stop recording" / "Screenshot") while a pointer rests on
+//! either gem with no active status note. During a game both gems hide unless a recording or
+//! screenshot capture is active, keeping zero gem layers and zero GPU work.
 
 use crate::{
     console::Theme,
@@ -29,22 +32,27 @@ use crate::{
 use crate::launch;
 use cranpose::prelude::*;
 use cranpose_xr::{local_spatial_capabilities, FollowMode, FollowTarget, FollowingSubspace, GemGlow, Hand, HandJointType, HologramStage, SpatialGem, SpatialHologram, SpatialPanel, SubspaceModifier, TrackedDimensions};
-use cranvr_proto::message::Recording;
+use cranvr_proto::message::{Recording, Screenshot};
 use std::time::Duration;
 
-/// The side of the gem's place in dp, a millimeter each: the gem is 86% of it, 25 mm across
+/// The side of each gem's place in dp, a millimeter each: the gem is 86% of it, 25 mm across
 pub const GEM: f32 = 30.0;
-/// The gem's middle in the left controller's frame (its grip, turned as its aim): 5.5 cm out to the
-/// left of the hand, 5 cm above the grip and 1.5 cm toward the face, clear of the ball 11 cm above
-/// the grip
+/// The recorder gem's middle in the left controller's frame (its grip, turned as its aim): 5.5 cm
+/// out to the left of the hand, 5 cm above the grip and 1.5 cm toward the face, clear of the ball
+/// 11 cm above the grip
 pub const ON_CONTROLLER: [f32; 3] = [-55.0, 50.0, 15.0];
+/// Horizontal gap between the screenshoter gem and recorder gem inside their shared hologram row.
+const SHOT_GAP: f32 = 12.0;
+/// Horizontal offset from the recorder gem to the screenshoter gem beside it, in dp (4.2 cm center
+/// to center = 1.7 cm clear gap between the two 2.5 cm pyramids).
+pub const SHOT_OFFSET_X: f32 = -(GEM + SHOT_GAP);
 /// The gem's middle above the back of the left hand, in dp along the palm joint's +y
 const ABOVE_HAND: f32 = 45.0;
-/// How long a line beside the gem shows
+/// How long a line beside the gems shows
 const NOTE_TIME: Duration = Duration::from_secs(3);
-/// How often the gem looks at the Mac's state
+/// How often the gems look at the Mac's state
 const POLL: Duration = Duration::from_millis(250);
-/// The line beside the gem, in dp
+/// The status line beside the gems, in dp
 const NOTE_SIZE: [f32; 2] = [300.0, 34.0];
 
 /// What a press says while the link that ran a recording is gone
@@ -52,11 +60,17 @@ pub const LINK_LOST: &str = "No link to the Mac: the headset records on, and the
 
 const GREEN: Color = Color(0.25, 1.0, 0.42, 1.0);
 const RED: Color = Color(1.0, 0.16, 0.12, 1.0);
-/// The share of the theme's light of a gem that cannot record now. The gem's core still clips to
-/// white, so the gem as a whole shows about half as bright as the idle gem.
+/// Warm amber-gold for the screenshot gem in cyan theme, contrasting cleanly with cyan glass
+pub const SHOT_CYAN_THEME: Color = Color(1.0, 0.78, 0.24, 1.0);
+/// Bright ice-cyan for the screenshot gem in amber theme, contrasting cleanly with violet/amber glass
+pub const SHOT_AMBER_THEME: Color = Color(0.28, 0.90, 1.0, 1.0);
+/// Bright pulsing ice-white while the headset captures and sends a screenshot
+pub const SHOT_CAPTURING: Color = Color(0.76, 0.96, 1.0, 1.0);
+/// The share of the idle light of a gem that cannot run now. The gem's core still clips to white,
+/// so the gem as a whole shows about half as bright as the idle gem.
 const DIM: f32 = 0.2;
 
-/// What the gem rides on
+/// What the gems ride on
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Anchor {
     Controller,
@@ -66,20 +80,38 @@ enum Anchor {
     View,
 }
 
-/// What the gem shows now: its color and whether its glow pulses
+/// What a gem shows now: its color and whether its glow pulses
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub color: Color,
     pub glow: GemGlow,
 }
 
-/// The gem's look for the Mac's state, the hover and the theme's glass.
+/// The recorder gem's look for the Mac's state, the hover and the theme's glass.
 pub fn look(recording: Option<&Recording>, hovered: bool, glass: Color) -> Look {
     match recording {
         Some(state) if state.running => Look { color: RED, glow: GemGlow::Pulse },
         Some(state) if state.blocked.is_none() && hovered => Look { color: GREEN, glow: GemGlow::Steady },
         Some(state) if state.blocked.is_none() => Look { color: glass, glow: GemGlow::Steady },
         _ => Look { color: Color(glass.0 * DIM, glass.1 * DIM, glass.2 * DIM, 1.0), glow: GemGlow::Steady },
+    }
+}
+
+/// Resting color of the screenshoter gem, chosen to contrast with the recorder gem in each theme.
+pub fn screenshot_idle_color(theme: Theme) -> Color {
+    match theme {
+        Theme::Cyan => SHOT_CYAN_THEME,
+        Theme::Amber => SHOT_AMBER_THEME,
+    }
+}
+
+/// The screenshoter gem's look for the Mac's state, hover and resting color.
+pub fn screenshot_look(screenshot: Option<&Screenshot>, hovered: bool, idle: Color) -> Look {
+    match screenshot {
+        Some(state) if state.capturing => Look { color: SHOT_CAPTURING, glow: GemGlow::Pulse },
+        Some(state) if state.blocked.is_none() && hovered => Look { color: GREEN, glow: GemGlow::Steady },
+        Some(state) if state.blocked.is_none() => Look { color: idle, glow: GemGlow::Steady },
+        _ => Look { color: Color(idle.0 * DIM, idle.1 * DIM, idle.2 * DIM, 1.0), glow: GemGlow::Steady },
     }
 }
 
@@ -92,29 +124,38 @@ pub fn blocked(recording: Option<&Recording>) -> Option<String> {
     }
 }
 
-/// The state that the gem shows: the Mac's, or a recording that ran when its link ended, which the
-/// headset's recorder goes on with.
+/// Why a press cannot take a headset screenshot now, or `None` while it can.
+pub fn screenshot_blocked(screenshot: Option<&Screenshot>) -> Option<String> {
+    match screenshot {
+        None => Some("Connect to the Mac for screenshots".into()),
+        Some(state) => state.blocked.clone(),
+    }
+}
+
+/// The state that the recorder gem shows: the Mac's, or a recording that ran when its link ended,
+/// which the headset's recorder goes on with.
 pub fn gem_state() -> Option<Recording> {
     hub().recording().or_else(|| hub().recording_lost().then(|| Recording { running: true, blocked: Some(LINK_LOST.into()), ..Default::default() }))
 }
 
-/// Whether the gem composes its 3D hologram and note panel. During a game it shows only while a
-/// recording runs so an idle game keeps zero gem layers, unless the `record_gem` launch extra
-/// explicitly forces it on or off.
-pub fn should_show(in_game: bool, running: bool, forced: Option<bool>) -> bool {
+/// Whether the hand gems compose their 3D holograms and note panel. During a game they show only
+/// while a recording or screenshot capture is active so an idle game keeps zero gem layers, unless
+/// the `record_gem` launch extra explicitly forces them on or off.
+pub fn should_show(in_game: bool, active: bool, forced: Option<bool>) -> bool {
     match forced {
         Some(show) => show,
-        None => !in_game || running,
+        None => !in_game || active,
     }
 }
 
-/// The gem and its line, on the left controller or the left hand while one is tracked.
+/// The recorder and screenshoter gems and their shared line, on the left controller or the left
+/// hand while one is tracked.
 #[composable]
 pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
     if !local_spatial_capabilities().current().is_spatial_ui_enabled() {
         return;
     }
-    // A launch may force the gem on or off, for a measure of what it costs
+    // A launch may force the gems on or off, for a measure of what they cost
     let forced = launch::args().boolean("record_gem");
     if forced == Some(false) {
         return;
@@ -130,8 +171,10 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
     };
     let Some(anchor) = anchor else { return };
     let recording = rememberMutableStateOf(gem_state);
+    let screenshot = rememberMutableStateOf(|| hub().screenshot());
     LaunchedEffect((), async move |_| {
         let mut seen = hub().recording_changes();
+        let mut seen_shot = hub().screenshot_changes();
         loop {
             delay(POLL).await;
             let now = hub().recording_changes();
@@ -139,11 +182,18 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
                 seen = now;
                 recording.set(gem_state());
             }
+            let now_shot = hub().screenshot_changes();
+            if now_shot != seen_shot {
+                seen_shot = now_shot;
+                screenshot.set(hub().screenshot());
+            }
         }
     });
-    // The line beside the gem: its words and a count that names each new line
+    // The line beside the gems: its words and a count that names each new line
     let note = rememberMutableStateOf(|| None::<(String, u32)>);
-    // A new note of the Mac shows. The note that was there when the gem came into view does not.
+    let rec_hovered = rememberMutableStateOf(|| false);
+    let shot_hovered = rememberMutableStateOf(|| false);
+    // A new note of the Mac shows. The note that was there when the gems came into view does not.
     let mac_note = recording.get().filter(|state| state.note.is_some()).map(|state| state.note_id);
     let first_note = remember(|| mac_note).with(|first| *first);
     LaunchedEffect(mac_note, async move |_| {
@@ -153,10 +203,26 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
             }
         }
     });
+    let mac_shot_note = screenshot.get().filter(|state| state.note.is_some()).map(|state| state.note_id);
+    let first_shot_note = remember(|| mac_shot_note).with(|first| *first);
+    LaunchedEffect(mac_shot_note, async move |_| {
+        if mac_shot_note != first_shot_note {
+            if let Some(text) = screenshot.get_non_reactive().and_then(|state| state.note) {
+                show(note, text);
+            }
+        }
+    });
     let running = recording.get().is_some_and(|state| state.running);
-    // A note of a press ("Starting...") ends when the Mac's state changes
+    let capturing = screenshot.get().is_some_and(|state| state.capturing);
+    // A note of a press ("Starting...") ends when the Mac's recording state changes
     LaunchedEffect(running, async move |_| {
-        if note.get_non_reactive().is_some_and(|(text, _)| text.ends_with("...")) {
+        if note.get_non_reactive().is_some_and(|(text, _)| text == "Starting..." || text == "Stopping...") {
+            note.set(None);
+        }
+    });
+    // A screenshot capture note ends when capture finishes without a replacement note
+    LaunchedEffect(capturing, async move |_| {
+        if !capturing && note.get_non_reactive().is_some_and(|(text, _)| text == "Capturing...") {
             note.set(None);
         }
     });
@@ -169,32 +235,80 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
             }
         }
     });
-    if !should_show(in_game, running, forced) {
+    if !should_show(in_game, running || capturing, forced) {
         return;
     }
     let glass = hologram_ui::colors(theme).glass;
+    let shot_idle = screenshot_idle_color(theme);
     key(anchor, move || {
         let (target, at, turn) = place(anchor);
+        let shot_at = [at[0] + SHOT_OFFSET_X, at[1], at[2]];
+        // Share one SpatialHologram row for both gems so the pair costs zero extra OpenXR layers,
+        // centered so the right-hand recorder gem stays at `at` and the screenshot gem sits at `shot_at`.
+        let pair_width = GEM * 2.0 + SHOT_GAP;
+        let pair_x = at[0] + SHOT_OFFSET_X * 0.5;
         FollowingSubspace(target, move || {
-            let modifier = SubspaceModifier::new().size(GEM, GEM).offset(at[0], at[1], at[2]).rotate(turn, 0.0, 0.0).layer_priority(layer_rank::HAND_MENU);
+            let modifier = SubspaceModifier::new()
+                .size(pair_width, GEM)
+                .offset(pair_x, at[1], at[2])
+                .rotate(turn, 0.0, 0.0)
+                .layer_priority(layer_rank::HAND_MENU);
             SpatialHologram(modifier, true, hologram_ui::colors(theme), HologramStage::NONE, move || {
-                let source = rememberMutableInteractionSource();
-                let hovered = source.collectIsHoveredAsState().get();
-                let current = recording.get();
-                let look = look(current.as_ref(), hovered, glass);
-                // The log names each new look, for a test that checks the gem's colors
-                let named = (hovered, current.as_ref().map(|state| (state.running, state.blocked.is_some())));
-                LaunchedEffect(named, async move |_| {
-                    let Color(red, green, blue, _) = look.color;
-                    log::info!("the gem's look: hovered {}, the Mac's state {:?} (running, blocked), color {red:.2} {green:.2} {blue:.2}", named.0, named.1);
-                });
-                // The gem takes its color as an argument of this scope, which composes again with each
-                // new look
-                SpatialGem(move || press(recording, note), Modifier::empty().fill_max_size().then(hover::hover_modifier(hover::GEM)), true, look.color, look.glow, source);
+                Row(
+                    Modifier::empty().fill_max_size(),
+                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(SHOT_GAP)),
+                    move || {
+                        let shot_source = rememberMutableInteractionSource();
+                        let shot_hov = shot_source.collectIsHoveredAsState().get();
+                        if shot_hovered.get_non_reactive() != shot_hov {
+                            shot_hovered.set(shot_hov);
+                        }
+                        let shot_cur = screenshot.get();
+                        let shot_look = screenshot_look(shot_cur.as_ref(), shot_hov, shot_idle);
+                        SpatialGem(
+                            move || press_screenshot(screenshot, note),
+                            Modifier::empty().width(GEM).height(GEM).then(hover::hover_modifier(hover::SCREENSHOT_GEM)),
+                            true,
+                            shot_look.color,
+                            shot_look.glow,
+                            shot_source,
+                        );
+                        let source = rememberMutableInteractionSource();
+                        let hovered = source.collectIsHoveredAsState().get();
+                        if rec_hovered.get_non_reactive() != hovered {
+                            rec_hovered.set(hovered);
+                        }
+                        let current = recording.get();
+                        let look = look(current.as_ref(), hovered, glass);
+                        // The log names each new look, for a test that checks the gem's colors
+                        let named = (hovered, current.as_ref().map(|state| (state.running, state.blocked.is_some())));
+                        LaunchedEffect(named, async move |_| {
+                            let Color(red, green, blue, _) = look.color;
+                            log::info!("the gem's look: hovered {}, the Mac's state {:?} (running, blocked), color {red:.2} {green:.2} {blue:.2}", named.0, named.1);
+                        });
+                        SpatialGem(
+                            move || press(recording, note),
+                            Modifier::empty().width(GEM).height(GEM).then(hover::hover_modifier(hover::GEM)),
+                            true,
+                            look.color,
+                            look.glow,
+                            source,
+                        );
+                    },
+                );
             });
-            if let Some((text, _)) = note.get() {
-                // The line stands to the left of the gem, away from the ball and the menu
-                let x = at[0] - GEM / 2.0 - 8.0 - NOTE_SIZE[0] / 2.0;
+            let display_text = note.get().map(|(text, _)| text).or_else(|| {
+                if shot_hovered.get() {
+                    Some(if capturing { "Capturing..." } else { "Screenshot" }.into())
+                } else if rec_hovered.get() {
+                    Some(if running { "Stop recording" } else { "Record" }.into())
+                } else {
+                    None
+                }
+            });
+            if let Some(text) = display_text {
+                // The line stands to the left of both gems, away from the ball and the menu
+                let x = shot_at[0] - GEM / 2.0 - 8.0 - NOTE_SIZE[0] / 2.0;
                 let modifier = SubspaceModifier::new().size(NOTE_SIZE[0], NOTE_SIZE[1]).offset(x, at[1], at[2]).rotate(turn, 0.0, 0.0).layer_priority(layer_rank::HAND_MENU);
                 SpatialPanel(modifier, move || {
                     let text = text.clone();
@@ -207,7 +321,8 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
     });
 }
 
-/// The subspace that the gem rides in, its middle there in dp, and its turn about x in degrees.
+/// The subspace that the gems ride in, the recorder gem's middle there in dp, and their turn about
+/// x in degrees.
 fn place(anchor: Anchor) -> (FollowTarget, [f32; 3], f32) {
     match anchor {
         Anchor::Controller => (FollowTarget::Controller(Hand::Left, FollowMode::Tight(TrackedDimensions::All)), ON_CONTROLLER, 0.0),
@@ -221,13 +336,13 @@ fn place(anchor: Anchor) -> (FollowTarget, [f32; 3], f32) {
     }
 }
 
-/// Shows `text` beside the gem for 3 s.
+/// Shows `text` beside the gems for 3 s.
 fn show(note: MutableState<Option<(String, u32)>>, text: String) {
     let id = note.get_non_reactive().map_or(0, |(_, id)| id.wrapping_add(1));
     note.set(Some((text, id)));
 }
 
-/// A press on the gem: the reason why nothing can happen now, or the request to the Mac.
+/// A press on the recorder gem: the reason why nothing can happen now, or the request to the Mac.
 fn press(recording: MutableState<Option<Recording>>, note: MutableState<Option<(String, u32)>>) {
     let current = recording.get_non_reactive();
     match blocked(current.as_ref()) {
@@ -240,6 +355,22 @@ fn press(recording: MutableState<Option<Recording>>, note: MutableState<Option<(
             log::info!("the gem {} the recording", if running { "stops" } else { "starts" });
             show(note, if running { "Stopping..." } else { "Starting..." }.into());
             hub().toggle_recording();
+        }
+    }
+}
+
+/// A press on the screenshoter gem: the reason why nothing can happen now, or the capture request.
+fn press_screenshot(screenshot: MutableState<Option<Screenshot>>, note: MutableState<Option<(String, u32)>>) {
+    let current = screenshot.get_non_reactive();
+    match screenshot_blocked(current.as_ref()) {
+        Some(why) => {
+            log::info!("the screenshot gem cannot capture: {why}");
+            show(note, why);
+        }
+        None => {
+            log::info!("the screenshot gem captures a headset photo");
+            show(note, "Capturing...".into());
+            hub().take_screenshot();
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::{
     menu_place::MenuPlace,
     panel_layout::{Layout, PanelId},
 };
-use cranvr_proto::message::{DesktopWish, Recording};
+use cranvr_proto::message::{DesktopWish, Recording, Screenshot};
 
 /// What a button of the menu does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub enum MenuAction {
     OpenPage(u8),
     /// Starts a recording of what the headset shows on the Mac, or stops the one that runs
     ToggleRecording,
+    /// Takes a screenshot of what the headset shows and saves it on the Mac
+    TakeScreenshot,
     /// Drops a lifted Mac window panel and any standalone crop stream
     DropWindow(u32),
     /// Toggles cylinder curve on or off for a room display panel
@@ -98,6 +100,8 @@ pub struct MenuInput<'a> {
     /// The Mac's recording of what the headset shows, while a link runs. The menu then has the row
     /// "Record what I see" for a user who works with the right hand only.
     pub recording: Option<&'a Recording>,
+    /// The Mac's headset screenshoter state, while a link runs.
+    pub screenshot: Option<&'a Screenshot>,
     /// Current width and curve setting for each room display panel.
     pub shapes: [DisplayShape; crate::displays::SLOTS],
     /// Floating transparent screen cutouts currently placed in VR.
@@ -278,6 +282,11 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         let details = if state.running { vec!["Recording what you see on the Mac".to_string()] } else { state.blocked.iter().cloned().collect() };
         rows.push(MenuRow { title: "Record what I see".into(), details, buttons: vec![MenuButton { label: label.into(), action: MenuAction::ToggleRecording, kind }] });
     }
+    if let Some(state) = input.screenshot {
+        let (label, kind) = if state.capturing { ("Saving...", ButtonKind::On) } else { ("Take", ButtonKind::Normal) };
+        let details = if state.capturing { vec!["Saving a headset screenshot on the Mac".to_string()] } else { state.blocked.iter().cloned().collect() };
+        rows.push(MenuRow { title: "Headset screenshot".into(), details, buttons: vec![MenuButton { label: label.into(), action: MenuAction::TakeScreenshot, kind }] });
+    }
     let mut actions = Vec::new();
     if input.displays.can_add {
         let label = if input.adding { "Adding..." } else { "Add display" };
@@ -382,6 +391,7 @@ mod tests {
             pages: &[],
             costs: true,
             recording: None,
+            screenshot: None,
             shapes: Default::default(),
             cutouts: &[],
             cutout_notice: None,
@@ -406,6 +416,15 @@ mod tests {
         assert_eq!(record_row(Some(&running)).map(|(label, kind, _)| (label, kind)), Some(("Stop".into(), ButtonKind::On)));
         let cable = Recording { blocked: Some("Recording needs the USB cable".into()), ..Default::default() };
         assert_eq!(record_row(Some(&cable)).map(|(_, _, details)| details), Some(vec!["Recording needs the USB cable".to_string()]));
+
+        let shot_row = |state: Option<&Screenshot>| {
+            let found = rows(&MenuInput { screenshot: state, ..input(&layout, &displays) }).into_iter().find(|row| row.title == "Headset screenshot");
+            found.map(|row| (row.buttons[0].label.clone(), row.buttons[0].action, row.buttons[0].kind, row.details))
+        };
+        assert_eq!(shot_row(None), None);
+        assert_eq!(shot_row(Some(&Screenshot::default())), Some(("Take".into(), MenuAction::TakeScreenshot, ButtonKind::Normal, vec![])));
+        let capturing = Screenshot { capturing: true, ..Default::default() };
+        assert_eq!(shot_row(Some(&capturing)).map(|(label, _, kind, _)| (label, kind)), Some(("Saving...".into(), ButtonKind::On)));
     }
 
     #[test]

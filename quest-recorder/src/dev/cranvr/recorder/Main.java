@@ -11,9 +11,10 @@ import android.os.SystemClock;
 import java.lang.reflect.Method;
 
 /**
- * Starts or stops the headset's own recorder (Meta's MetaCam) through its app actions. The cranvr app
- * on the Mac runs it over adb as the shell user, which holds the recorder's permission:
- * {@code CLASSPATH=cranvr-quest-recorder.jar app_process / dev.cranvr.recorder.Main start|stop}.
+ * Starts or stops the headset's own recorder (Meta's MetaCam) or takes a headset photo through its
+ * app actions. The cranvr app on the Mac runs it over adb as the shell user, which holds the
+ * recorder's permission:
+ * {@code CLASSPATH=cranvr-quest-recorder.jar app_process / dev.cranvr.recorder.Main start|stop|photo}.
  *
  * <p>The recorder answers through the messenger of the request. The program prints {@code ok} and the
  * time of the answer on {@code SystemClock.elapsedRealtimeNanos}, or {@code error} and the reason. It
@@ -36,8 +37,10 @@ public final class Main {
             action = ACTION_PREFIX + "START_RECORDING";
         } else if (args.length == 1 && args[0].equals("stop")) {
             action = ACTION_PREFIX + "STOP_RECORDING";
+        } else if (args.length == 1 && args[0].equals("photo")) {
+            action = ACTION_PREFIX + "CAPTURE_PHOTO";
         } else {
-            System.out.println("error usage: start or stop");
+            System.out.println("error usage: start, stop or photo");
             System.exit(2);
             return;
         }

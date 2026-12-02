@@ -553,6 +553,7 @@ fn HeadsetCard(settings: MutableState<Settings>, model: MutableState<Model>) {
                 FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
                     Action("Open the menu in the headset".into(), backend::open_headset_menu);
                     RecordButton(settings, model);
+                    ScreenshotButton(model);
                 });
                 RecordingNotes(model);
                 // The headset's own page: its panels, its displays and its actions, as it sends them
@@ -592,16 +593,30 @@ fn RecordButton(settings: MutableState<Settings>, model: MutableState<Model>) {
     }
 }
 
-/// Why a recording cannot start, the last word of the recorder, and the last saved file with Show in
-/// Finder.
+/// Takes a headset screenshot on the Mac (see recorder.rs).
+#[composable]
+fn ScreenshotButton(model: MutableState<Model>) {
+    let capturing = model.with(|m| m.screenshot.capturing);
+    if capturing {
+        Hint("Taking screenshot...".into());
+    } else {
+        Action("Screenshot".into(), crate::recorder::take_screenshot);
+    }
+}
+
+/// Why a recording or screenshot cannot start, the last word of the recorder, and the last saved
+/// file with Show in Finder.
 #[composable]
 fn RecordingNotes(model: MutableState<Model>) {
-    let (recording, saved) = model.with(|m| (m.recording.clone(), m.saved.clone()));
+    let (recording, screenshot, saved) = model.with(|m| (m.recording.clone(), m.screenshot.clone(), m.saved.clone()));
     let idle = !recording.running() && !recording.saving;
     if let Some(why) = recording.blocked.filter(|_| idle) {
         Hint(why);
     }
     if let Some(note) = recording.note.filter(|note| !note.starts_with("Saved")) {
+        Hint(note);
+    }
+    if let Some(note) = screenshot.note.filter(|note| !note.starts_with("Saved")) {
         Hint(note);
     }
     if let Some((path, _)) = saved {

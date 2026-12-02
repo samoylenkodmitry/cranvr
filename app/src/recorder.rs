@@ -59,16 +59,24 @@ const ON_HEADSET: &str = "/data/local/tmp/cranvr-quest-recorder.jar";
 const RECORDER_APP: &str = "com.oculus.metacam";
 /// Where the headset's recorder writes its videos
 const VIDEOS: &str = "/sdcard/Oculus/VideoShots";
+/// Where the headset's recorder writes its screenshots
+const SCREENSHOTS: &str = "/sdcard/Oculus/Screenshots";
 /// A recording does not start, and one that runs stops, under this much free disk on the Mac
 const LEAST_FREE: u64 = 5_000_000_000;
+/// A screenshot does not start under this much free disk on the Mac
+const LEAST_FREE_SHOT: u64 = 50_000_000;
 /// How often the thread looks at the cable and the disk
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// The longest wait for the recorder's file after its start
 const START_WAIT: Duration = Duration::from_secs(6);
+/// The longest wait for a screenshot file after `photo`
+const SHOT_WAIT: Duration = Duration::from_secs(6);
 /// The longest wait for the headset's recorder to finish its file after the stop
 const FILE_WAIT: Duration = Duration::from_secs(20);
 /// How often a wait for the headset's file looks
 const POLL: Duration = Duration::from_millis(500);
+/// How often a wait for the headset's screenshot looks
+const SHOT_POLL: Duration = Duration::from_millis(250);
 /// How long the console in VR says "Saved: NAME"
 pub const SAVED_NOTICE: Duration = Duration::from_secs(8);
 /// The time limit of a short adb call, and of a pull for each 10 MB of the file
@@ -111,6 +119,36 @@ impl View {
         let blocked = if self.saving { Some("Saving the last recording".to_string()) } else if self.running() { None } else { self.blocked.clone() };
         json!({"running": self.running(), "blocked": blocked, "note": self.note, "note_id": self.note_id})
     }
+}
+
+/// What the window and the headset show of the headset screenshoter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenshotView {
+    /// A screenshot capture or pull runs now
+    pub capturing: bool,
+    /// Why a press cannot take a screenshot now
+    pub blocked: Option<String>,
+    /// The last line for the user: "Saved: NAME" or why a screenshot failed, counted by `note_id`
+    pub note: Option<String>,
+    pub note_id: u32,
+    /// The last screenshot file saved
+    pub saved: Option<PathBuf>,
+}
+
+impl ScreenshotView {
+    /// The state for the headset: `HostMsg::Screenshot` as the host's input takes it
+    pub fn to_headset(&self) -> Value {
+        let blocked = if self.capturing { Some("Taking a screenshot".to_string()) } else { self.blocked.clone() };
+        json!({"capturing": self.capturing, "blocked": blocked, "note": self.note, "note_id": self.note_id})
+    }
+}
+
+/// A screenshot in the headset's folder, its size in bytes and its modification time
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenshotFile {
+    pub name: String,
+    pub bytes: u64,
+    pub mtime: u64,
 }
 
 /// A video in the headset's folder, its size in bytes, and whether its recorder still writes it
@@ -174,11 +212,15 @@ pub(crate) trait Device {
     /// Puts the program that starts and stops the recorder on the headset
     fn prepare(&self, serial: &str) -> Result<(), String>;
     fn videos(&self, serial: &str) -> Result<Vec<Video>, String>;
-    /// Asks the headset's recorder to "start" or "stop"
+    fn screenshots(&self, serial: &str) -> Result<Vec<ScreenshotFile>, String>;
+    /// Asks the headset's recorder to "start", "stop", or "photo"
     fn recorder(&self, serial: &str, verb: &str) -> Result<(), String>;
     /// Copies the headset's video of `bytes` bytes to `to`
     fn pull(&self, serial: &str, video: &Video, to: &Path) -> Result<(), String>;
     fn remove(&self, serial: &str, name: &str) -> Result<(), String>;
+    /// Copies the headset's screenshot `file` to `to`
+    fn pull_screenshot(&self, serial: &str, file: &ScreenshotFile, to: &Path) -> Result<(), String>;
+    fn remove_screenshot(&self, serial: &str, name: &str) -> Result<(), String>;
     fn free_bytes(&self, dir: &Path) -> Option<u64>;
     fn start_sound(&self, dir: &Path, microphone: bool) -> Result<Box<dyn Sound>, String>;
     /// Makes the final file `out` of the headset's `video` and the sound in `dir`, and returns its
@@ -191,6 +233,7 @@ pub(crate) trait Device {
 /// `recordings.log` for the app, a list for a test
 pub(crate) trait Out {
     fn view(&self, view: &View);
+    fn screenshot_view(&self, view: &ScreenshotView);
     fn log(&self, line: &str);
     fn saved(&self, path: &Path);
 }
@@ -253,19 +296,23 @@ enum Unsaved {
     Never(String),
 }
 
-/// The recordings of one Mac: the one that runs and those that wait to be saved
+/// The recordings and headset screenshots of one Mac: the recording that runs and those that wait
+/// to be saved, plus one-shot headset photo capture.
 pub(crate) struct Recorder<D: Device, O: Out> {
     device: D,
     out: O,
-    /// The folder of the final files
+    /// The folder of the final recordings
     movies: PathBuf,
+    /// The folder of saved headset screenshots
+    pictures: PathBuf,
     view: View,
+    screenshot: ScreenshotView,
     running: Option<Running>,
 }
 
 impl<D: Device, O: Out> Recorder<D, O> {
-    pub fn new(device: D, out: O, movies: PathBuf) -> Self {
-        Self { device, out, movies, view: View::default(), running: None }
+    pub fn new(device: D, out: O, movies: PathBuf, pictures: PathBuf) -> Self {
+        Self { device, out, movies, pictures, view: View::default(), screenshot: ScreenshotView::default(), running: None }
     }
 
     #[cfg(test)]
@@ -273,11 +320,24 @@ impl<D: Device, O: Out> Recorder<D, O> {
         &self.view
     }
 
+    #[cfg(test)]
+    pub fn screenshot_view(&self) -> &ScreenshotView {
+        &self.screenshot
+    }
+
     fn change(&mut self, update: impl FnOnce(&mut View)) {
         let before = self.view.clone();
         update(&mut self.view);
         if self.view != before {
             self.out.view(&self.view);
+        }
+    }
+
+    fn change_screenshot(&mut self, update: impl FnOnce(&mut ScreenshotView)) {
+        let before = self.screenshot.clone();
+        update(&mut self.screenshot);
+        if self.screenshot != before {
+            self.out.screenshot_view(&self.screenshot);
         }
     }
 
@@ -290,10 +350,21 @@ impl<D: Device, O: Out> Recorder<D, O> {
         });
     }
 
+    fn screenshot_note(&mut self, text: &str) {
+        self.out.log(text);
+        let text = text.to_string();
+        self.change_screenshot(|view| {
+            view.note = Some(text);
+            view.note_id += 1;
+        });
+    }
+
     /// A look every 2 s: the cable, the disk, the sound's messages, and the recordings that wait to
     /// be saved.
     pub fn look(&mut self) {
         let headsets = self.device.headsets();
+        let shot_blocked = self.blocked_screenshot(&headsets);
+        self.change_screenshot(|view| view.blocked = shot_blocked);
         if let Some(running) = self.running.as_mut() {
             let messages = running.sound.messages();
             // adb that gives no answer says nothing of the cable
@@ -357,6 +428,91 @@ impl<D: Device, O: Out> Recorder<D, O> {
         }
     }
 
+    /// A press of the screenshot gem, the hand menu's Screenshot button, or the window's button.
+    pub fn take_screenshot(&mut self) {
+        let headsets = self.device.headsets();
+        let blocked = self.blocked_screenshot(&headsets);
+        self.change_screenshot(|view| view.blocked = blocked.clone());
+        if let Some(why) = blocked {
+            self.screenshot_note(&why);
+            return;
+        }
+        let Some(serial) = headsets.ok().and_then(|list| list.into_iter().next()) else {
+            self.screenshot_note("Screenshots need the headset on the USB cable with USB debugging");
+            return;
+        };
+        self.change_screenshot(|view| view.capturing = true);
+        let result = self.capture_screenshot(&serial);
+        self.change_screenshot(|view| view.capturing = false);
+        match result {
+            Ok(path) => {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                self.out.log(&format!("saved screenshot {}", path.display()));
+                let saved = path.clone();
+                self.change_screenshot(|view| view.saved = Some(saved));
+                self.screenshot_note(&format!("Saved: {name}"));
+                self.out.saved(&path);
+            }
+            Err(e) => self.screenshot_note(&format!("The screenshot failed: {e}")),
+        }
+    }
+
+    fn capture_screenshot(&self, serial: &str) -> Result<PathBuf, String> {
+        self.device.prepare(serial).map_err(|e| format!("the push of the recorder: {e}"))?;
+        let before = self.device.screenshots(serial).map_err(|e| format!("the headset's screenshots: {e}"))?;
+        self.device.recorder(serial, "photo").map_err(|e| format!("the headset's recorder: {e}"))?;
+        let file = self.wait_screenshot(serial, &before)?;
+        std::fs::create_dir_all(&self.pictures).map_err(|e| format!("{}: {e}", self.pictures.display()))?;
+        let ext = Path::new(&file.name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
+            .unwrap_or("jpg")
+            .to_ascii_lowercase();
+        let out = free_screenshot_file(&self.pictures, &local_stamp(), &ext);
+        let part = self.pictures.join(format!(".{}.part", out.file_name().and_then(|n| n.to_str()).unwrap_or("cranvr-headset")));
+        std::fs::remove_file(&part).ok();
+        self.device.pull_screenshot(serial, &file, &part).map_err(|e| format!("the pull of the screenshot: {e}"))?;
+        let pulled = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+        if pulled != file.bytes {
+            std::fs::remove_file(&part).ok();
+            return Err(format!("the pull of the screenshot gave {pulled} of {} bytes", file.bytes));
+        }
+        std::fs::rename(&part, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+        match self.device.remove_screenshot(serial, &file.name) {
+            Ok(()) => self.out.log(&format!("the headset's screenshot {} is deleted: the Mac's copy is saved", file.name)),
+            Err(e) => self.out.log(&format!("the headset keeps its screenshot {}: its delete failed ({e})", file.name)),
+        }
+        Ok(out)
+    }
+
+    /// Waits for a new or updated screenshot file to appear on the headset and hold its size.
+    fn wait_screenshot(&self, serial: &str, before: &[ScreenshotFile]) -> Result<ScreenshotFile, String> {
+        let started = Instant::now();
+        let mut last: Option<ScreenshotFile> = None;
+        while started.elapsed() < SHOT_WAIT {
+            self.device.wait(SHOT_POLL);
+            let now = self.device.screenshots(serial).unwrap_or_default();
+            let candidate = now
+                .into_iter()
+                .filter(|file| file.bytes > 0)
+                .filter(|file| {
+                    !before.iter().any(|old| old.name == file.name && old.bytes == file.bytes && old.mtime == file.mtime)
+                })
+                .max_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.name.cmp(&b.name)));
+            if let Some(file) = candidate {
+                if last.as_ref().is_some_and(|prev| prev.name == file.name && prev.bytes == file.bytes) {
+                    return Ok(file);
+                }
+                last = Some(file);
+            }
+        }
+        if let Some(file) = last {
+            return Ok(file);
+        }
+        Err(format!("the headset wrote no screenshot in {} s", SHOT_WAIT.as_secs()))
+    }
+
     /// The app ends: the headset's recorder and the sound stop, and the parts wait for the next start
     /// of the app, which saves the recording.
     pub fn quit(&mut self) {
@@ -390,6 +546,20 @@ impl<D: Device, O: Out> Recorder<D, O> {
                 Err(e) => Some(e.clone()),
             })
             .or_else(|| self.disk_short().map(|free| format!("The Mac has {} free: a recording needs 5 GB", gigabytes(free))))
+    }
+
+    fn blocked_screenshot(&self, headsets: &Result<Vec<String>, String>) -> Option<String> {
+        self.device
+            .unready()
+            .or_else(|| match headsets {
+                Ok(serials) if serials.is_empty() => Some("Screenshots need the headset on the USB cable with USB debugging".into()),
+                Ok(_) => None,
+                Err(e) => Some(e.clone()),
+            })
+            .or_else(|| {
+                let free = self.device.free_bytes(&self.pictures)?;
+                (free < LEAST_FREE_SHOT).then(|| format!("The Mac has {} free: a screenshot needs 50 MB", megabytes(free)))
+            })
     }
 
     /// The recordings that wait to be saved on the headsets of `serials`, oldest first
@@ -607,6 +777,16 @@ fn parse_video(line: &str, now: u64) -> Option<Video> {
     Some(Video { name: name.to_string(), bytes: bytes.parse().ok()?, writing: mp4_writing(&header) && age_s < WRITE_RECENT_S, age_s })
 }
 
+/// A line of the headset's list of screenshots, `SIZE MTIME NAME`
+fn parse_screenshot(line: &str) -> Option<ScreenshotFile> {
+    let mut parts = line.splitn(3, ' ');
+    let (bytes, mtime, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(ScreenshotFile { name: name.to_string(), bytes: bytes.parse().ok()?, mtime: mtime.parse().ok()? })
+}
+
 /// The shell line that deletes the video `name` in the folder `dir`. Only a plain name of an mp4
 /// file counts: never a path elsewhere. Any app on the headset can name a file in the recorder's
 /// folder. adb joins the words of `adb shell` with spaces, and the headset's shell reads the line
@@ -614,6 +794,18 @@ fn parse_video(line: &str, now: u64) -> Option<Video> {
 fn remove_line(dir: &str, name: &str) -> Result<String, String> {
     if name.contains('/') || !name.ends_with(".mp4") {
         return Err(format!("{name} is no video of the headset's recorder"));
+    }
+    let path = format!("{dir}/{name}").replace('\'', r"'\''");
+    Ok(format!("rm -- '{path}'"))
+}
+
+/// The shell line that deletes the screenshot `name` in `dir`. Only plain `.jpg`, `.jpeg`, or
+/// `.png` file names count: never a path elsewhere.
+fn remove_screenshot_line(dir: &str, name: &str) -> Result<String, String> {
+    let lower = name.to_ascii_lowercase();
+    let valid_ext = lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png");
+    if name.contains('/') || !valid_ext {
+        return Err(format!("{name} is no screenshot of the headset's recorder"));
     }
     let path = format!("{dir}/{name}").replace('\'', r"'\''");
     Ok(format!("rm -- '{path}'"))
@@ -642,6 +834,21 @@ fn free_name(movies: &Path, stamp: &str) -> String {
 /// The path of the final file `name`, or of `name-2` and so on when a file holds that name already
 fn free_file(movies: &Path, name: &str) -> PathBuf {
     (1..).map(|count| movies.join(numbered(name, count))).find(|path| !path.exists()).expect("a free name")
+}
+
+/// The path of a new headset screenshot, `cranvr-headset-STAMP.EXT` (or `-2`, `-3`, ...).
+fn free_screenshot_file(pictures: &Path, stamp: &str, ext: &str) -> PathBuf {
+    (1u32..)
+        .map(|count| {
+            let name = if count == 1 {
+                format!("cranvr-headset-{stamp}.{ext}")
+            } else {
+                format!("cranvr-headset-{stamp}-{count}.{ext}")
+            };
+            pictures.join(name)
+        })
+        .find(|path| !path.exists())
+        .expect("a free screenshot name")
 }
 
 fn gigabytes(bytes: u64) -> String {
@@ -679,20 +886,32 @@ enum Ask {
     // A test's press counts in `TOGGLES` and sends nothing
     #[cfg_attr(test, allow(dead_code))]
     Toggle { microphone: bool },
+    // A test's press counts in `SCREENSHOTS_TAKEN` and sends nothing
+    #[cfg_attr(test, allow(dead_code))]
+    Screenshot,
     /// The app ends: stop the headset's recorder; the next start saves the recording
     Quit(Sender<()>),
 }
 
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static SCREENSHOT_VIEW: Mutex<Option<ScreenshotView>> = Mutex::new(None);
 static ASK: OnceLock<Mutex<Sender<Ask>>> = OnceLock::new();
 
 pub fn view() -> View {
     VIEW.lock().unwrap().clone().unwrap_or_default()
 }
 
+pub fn screenshot_view() -> ScreenshotView {
+    SCREENSHOT_VIEW.lock().unwrap().clone().unwrap_or_default()
+}
+
 /// The presses of the window's Record button that a test saw
 #[cfg(test)]
 pub static TOGGLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The presses of the window's Screenshot button that a test saw
+#[cfg(test)]
+pub static SCREENSHOTS_TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Starts a recording, or stops the one that runs. `microphone` is the setting "Microphone in
 /// recordings".
@@ -711,6 +930,21 @@ pub fn toggle(microphone: bool) {
     }
 }
 
+/// Captures a screenshot of what the headset shows and saves it under `~/Pictures/cranvr`.
+pub fn take_screenshot() {
+    #[cfg(test)]
+    {
+        SCREENSHOTS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    {
+        start_thread();
+        if let Some(ask) = ASK.get() {
+            ask.lock().unwrap().send(Ask::Screenshot).ok();
+        }
+    }
+}
+
 /// Stops a recording that runs as the app ends: the headset's recorder and the sound stop, and the
 /// next start of the app saves the recording. Waits up to 12 s.
 pub fn stop_at_exit() {
@@ -724,9 +958,10 @@ pub fn stop_at_exit() {
     }
 }
 
-/// Tells the host the state, as after a new start of the host.
+/// Tells the host the recording and screenshot state, as after a new start of the host.
 pub fn announce() {
     backend::tell_host_recording(&view().to_headset());
+    backend::tell_host_screenshot(&screenshot_view().to_headset());
 }
 
 /// Starts the thread, once. It looks at the cable and the disk every 2 s.
@@ -740,7 +975,7 @@ pub fn start_thread() {
 }
 
 fn run(asks: &mpsc::Receiver<Ask>) {
-    let mut recorder = Recorder::new(Real::default(), AppOut, movies_dir());
+    let mut recorder = Recorder::new(Real::default(), AppOut, movies_dir(), pictures_dir());
     recorder.look();
     loop {
         let ask = match asks.recv_timeout(LOOK_EVERY) {
@@ -760,13 +995,31 @@ fn run(asks: &mpsc::Receiver<Ask>) {
                 if pressed.elapsed() > LOOK_EVERY {
                     loop {
                         match asks.try_recv() {
-                            Ok(Ask::Toggle { .. }) => continue,
+                            Ok(Ask::Toggle { .. } | Ask::Screenshot) => continue,
                             Ok(Ask::Quit(done)) => {
                                 recorder.quit();
                                 done.send(()).ok();
                                 return;
                             }
                             Err(_) => break,
+                        }
+                    }
+                }
+            }
+            Ask::Screenshot => {
+                recorder.take_screenshot();
+                // Drop queued duplicate clicks accumulated while pulling the photo.
+                while let Ok(next) = asks.try_recv() {
+                    match next {
+                        Ask::Screenshot => continue,
+                        Ask::Toggle { microphone } => {
+                            recorder.press(microphone);
+                            break;
+                        }
+                        Ask::Quit(done) => {
+                            recorder.quit();
+                            done.send(()).ok();
+                            return;
                         }
                     }
                 }
@@ -789,6 +1042,11 @@ impl Out for AppOut {
         backend::tell_host_recording(&view.to_headset());
     }
 
+    fn screenshot_view(&self, view: &ScreenshotView) {
+        *SCREENSHOT_VIEW.lock().unwrap() = Some(view.clone());
+        backend::tell_host_screenshot(&view.to_headset());
+    }
+
     /// A line of the recording for the Log tab, also kept in `recordings.log` in the cranvr folder: a
     /// recording's numbers and its failures stay there after the app ends.
     fn log(&self, line: &str) {
@@ -807,6 +1065,11 @@ impl Out for AppOut {
 /// `~/Movies/cranvr`
 pub fn movies_dir() -> PathBuf {
     std::env::var_os("CRANVR_RECORDINGS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Movies/cranvr"))
+}
+
+/// `~/Pictures/cranvr`
+pub fn pictures_dir() -> PathBuf {
+    std::env::var_os("CRANVR_SCREENSHOTS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Pictures/cranvr"))
 }
 
 /// The Mac and the headset as they are: adb, the host's binary and the disk
@@ -905,7 +1168,16 @@ impl Device for Real {
         Ok(listed.lines().filter_map(|line| parse_video(line.trim(), now)).collect())
     }
 
-    /// Runs the program on the headset: `start` or `stop`
+    fn screenshots(&self, serial: &str) -> Result<Vec<ScreenshotFile>, String> {
+        let line = format!("cd {SCREENSHOTS} 2> /dev/null && for f in *.jpg *.jpeg *.png; do [ -e \"$f\" ] && echo \"$(stat -c '%s %Y' \"$f\") $f\"; done; echo end");
+        let listed = Self::adb(serial, &["shell", &line], ADB_CALL)?;
+        if !listed.lines().any(|line| line.trim() == "end") {
+            return Err(format!("the headset's list of screenshots ended early: {}", listed.trim()));
+        }
+        Ok(listed.lines().filter_map(|line| parse_screenshot(line.trim())).collect())
+    }
+
+    /// Runs the program on the headset: `start`, `stop`, or `photo`
     fn recorder(&self, serial: &str, verb: &str) -> Result<(), String> {
         let line = format!("CLASSPATH={ON_HEADSET} app_process / dev.cranvr.recorder.Main {verb}");
         let answer = Self::adb(serial, &["shell", &line], ADB_CALL).map_err(|e| format!("adb: {e}"))?;
@@ -923,6 +1195,15 @@ impl Device for Real {
 
     fn remove(&self, serial: &str, name: &str) -> Result<(), String> {
         Self::adb(serial, &["shell", &remove_line(VIDEOS, name)?], ADB_CALL).map(drop)
+    }
+
+    fn pull_screenshot(&self, serial: &str, file: &ScreenshotFile, to: &Path) -> Result<(), String> {
+        let limit = ADB_CALL * (1 + u32::try_from(file.bytes / 10_000_000).unwrap_or(u32::MAX));
+        Self::adb(serial, &["pull", &format!("{SCREENSHOTS}/{}", file.name), &to.display().to_string()], limit).map(drop)
+    }
+
+    fn remove_screenshot(&self, serial: &str, name: &str) -> Result<(), String> {
+        Self::adb(serial, &["shell", &remove_screenshot_line(SCREENSHOTS, name)?], ADB_CALL).map(drop)
     }
 
     /// The free disk where the final files go. A test names a file that holds the number instead

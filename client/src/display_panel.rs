@@ -409,7 +409,9 @@ pub fn RoomDisplay(stream: u8, shapes: MutableState<[DisplayShape; crate::displa
     let panel_size_m = surface_size(shape.width, view.aspect).map(|dp| dp * METERS_PER_DP);
     let curve_radius = radius_for(&panel_pose, shape.width, shape.curved);
     DisplayPointerMenu(stream, panel_pose, panel_size_m, curve_radius, pointer_menu, style);
-    crate::cutout_panel::CutoutOverlay(stream, panel_pose, panel_size_m, curve_radius, cutout_active.get(), style);
+    let active_cutout = cutout_active.get();
+    crate::cutout_panel::CutoutOverlay(stream, panel_pose, panel_size_m, curve_radius, active_cutout, style);
+    crate::cutout_panel::CutoutGem(stream, panel_pose, panel_size_m, curve_radius, active_cutout, style);
     if !displays().cursor_in_video(stream) && launch::args().string("cursor") != Some("none") {
         CursorRing(pose, shapes, slot_index, cursor, view.aspect);
     }

@@ -1,11 +1,14 @@
 //! Spatial UI for free-style screen cutout selection and floating transparent screenshot pieces.
 //!
+//! - [`CutoutGem`] sits under each shown room display beside the bottom move sphere so cutout mode
+//!   is one click away without opening the hand menu (0 layers when the display is hidden).
 //! - [`CutoutOverlay`] floats 6 mm in front of a flat or curved display panel only while cutout
 //!   mode is active on that display (0 layers and 0 work otherwise). Dragging with the trigger or
 //!   hand pinch traces any free-style shape (or a rectangle) without forwarding clicks to the Mac.
-//! - [`CutoutPiecePanel`] renders each cut-out screenshot on a frameless transparent
-//!   [`SpatialPanel`], movable anywhere in 6-DoF VR space, resizable by corner handle or
-//!   thumbstick while carrying, and removable on hover or from the hand menu.
+//! - [`CutoutPiecePanel`] renders each cut-out screenshot at its native pixel resolution on a
+//!   dedicated OpenXR static image swapchain (`SpatialImage` with `Sharpening::Normal`), movable
+//!   anywhere in 6-DoF VR space, resizable by corner handle or thumbstick while carrying, and
+//!   removable via a hover-only close button or from the hand menu.
 
 use crate::{
     cutout::{cutouts, overlay_geometry, spawn_pose_and_width, SelectionDraft, ShapeMode, CUTOUT_WIDTH_RANGE},
@@ -23,8 +26,9 @@ use cranpose::{
     Brush, DrawStyle, Path, Point, PointerEventKind, Stroke, StrokeCap, StrokeJoin,
 };
 use cranpose_xr::{
-    HologramStage, MovePolicy, Pose, ResizeLimits, ResizePolicy, SpatialFrameEffect, SpatialHologram,
-    SpatialMoveEventType, SpatialPanel, SubspaceModifier, XrFrame, METERS_PER_DP,
+    GemGlow, HologramStage, MovePolicy, Pose, ResizeLimits, ResizePolicy, Sharpening,
+    SpatialFrameEffect, SpatialGem, SpatialHologram, SpatialImage, SpatialMoveEventType,
+    SpatialPanel, SubspaceModifier, SuperSamplingPattern, XrFrame, METERS_PER_DP,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -34,10 +38,136 @@ const OVERLAY_LIFT_M: f32 = 0.006;
 const BAR_LIFT_M: f32 = 0.025;
 const BAR_WIDTH_DP: f32 = 430.0;
 const BAR_HEIGHT_DP: f32 = 104.0;
+/// Size of the under-display cutout pyramid in dp (~29 mm octahedron).
+const CUTOUT_GEM_DP: f32 = 34.0;
+/// Distance right of the center move sphere along the bottom display edge, in meters (9 cm).
+const CUTOUT_GEM_GAP_X_M: f32 = 0.09;
+/// Vertical drop below the display's bottom edge, aligned with Cranpose's bottom move sphere (4 cm).
+const CUTOUT_GEM_BELOW_M: f32 = 0.04;
+const CUTOUT_TIP_W_DP: f32 = 148.0;
+const CUTOUT_TIP_H_DP: f32 = 34.0;
+const CUTOUT_GEM_GREEN: Color = Color(0.25, 1.0, 0.42, 1.0);
+const CUTOUT_GEM_ACTIVE: Color = Color(0.22, 0.96, 1.0, 1.0);
 const SCRIM_COLOR: Color = Color(0.02, 0.04, 0.08, 0.28);
 const FILL_COLOR: Color = Color(0.22, 0.88, 1.0, 0.22);
 const STROKE_COLOR: Color = Color(0.35, 0.96, 1.0, 0.98);
-const CLOSE_BG: Color = Color(0.10, 0.12, 0.16, 0.88);
+const CLOSE_BG: Color = Color(0.10, 0.12, 0.16, 0.92);
+
+/// Computes the world pose of the under-display cutout pyramid, aligned with the bottom move
+/// sphere and shifted 9 cm to its right along the flat or curved bottom edge.
+pub fn cutout_gem_pose(panel_pose: &Pose, panel_size_m: [f32; 2], curve_radius: Option<f32>) -> Pose {
+    let u = (0.5 + CUTOUT_GEM_GAP_X_M / panel_size_m[0].max(0.25)).min(0.82);
+    surface_point_pose(panel_pose, panel_size_m, [u, 1.0], curve_radius, 0.0)
+        .then(&Pose::at([0.0, -CUTOUT_GEM_BELOW_M, 0.0]))
+}
+
+/// Resting, hover, and active color and glow for the under-display cutout pyramid.
+pub fn cutout_gem_look(active: bool, hovered: bool, glass: Color) -> (Color, GemGlow) {
+    if active {
+        (CUTOUT_GEM_ACTIVE, GemGlow::Pulse)
+    } else if hovered {
+        (CUTOUT_GEM_GREEN, GemGlow::Steady)
+    } else {
+        (glass, GemGlow::Steady)
+    }
+}
+
+/// Accessible cutout trigger sitting directly under a shown room display beside the bottom move
+/// sphere. Renders as a 3D glowing pyramid (`SpatialGem`) in 3D mode (with a hover-only label pill)
+/// or as a compact pill button in flat 2D mode.
+#[composable]
+pub fn CutoutGem(
+    stream: u8,
+    panel_pose: Pose,
+    panel_size_m: [f32; 2],
+    curve_radius: Option<f32>,
+    active: bool,
+    style: PanelStyle,
+) {
+    let slot = u32::from(stream.saturating_sub(cranvr_proto::message::DESKTOP_STREAM));
+    let hover_id = hover::CUTOUT_GEM + (slot % 4);
+    DisposableEffect(hover_id, move |_| DisposableEffectResult::new(move || hover::clear_panel(hover_id)));
+    let gem_pose = cutout_gem_pose(&panel_pose, panel_size_m, curve_radius);
+    let toggle = move || {
+        if active {
+            log::info!("under-display pyramid cancels cutout on display {}", slot + 1);
+            cutouts().cancel_selecting();
+        } else {
+            log::info!("under-display pyramid starts cutout on display {}", slot + 1);
+            cutouts().start_selecting(stream);
+        }
+    };
+    let is_3d = style.is_3d();
+    key(is_3d, move || {
+        if is_3d {
+            let colors = style.colors();
+            let tip_hovered = rememberMutableStateOf(|| false);
+            let gem_mod = SubspaceModifier::new()
+                .size(CUTOUT_GEM_DP, CUTOUT_GEM_DP)
+                .with_pose(gem_pose)
+                .layer_priority(layer_rank::DISPLAY);
+            SpatialHologram(gem_mod, true, colors, HologramStage::NONE, move || {
+                let source = rememberMutableInteractionSource();
+                let hovered = source.collectIsHoveredAsState().get();
+                if tip_hovered.get_non_reactive() != hovered {
+                    tip_hovered.set(hovered);
+                }
+                let (color, glow) = cutout_gem_look(active, hovered, colors.glass);
+                SpatialGem(
+                    toggle,
+                    Modifier::empty().fill_max_size().then(hover::hover_modifier(hover_id)),
+                    true,
+                    color,
+                    glow,
+                    source,
+                );
+            });
+            if tip_hovered.get() {
+                let label = if active { "Cancel cut out" } else { "Cut out" };
+                let tip_x = (CUTOUT_GEM_DP * 0.5 + 8.0 + CUTOUT_TIP_W_DP * 0.5) * METERS_PER_DP;
+                let tip_pose = gem_pose.then(&Pose::at([tip_x, 0.0, 0.0]));
+                let tip_mod = SubspaceModifier::new()
+                    .size(CUTOUT_TIP_W_DP, CUTOUT_TIP_H_DP)
+                    .with_pose(tip_pose)
+                    .layer_priority(layer_rank::DISPLAY);
+                SpatialPanel(tip_mod, move || {
+                    Box(
+                        Modifier::empty()
+                            .fill_max_size()
+                            .background(PANEL_COLOR)
+                            .rounded_corners(CUTOUT_TIP_H_DP * 0.5)
+                            .padding_symmetric(10.0, 4.0),
+                        BoxSpec::default().content_alignment(Alignment::CENTER),
+                        move || {
+                            Text(label, Modifier::empty(), text_style(17.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+                        },
+                    );
+                });
+            }
+        } else {
+            let flat_mod = SubspaceModifier::new()
+                .size(112.0, 36.0)
+                .with_pose(gem_pose)
+                .layer_priority(layer_rank::DISPLAY);
+            SpatialPanel(flat_mod, move || {
+                let color = if active { STOP_COLOR } else { KEY_COLOR };
+                let label = if active { "Cancel" } else { "Cut out" };
+                Button(
+                    Modifier::empty()
+                        .fill_max_size()
+                        .then(hover::hover_modifier(hover_id))
+                        .background(color)
+                        .rounded_corners(18.0),
+                    ButtonSpec::default(),
+                    toggle,
+                    move || {
+                        Text(label, Modifier::empty(), text_style(17.0, TEXT_COLOR, Some(FontWeight::BOLD)));
+                    },
+                );
+            });
+        }
+    });
+}
 
 /// Interactive transparent cutout overlay on one flat or curved display panel.
 /// Composes nothing when `active` is false.
@@ -286,7 +416,8 @@ fn CutoutToolbarButton(
 }
 
 /// One floating transparent cutout screenshot placed anywhere in the VR room.
-/// Renders only the masked free-style image with no opaque frame; hovering reveals a small close button.
+/// Renders the masked free-style bitmap at native resolution via a static OpenXR swapchain
+/// (`SpatialImage` with `Sharpening::Normal`), with a hover-only close button at its top-right corner.
 #[composable]
 pub fn CutoutPiecePanel(piece_id: u32) {
     let Some(piece) = cutouts().piece(piece_id) else {
@@ -301,9 +432,16 @@ pub fn CutoutPiecePanel(piece_id: u32) {
     let width = rememberMutableStateOf(move || init_width);
     let carrying = rememberMutableStateOf(|| false);
     let hovered_local = rememberMutableStateOf(|| false);
+    let close_hovered = rememberMutableStateOf(|| false);
 
     let hover_id = hover::CUTOUT_PIECE + (piece_id % 8);
-    DisposableEffect(hover_id, move |_| DisposableEffectResult::new(move || hover::clear_panel(hover_id)));
+    let close_hover_id = hover::CUTOUT_CLOSE + (piece_id % 8);
+    DisposableEffect((hover_id, close_hover_id), move |_| {
+        DisposableEffectResult::new(move || {
+            hover::clear_panel(hover_id);
+            hover::clear_panel(close_hover_id);
+        })
+    });
 
     // Thumbstick left/right resizes the cutout while carrying, matching displays and lifted windows.
     SpatialFrameEffect(move |frame: &XrFrame| {
@@ -339,38 +477,59 @@ pub fn CutoutPiecePanel(piece_id: u32) {
         }))
         .layer_priority(layer_rank::TEXT);
 
-    let bitmap = piece.bitmap;
-    let show_close = hovered_local.get();
-    let close_dp = 38.0_f32.min(h_dp * 0.45).max(20.0);
-    SpatialPanel(modifier, move || {
-        let bitmap = bitmap.clone();
-        let root_mod = Modifier::empty()
-            .fill_max_size()
-            .pointer_input((hover_id, piece_id), move |scope| async move {
-                scope
-                    .await_pointer_event_scope(move |events| async move {
-                        loop {
-                            let event = events.await_pointer_event().await;
-                            if let Some(hovered) = hover::hover_of(event.kind) {
-                                hover::set(hover_id, event.id.0, hovered);
-                                let any_hovered = hover::is_panel_hovered(hover_id);
-                                if hovered_local.get_non_reactive() != any_hovered {
-                                    hovered_local.set(any_hovered);
+    SpatialImage(
+        piece.bitmap,
+        modifier,
+        SuperSamplingPattern::None,
+        Sharpening::Normal,
+        move |scope| {
+            scope.on_pointer_event(move |event| {
+                if let Some(hovered) = hover::hover_of(event.kind) {
+                    hover::set(hover_id, event.id.0, hovered);
+                    let any_hovered = hover::is_panel_hovered(hover_id);
+                    if hovered_local.get_non_reactive() != any_hovered {
+                        hovered_local.set(any_hovered);
+                    }
+                }
+            });
+        },
+    );
+
+    let show_close = (hovered_local.get() || close_hovered.get()) && !carrying.get();
+    if show_close {
+        let close_dp = 38.0_f32.min(h_dp * 0.45).max(24.0);
+        let half_close_m = close_dp * 0.5 * METERS_PER_DP;
+        let margin_m = 0.006;
+        let close_x = (w_dp * 0.5 * METERS_PER_DP - half_close_m - margin_m).max(0.0);
+        let close_y = (h_dp * 0.5 * METERS_PER_DP - half_close_m - margin_m).max(0.0);
+        let close_pose = pose.get().then(&Pose::at([close_x, close_y, 0.005]));
+        let close_mod = SubspaceModifier::new()
+            .size(close_dp, close_dp)
+            .with_pose(close_pose)
+            .layer_priority(layer_rank::TEXT);
+        SpatialPanel(close_mod, move || {
+            let track_mod = Modifier::empty()
+                .fill_max_size()
+                .pointer_input((close_hover_id, piece_id), move |scope| async move {
+                    scope
+                        .await_pointer_event_scope(move |events| async move {
+                            loop {
+                                let event = events.await_pointer_event().await;
+                                if let Some(hovered) = hover::hover_of(event.kind) {
+                                    hover::set(close_hover_id, event.id.0, hovered);
+                                    let any = hover::is_panel_hovered(close_hover_id);
+                                    if close_hovered.get_non_reactive() != any {
+                                        close_hovered.set(any);
+                                    }
                                 }
                             }
-                        }
-                    })
-                    .await
-            })
-            .draw_behind(move |scope| {
-                scope.draw_image(bitmap.clone());
-            });
-        Box(root_mod, BoxSpec::default().content_alignment(Alignment::TOP_END), move || {
-            if show_close {
+                        })
+                        .await
+                });
+            Box(track_mod, BoxSpec::default(), move || {
                 Button(
                     Modifier::empty()
-                        .padding(6.0)
-                        .size(Size::new(close_dp, close_dp))
+                        .fill_max_size()
                         .background(CLOSE_BG)
                         .rounded_corners(close_dp * 0.5),
                     ButtonSpec::default(),
@@ -379,7 +538,11 @@ pub fn CutoutPiecePanel(piece_id: u32) {
                         Text("X", Modifier::empty(), text_style((close_dp * 0.52).max(12.0), TEXT_COLOR, Some(FontWeight::BOLD)));
                     },
                 );
-            }
+            });
         });
-    });
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/cutout_panel.rs"]
+mod tests;

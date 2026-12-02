@@ -461,6 +461,10 @@ pub enum HostMsg {
     Windows(Vec<LiftedWindow>),
     /// A transparent PNG screenshot cut from one display in answer to [`ClientMsg::ScreenCutout`].
     ScreenCutout(CutoutImage),
+    /// The state of the Mac's headset screenshot capture (see [`Screenshot`]). The host sends it
+    /// when the client connects and when it changes. The client requests a screenshot with the
+    /// console's request `{"action": "run", "id": "screenshot.take"}`.
+    Screenshot(Screenshot),
 }
 
 /// Maximum number of vertices allowed in one free-style cutout polygon.
@@ -521,6 +525,21 @@ pub struct Recording {
     pub blocked: Option<String>,
     /// A line that the headset shows for a few seconds, such as "Saved: cranvr-2026-11-27-101500.mp4"
     /// or why a recording failed. `note_id` counts up with each new line, so the same words twice
+    /// show twice.
+    pub note: Option<String>,
+    pub note_id: u32,
+}
+
+/// The state of taking a headset screenshot on the Mac (MetaCam photo over adb). The headset shows
+/// it on the screenshot pyramid near the recorder pyramid on the left hand and in the hand menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screenshot {
+    /// A screenshot capture and transfer is in progress
+    pub capturing: bool,
+    /// Why a press cannot take a screenshot now, or `None` while it can
+    pub blocked: Option<String>,
+    /// A line that the headset shows for a few seconds, such as "Saved: cranvr-headset-2026-12-02-135000.jpg"
+    /// or why a capture failed. `note_id` counts up with each new line, so the same words twice
     /// show twice.
     pub note: Option<String>,
     pub note_id: u32,

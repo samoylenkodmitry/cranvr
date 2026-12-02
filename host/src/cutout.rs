@@ -13,9 +13,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Maximum output width or height in pixels. Larger selections scale down smoothly while keeping
-/// their aspect ratio so transfer and GPU texture memory stay bounded.
-pub const MAX_CUTOUT_DIM: u32 = 2048;
+/// Maximum output width or height in pixels. Matches Quest 3's 4096 swapchain limit so 4K display
+/// cutouts keep every native pixel 1:1 while oversized selections downscale cleanly.
+pub const MAX_CUTOUT_DIM: u32 = 4096;
 
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
@@ -76,19 +76,38 @@ pub fn cut_from_nv12(
     if width < 2 || height < 2 {
         return Err("Display frame is too small.".to_string());
     }
+    let uv_w = (width as usize).div_ceil(2);
     let uv_h = (height as usize).div_ceil(2);
     if y_stride < width as usize
-        || uv_stride < (width as usize).div_ceil(2) * 2
+        || uv_stride < uv_w * 2
         || y_plane.len() < y_stride * height as usize
         || uv_plane.len() < uv_stride * uv_h
     {
         return Err("NV12 plane sizes do not match dimensions.".to_string());
     }
+    let max_cx = (uv_w - 1) as f32;
+    let max_cy = (uv_h - 1) as f32;
     cut_with_sampler(width, height, polygon_uv, |sx, sy| {
         let y = f32::from(y_plane[sy as usize * y_stride + sx as usize]);
-        let uv_base = (sy as usize / 2) * uv_stride + (sx as usize / 2) * 2;
-        let cb = f32::from(uv_plane[uv_base]) - 128.0;
-        let cr = f32::from(uv_plane[uv_base + 1]) - 128.0;
+        // Bilinear 4:2:0 chroma upsampling avoids 2x2 color staircasing on colored text.
+        let cx = ((sx as f32 - 0.5) * 0.5).clamp(0.0, max_cx);
+        let cy = ((sy as f32 - 0.5) * 0.5).clamp(0.0, max_cy);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(uv_w - 1);
+        let y1 = (y0 + 1).min(uv_h - 1);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let uv_at = |ux: usize, uy: usize| {
+            let base = uy * uv_stride + ux * 2;
+            (f32::from(uv_plane[base]), f32::from(uv_plane[base + 1]))
+        };
+        let (cb00, cr00) = uv_at(x0, y0);
+        let (cb10, cr10) = uv_at(x1, y0);
+        let (cb01, cr01) = uv_at(x0, y1);
+        let (cb11, cr11) = uv_at(x1, y1);
+        let cb = (cb00 * (1.0 - tx) + cb10 * tx) * (1.0 - ty) + (cb01 * (1.0 - tx) + cb11 * tx) * ty - 128.0;
+        let cr = (cr00 * (1.0 - tx) + cr10 * tx) * (1.0 - ty) + (cr01 * (1.0 - tx) + cr11 * tx) * ty - 128.0;
         let r = (y + 1.5748 * cr).round().clamp(0.0, 255.0) as u8;
         let g = (y - 0.1873 * cb - 0.4681 * cr).round().clamp(0.0, 255.0) as u8;
         let b = (y + 1.8556 * cb).round().clamp(0.0, 255.0) as u8;
@@ -224,9 +243,11 @@ fn cut_with_sampler(width: u32, height: u32, polygon_uv: &[[f32; 2]], sample: im
             let [r, g, b] = if exact {
                 sample(plan.crop_x0 + px, plan.crop_y0 + py)
             } else {
-                sample_bilinear(
-                    plan.crop_x0 as f32 + (px as f32 + 0.5) * inv_scale_x - 0.5,
-                    plan.crop_y0 as f32 + (py as f32 + 0.5) * inv_scale_y - 0.5,
+                sample_area(
+                    plan.crop_x0 as f32 + px as f32 * inv_scale_x,
+                    plan.crop_y0 as f32 + py as f32 * inv_scale_y,
+                    plan.crop_x0 as f32 + (px + 1) as f32 * inv_scale_x,
+                    plan.crop_y0 as f32 + (py + 1) as f32 * inv_scale_y,
                     max_sx,
                     max_sy,
                     &sample,
@@ -244,26 +265,48 @@ fn cut_with_sampler(width: u32, height: u32, polygon_uv: &[[f32; 2]], sample: im
     Ok(CutoutOutput { size_px: [plan.out_w, plan.out_h], bounds_uv: plan.bounds_uv, png })
 }
 
-fn sample_bilinear(fx: f32, fy: f32, max_x: u32, max_y: u32, sample: &impl Fn(u32, u32) -> [u8; 3]) -> [u8; 3] {
-    let fx = fx.clamp(0.0, max_x as f32);
-    let fy = fy.clamp(0.0, max_y as f32);
-    let x0 = fx.floor() as u32;
-    let y0 = fy.floor() as u32;
-    let x1 = (x0 + 1).min(max_x);
-    let y1 = (y0 + 1).min(max_y);
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-    let c00 = sample(x0, y0);
-    let c10 = sample(x1, y0);
-    let c01 = sample(x0, y1);
-    let c11 = sample(x1, y1);
-    let mut out = [0u8; 3];
-    for ch in 0..3 {
-        let top = f32::from(c00[ch]) * (1.0 - tx) + f32::from(c10[ch]) * tx;
-        let bot = f32::from(c01[ch]) * (1.0 - tx) + f32::from(c11[ch]) * tx;
-        out[ch] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+fn sample_area(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    max_x: u32,
+    max_y: u32,
+    sample: &impl Fn(u32, u32) -> [u8; 3],
+) -> [u8; 3] {
+    let sx0 = x0.clamp(0.0, max_x as f32 + 1.0);
+    let sy0 = y0.clamp(0.0, max_y as f32 + 1.0);
+    let sx1 = x1.clamp(sx0 + 1e-4, max_x as f32 + 1.0);
+    let sy1 = y1.clamp(sy0 + 1e-4, max_y as f32 + 1.0);
+    let ix0 = (sx0.floor() as u32).min(max_x);
+    let iy0 = (sy0.floor() as u32).min(max_y);
+    let ix1 = ((sx1.ceil() as u32).saturating_sub(1)).min(max_x);
+    let iy1 = ((sy1.ceil() as u32).saturating_sub(1)).min(max_y);
+    let (mut sum_r, mut sum_g, mut sum_b, mut sum_w) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for iy in iy0..=iy1 {
+        let wy = ((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0);
+        for ix in ix0..=ix1 {
+            let wx = ((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0);
+            let w = wx * wy;
+            if w <= 0.0 {
+                continue;
+            }
+            let c = sample(ix, iy);
+            sum_r += f32::from(c[0]) * w;
+            sum_g += f32::from(c[1]) * w;
+            sum_b += f32::from(c[2]) * w;
+            sum_w += w;
+        }
     }
-    out
+    if sum_w <= 0.0 {
+        return sample(ix0, iy0);
+    }
+    let inv = 1.0 / sum_w;
+    [
+        (sum_r * inv).round().clamp(0.0, 255.0) as u8,
+        (sum_g * inv).round().clamp(0.0, 255.0) as u8,
+        (sum_b * inv).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 /// 4x4 subpixel scanline polygon fill (even-odd rule) producing an anti-aliased alpha mask.

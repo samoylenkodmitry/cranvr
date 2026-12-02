@@ -74,15 +74,23 @@ fn nv12_full_range_conversion_preserves_bright_and_neutral_colors() {
 }
 
 #[test]
-fn oversized_4k_selection_downscales_within_max_dimension() {
-    let (w, h) = (3840u32, 2160u32);
-    let y = vec![200u8; (w * h) as usize];
-    let uv = vec![128u8; (w * h / 2) as usize];
-    let poly = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    let out = cut_from_nv12(w, h, &y, w as usize, &uv, w as usize, &poly).expect("4K cutout succeeds");
-    assert_eq!(out.size_px[0], MAX_CUTOUT_DIM);
-    assert!(out.size_px[1] <= MAX_CUTOUT_DIM);
-    assert!((out.size_px[0] as f32 / out.size_px[1] as f32 - 16.0 / 9.0).abs() < 0.02);
+fn full_4k_selection_keeps_native_pixels_and_6k_downscales_cleanly() {
+    // A full 4K screen cutout keeps every native pixel 1:1.
+    let (w4, h4) = (3840u32, 2160u32);
+    let y4 = vec![200u8; (w4 * h4) as usize];
+    let uv4 = vec![128u8; (w4 * h4 / 2) as usize];
+    let full = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let out4 = cut_from_nv12(w4, h4, &y4, w4 as usize, &uv4, w4 as usize, &full).expect("4K cutout succeeds");
+    assert_eq!(out4.size_px, [3840, 2160]);
+
+    // Selections larger than MAX_CUTOUT_DIM downscale with area averaging while keeping aspect ratio.
+    let (w6, h6) = (5120u32, 2880u32);
+    let y6 = vec![200u8; (w6 * h6) as usize];
+    let uv6 = vec![128u8; (w6 * h6 / 2) as usize];
+    let out6 = cut_from_nv12(w6, h6, &y6, w6 as usize, &uv6, w6 as usize, &full).expect("5K cutout succeeds");
+    assert_eq!(out6.size_px[0], MAX_CUTOUT_DIM);
+    assert!(out6.size_px[1] <= MAX_CUTOUT_DIM);
+    assert!((out6.size_px[0] as f32 / out6.size_px[1] as f32 - 16.0 / 9.0).abs() < 0.02);
 }
 
 #[test]

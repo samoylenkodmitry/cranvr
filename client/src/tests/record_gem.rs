@@ -1,7 +1,11 @@
-use super::{blocked, look, should_show, GREEN, LINK_LOST, RED};
+use super::{
+    blocked, look, screenshot_blocked, screenshot_idle_color, screenshot_look, should_show, GREEN, LINK_LOST, RED,
+    SHOT_AMBER_THEME, SHOT_CAPTURING, SHOT_CYAN_THEME,
+};
+use crate::console::Theme;
 use cranpose::prelude::Color;
 use cranpose_xr::{GemGlow, HologramColors};
-use cranvr_proto::message::Recording;
+use cranvr_proto::message::{Recording, Screenshot};
 
 const GLASS: Color = HologramColors::CYAN.glass;
 
@@ -55,4 +59,28 @@ fn in_a_game_the_gem_shows_only_while_a_recording_runs() {
     assert!(should_show(true, true, None), "inside a game while recording runs, gem shows");
     assert!(!should_show(false, true, Some(false)), "record_gem=false hides the gem");
     assert!(should_show(true, false, Some(true)), "record_gem=true forces the gem on");
+}
+
+#[test]
+fn screenshot_gem_shows_distinct_resting_hover_capturing_and_blocked_looks() {
+    assert_eq!(screenshot_idle_color(Theme::Cyan), SHOT_CYAN_THEME);
+    assert_eq!(screenshot_idle_color(Theme::Amber), SHOT_AMBER_THEME);
+    let ready = Screenshot::default();
+    assert_eq!(screenshot_look(Some(&ready), false, SHOT_CYAN_THEME).color, SHOT_CYAN_THEME);
+    assert_eq!(screenshot_look(Some(&ready), true, SHOT_CYAN_THEME).color, GREEN);
+    let capturing = Screenshot { capturing: true, ..Default::default() };
+    for hovered in [false, true] {
+        let seen = screenshot_look(Some(&capturing), hovered, SHOT_CYAN_THEME);
+        assert_eq!((seen.color, seen.glow), (SHOT_CAPTURING, GemGlow::Pulse));
+    }
+    let blocked_state = Screenshot { blocked: Some("Screenshots need the USB cable".into()), ..Default::default() };
+    for state in [Some(&blocked_state), None] {
+        for hovered in [false, true] {
+            let dim = screenshot_look(state, hovered, SHOT_CYAN_THEME).color;
+            assert!(dim.0 < SHOT_CYAN_THEME.0 * 0.5, "dim when blocked: {dim:?}");
+        }
+    }
+    assert_eq!(screenshot_blocked(None).as_deref(), Some("Connect to the Mac for screenshots"));
+    assert_eq!(screenshot_blocked(Some(&blocked_state)).as_deref(), Some("Screenshots need the USB cable"));
+    assert_eq!(screenshot_blocked(Some(&ready)), None);
 }

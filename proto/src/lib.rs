@@ -93,7 +93,9 @@ pub use wire::{Error, Nanos};
 ///
 /// Version 22 adds free-style screen cutouts ([`message::ClientMsg::ScreenCutout`] and
 /// [`message::HostMsg::ScreenCutout`]).
-pub const PROTOCOL_VERSION: u16 = 22;
+///
+/// Version 23 adds headset screenshot state ([`message::HostMsg::Screenshot`]).
+pub const PROTOCOL_VERSION: u16 = 23;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

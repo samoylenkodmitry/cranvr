@@ -42,7 +42,7 @@ use cranvr_proto::{
     media::{FrameMeta, DEFAULT_SHARD_LEN},
     message::{
         buttons, is_panel_stream, negotiate, ClientDatagram, ClientMsg, FrameTiming, Focus, GameScreen, HostDatagram, HostMsg, HostWishes, Input,
-        InputHold, LossReport, Ping, Pong, Recording, RejectReason, Tracking, Views as ProtoViews, UPDATE_HEADSET, UPDATE_MAC,
+        InputHold, LossReport, Ping, Pong, Recording, RejectReason, Screenshot, Tracking, Views as ProtoViews, UPDATE_HEADSET, UPDATE_MAC,
     },
     motion::extrapolate,
     tracking::{Features, Tracked},
@@ -135,6 +135,8 @@ struct Shared {
     wish: Mutex<Features>,
     /// The state of the app's recording of what the headset shows. A new session gets it at once.
     recording: Mutex<Recording>,
+    /// The state of the app's headset screenshot capture. A new session gets it at once.
+    screenshot: Mutex<Screenshot>,
     /// What the game shows between its scenes. A new session gets it at once while it shows.
     game_screen: Mutex<Option<GameScreen>>,
     /// Whether the Mac's window shows the Headset card and wants the headset's counters.
@@ -286,7 +288,7 @@ pub fn start(config: Config) -> std::io::Result<(Arc<dyn Headset>, Box<dyn Event
     }
     announce(&config);
     let (events, receiver) = mpsc::channel();
-    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false) });
+    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), screenshot: Mutex::new(Screenshot::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false) });
     {
         let shared = Arc::clone(&shared);
         let config = Arc::new(config);
@@ -401,6 +403,10 @@ fn apply_command(
             info!("Native protocol: the recording runs: {}, blocked: {:?}", state.running, state.blocked);
             headset.set_recording(state);
         }
+        Command::Screenshot(state) => {
+            info!("Native protocol: screenshot capturing: {}, blocked: {:?}", state.capturing, state.blocked);
+            headset.set_screenshot(state);
+        }
         Command::Screen(screen) => {
             info!("Native protocol: the input shows a game's screen: {}", crate::game_screen::describe(screen.as_ref()));
             headset.set_game_screen(screen);
@@ -432,15 +438,21 @@ enum Command {
     Headset(String),
     /// The state of the app's recording of what the headset shows
     Recording(Recording),
+    /// The state of the app's headset screenshot capture
+    Screenshot(Screenshot),
     /// A game's screen to show in the headset, or `None` to hide it
     Screen(Option<GameScreen>),
 }
 
 /// `allow KEY`, `deny KEY`, `forget KEY` (the key is 64 hex digits), `cable on`, `cable off`,
-/// `counters on`, `counters off`, `menu open`, `headset JSON`, `recording JSON` or `screen JSON`.
+/// `counters on`, `counters off`, `menu open`, `headset JSON`, `recording JSON`, `screenshot JSON`
+/// or `screen JSON`.
 fn parse_command(line: &str) -> Option<Command> {
     if let Some(state) = line.strip_prefix("recording ") {
         return serde_json::from_str(state.trim()).ok().map(Command::Recording);
+    }
+    if let Some(state) = line.strip_prefix("screenshot ") {
+        return serde_json::from_str(state.trim()).ok().map(Command::Screenshot);
     }
     if let Some(screen) = line.strip_prefix("screen ") {
         return serde_json::from_str(screen.trim()).ok().map(Command::Screen);
@@ -709,6 +721,8 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     }
     let recording = shared.recording.lock().unwrap().clone();
     session.link.duplex.send_control(&HostMsg::Recording(recording)).ok();
+    let screenshot = shared.screenshot.lock().unwrap().clone();
+    session.link.duplex.send_control(&HostMsg::Screenshot(screenshot)).ok();
     // A headset that connects during a load sees the game's screen. With none it gets no message.
     let screen = shared.game_screen.lock().unwrap().clone();
     if screen.is_some() {
@@ -1818,6 +1832,15 @@ impl Headset for Native {
         if let Some(session) = self.shared.session() {
             if let Err(e) = session.link.duplex.send_control(&HostMsg::Recording(state)) {
                 warn!("Native protocol: the recording's state did not go out: {e}");
+            }
+        }
+    }
+
+    fn set_screenshot(&self, state: Screenshot) {
+        *self.shared.screenshot.lock().unwrap() = state.clone();
+        if let Some(session) = self.shared.session() {
+            if let Err(e) = session.link.duplex.send_control(&HostMsg::Screenshot(state)) {
+                warn!("Native protocol: the screenshot's state did not go out: {e}");
             }
         }
     }

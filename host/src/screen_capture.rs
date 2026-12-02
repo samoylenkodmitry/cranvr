@@ -2,10 +2,21 @@
 //! They need Screen Recording, which macOS asks for on first use.
 
 use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2_foundation::NSError;
-use objc2_screen_capture_kit::{SCDisplay, SCShareableContent, SCStream};
-use std::{sync::mpsc, time::Duration};
+use cranvr_vt::PixelBuffer;
+use objc2::{rc::Retained, runtime::AnyClass, AllocAnyThread};
+use objc2_core_media::CMSampleBuffer;
+use objc2_foundation::{NSArray, NSError};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStream, SCStreamConfiguration,
+};
+use std::{ffi::c_void, sync::mpsc, time::Duration};
+
+const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMSampleBufferGetImageBuffer(sample: *const c_void) -> *mut c_void;
+}
 
 /// Lets ScreenCaptureKit objects cross threads. They are thread safe for the calls made here.
 pub struct SendBox<T>(pub T);
@@ -71,4 +82,55 @@ pub fn describe(error: *mut NSError) -> String {
         Some(e) => e.localizedDescription().to_string(),
         None => "unknown error".into(),
     }
+}
+
+/// Captures one full-resolution 4:4:4 32BGRA frame of `id` (or the main display) without the mouse
+/// cursor via macOS 14+ `SCScreenshotManager`. Callers fall back to the live stream frame on older
+/// macOS versions or errors.
+pub fn capture_still_bgra(id: Option<u32>) -> Result<PixelBuffer, String> {
+    if AnyClass::get(c"SCScreenshotManager").is_none() {
+        return Err("SCScreenshotManager requires macOS 14 or newer".into());
+    }
+    let display = find_display(id)?.ok_or_else(|| format!("no display {} to capture", id.unwrap_or(0)))?;
+    let display_id = unsafe { display.displayID() };
+    let (points_w, points_h) = unsafe { (display.width() as usize, display.height() as usize) };
+    let pixels_w = crate::display_modes::pixel_width(display_id).map_or(points_w * 2, |pixels| pixels.min(points_w * 2));
+    let width = (pixels_w & !1).max(2);
+    let height = ((width * points_h / points_w.max(1)) & !1).max(2);
+
+    let filter = unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new())
+    };
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(width);
+        config.setHeight(height);
+        config.setPixelFormat(K_CV_PIXEL_FORMAT_32BGRA);
+        config.setShowsCursor(false);
+    }
+
+    let (sender, receiver) = mpsc::channel();
+    let handler = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
+        let result = if !sample.is_null() {
+            let image = unsafe { CMSampleBufferGetImageBuffer(sample.cast()) };
+            if !image.is_null() {
+                Ok(unsafe { PixelBuffer::retain_raw(image) })
+            } else {
+                Err("screenshot sample buffer had no image".into())
+            }
+        } else {
+            Err(describe(error))
+        };
+        sender.send(result).ok();
+    });
+    unsafe {
+        SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
+            &filter,
+            &config,
+            Some(&handler),
+        );
+    }
+    receiver
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "SCScreenshotManager timed out".to_string())?
 }

@@ -1267,6 +1267,8 @@ pub enum Effect {
     WatchLog,
     /// Starts a recording of what the headset shows, or stops the one that runs (see recorder.rs)
     ToggleRecording,
+    /// Takes a headset screenshot on the Mac (see recorder.rs)
+    TakeScreenshot,
     /// Forgets the paired headset with this key in the running host
     ForgetPairing(String),
     /// Tells the host whether the Mac window shows the Headset card and wants the headset's counters
@@ -1426,6 +1428,7 @@ fn run(settings: &mut Settings, games: &[Game], id: &str, subject: Option<&str>)
         "host.restart" => Outcome { effects: vec![Effect::RestartHost], ..Default::default() },
         "log.watch" => Outcome { effects: vec![Effect::WatchLog], ..Default::default() },
         "recording.toggle" => Outcome { effects: vec![Effect::ToggleRecording], ..Default::default() },
+        "screenshot.take" => Outcome { effects: vec![Effect::TakeScreenshot], ..Default::default() },
         "permission.ask" | "permission.settings" => match permission_of(subject) {
             Some(permission) if id == "permission.ask" => Outcome { effects: vec![Effect::AskPermission(permission)], ..Default::default() },
             Some(permission) => Outcome { effects: vec![Effect::PermissionSettings(permission)], ..Default::default() },
