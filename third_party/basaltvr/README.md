@@ -414,7 +414,7 @@ former behavior back for a comparison. The log says once which vertex shader thi
 Patches 0013 to 0018 run SteamVR for Windows under Wine (cranvr's SteamVR mode, `steamvr/driver_cranvr.cpp`). Each
 applies on its own to DXMT v0.80. The build script checks the whole set in order (runtime patch 0014), because patch
 0019 changes lines of BasaltVR's 0001. Patch 0020 changes lines of 0013, 0014, 0018 and 0019. Patch 0021 changes lines of 0020.
-Patch 0022 changes lines of 0019 and 0020. Patch 0023 changes lines of 0013 and 0020.
+Patch 0022 changes lines of 0019 and 0020. Patch 0023 changes lines of 0013 and 0020. Patch 0026 changes lines of BasaltVR's 0001. Patch 0027 changes lines of 0017.
 
 `0013-shared-buffers-between-processes.patch`: SteamVR's compositor makes a constant buffer with
 `D3D11_RESOURCE_MISC_SHARED` and stops at start when the buffer has no shared handle ("Failed to create shared frame
@@ -543,3 +543,19 @@ or macOS target flags. The Metal compiler on a newer macOS host emitted a Metal 
 (cranvr issue #213). `src/dxmt/meson.build` now passes `-std=metal3.1` and `--target=air64-apple-macos14.0`. Those flags
 match `src/airconv/meson.build`. `scripts/metallib-check.py` verifies embedded Metal library versions after DXMT builds
 and during game support packaging.
+
+`0026-winemetal-fallback-hwnd-match-and-resize.patch`: `create_fallback_metal_view` in `src/winemetal/unix/winemetal_unix.c`
+picked `[NSApp keyWindow]` or the first window in `[NSApp orderedWindows]` without matching `params->hwnd`. A process with
+multiple windows attached Metal layers to the wrong macOS window. Wine's `WineContentView` also disables `autoresizesSubviews`,
+so a fallback Metal view kept its creation size after a resize. A Wine window deferred until its first draw also stayed hidden.
+`fallback_metal_window` now scans `[NSApp windows]` for a `WineWindow` whose `hwnd` matches `params->hwnd`. `create_fallback_metal_view`
+enables `autoresizesSubviews` on the content view and calls `windowDidDrawContent` on the matched window. It also sets
+`ignoresMouseEvents` and disables window shadows on `DXMTStandInWindow` windows so clicks pass through to the browser window.
+
+`0027-cross-process-swapchain-sync-visible-stand-in.patch`: patch 0017 kept every cross-process swapchain stand-in window
+hidden. Offscreen SteamVR web panels only read shared textures, so those panels need no visible window. Desktop Chromium
+applications create visible windows in the browser process and present directly to the swapchain in the GPU process. Those
+windows stayed blank while the stand-in window stayed hidden. `MTLD3D11SwapChain` now stores the foreign `HWND` and calls
+`SyncStandInWindow` at the start of `Present1`. Offscreen, hidden, minimized or zero-sized foreign windows keep the stand-in
+window hidden. Visible foreign windows position and show the click-through stand-in window over their client area and raise it
+above the foreground browser window. The swapchain destructor hides the stand-in window.

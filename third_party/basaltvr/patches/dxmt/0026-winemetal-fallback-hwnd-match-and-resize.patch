@@ -1,0 +1,70 @@
+Subject: [PATCH] winemetal: match fallback Metal view by HWND, auto-resize, and make stand-ins click-through (cranvr)
+
+DXMT's fallback Metal view path picked `[NSApp keyWindow]` or the first window
+in `[NSApp orderedWindows]` without matching `params->hwnd`. A process with
+multiple windows (such as Chromium's GPU process hosting swapchains for several
+windows) attached Metal layers to the wrong macOS window.
+
+Wine's `WineContentView` also leaves `autoresizesSubviews` disabled, so a
+fallback `DXMTFallbackMetalView` kept its initial creation bounds after the
+window resized. A Wine window deferred until its first draw also stayed hidden
+when DXMT bypassed `macdrv_view_create_metal_view`.
+
+Match `params->hwnd` against each `WineWindow`'s `hwnd` selector first. Enable
+`autoresizesSubviews` on the content view and invoke `windowDidDrawContent` on
+the matched `WineWindow`. Mark `DXMTStandInWindow` click-through and
+shadowless so mouse input reaches the underlying browser window.
+
+---
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1587,8 +1587,21 @@
+ @implementation DXMTFallbackMetalView
+ @end
+ 
++typedef void *(*wine_hwnd_getter_t)(id, SEL);
++typedef void (*wine_void_msg_t)(id, SEL);
++
+ static NSWindow *
+-fallback_metal_window(void) {
++fallback_metal_window(void *target_hwnd) {
++  if (target_hwnd) {
++    SEL hwnd_sel = sel_registerName("hwnd");
++    for (NSWindow *candidate in [NSApp windows]) {
++      if (candidate.contentView && [candidate respondsToSelector:hwnd_sel]) {
++        wine_hwnd_getter_t getter = (wine_hwnd_getter_t)[candidate methodForSelector:hwnd_sel];
++        if (getter(candidate, hwnd_sel) == target_hwnd)
++          return candidate;
++      }
++    }
++  }
+   NSWindow *window = [NSApp keyWindow];
+   if (!window)
+     window = [NSApp mainWindow];
+@@ -1609,7 +1622,7 @@
+ static void
+ create_fallback_metal_view(struct unixcall_create_metal_view_from_hwnd *params) {
+   execute_on_main(^{
+-    NSWindow *window = fallback_metal_window();
++    NSWindow *window = fallback_metal_window((void *)(uintptr_t)params->hwnd);
+     NSView *content = window.contentView;
+     if (!content)
+       return;
+@@ -1621,7 +1634,16 @@
+     CAMetalLayer *layer = [CAMetalLayer layer];
+     layer.device = (id<MTLDevice>)params->device;
+     view.layer = layer;
++    [content setAutoresizesSubviews:YES];
+     [content addSubview:view positioned:NSWindowAbove relativeTo:nil];
++    SEL did_draw = sel_registerName("windowDidDrawContent");
++    if ([window respondsToSelector:did_draw]) {
++      ((wine_void_msg_t)[window methodForSelector:did_draw])(window, did_draw);
++    }
++    if ([window.title isEqualToString:@"DXMTStandInWindow"]) {
++      [window setIgnoresMouseEvents:YES];
++      [window setHasShadow:NO];
++    }
+     params->ret_view = (obj_handle_t)view;
+     params->ret_layer = (obj_handle_t)layer;
+   });

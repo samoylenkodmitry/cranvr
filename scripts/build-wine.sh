@@ -19,21 +19,24 @@
 #     device, or silence).
 #   - winevulkan.so, the Mac side of Wine's Vulkan: it passes a Metal texture that a VkImage should lie on to
 #     MoltenVK, so the OpenXR runtime gives a Vulkan game swapchain images on IOSurfaces.
+#   - wow64cpu.dll: it uses lcall and lretq for 32-bit/64-bit mode transitions under Rosetta 2, avoiding far-jump
+#     crashes in 32-bit programs.
 #
 # Usage: scripts/build-wine.sh [DIR]   (default: third_party/wine/src)
 # Then:  scripts/package-game-support.sh
 #
 # It clones Wine at the tag wine-11.10 (commit pinned below) into DIR, applies cranvr's patches from
-# third_party/wine/patches and builds the ten files. Windows files are 64-bit PE files from the MinGW-w64 cross
+# third_party/wine/patches and builds the eleven files. Windows files are 64-bit PE files from the MinGW-w64 cross
 # compiler that builds BasaltVR's runtime. Mac files are x86_64 libraries for Rosetta 2 with macOS 10.15 as the
 # oldest system, as Gcenx's build has. Wine's build needs a 64-bit Intel host to configure, so the script runs
 # configure and make under Rosetta 2 (arch -x86_64). The build goes to the build folder beside DIR. The results are
-# in build/bin: wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll and opengl32.dll (stripped), winemac.so, opengl32.so, ntdll.so, winecoreaudio.so,
-# winevulkan.so, and cranvr's
+# in build/bin: wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll and wow64cpu.dll (stripped),
+# winemac.so, opengl32.so, ntdll.so, winecoreaudio.so, winevulkan.so, and cranvr's
 # test programs hlsl_compile.exe (the HLSL compiler), gl_compat_check.exe (an OpenGL program like Google Earth VR),
 # far_jump_check.exe (MonoMod's far jump), stack_sample_check.exe (a sampling profiler's stack copy),
 # session_check.exe (the session's state, as SteamVR asks for it), microphone_check.exe (a program that records from
-# the default capture device) and metal_texture_check.exe (a VkImage on a Metal texture of an IOSurface). The last one
+# the default capture device), metal_texture_check.exe (a VkImage on a Metal texture of an IOSurface) and
+# wow64cpu_smc_check.exe (32-bit WoW64 transitions with self-modifying code and thread suspension). The seventh one
 # needs Khronos' Vulkan headers: the script downloads them at a pinned commit and checks their SHA-256.
 #
 # Needs: brew install mingw-w64 bison (Apple's bison is too old; Homebrew's is keg-only and found here),
@@ -53,7 +56,7 @@ dir=${dir:A}
 build=${dir:h}/build
 support=${cranvr}/third_party/wine
 
-for tool in git make flex x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip; do
+for tool in git make flex x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip i686-w64-mingw32-g++; do
     if ! command -v ${tool} >/dev/null; then
         print -u2 "Missing ${tool}. Install it with Homebrew (brew install mingw-w64) and try again."
         exit 1
@@ -116,7 +119,7 @@ if [[ ! -f ${build}/wine/Makefile || $(cat "${build}/wine/configure-line.txt" 2>
     rm -rf "${build}/wine"
     mkdir -p "${build}/wine"
     print "Configuring Wine"
-    # Only the ten files of this build are used: the game support keeps the rest of Gcenx's Wine. So every
+    # Only the eleven files of this build are used: the game support keeps the rest of Gcenx's Wine. So every
     # optional library is off. winemac.so and opengl32.so need none of them. ntdll.so unwinds with the system's
     # unwinder, as Gcenx's does, so configure keeps it.
     (cd "${build}/wine" && env "${configure_env[@]}" CC="clang -arch x86_64" CXX="clang++ -arch x86_64" CFLAGS=${cflags} \
@@ -125,9 +128,9 @@ if [[ ! -f ${build}/wine/Makefile || $(cat "${build}/wine/configure-line.txt" 2>
     print -r -- "${configure_line}" > "${build}/wine/configure-line.txt"
 fi
 
-print "Building wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so (under Rosetta 2)"
+print "Building wined3d.dll, wininet.dll, wtsapi32.dll, user32.dll, opengl32.dll, wow64cpu.dll, winemac.so, opengl32.so, ntdll.so, winecoreaudio.so and winevulkan.so (under Rosetta 2)"
 (cd "${build}/wine" && arch -x86_64 make -j"$(sysctl -n hw.ncpu)" dlls/wined3d/all dlls/wininet/all dlls/wtsapi32/all dlls/user32/all \
-    dlls/winemac.drv/all dlls/opengl32/all dlls/ntdll/all dlls/winecoreaudio.drv/all dlls/winevulkan/all > make.log 2>&1) || { tail -30 "${build}/wine/make.log" >&2; exit 1; }
+    dlls/winemac.drv/all dlls/opengl32/all dlls/ntdll/all dlls/winecoreaudio.drv/all dlls/winevulkan/all dlls/wow64cpu/all > make.log 2>&1) || { tail -30 "${build}/wine/make.log" >&2; exit 1; }
 
 mkdir -p "${build}/bin"
 x86_64-w64-mingw32-strip -o "${build}/bin/wined3d.dll" "${build}/wine/dlls/wined3d/x86_64-windows/wined3d.dll"
@@ -135,6 +138,7 @@ x86_64-w64-mingw32-strip -o "${build}/bin/wininet.dll" "${build}/wine/dlls/winin
 x86_64-w64-mingw32-strip -o "${build}/bin/wtsapi32.dll" "${build}/wine/dlls/wtsapi32/x86_64-windows/wtsapi32.dll"
 x86_64-w64-mingw32-strip -o "${build}/bin/user32.dll" "${build}/wine/dlls/user32/x86_64-windows/user32.dll"
 x86_64-w64-mingw32-strip -o "${build}/bin/opengl32.dll" "${build}/wine/dlls/opengl32/x86_64-windows/opengl32.dll"
+x86_64-w64-mingw32-strip -o "${build}/bin/wow64cpu.dll" "${build}/wine/dlls/wow64cpu/x86_64-windows/wow64cpu.dll"
 cp "${build}/wine/dlls/winemac.drv/winemac.so" "${build}/wine/dlls/opengl32/opengl32.so" "${build}/wine/dlls/ntdll/ntdll.so" \
     "${build}/wine/dlls/winecoreaudio.drv/winecoreaudio.so" "${build}/wine/dlls/winevulkan/winevulkan.so" "${build}/bin/"
 # ntdll.so unwinds through the Mac side with the system's unwinder, as the ntdll.so of Gcenx's build does
@@ -163,7 +167,7 @@ done
 
 # cranvr's test programs for the HLSL compiler, for OpenGL, for MonoMod's far jump, for a profiler's stack copy and
 # for the session's state, and the one that records
-print "Building hlsl_compile.exe, gl_compat_check.exe, far_jump_check.exe, stack_sample_check.exe, session_check.exe, microphone_check.exe and metal_texture_check.exe"
+print "Building hlsl_compile.exe, gl_compat_check.exe, far_jump_check.exe, stack_sample_check.exe, session_check.exe, microphone_check.exe, metal_texture_check.exe and wow64cpu_smc_check.exe"
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -s -static -static-libgcc -static-libstdc++ \
     -o "${build}/bin/hlsl_compile.exe" "${support}/tests/hlsl_compile.cpp"
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -s -static -static-libgcc -static-libstdc++ \
@@ -172,6 +176,8 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -s -static -static-libgcc -static-li
     -o "${build}/bin/session_check.exe" "${support}/tests/session_check.cpp" -lwtsapi32
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -s -static -static-libgcc -static-libstdc++ \
     -o "${build}/bin/microphone_check.exe" "${support}/tests/microphone_check.cpp" -lole32
+i686-w64-mingw32-g++ -std=c++17 -O2 -Wall -s -static -static-libgcc -static-libstdc++ \
+    -o "${build}/bin/wow64cpu_smc_check.exe" "${support}/tests/wow64cpu_smc_check.cpp"
 # Programs with high-entropy addresses, as Unity games and Steam are: MinGW's linker marks them so by default
 for check in far_jump_check stack_sample_check; do
     x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -s -static -static-libgcc -static-libstdc++ -Wl,--dynamicbase \
