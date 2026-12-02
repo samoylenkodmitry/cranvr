@@ -447,6 +447,40 @@ fn the_desktop_page_shows_the_2x_display_and_main_display_choices_together() {
 }
 
 #[test]
+fn picking_a_screen_or_main_display_turns_desktop_view_on_when_it_was_off() {
+    let model = Model::default();
+    let mut settings = Settings { desktop: false, virtual_display: Some((1920, 1080)), vr_main_display: true, ..Settings::default() };
+    let desktop = page(&pages(&settings, &model), DESKTOP).clone();
+    // While Desktop view is off, the page explains it, shows no active screen choice and hides window_in_vr.
+    assert!(desktop.items.iter().any(|item| matches!(item, Item::Text { text, tone: Tone::Warn } if text.contains("Desktop view is off"))));
+    assert_eq!(desktop.find("virtual_display", None).and_then(Item::value), Some(""));
+    assert_eq!(desktop.find("vr_main_display", None).and_then(Item::value), Some(OFF));
+    assert!(desktop.find("window_in_vr", None).is_none());
+
+    // Picking The main display while Desktop view is off turns Desktop view on and restarts the host.
+    let out = apply(&mut settings, &model, &Request::set("virtual_display", "main"));
+    assert!(out.changed && out.restart);
+    assert!(settings.desktop);
+    assert_eq!(settings.virtual_display, None);
+    assert!(!settings.vr_main_display);
+
+    // Picking a 2x virtual display while Desktop view is off turns Desktop view on and restarts the host.
+    settings.desktop = false;
+    let out = apply(&mut settings, &model, &Request::set("virtual_display", "2560x1440"));
+    assert!(out.changed && out.restart);
+    assert!(settings.desktop);
+    assert_eq!(settings.virtual_display, Some((2560, 1440)));
+
+    // Turning on Main display while Desktop view is off turns Desktop view on and chooses a 2x size.
+    let mut off_main = Settings { desktop: false, virtual_display: None, vr_main_display: false, ..Settings::default() };
+    let out = apply(&mut off_main, &model, &Request::set("vr_main_display", ON));
+    assert!(out.changed && out.restart);
+    assert!(off_main.desktop);
+    assert_eq!(off_main.virtual_display, Some((1920, 1080)));
+    assert!(off_main.vr_main_display);
+}
+
+#[test]
 fn a_missing_permission_has_ask_and_open_settings_on_the_mac() {
     let settings = Settings::default();
     let model = Model { permissions: [true, false, true], ..Default::default() };

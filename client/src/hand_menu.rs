@@ -516,6 +516,7 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     let view = rememberMutableStateOf(|| displays().menu_view());
     // The pages of the Mac's settings, as the host's menu lists them
     let pages = rememberMutableStateOf(|| hub().listed_pages());
+    let desktop_off = rememberMutableStateOf(|| hub().desktop_off());
     let recording = rememberMutableStateOf(|| hub().recording());
     let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
     let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
@@ -530,6 +531,10 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
             let listed = hub().listed_pages();
             if pages.get_non_reactive() != listed {
                 pages.set(listed);
+            }
+            let off = hub().desktop_off();
+            if desktop_off.get_non_reactive() != off {
+                desktop_off.set(off);
             }
             let changes = hub().recording_changes();
             if changes != seen {
@@ -546,11 +551,16 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
         }
     });
     // A display that the user added, from the press until the host lists it or says why not
-    let adding = rememberMutableStateOf(|| None::<Adding>);
+    let pending = MenuPending {
+        adding: rememberMutableStateOf(|| None::<Adding>),
+        enabling_desktop: rememberMutableStateOf(|| None::<Instant>),
+    };
     let layout = state.layout.get();
     let wishes = crate::displays::wishes_of(&layout);
     let displays_view = view.get();
-    let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
+    let busy = pending.adding.get().is_some_and(|add| add.runs(&displays_view));
+    let is_desktop_off = desktop_off.get();
+    let enabling_desktop = is_enabling_desktop(pending.enabling_desktop.get(), is_desktop_off, &displays_view);
     let listed = pages.get();
     let recorded = recording.get();
     let cutouts_now = cutout_list.get();
@@ -568,6 +578,8 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
         shapes: state.shapes.get(),
         cutouts: &cutouts_now,
         cutout_notice: note_now.as_deref(),
+        desktop_off: is_desktop_off,
+        enabling_desktop,
     };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::Flat);
@@ -596,7 +608,7 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
                     );
                 });
                 for row in rows.clone() {
-                    RowView(row, state, adding);
+                    RowView(row, state, pending);
                 }
             },
         );
@@ -626,8 +638,20 @@ impl Adding {
     }
 }
 
+/// Pending host-side actions triggered from the hand menu.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct MenuPending {
+    pub(crate) adding: MutableState<Option<Adding>>,
+    pub(crate) enabling_desktop: MutableState<Option<Instant>>,
+}
+
+/// True while waiting for the Mac to restart with Desktop view enabled.
+pub(crate) fn is_enabling_desktop(since: Option<Instant>, desktop_off: bool, view: &crate::displays::DisplaysView) -> bool {
+    since.is_some_and(|at| desktop_off && view.displays.is_empty() && at.elapsed() < ADD_TIME)
+}
+
 #[composable]
-fn RowView(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>>) {
+fn RowView(row: MenuRow, state: HandState, pending: MenuPending) {
     use menu_model::size::*;
     Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
         let (title, buttons) = (row.title.clone(), row.buttons.clone());
@@ -650,7 +674,7 @@ fn RowView(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>>)
                     Button(
                         modifier.height(ROW).background(fill).rounded_corners(12.0),
                         ButtonSpec::default(),
-                        move || perform(action, state, Some(adding)),
+                        move || perform(action, state, Some(pending)),
                         move || {
                             Text(button.label.clone(), Modifier::empty(), text_style(22.0, TEXT_COLOR, Some(FontWeight::BOLD)));
                         },
@@ -670,9 +694,9 @@ pub fn perform_remote(action: MenuAction, state: HandState) {
     perform(action, state, None);
 }
 
-/// Does what a button of the menu says. `adding` is the menu's note of a display that the user
-/// added, when the menu is open.
-pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<MutableState<Option<Adding>>>) {
+/// Does what a button of the menu says. `pending` tracks feedback for actions that wait on the Mac
+/// while the menu is open.
+pub(crate) fn perform(action: MenuAction, state: HandState, pending: Option<MenuPending>) {
     let mut layout = state.layout.get_non_reactive();
     match action {
         MenuAction::TogglePanel(PanelId::Console) => {
@@ -703,10 +727,19 @@ pub(crate) fn perform(action: MenuAction, state: HandState, adding: Option<Mutab
             state.layout.set(layout);
         }
         MenuAction::AddDisplay => {
-            if let Some(adding) = adding {
-                adding.set(Some(Adding::new(&displays().menu_view())));
+            if let Some(pending) = pending {
+                pending.adding.set(Some(Adding::new(&displays().menu_view())));
             }
             displays().request_add();
+        }
+        MenuAction::EnableDesktop => {
+            if let Some(pending) = pending {
+                pending.enabling_desktop.set(Some(Instant::now()));
+            }
+            layout.set_shown(PanelId::Display(cranvr_proto::message::DESKTOP_STREAM), true);
+            commit(state, layout);
+            log::info!("the hand menu turns Desktop view on");
+            hub().send_request(&cranvr_common::menu::Request::set("desktop", cranvr_common::menu::ON));
         }
         MenuAction::Recenter => {
             log::info!("the hand menu puts the panels in front of the user again");
