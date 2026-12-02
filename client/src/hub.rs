@@ -401,6 +401,8 @@ pub struct Hub {
     recording: Mutex<RecordingSlot>,
     /// What the game shows between its scenes (see `game_screen.rs`)
     game_screen: Mutex<GameScreenSlot>,
+    /// The headset asked the Mac to enable Desktop view, so display 1 should show on arrival
+    show_desktop_pending: AtomicBool,
 }
 
 /// The game's screen, the connection that sent it and a count of its changes
@@ -469,6 +471,7 @@ impl Hub {
             settings_loaded: AtomicBool::new(false),
             recording: Mutex::new(RecordingSlot::default()),
             game_screen: Mutex::new(GameScreenSlot::default()),
+            show_desktop_pending: AtomicBool::new(false),
         }
     }
 
@@ -1137,6 +1140,16 @@ impl Hub {
         self.console.lock().unwrap().listed_pages()
     }
 
+    /// True when the connected Mac reports that Desktop view is off.
+    pub fn desktop_off(&self) -> bool {
+        self.console.lock().unwrap().desktop_off()
+    }
+
+    /// Returns true once after the headset asked the Mac to turn on Desktop view.
+    pub fn take_show_desktop(&self) -> bool {
+        self.show_desktop_pending.swap(false, Ordering::AcqRel)
+    }
+
     /// Opens the console and keeps it open when the link ends (see `settings::console_on_launch`).
     pub fn pin_console(&self) {
         self.console.lock().unwrap().pin();
@@ -1202,6 +1215,11 @@ impl Hub {
 
     /// Sends a press of a console button to the host: a change of a setting or an action.
     pub fn send_request(&self, request: &cranvr_common::menu::Request) {
+        if enables_desktop(request) {
+            self.show_desktop_pending.store(true, Ordering::Release);
+        } else if disables_desktop(request) {
+            self.show_desktop_pending.store(false, Ordering::Release);
+        }
         let text = request.to_json().to_string();
         log::info!("the console asks for {text}");
         if let Some(connection) = self.connection.lock().unwrap().as_ref() {
@@ -1213,6 +1231,23 @@ impl Hub {
     pub(crate) fn take_shown(&self) -> Vec<Shown> {
         self.table.lock().unwrap().shown.drain(..).collect()
     }
+}
+
+/// True when this console request turns on Mac desktop streaming in VR.
+fn enables_desktop(request: &cranvr_common::menu::Request) -> bool {
+    match request {
+        cranvr_common::menu::Request::Set { id, subject: None, value } => {
+            (id == "desktop" && value == cranvr_common::menu::ON)
+                || id == "virtual_display"
+                || (id == "vr_main_display" && value == cranvr_common::menu::ON)
+        }
+        _ => false,
+    }
+}
+
+/// True when this console request turns off Mac desktop streaming in VR.
+fn disables_desktop(request: &cranvr_common::menu::Request) -> bool {
+    matches!(request, cranvr_common::menu::Request::Set { id, subject: None, value } if id == "desktop" && value == cranvr_common::menu::OFF)
 }
 
 /// The timing of a frame that the frame loop took at `intake`, in the headset frame whose display

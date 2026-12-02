@@ -233,10 +233,11 @@ fn Client() {
             turns = turns.wrapping_add(1);
             if turns.is_multiple_of(20) {
                 let cutout_summaries = crate::cutout::cutouts().summaries();
-                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries);
+                let desktop_off = hub().desktop_off();
+                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries, desktop_off);
                 if hub().headset_page_due(page_read.as_ref() != Some(&read)) {
-                    let (shown, console_open, listed, at, display_shapes, cutout_summaries) = &read;
-                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None };
+                    let (shown, console_open, listed, at, display_shapes, cutout_summaries, desktop_off) = &read;
+                    let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None, desktop_off: *desktop_off, enabling_desktop: false };
                     hub().send_headset_page(&crate::headset_page::page(&menu_model::rows(&input)));
                 }
                 page_read = Some(read);
@@ -300,6 +301,13 @@ fn Client() {
             let mut current = layout.get_non_reactive();
             let listed = displays().listed_streams();
             let mut changed = current.follow_host(listed.clone());
+            if listed.as_ref().is_some_and(|(_, streams)| streams.contains(&cranvr_proto::message::DESKTOP_STREAM)) && hub().take_show_desktop() {
+                current.set_shown(PanelId::Display(cranvr_proto::message::DESKTOP_STREAM), true);
+                if !current.in_game() {
+                    current.save();
+                }
+                changed = true;
+            }
             let lifted_ids: Vec<u32> = displays().lifted_windows().into_iter().map(|w| w.window_id).collect();
             changed |= current.follow_windows(&lifted_ids, auto_show_lifted);
             if changed {

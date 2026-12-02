@@ -156,6 +156,16 @@ impl Menu {
     pub fn item(&self, request: &Request) -> Option<&Item> {
         self.pages.iter().find_map(|page| page.find(request.id(), request.subject()))
     }
+
+    /// Whether the Mac's menu reports that Desktop view is enabled.
+    pub fn desktop_enabled(&self) -> Option<bool> {
+        self.pages.iter().find_map(|page| {
+            page.find("desktop", None).and_then(|item| match item {
+                Item::Toggle(toggle) => Some(toggle.on),
+                _ => None,
+            })
+        })
+    }
 }
 
 /// How long a request to the Mac may run before the console says that it got no answer. A game's
@@ -526,6 +536,11 @@ impl Console {
     /// The pages of the host's menu that the menus list (see `Menu::listed`)
     pub fn listed_pages(&self) -> Vec<(String, String)> {
         self.menu.as_ref().map(Menu::listed).unwrap_or_default()
+    }
+
+    /// True when the connected Mac reports that Desktop view is off.
+    pub fn desktop_off(&self) -> bool {
+        self.menu.as_ref().and_then(Menu::desktop_enabled) == Some(false)
     }
 
     /// The mapping that the headset uses now.

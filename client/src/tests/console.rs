@@ -55,7 +55,23 @@ fn the_menu_comes_from_the_hosts_json() {
     assert_eq!(menu.listed(), [("stream".to_string(), "Stream".to_string())]);
     assert_eq!(menu.item(&Request::set("fps", "90")).and_then(Item::value), Some("120"));
     let bare = Menu::parse(BARE).unwrap();
+    assert_eq!(bare.desktop_enabled(), None);
     assert_eq!((bare.pages.len(), bare.status.game), (0, None));
+    let desktop_off_menu = Menu::parse(
+        &json!({
+            "pages": [{"id": "desktop", "title": "Mac desktop", "short": "Desktop", "listed": true, "items": [
+                {"kind": "toggle", "id": "desktop", "label": "Desktop view", "on": false, "restarts": true}
+            ]}],
+            "controls": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(desktop_off_menu.desktop_enabled(), Some(false));
+    let mut console = Console::default();
+    assert!(!console.desktop_off());
+    console.on_menu(desktop_off_menu);
+    assert!(console.desktop_off());
     assert_eq!(Menu::parse("not json"), None);
     assert_eq!(Menu::parse(r#"{"games":[],"fps":90,"game_scale":1.0,"msaa":0,"controls":{}}"#), None, "the old menu is no menu");
     assert_eq!(Menu::parse(r#"{"pages":[{"id":"x"}],"controls":{}}"#), None, "a page that does not read");

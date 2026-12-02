@@ -20,7 +20,7 @@
 use crate::{
     console::Interface,
     displays::displays,
-    hand_menu::{menu_start, perform, toggle_hand_display, toggle_menu, Adding, HandFrame, HandState, Stand, BALL, LIFT, MENU_POLL},
+    hand_menu::{is_enabling_desktop, menu_start, perform, toggle_hand_display, toggle_menu, Adding, HandFrame, HandState, MenuPending, Stand, BALL, LIFT, MENU_POLL},
     hologram_ui::{colors, Capsule, Header, Label, Words},
     hover,
     hub::hub,
@@ -33,6 +33,7 @@ use crate::{
 use cranpose::prelude::*;
 use cranpose::text::FontWeight;
 use cranpose_xr::{ButtonShape, ChoiceForm, HologramColors, HologramStage, Pose, SpatialButton, SpatialChoiceGroup, SpatialHologram, SubspaceModifier};
+use std::time::Instant;
 
 /// The sparks around the open menu
 const MENU_STAGE: HologramStage = HologramStage { projector: false, ribbons: 0, particles: 12 };
@@ -87,6 +88,7 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
     let (colors, words) = (colors(look.theme), Words::of(look.room));
     let view = rememberMutableStateOf(|| displays().menu_view());
     let pages = rememberMutableStateOf(|| hub().listed_pages());
+    let desktop_off = rememberMutableStateOf(|| hub().desktop_off());
     let recording = rememberMutableStateOf(|| hub().recording());
     // The menu looks at the displays, the pages and the recording only while it is open
     LaunchedEffect(open, async move |_| {
@@ -105,12 +107,19 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
             if pages.get_non_reactive() != listed {
                 pages.set(listed);
             }
+            let off = hub().desktop_off();
+            if desktop_off.get_non_reactive() != off {
+                desktop_off.set(off);
+            }
             delay(MENU_POLL).await;
         }
     });
     let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
     let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
-    let adding = rememberMutableStateOf(|| None::<Adding>);
+    let pending = MenuPending {
+        adding: rememberMutableStateOf(|| None::<Adding>),
+        enabling_desktop: rememberMutableStateOf(|| None::<Instant>),
+    };
     LaunchedEffect((), async move |_| {
         let mut cutout_gen = crate::cutout::cutouts().generation();
         loop {
@@ -126,7 +135,9 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
     let layout = state.layout.get();
     let wishes = crate::displays::wishes_of(&layout);
     let displays_view = view.get();
-    let busy = adding.get().is_some_and(|add| add.runs(&displays_view));
+    let busy = pending.adding.get().is_some_and(|add| add.runs(&displays_view));
+    let is_desktop_off = desktop_off.get();
+    let enabling_desktop = is_enabling_desktop(pending.enabling_desktop.get(), is_desktop_off, &displays_view);
     let listed = pages.get();
     let recorded = recording.get();
     let cutouts_now = cutout_list.get();
@@ -144,6 +155,8 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
         shapes: state.shapes.get(),
         cutouts: &cutouts_now,
         cutout_notice: note_now.as_deref(),
+        desktop_off: is_desktop_off,
+        enabling_desktop,
     };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, Interface::ThreeD);
@@ -160,7 +173,7 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
             move || {
                 TitleRow(colors, words);
                 for row in rows.clone() {
-                    RowView3d(row, state, adding, (colors, words));
+                    RowView3d(row, state, pending, (colors, words));
                 }
             },
         );
@@ -195,10 +208,10 @@ fn is_switch(action: MenuAction) -> bool {
 }
 
 #[composable]
-fn RowView3d(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>>, (colors, words): (HologramColors, Words)) {
+fn RowView3d(row: MenuRow, state: HandState, pending: MenuPending, (colors, words): (HologramColors, Words)) {
     use menu_model::size::*;
     if row.is_links() {
-        Links(row, state, adding, words);
+        Links(row, state, pending, words);
         return;
     }
     Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
@@ -219,7 +232,7 @@ fn RowView3d(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>
                     // Each button of a row without a title shares the row's width
                     let modifier = if title.is_empty() { Modifier::empty().weight(1.0) } else { Modifier::empty().width(BUTTON) }.height(ROW);
                     if is_switch(action) {
-                        Capsule(button.kind == ButtonKind::On, modifier, colors, move |_| perform(action, state, Some(adding)));
+                        Capsule(button.kind == ButtonKind::On, modifier, colors, move |_| perform(action, state, Some(pending)));
                     } else {
                         let color = match button.kind {
                             ButtonKind::Normal => colors.glass,
@@ -228,7 +241,7 @@ fn RowView3d(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>
                         };
                         let label = button.label.clone();
                         SpatialButton(
-                            move || perform(action, state, Some(adding)),
+                            move || perform(action, state, Some(pending)),
                             modifier,
                             true,
                             ButtonShape::Key,
@@ -252,14 +265,14 @@ fn RowView3d(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>
 /// A row of links to the console's pages: a gem over each page's name. A press opens the console on
 /// that page.
 #[composable]
-fn Links(row: MenuRow, state: HandState, adding: MutableState<Option<Adding>>, words: Words) {
+fn Links(row: MenuRow, state: HandState, pending: MenuPending, words: Words) {
     let buttons = row.buttons.clone();
     let names = row.buttons;
     SpatialChoiceGroup(
         None,
         move |index| {
             if let Some(button) = buttons.get(index) {
-                perform(button.action, state, Some(adding));
+                perform(button.action, state, Some(pending));
             }
         },
         names.len(),

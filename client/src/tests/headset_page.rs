@@ -24,6 +24,8 @@ fn input_rows(layout: &Layout, displays: &DisplaysView) -> Vec<MenuRow> {
         shapes: Default::default(),
         cutouts: &[],
         cutout_notice: None,
+        desktop_off: false,
+        enabling_desktop: false,
     })
 }
 
@@ -179,4 +181,85 @@ fn the_counters_page_carries_the_headsets_own_counters_and_remote_gates_them() {
     ] {
         assert!(texts.iter().any(|(t, _)| t.starts_with(want)), "missing {want:?} in {texts:?}");
     }
+}
+
+#[test]
+fn the_menu_and_headset_page_offer_to_turn_on_desktop_view_when_off() {
+    let layout = Layout::default();
+    let empty = DisplaysView::default();
+    let built = rows(&MenuInput {
+        layout: &layout,
+        console_open: false,
+        displays: &empty,
+        wishes: Default::default(),
+        place: MenuPlace::Hand(cranvr_common::controls::Hand::Left),
+        adding: false,
+        pages: &[],
+        costs: true,
+        recording: None,
+        shapes: Default::default(),
+        cutouts: &[],
+        cutout_notice: None,
+        desktop_off: true,
+        enabling_desktop: false,
+    });
+    let row = built.iter().find(|row| row.title == "Mac display").expect("Mac display row while Desktop view is off");
+    assert_eq!(row.buttons.len(), 1);
+    assert_eq!(row.buttons[0].label, "Turn on");
+    assert_eq!(row.buttons[0].action, MenuAction::EnableDesktop);
+    assert_eq!(row.details, vec!["Desktop view is off on the Mac."]);
+
+    // While restarting, the row reports progress instead of repeating Turn on.
+    let starting = rows(&MenuInput {
+        layout: &layout,
+        console_open: false,
+        displays: &empty,
+        wishes: Default::default(),
+        place: MenuPlace::Hand(cranvr_common::controls::Hand::Left),
+        adding: false,
+        pages: &[],
+        costs: true,
+        recording: None,
+        shapes: Default::default(),
+        cutouts: &[],
+        cutout_notice: None,
+        desktop_off: true,
+        enabling_desktop: true,
+    });
+    let starting_row = starting.iter().find(|row| row.title == "Mac display").expect("starting row");
+    assert_eq!(starting_row.buttons[0].label, "Wait...");
+    assert_eq!(starting_row.buttons[0].kind, ButtonKind::On);
+    assert_eq!(starting_row.details, vec!["The Mac starts Desktop view."]);
+
+    // The Mac's remote headset page exposes the same button and decodes it back.
+    let headset_page = page(&built);
+    let remote_row = headset_page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Buttons(row) if row.title == "Mac display" => Some(row),
+            _ => None,
+        })
+        .expect("Mac display remote row");
+    assert!(remote_row.buttons[0].runs("headset.enable_desktop", None));
+    assert_eq!(remote(&Request::run("headset.enable_desktop")), Some(Remote::Menu(MenuAction::EnableDesktop)));
+
+    // Without desktop_off (disconnected or bare host), no Mac display placeholder row appears.
+    let disconnected = rows(&MenuInput {
+        layout: &layout,
+        console_open: false,
+        displays: &empty,
+        wishes: Default::default(),
+        place: MenuPlace::Hand(cranvr_common::controls::Hand::Left),
+        adding: false,
+        pages: &[],
+        costs: true,
+        recording: None,
+        shapes: Default::default(),
+        cutouts: &[],
+        cutout_notice: None,
+        desktop_off: false,
+        enabling_desktop: false,
+    });
+    assert!(disconnected.iter().all(|row| row.title != "Mac display"));
 }

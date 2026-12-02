@@ -30,6 +30,8 @@ pub enum MenuAction {
     /// Removes a display that the user added
     RemoveDisplay(u8),
     AddDisplay,
+    /// Turns on Desktop view on the Mac when it is currently off
+    EnableDesktop,
     /// Puts the panels in front of the user again
     Recenter,
     /// Opens the console on its page of the controls
@@ -102,6 +104,10 @@ pub struct MenuInput<'a> {
     pub cutouts: &'a [CutoutSummary],
     /// Brief status line for the newest cutout (saved filename or error).
     pub cutout_notice: Option<&'a str>,
+    /// True when the connected Mac reports that Desktop view is off.
+    pub desktop_off: bool,
+    /// True after the user pressed Turn on for Desktop view while the Mac restarts its host.
+    pub enabling_desktop: bool,
 }
 
 /// The page buttons stand three in a row
@@ -135,6 +141,18 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         panel("Stream numbers", PanelId::Stats, layout.shown(PanelId::Stats)),
         panel("Keyboard", PanelId::Keyboard, layout.shown(PanelId::Keyboard)),
     ];
+    if input.displays.displays.is_empty() && input.desktop_off {
+        let (label, detail, kind) = if input.enabling_desktop {
+            ("Wait...", "The Mac starts Desktop view.", ButtonKind::On)
+        } else {
+            ("Turn on", "Desktop view is off on the Mac.", ButtonKind::Normal)
+        };
+        rows.push(MenuRow {
+            title: "Mac display".into(),
+            details: vec![detail.into()],
+            buttons: vec![MenuButton { label: label.into(), action: MenuAction::EnableDesktop, kind }],
+        });
+    }
     for display in &input.displays.displays {
         let stream = display.info.stream;
         let id = PanelId::Display(stream);
@@ -367,6 +385,8 @@ mod tests {
             shapes: Default::default(),
             cutouts: &[],
             cutout_notice: None,
+            desktop_off: false,
+            enabling_desktop: false,
         }
     }
 
