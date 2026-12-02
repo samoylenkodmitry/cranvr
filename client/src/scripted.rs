@@ -566,7 +566,7 @@ fn empty_menu_height() -> f32 {
     use crate::{displays::DisplaysView, menu_place::MenuPlace, panel_layout::Layout};
     let layout = Layout::default();
     let displays = DisplaysView::default();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &[], costs: true, recording: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &[], costs: true, recording: None, screenshot: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
     menu_model::height(&menu_model::rows(&input), crate::hub::hub().console().interface)
 }
 
@@ -910,7 +910,7 @@ fn pages_script(menu: &crate::console::Menu) -> Option<ScriptedController> {
     let pages = menu.listed();
     let layout = Layout::default();
     let displays_view = displays().menu_view();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: None, screenshot: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, local.interface);
     // The place of the button of the page `index` in the hand menu
@@ -1028,7 +1028,7 @@ fn ui3d_script(menu: &crate::console::Menu) -> Option<ScriptedController> {
     let pages = menu.listed();
     let layout = Layout::default();
     let displays_view = displays().menu_view();
-    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: true, recording: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
+    let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::Hand(cranvr_common::controls::Hand::Left), adding: false, pages: &pages, costs: true, recording: None, screenshot: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
     let rows = menu_model::rows(&input);
     let height = menu_model::height(&rows, local.interface);
     // The left controller holds the menu at its usual distance (`UI3D_LEFT_AT`)
@@ -1130,7 +1130,7 @@ fn record_row_script(menu: &crate::console::Menu) -> Option<ScriptedController> 
     // The row's button in the menu of the Mac's state `state`: the row is taller while a recording
     // runs, and the menu with it
     let button = |state: &Recording| {
-        let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: Some(state), shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
+        let input = menu_model::MenuInput { layout: &layout, console_open: false, displays: &displays_view, wishes: Default::default(), place: MenuPlace::View, adding: false, pages: &pages, costs: true, recording: Some(state), screenshot: None, shapes: Default::default(), cutouts: &[], cutout_notice: None, desktop_off: false, enabling_desktop: false };
         let rows = menu_model::rows(&input);
         let height = menu_model::height(&rows, Interface::Flat);
         let [x, y] = menu_model::button_center(&rows, menu_model::MenuAction::ToggleRecording, Interface::Flat)?;

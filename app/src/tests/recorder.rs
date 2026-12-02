@@ -1,4 +1,7 @@
-use super::{local_stamp, mp4_writing, parse_video, remove_line, Device, Journal, Out, Phase, Recorder, Sound, Video, View, CABLE_OUT, JOURNAL, OUT_LOOKS};
+use super::{
+    local_stamp, mp4_writing, parse_screenshot, parse_video, remove_line, remove_screenshot_line, Device, Journal, Out, Phase, Recorder,
+    ScreenshotFile, ScreenshotView, Sound, Video, View, CABLE_OUT, JOURNAL, OUT_LOOKS,
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -13,11 +16,14 @@ const SERIAL: &str = "SERIAL0000001";
 struct Quest {
     on_cable: bool,
     files: Vec<Video>,
+    screenshots: Vec<ScreenshotFile>,
     /// The file that the recorder writes now
     recording: Option<String>,
     starts: u32,
     stops: u32,
+    photos: u32,
     removed: Vec<String>,
+    removed_screenshots: Vec<String>,
     /// A start writes on into this file of an earlier name
     append_to: Option<String>,
     /// A pull gives fewer bytes than the file has
@@ -82,6 +88,14 @@ impl Device for Fake {
         Ok(quest.files.clone())
     }
 
+    fn screenshots(&self, _: &str) -> Result<Vec<ScreenshotFile>, String> {
+        let quest = self.quest();
+        if !quest.on_cable {
+            return Err("no device".into());
+        }
+        Ok(quest.screenshots.clone())
+    }
+
     fn recorder(&self, _: &str, verb: &str) -> Result<(), String> {
         let mut quest = self.quest();
         if !quest.on_cable {
@@ -100,6 +114,15 @@ impl Device for Fake {
                 quest.stops += 1;
                 quest.recording = None;
             }
+            "photo" => {
+                quest.photos += 1;
+                let n = quest.photos;
+                quest.screenshots.push(ScreenshotFile {
+                    name: format!("com.oculus.vrshell-20261202-14000{n}.jpg"),
+                    bytes: 4096,
+                    mtime: 1_796_000_000 + u64::from(n),
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -114,6 +137,18 @@ impl Device for Fake {
         let mut quest = self.quest();
         quest.files.retain(|video| video.name != name);
         quest.removed.push(name.to_string());
+        Ok(())
+    }
+
+    fn pull_screenshot(&self, _: &str, file: &ScreenshotFile, to: &Path) -> Result<(), String> {
+        let short = self.quest().short_pull;
+        std::fs::write(to, vec![9u8; (file.bytes - u64::from(short)) as usize]).map_err(|e| e.to_string())
+    }
+
+    fn remove_screenshot(&self, _: &str, name: &str) -> Result<(), String> {
+        let mut quest = self.quest();
+        quest.screenshots.retain(|file| file.name != name);
+        quest.removed_screenshots.push(name.to_string());
         Ok(())
     }
 
@@ -148,6 +183,7 @@ impl Lines {
 
 impl Out for Lines {
     fn view(&self, _: &View) {}
+    fn screenshot_view(&self, _: &ScreenshotView) {}
     fn log(&self, line: &str) {
         self.0.lock().unwrap().push(line.to_string());
     }
@@ -180,7 +216,8 @@ impl Drop for Movies {
 
 fn recorder(fake: &Fake, movies: &Movies) -> (Recorder<Fake, Lines>, Lines) {
     let lines = Lines::default();
-    (Recorder::new(fake.clone(), lines.clone(), movies.0.clone()), lines)
+    let pictures = movies.0.join("pictures");
+    (Recorder::new(fake.clone(), lines.clone(), movies.0.clone(), pictures), lines)
 }
 
 // The gem's two presses: the headset's recorder starts, then stops; the final file comes to the Mac
@@ -463,4 +500,53 @@ fn the_delete_of_a_video_runs_nothing_of_its_name() {
     // A path elsewhere or another kind of file is no video of the recorder
     assert!(remove_line("/sdcard/Oculus/VideoShots", "../x.mp4").is_err());
     assert!(remove_line("/sdcard/Oculus/VideoShots", "notes.txt").is_err());
+}
+
+#[test]
+fn screenshot_captures_pulls_saves_and_removes_headset_copy() {
+    let (fake, movies) = (Fake::new(), Movies::new("shot-ok"));
+    let (mut recorder, lines) = recorder(&fake, &movies);
+    recorder.take_screenshot();
+    assert_eq!(fake.quest().photos, 1);
+    assert_eq!(fake.quest().removed_screenshots.len(), 1);
+    assert!(fake.quest().screenshots.is_empty());
+    let saved = recorder.screenshot_view().saved.clone().expect("saved screenshot path");
+    assert!(saved.exists(), "{saved:?}");
+    assert!(saved.file_name().unwrap().to_string_lossy().starts_with("cranvr-headset-"));
+    assert!(saved.file_name().unwrap().to_string_lossy().ends_with(".jpg"));
+    assert!(recorder.screenshot_view().note.as_deref().is_some_and(|note| note.starts_with("Saved: cranvr-headset-")));
+    assert!(!recorder.screenshot_view().capturing);
+    assert!(lines.any("notice for"));
+}
+
+#[test]
+fn screenshot_short_pull_keeps_headset_copy_and_reports_error() {
+    let (fake, movies) = (Fake::new(), Movies::new("shot-short"));
+    fake.quest().short_pull = true;
+    let (mut recorder, lines) = recorder(&fake, &movies);
+    recorder.take_screenshot();
+    assert_eq!(fake.quest().photos, 1);
+    assert!(fake.quest().removed_screenshots.is_empty(), "headset keeps its copy on short pull");
+    assert_eq!(fake.quest().screenshots.len(), 1);
+    assert!(recorder.screenshot_view().saved.is_none());
+    assert!(lines.any("The screenshot failed"), "{:?}", lines.0);
+}
+
+#[test]
+fn screenshot_blocks_without_cable_and_quotes_shell_delete_safely() {
+    let (fake, movies) = (Fake::new(), Movies::new("shot-blocked"));
+    fake.quest().on_cable = false;
+    let (mut recorder, _) = recorder(&fake, &movies);
+    recorder.look();
+    assert!(recorder.screenshot_view().blocked.as_deref().is_some_and(|why| why.contains("USB cable")));
+    recorder.take_screenshot();
+    assert_eq!(fake.quest().photos, 0);
+    assert_eq!(
+        parse_screenshot("673910 1796000001 com.oculus.vrshell-20261202-134011.jpg"),
+        Some(ScreenshotFile { name: "com.oculus.vrshell-20261202-134011.jpg".into(), bytes: 673_910, mtime: 1_796_000_001 })
+    );
+    assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "../a.jpg").is_err());
+    assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "video.mp4").is_err());
+    assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "shot.jpg").is_ok());
+    assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "shot.png").is_ok());
 }

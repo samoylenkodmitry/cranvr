@@ -40,8 +40,14 @@ pub const POINTER_MENU: u32 = 20;
 pub const CUTOUT_OVERLAY: u32 = 21;
 /// The cutout selection toolbar (`cutout_panel.rs`)
 pub const CUTOUT_BAR: u32 = 22;
+/// The gem that takes a headset screenshot (`record_gem.rs`)
+pub const SCREENSHOT_GEM: u32 = 23;
 /// Floating cutout screenshot pieces (`cutout_panel.rs`, bits 24..31)
 pub const CUTOUT_PIECE: u32 = 24;
+/// Under-display cutout pyramid buttons (`cutout_panel.rs`, bits 32..35)
+pub const CUTOUT_GEM: u32 = 32;
+/// Hover-only close buttons on floating cutout pieces (`cutout_panel.rs`, bits 36..43)
+pub const CUTOUT_CLOSE: u32 = 36;
 
 /// The panels that each pointer is over: the left hand's, the right hand's and the one that names no
 /// hand
@@ -201,12 +207,13 @@ pub fn hover_modifier(id: u32) -> Modifier {
                         PointerEventKind::Down => Some("presses"),
                         _ => None,
                     };
-                    if let Some(verb) = verb.filter(|_| [MENU, STRIP, PALM, CONSOLE, GEM].contains(&id)) {
+                    if let Some(verb) = verb.filter(|_| [MENU, STRIP, PALM, CONSOLE, GEM, SCREENSHOT_GEM].contains(&id)) {
                         let hand = ["the left", "the right", "a"][slot_of(event.id.0)];
                         let what = match id {
                             MENU => "the hand menu",
                             CONSOLE => "the console",
                             GEM => "the gem that records",
+                            SCREENSHOT_GEM => "the gem that takes a screenshot",
                             _ => "the hand ball",
                         };
                         log::info!("{hand} pointer {verb} {what} at {:.0}, {:.0} dp", event.position.x, event.position.y);

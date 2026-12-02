@@ -68,8 +68,8 @@ fn request_of(action: MenuAction) -> Option<(&'static str, Option<String>)> {
         MenuAction::ToggleCutout(id) => Some(("headset.cutout_toggle", Some(id.to_string()))),
         MenuAction::RemoveCutout(id) => Some(("headset.cutout_remove", Some(id.to_string()))),
         MenuAction::ClearCutouts => Some(("headset.cutouts_clear", None)),
-        // The Mac's window has its own Record button
-        MenuAction::OpenPage(_) | MenuAction::ToggleRecording => None,
+        // The Mac's window has its own Record and Screenshot buttons
+        MenuAction::OpenPage(_) | MenuAction::ToggleRecording | MenuAction::TakeScreenshot => None,
     }
 }
 

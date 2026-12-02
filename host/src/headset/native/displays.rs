@@ -507,16 +507,20 @@ impl Displays {
         }
     }
 
-    /// Cuts a free-style polygon from one display's newest frame, saves the PNG on the Mac, and
-    /// sends the transparent PNG back to the headset on a worker thread.
+    /// Cuts a free-style polygon from one display's full-resolution 4:4:4 capture (falling back to
+    /// its newest stream frame), saves the PNG on the Mac, and sends the transparent PNG back to
+    /// the headset on a worker thread.
     pub(super) fn on_cutout_request(&self, request: CutoutRequest) {
         let Some(session) = self.session.upgrade() else { return };
-        let frame = {
+        let target = {
             let slots = self.slots.lock().unwrap();
-            slots.iter().find(|s| s.desktop.stream() == request.stream).and_then(|s| s.desktop.latest_frame())
+            slots
+                .iter()
+                .find(|s| s.desktop.stream() == request.stream)
+                .map(|s| (s.display_id, s.desktop.latest_frame()))
         };
-        let Some(buffer) = frame else {
-            warn!("Native cutout {}: display stream {} has no captured frame", request.id, request.stream);
+        let Some((display_id, fallback_frame)) = target else {
+            warn!("Native cutout {}: unknown display stream {}", request.id, request.stream);
             session
                 .link
                 .duplex
@@ -526,7 +530,7 @@ impl Displays {
                     bounds_uv: [0.0; 4],
                     png: Vec::new(),
                     saved_path: None,
-                    error: Some("The display has no active frame to cut.".to_string()),
+                    error: Some("The display is not available to cut.".to_string()),
                 }))
                 .ok();
             return;
@@ -534,13 +538,36 @@ impl Displays {
         thread::Builder::new()
             .name("native-cutout".into())
             .spawn(move || {
+                let (buffer, source) = match crate::screen_capture::capture_still_bgra(display_id) {
+                    Ok(still) => (Some(still), "4:4:4 BGRA"),
+                    Err(e) => {
+                        info!("Native cutout {}: still capture fell back to stream frame ({e})", request.id);
+                        (fallback_frame, "stream frame")
+                    }
+                };
+                let Some(buffer) = buffer else {
+                    warn!("Native cutout {}: display stream {} has no captured frame", request.id, request.stream);
+                    session
+                        .link
+                        .duplex
+                        .send_control(&HostMsg::ScreenCutout(CutoutImage {
+                            id: request.id,
+                            size_px: [0, 0],
+                            bounds_uv: [0.0; 4],
+                            png: Vec::new(),
+                            saved_path: None,
+                            error: Some("The display has no active frame to cut.".to_string()),
+                        }))
+                        .ok();
+                    return;
+                };
                 let result = match crate::cutout::cut_from_pixel_buffer(&buffer, &request.polygon_uv) {
                     Ok(out) => {
                         let dir = crate::cutout::screenshots_dir();
                         let saved_path = match crate::cutout::save_png(&dir, request.id, &out.png) {
                             Ok(path) => {
                                 info!(
-                                    "Native cutout {}: {}x{} px ({} KB), saved to {}",
+                                    "Native cutout {}: {}x{} px ({} KB, {source}), saved to {}",
                                     request.id,
                                     out.size_px[0],
                                     out.size_px[1],

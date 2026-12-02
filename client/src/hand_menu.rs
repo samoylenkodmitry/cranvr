@@ -518,10 +518,12 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     let pages = rememberMutableStateOf(|| hub().listed_pages());
     let desktop_off = rememberMutableStateOf(|| hub().desktop_off());
     let recording = rememberMutableStateOf(|| hub().recording());
+    let screenshot = rememberMutableStateOf(|| hub().screenshot());
     let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
     let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
     LaunchedEffect((), async move |_| {
         let mut seen = hub().recording_changes();
+        let mut seen_shot = hub().screenshot_changes();
         let mut cutout_gen = crate::cutout::cutouts().generation();
         loop {
             let now = displays().menu_view();
@@ -540,6 +542,11 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
             if changes != seen {
                 seen = changes;
                 recording.set(hub().recording());
+            }
+            let shot_changes = hub().screenshot_changes();
+            if shot_changes != seen_shot {
+                seen_shot = shot_changes;
+                screenshot.set(hub().screenshot());
             }
             let next_cutout_gen = crate::cutout::cutouts().generation();
             if next_cutout_gen != cutout_gen {
@@ -563,6 +570,7 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
     let enabling_desktop = is_enabling_desktop(pending.enabling_desktop.get(), is_desktop_off, &displays_view);
     let listed = pages.get();
     let recorded = recording.get();
+    let shot = screenshot.get();
     let cutouts_now = cutout_list.get();
     let note_now = cutout_note.get();
     let input = MenuInput {
@@ -575,6 +583,7 @@ pub fn Menu(state: HandState, console_open: bool, frame: HandFrame) {
         pages: &listed,
         costs: true,
         recording: recorded.as_ref(),
+        screenshot: shot.as_ref(),
         shapes: state.shapes.get(),
         cutouts: &cutouts_now,
         cutout_notice: note_now.as_deref(),
@@ -752,6 +761,13 @@ pub(crate) fn perform(action: MenuAction, state: HandState, pending: Option<Menu
             None => {
                 log::info!("the hand menu toggles the recording");
                 hub().toggle_recording();
+            }
+        },
+        MenuAction::TakeScreenshot => match crate::record_gem::screenshot_blocked(hub().screenshot().as_ref()) {
+            Some(why) => log::info!("the hand menu cannot take a screenshot: {why}"),
+            None => {
+                log::info!("the hand menu takes a headset screenshot");
+                hub().take_screenshot();
             }
         },
         MenuAction::OpenPage(index) => {

@@ -594,6 +594,8 @@ pub struct Model {
     /// The recording of what the headset shows (see recorder.rs), and how long the running one runs
     pub recording: crate::recorder::View,
     pub recording_seconds: u64,
+    /// The headset screenshoter state (see recorder.rs)
+    pub screenshot: crate::recorder::ScreenshotView,
 }
 
 impl Model {
@@ -998,6 +1000,15 @@ pub fn tell_host_recording(state: &Value) {
     let mut input = HOST_INPUT.lock().unwrap();
     if let Some(input) = input.as_mut() {
         input.write_all(format!("recording {state}\n").as_bytes()).and_then(|()| input.flush()).ok();
+    }
+}
+
+/// Tells the running host the state of the headset screenshoter, which it passes to the headset
+/// (`HostMsg::Screenshot`, see recorder.rs).
+pub fn tell_host_screenshot(state: &Value) {
+    let mut input = HOST_INPUT.lock().unwrap();
+    if let Some(input) = input.as_mut() {
+        input.write_all(format!("screenshot {state}\n").as_bytes()).and_then(|()| input.flush()).ok();
     }
 }
 

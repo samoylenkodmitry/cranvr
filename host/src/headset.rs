@@ -260,6 +260,10 @@ pub trait Headset: Send + Sync {
     /// now and at each new connection.
     fn set_recording(&self, _state: cranvr_proto::message::Recording) {}
 
+    /// The state of the app's headset screenshoter. The link sends it to the headset now and at
+    /// each new connection.
+    fn set_screenshot(&self, _state: cranvr_proto::message::Screenshot) {}
+
     /// What the game shows between its scenes (`game_screen.rs`), or `None` while it shows nothing.
     /// The link sends it to the headset now and at a new connection while a screen shows.
     fn set_game_screen(&self, _screen: Option<cranvr_proto::message::GameScreen>) {}

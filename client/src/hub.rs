@@ -24,7 +24,7 @@ use cranvr_common::controls::{Action as ControlAction, Control, Controls, Hand, 
 use cranvr_common::foveation::{Foveation, FoveationConfig};
 use cranvr_proto::{
     clock::now_ns,
-    message::{Focus, FoveationParams, GameScreen, Input, Recording},
+    message::{Focus, FoveationParams, GameScreen, Input, Recording, Screenshot},
     wire::{Fov, Nanos, Pose},
 };
 use std::{
@@ -399,6 +399,8 @@ pub struct Hub {
     settings_loaded: AtomicBool,
     /// The Mac's state of its recording of what the headset shows (see `record_gem.rs`)
     recording: Mutex<RecordingSlot>,
+    /// The Mac's state of its headset screenshoter (see `record_gem.rs`)
+    screenshot: Mutex<ScreenshotSlot>,
     /// What the game shows between its scenes (see `game_screen.rs`)
     game_screen: Mutex<GameScreenSlot>,
     /// The headset asked the Mac to enable Desktop view, so display 1 should show on arrival
@@ -418,6 +420,14 @@ struct GameScreenSlot {
 struct RecordingSlot {
     link: u64,
     state: Recording,
+    changes: u64,
+}
+
+/// The state of the Mac's headset screenshoter, the connection that sent it and a count of its changes
+#[derive(Default)]
+struct ScreenshotSlot {
+    link: u64,
+    state: Screenshot,
     changes: u64,
 }
 
@@ -470,6 +480,7 @@ impl Hub {
             told_choices: AtomicU64::new(0),
             settings_loaded: AtomicBool::new(false),
             recording: Mutex::new(RecordingSlot::default()),
+            screenshot: Mutex::new(ScreenshotSlot::default()),
             game_screen: Mutex::new(GameScreenSlot::default()),
             show_desktop_pending: AtomicBool::new(false),
         }
@@ -868,6 +879,18 @@ impl Hub {
         slot.changes += 1;
     }
 
+    /// The Mac's state of its headset screenshoter (`HostMsg::Screenshot`).
+    pub(crate) fn set_screenshot(&self, id: u64, state: Screenshot) {
+        if self.current.load(Ordering::Acquire) != id {
+            return;
+        }
+        log::info!("the Mac's screenshoter: capturing {}, blocked {:?}, note {:?}", state.capturing, state.blocked, state.note);
+        let mut slot = self.screenshot.lock().unwrap();
+        slot.link = id;
+        slot.state = state;
+        slot.changes += 1;
+    }
+
     /// What the game shows between its scenes (`HostMsg::GameScreen`).
     pub(crate) fn set_game_screen(&self, id: u64, screen: Option<GameScreen>) {
         if self.current.load(Ordering::Acquire) != id {
@@ -921,6 +944,23 @@ impl Hub {
     /// Asks the Mac to start a recording of what the headset shows, or to stop the one that runs.
     pub fn toggle_recording(&self) {
         self.send_request(&cranvr_common::menu::Request::Run { id: "recording.toggle".into(), subject: None });
+    }
+
+    /// A count that changes with the screenshoter's state and with the link.
+    pub fn screenshot_changes(&self) -> (u64, u64) {
+        (self.screenshot.lock().unwrap().changes, self.current.load(Ordering::Acquire))
+    }
+
+    /// The Mac's state of its headset screenshoter, while the link that sent it runs.
+    pub fn screenshot(&self) -> Option<Screenshot> {
+        let current = self.current.load(Ordering::Acquire);
+        let slot = self.screenshot.lock().unwrap();
+        (current != 0 && slot.link == current).then(|| slot.state.clone())
+    }
+
+    /// Asks the Mac to take a screenshot of what the headset shows.
+    pub fn take_screenshot(&self) {
+        self.send_request(&cranvr_common::menu::Request::Run { id: "screenshot.take".into(), subject: None });
     }
 
     /// The Mac asks to open the hand menu (`HostMsg::OpenMenu`). The UI opens it with its next look.
