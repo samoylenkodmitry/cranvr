@@ -53,7 +53,8 @@ android {
         // The phone's APK has its own id, so it installs beside the Quest's.
         applicationId = if (phone) "dev.cranvr.client.phone" else "dev.cranvr.client"
         minSdk = 24
-        targetSdk = 36
+        // Meta Horizon Store requires targetSdk <= 34 for Quest builds.
+        targetSdk = if (phone) 36 else 34
         // A store takes an upload only with a higher version code than the last one
         versionCode = providers.gradleProperty("cranvrVersionCode").map { it.toInt() }.orElse(1).get()
         versionName = providers.gradleProperty("cranvrVersionName").orElse("0.1.0").get()
