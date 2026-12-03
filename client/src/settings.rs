@@ -179,6 +179,12 @@ pub fn connect_on_launch() -> bool {
     launch::args().boolean("connect").unwrap_or(false)
 }
 
+/// Whether a normal launch may auto-connect to a paired Mac behind the USB cable (issue #80).
+/// An explicit `--connect=true` connects via `connect_on_launch`; `--connect=false` disables both.
+pub fn auto_connect_usb() -> bool {
+    launch::args().boolean("connect").is_none()
+}
+
 /// Whether the launch asks for the console open and kept open, with `--console` or the extra
 /// `console` true, or closed until a press opens it, with the extra `console` false. A headset on a
 /// desk has no controller that could hold the menu button, and a capture of the hand menu needs the

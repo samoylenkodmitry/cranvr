@@ -610,7 +610,11 @@ fn ScreenshotButton(model: MutableState<Model>) {
 fn RecordingNotes(model: MutableState<Model>) {
     let (recording, screenshot, saved) = model.with(|m| (m.recording.clone(), m.screenshot.clone(), m.saved.clone()));
     let idle = !recording.running() && !recording.saving;
-    if let Some(why) = recording.blocked.filter(|_| idle) {
+    let rec_blocked = recording.blocked.filter(|_| idle);
+    if let Some(why) = &rec_blocked {
+        Hint(why.clone());
+    }
+    if let Some(why) = screenshot.blocked.filter(|why| !screenshot.capturing && !same_block_reason(rec_blocked.as_deref(), why)) {
         Hint(why);
     }
     if let Some(note) = recording.note.filter(|note| !note.starts_with("Saved")) {
@@ -629,6 +633,14 @@ fn RecordingNotes(model: MutableState<Model>) {
             });
         });
     }
+}
+
+fn same_block_reason(recording: Option<&str>, screenshot: &str) -> bool {
+    let Some(recording) = recording else {
+        return false;
+    };
+    recording == screenshot
+        || (recording.contains("USB cable with USB debugging") && screenshot.contains("USB cable with USB debugging"))
 }
 
 /// What the user does to connect the cranvr client: open it on the headset. The headset finds this

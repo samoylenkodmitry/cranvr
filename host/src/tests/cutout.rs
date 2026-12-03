@@ -113,6 +113,31 @@ fn save_png_writes_valid_file_atomically() {
     assert!(path.exists());
     let disk = std::fs::read(&path).expect("read saved png");
     assert_eq!(disk, out.png);
+    // Saving another cutout with the same id in the same second picks a fresh suffix instead of overwriting.
+    let second = save_png(&dir, 7, &out.png).expect("second save_png");
+    assert!(second.exists());
+    assert_ne!(path, second);
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&second);
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn cut_with_budget_fits_high_entropy_image_inside_wire_limit() {
+    let (w, h) = (320u32, 180u32);
+    let full = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    // Deterministic pseudo-random pixels resist PNG compression so Fast output exceeds the small test cap.
+    let sampler = |x: u32, y: u32| {
+        let mut s = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B);
+        s ^= s >> 13;
+        s = s.wrapping_mul(0xC2B2_AE35);
+        [(s & 0xff) as u8, ((s >> 8) & 0xff) as u8, ((s >> 16) & 0xff) as u8]
+    };
+    let uncapped = cut_with_budget(w, h, &full, MAX_CUTOUT_PNG_BYTES, sampler).expect("uncapped");
+    let cap = uncapped.png.len() / 2;
+    let capped = cut_with_budget(w, h, &full, cap, sampler).expect("capped cutout fits budget");
+    assert!(capped.png.len() <= cap, "png len {} > cap {cap}", capped.png.len());
+    let (pw, ph, _) = decode_png(&capped.png);
+    assert_eq!([pw, ph], capped.size_px);
+    assert!((pw as f32 / ph as f32 - 16.0 / 9.0).abs() < 0.05);
 }

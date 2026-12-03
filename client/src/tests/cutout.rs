@@ -95,16 +95,54 @@ fn cutout_store_round_trip_decodes_png_and_manages_lifecycle() {
     assert_eq!(store.visible_ids(), vec![req.id]);
     let piece = store.piece(req.id).expect("decoded cutout piece");
     assert_eq!(piece.size_px, [4, 2]);
-    assert!((piece.initial_width - 0.6).abs() < 1e-5);
+    assert!((piece.width - 0.6).abs() < 1e-5);
     assert!(store.notice().unwrap_or_default().contains("cranvr-cutout-1.png"));
+    assert_eq!(store.notice_for_stream(1).map(|n| n.stream), Some(Some(1)));
+    assert!(store.notice_for_stream(2).is_none());
 
+    // Moved pose and resized width persist across Hide -> Show.
+    let moved = Pose::at([0.4, 0.3, -0.8]);
+    store.update_placement(req.id, moved, 1.15);
     store.toggle_visible(req.id);
     assert!(store.visible_ids().is_empty());
     store.toggle_visible(req.id);
     assert_eq!(store.visible_ids(), vec![req.id]);
+    let restored = store.piece(req.id).expect("restored cutout piece");
+    assert_eq!(restored.pose, moved);
+    assert!((restored.width - 1.15).abs() < 1e-5);
+
+    // Entering a game hides room cutouts and cancels active selection; leaving restores room cutouts.
+    store.start_selecting(1);
+    store.set_in_game(true);
+    assert_eq!(store.selecting_stream(), None);
+    assert!(store.visible_ids().is_empty());
+    store.toggle_visible(req.id);
+    assert_eq!(store.visible_ids(), vec![req.id]);
+    store.set_in_game(false);
+    assert_eq!(store.visible_ids(), vec![req.id]);
 
     store.remove(req.id);
     assert!(store.piece(req.id).is_none());
+}
+
+#[test]
+fn cutout_store_cancels_only_matching_stream_and_clears_pending_on_disconnect() {
+    let store = CutoutStore::new();
+    store.start_selecting(2);
+    store.cancel_selecting_for(1);
+    assert_eq!(store.selecting_stream(), Some(2));
+    store.cancel_selecting_for(2);
+    assert_eq!(store.selecting_stream(), None);
+
+    let sel = FinishedSelection {
+        polygon_uv: vec![[0.1, 0.1], [0.5, 0.1], [0.5, 0.5]],
+        bounds_uv: [0.1, 0.1, 0.5, 0.5],
+    };
+    let _req = store.prepare_request(1, sel, Pose::IDENTITY, 0.5);
+    assert_eq!(store.notice_for_stream(1).map(|n| n.text), Some("Cutting screenshot...".to_string()));
+    store.on_disconnect();
+    let lost = store.notice_for_stream(1).expect("disconnect notice");
+    assert!(lost.text.contains("Connection lost"), "{lost:?}");
 }
 
 #[test]

@@ -11,7 +11,7 @@ use cranpose::prelude::ImageBitmap;
 use cranpose_xr::Pose;
 use cranvr_proto::message::{CutoutImage, CutoutRequest, MAX_CUTOUT_POINTS};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Mutex, OnceLock,
@@ -319,8 +319,8 @@ pub struct CutoutPiece {
     pub bitmap: ImageBitmap,
     pub size_px: [u32; 2],
     pub aspect: f32,
-    pub initial_pose: Pose,
-    pub initial_width: f32,
+    pub pose: Pose,
+    pub width: f32,
     pub saved_path: Option<String>,
     pub visible: bool,
 }
@@ -334,8 +334,19 @@ pub struct CutoutSummary {
     pub saved_name: Option<String>,
 }
 
+/// A status notice produced by a cutout action, tagged with a monotonic id and the display stream
+/// that started it so that display's under-display pyramid can show the toast without opening the
+/// hand menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutoutNotice {
+    pub id: u32,
+    pub stream: Option<u8>,
+    pub text: String,
+}
+
 #[derive(Clone, Copy)]
-struct SpawnHint {
+struct PendingCutout {
+    stream: u8,
     pose: Pose,
     width_m: f32,
 }
@@ -343,9 +354,27 @@ struct SpawnHint {
 #[derive(Default)]
 struct StoreInner {
     selecting_stream: Option<u8>,
-    pending: HashMap<u32, SpawnHint>,
+    pending: HashMap<u32, PendingCutout>,
     pieces: Vec<CutoutPiece>,
-    notice: Option<String>,
+    in_game: bool,
+    game_visible: BTreeSet<u32>,
+    notice: Option<CutoutNotice>,
+    next_notice_id: u32,
+}
+
+impl StoreInner {
+    fn set_notice(&mut self, stream: Option<u8>, text: String) {
+        self.next_notice_id = self.next_notice_id.wrapping_add(1).max(1);
+        self.notice = Some(CutoutNotice { id: self.next_notice_id, stream, text });
+    }
+
+    fn is_piece_visible(&self, piece: &CutoutPiece) -> bool {
+        if self.in_game {
+            self.game_visible.contains(&piece.id)
+        } else {
+            piece.visible
+        }
+    }
 }
 
 /// Thread-safe session registry of active cutout selection mode and floating VR cutout pieces.
@@ -396,6 +425,48 @@ impl CutoutStore {
         }
     }
 
+    /// Leaves cutout selection mode only if `stream` is currently selecting.
+    pub fn cancel_selecting_for(&self, stream: u8) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.selecting_stream == Some(stream) {
+            inner.selecting_stream = None;
+            drop(inner);
+            self.bump();
+        }
+    }
+
+    /// Switches between room visibility and in-game visibility, matching [`crate::panel_layout::Layout`].
+    /// Entering a game starts with zero shown cutouts and cancels any active selection overlay.
+    pub fn set_in_game(&self, in_game: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.in_game == in_game {
+            return;
+        }
+        inner.in_game = in_game;
+        inner.game_visible.clear();
+        if in_game {
+            inner.selecting_stream = None;
+        }
+        drop(inner);
+        self.bump();
+    }
+
+    /// Clears active selection mode and any in-flight cutout requests when the host link ends.
+    pub fn on_disconnect(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let had_selection = inner.selecting_stream.take().is_some();
+        let pending_stream = inner.pending.values().next().map(|p| p.stream);
+        let had_pending = !inner.pending.is_empty();
+        inner.pending.clear();
+        if had_pending {
+            inner.set_notice(pending_stream, "Connection lost before cutout finished.".to_string());
+        }
+        if had_selection || had_pending {
+            drop(inner);
+            self.bump();
+        }
+    }
+
     /// Which display stream is currently in cutout selection mode, if any.
     pub fn selecting_stream(&self) -> Option<u8> {
         self.inner.lock().unwrap().selecting_stream
@@ -407,8 +478,8 @@ impl CutoutStore {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.selecting_stream = None;
-            inner.pending.insert(id, SpawnHint { pose: spawn_pose, width_m: spawn_width });
-            inner.notice = Some("Cutting screenshot...".to_string());
+            inner.pending.insert(id, PendingCutout { stream, pose: spawn_pose, width_m: spawn_width });
+            inner.set_notice(Some(stream), "Cutting screenshot...".to_string());
         }
         self.bump();
         CutoutRequest { id, stream, polygon_uv: selection.polygon_uv }
@@ -417,10 +488,11 @@ impl CutoutStore {
     /// Processes the host's cutout PNG response, decoding it into a floating VR piece.
     pub fn on_image(&self, image: CutoutImage) {
         let hint = self.inner.lock().unwrap().pending.remove(&image.id);
+        let stream = hint.map(|h| h.stream);
         if let Some(err) = image.error {
             log::warn!("cutout {} failed: {err}", image.id);
             let mut inner = self.inner.lock().unwrap();
-            inner.notice = Some(err);
+            inner.set_notice(stream, err);
             drop(inner);
             self.bump();
             return;
@@ -431,14 +503,14 @@ impl CutoutStore {
             Err(e) => {
                 log::warn!("cutout {} decode failed: {e}", image.id);
                 let mut inner = self.inner.lock().unwrap();
-                inner.notice = Some(e);
+                inner.set_notice(stream, e);
                 drop(inner);
                 self.bump();
                 return;
             }
         };
         let aspect = (size_px[0].max(1) as f32) / (size_px[1].max(1) as f32);
-        let (initial_pose, initial_width) = match hint {
+        let (pose, width) = match hint {
             Some(h) => (h.pose, h.width_m),
             None => (Pose::at([0.0, 0.0, -0.35]), 0.5),
         };
@@ -452,63 +524,94 @@ impl CutoutStore {
             bitmap,
             size_px,
             aspect,
-            initial_pose,
-            initial_width,
+            pose,
+            width,
             saved_path: image.saved_path,
             visible: true,
         };
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.pieces.len() >= MAX_CUTOUTS {
-                inner.pieces.remove(0);
+                let evicted = inner.pieces.remove(0);
+                inner.game_visible.remove(&evicted.id);
             }
+            let piece_id = piece.id;
             inner.pieces.push(piece);
-            inner.notice = saved_note.or_else(|| Some("Cutout placed in room.".to_string()));
+            if inner.in_game {
+                inner.game_visible.insert(piece_id);
+            }
+            inner.set_notice(stream, saved_note.unwrap_or_else(|| "Cutout placed in room.".to_string()));
         }
         log::info!("cutout {}: ready ({}x{} px)", image.id, size_px[0], size_px[1]);
         self.bump();
     }
 
+    /// Saves the moved pose and resized width of piece `id` so Hide/Show and Recenter preserve it.
+    pub fn update_placement(&self, id: u32, pose: Pose, width: f32) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(piece) = inner.pieces.iter_mut().find(|p| p.id == id) {
+            piece.pose = pose;
+            piece.width = width.clamp(CUTOUT_WIDTH_RANGE[0], CUTOUT_WIDTH_RANGE[1]);
+        }
+    }
+
     pub fn visible_ids(&self) -> Vec<u32> {
-        self.inner.lock().unwrap().pieces.iter().filter(|p| p.visible).map(|p| p.id).collect()
+        let inner = self.inner.lock().unwrap();
+        inner.pieces.iter().filter(|p| inner.is_piece_visible(p)).map(|p| p.id).collect()
     }
 
     pub fn piece(&self, id: u32) -> Option<CutoutPiece> {
-        self.inner.lock().unwrap().pieces.iter().find(|p| p.id == id).cloned()
+        let inner = self.inner.lock().unwrap();
+        inner.pieces.iter().find(|p| p.id == id).map(|p| {
+            let mut out = p.clone();
+            out.visible = inner.is_piece_visible(p);
+            out
+        })
     }
 
     pub fn summaries(&self) -> Vec<CutoutSummary> {
-        self.inner
-            .lock()
-            .unwrap()
+        let inner = self.inner.lock().unwrap();
+        inner
             .pieces
             .iter()
             .map(|p| CutoutSummary {
                 id: p.id,
                 size_px: p.size_px,
-                visible: p.visible,
+                visible: inner.is_piece_visible(p),
                 saved_name: p.saved_path.as_deref().and_then(|s| s.rsplit('/').next()).map(str::to_string),
             })
             .collect()
     }
 
     pub fn notice(&self) -> Option<String> {
-        self.inner.lock().unwrap().notice.clone()
+        self.inner.lock().unwrap().notice.as_ref().map(|n| n.text.clone())
+    }
+
+    pub fn notice_for_stream(&self, stream: u8) -> Option<CutoutNotice> {
+        self.inner.lock().unwrap().notice.as_ref().filter(|n| n.stream == Some(stream)).cloned()
     }
 
     pub fn toggle_visible(&self, id: u32) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(piece) = inner.pieces.iter_mut().find(|p| p.id == id) {
-            piece.visible = !piece.visible;
-            drop(inner);
-            self.bump();
+        if !inner.pieces.iter().any(|p| p.id == id) {
+            return;
         }
+        if inner.in_game {
+            if !inner.game_visible.remove(&id) {
+                inner.game_visible.insert(id);
+            }
+        } else if let Some(piece) = inner.pieces.iter_mut().find(|p| p.id == id) {
+            piece.visible = !piece.visible;
+        }
+        drop(inner);
+        self.bump();
     }
 
     pub fn remove(&self, id: u32) {
         let mut inner = self.inner.lock().unwrap();
         let before = inner.pieces.len();
         inner.pieces.retain(|p| p.id != id);
+        inner.game_visible.remove(&id);
         if inner.pieces.len() != before {
             drop(inner);
             self.bump();
@@ -517,8 +620,9 @@ impl CutoutStore {
 
     pub fn clear_all(&self) {
         let mut inner = self.inner.lock().unwrap();
-        let changed = !inner.pieces.is_empty() || inner.selecting_stream.is_some();
+        let changed = !inner.pieces.is_empty() || inner.selecting_stream.is_some() || !inner.pending.is_empty();
         inner.pieces.clear();
+        inner.game_visible.clear();
         inner.pending.clear();
         inner.selecting_stream = None;
         inner.notice = None;

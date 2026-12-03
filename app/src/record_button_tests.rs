@@ -4,10 +4,11 @@
 use super::{RecordButton, RecordingNotes};
 use crate::{
     backend::{Model, Settings},
-    recorder::{View, TOGGLES},
+    recorder::{ScreenshotView, View, TOGGLES},
 };
 use cranpose::prelude::*;
 use cranpose_testing::robot::{RobotTestRule, TestRenderer};
+use serde_json::json;
 use std::{path::PathBuf, sync::atomic::Ordering, time::Instant};
 
 fn window(model: Model) -> RobotTestRule<TestRenderer> {
@@ -50,4 +51,31 @@ fn the_record_button_toggles_the_recording_and_shows_its_state() {
     let saved = Model { saved: Some((PathBuf::from("/Users/x/Movies/cranvr/cranvr-2026-11-27-140000.mp4"), Instant::now())), ..Default::default() };
     let texts = window(saved).get_all_text();
     assert!(texts.iter().any(|text| text == "Saved: cranvr-2026-11-27-140000.mp4") && texts.iter().any(|text| text == "Show in Finder"), "{texts:?}");
+}
+
+#[test]
+fn recording_notes_show_screenshot_block_and_host_saved_cutouts() {
+    // When both recording and screenshots lack the USB cable, show the hint once.
+    let both_usb = Model {
+        recording: View { blocked: Some("Recording needs the headset on the USB cable with USB debugging".into()), ..Default::default() },
+        screenshot: ScreenshotView { blocked: Some("Screenshots need the headset on the USB cable with USB debugging".into()), ..Default::default() },
+        ..Default::default()
+    };
+    let texts = window(both_usb).get_all_text();
+    assert!(texts.iter().any(|text| text.contains("Recording needs the headset on the USB cable")), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("Screenshots need the headset on the USB cable")), "{texts:?}");
+
+    // When only screenshots are blocked (for example Pictures disk space), show the screenshot reason.
+    let shot_only = Model {
+        screenshot: ScreenshotView { blocked: Some("The Mac has 20 MB free: a screenshot needs 50 MB".into()), ..Default::default() },
+        ..Default::default()
+    };
+    let texts = window(shot_only).get_all_text();
+    assert!(texts.iter().any(|text| text == "The Mac has 20 MB free: a screenshot needs 50 MB"), "{texts:?}");
+
+    // A host "saved" status line (such as a screen cutout PNG) surfaces Saved + Show in Finder.
+    let mut from_host = Model::default();
+    from_host.apply_status_for_test(&json!({"type": "saved", "path": "/tmp/cranvr-cutout-2026-12-03-031200-1.png"}));
+    let texts = window(from_host).get_all_text();
+    assert!(texts.iter().any(|text| text == "Saved: cranvr-cutout-2026-12-03-031200-1.png") && texts.iter().any(|text| text == "Show in Finder"), "{texts:?}");
 }

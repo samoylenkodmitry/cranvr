@@ -199,6 +199,7 @@ fn Client() {
             if current.in_game() != now.game_runs {
                 let mut next = current;
                 next.set_in_game(now.game_runs);
+                crate::cutout::cutouts().set_in_game(now.game_runs);
                 log::info!("{}: {} displays shown", if now.game_runs { "a game runs" } else { "no game runs" }, next.displays_shown().len());
                 layout.set(next);
             }
@@ -410,8 +411,10 @@ fn Client() {
                 }
                 // Floating transparent screen cutout pieces placed anywhere in VR. Hidden cutouts
                 // are omitted from `visible_cutouts` and compose nothing (zero layers, zero cost).
-                for piece_id in visible_cutouts.get() {
-                    key(piece_id, move || crate::cutout_panel::CutoutPiecePanel(piece_id));
+                if room_for_panels {
+                    for piece_id in visible_cutouts.get() {
+                        key(piece_id, move || crate::cutout_panel::CutoutPiecePanel(piece_id, panel_style));
+                    }
                 }
             });
         });

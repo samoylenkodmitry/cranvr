@@ -574,7 +574,9 @@ impl Displays {
                                     out.png.len() / 1024,
                                     path.display()
                                 );
-                                Some(path.to_string_lossy().into_owned())
+                                let path_str = path.to_string_lossy().into_owned();
+                                crate::status::emit(serde_json::json!({"type": "saved", "path": path_str}));
+                                Some(path_str)
                             }
                             Err(e) => {
                                 warn!("Native cutout {}: save failed: {e}", request.id);
@@ -602,7 +604,23 @@ impl Displays {
                         }
                     }
                 };
-                session.link.duplex.send_control(&HostMsg::ScreenCutout(result)).ok();
+                if let Err(e) = session.link.duplex.send_control(&HostMsg::ScreenCutout(result)) {
+                    warn!("Native cutout {}: send failed: {e}", request.id);
+                    if matches!(e, cranvr_proto::wire::Error::TooLarge(_)) {
+                        session
+                            .link
+                            .duplex
+                            .send_control(&HostMsg::ScreenCutout(CutoutImage {
+                                id: request.id,
+                                size_px: [0, 0],
+                                bounds_uv: [0.0; 4],
+                                png: Vec::new(),
+                                saved_path: None,
+                                error: Some("The cutout image exceeded the protocol size limit.".to_string()),
+                            }))
+                            .ok();
+                    }
+                }
             })
             .ok();
     }

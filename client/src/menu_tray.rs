@@ -91,10 +91,13 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
     let desktop_off = rememberMutableStateOf(|| hub().desktop_off());
     let recording = rememberMutableStateOf(|| hub().recording());
     let screenshot = rememberMutableStateOf(|| hub().screenshot());
-    // The menu looks at the displays, the pages and the recording only while it is open
+    let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
+    let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
+    // The menu looks at the displays, the pages, the recording and cutouts only while it is open
     LaunchedEffect(open, async move |_| {
         let mut seen = hub().recording_changes();
         let mut seen_shot = hub().screenshot_changes();
+        let mut cutout_gen = u64::MAX;
         while open {
             let changes = hub().recording_changes();
             if changes != seen {
@@ -105,6 +108,12 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
             if shot_changes != seen_shot {
                 seen_shot = shot_changes;
                 screenshot.set(hub().screenshot());
+            }
+            let next_cutout_gen = crate::cutout::cutouts().generation();
+            if next_cutout_gen != cutout_gen {
+                cutout_gen = next_cutout_gen;
+                cutout_list.set(crate::cutout::cutouts().summaries());
+                cutout_note.set(crate::cutout::cutouts().notice());
             }
             let now = displays().menu_view();
             if view.get_non_reactive() != now {
@@ -121,24 +130,10 @@ pub fn MenuTray(state: HandState, console_open: bool, frame: HandFrame, (open, l
             delay(MENU_POLL).await;
         }
     });
-    let cutout_list = rememberMutableStateOf(|| crate::cutout::cutouts().summaries());
-    let cutout_note = rememberMutableStateOf(|| crate::cutout::cutouts().notice());
     let pending = MenuPending {
         adding: rememberMutableStateOf(|| None::<Adding>),
         enabling_desktop: rememberMutableStateOf(|| None::<Instant>),
     };
-    LaunchedEffect((), async move |_| {
-        let mut cutout_gen = crate::cutout::cutouts().generation();
-        loop {
-            let next = crate::cutout::cutouts().generation();
-            if next != cutout_gen {
-                cutout_gen = next;
-                cutout_list.set(crate::cutout::cutouts().summaries());
-                cutout_note.set(crate::cutout::cutouts().notice());
-            }
-            delay(MENU_POLL).await;
-        }
-    });
     let layout = state.layout.get();
     let wishes = crate::displays::wishes_of(&layout);
     let displays_view = view.get();
