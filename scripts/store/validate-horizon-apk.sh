@@ -47,23 +47,23 @@ if (( size_bytes <= 0 || size_bytes >= max_bytes )); then
 fi
 
 badging=$("${aapt2}" dump badging "${target}")
-if ! print -r -- "${badging}" | grep -q "package: name='${expected_pkg}'"; then
+if ! grep -Fq "package: name='${expected_pkg}'" <<< "${badging}"; then
     print -u2 "FAIL: package name is not ${expected_pkg}"
     exit 1
 fi
-vcode=$(print -r -- "${badging}" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
-vname=$(print -r -- "${badging}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+vcode=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "${badging}" | head -1)
+vname=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "${badging}" | head -1)
 if [[ -z ${vcode} || ${vcode} -le 0 || -z ${vname} ]]; then
     print -u2 "FAIL: invalid versionCode='${vcode}' or versionName='${vname}'"
     exit 1
 fi
 
 manifest=$("${aapt2}" dump xmltree "${target}" --file AndroidManifest.xml)
-if print -r -- "${manifest}" | grep -q "android:debuggable.*=0xffffffff"; then
+if grep -Eq "android:debuggable.*=0xffffffff" <<< "${manifest}"; then
     print -u2 "FAIL: android:debuggable is true in release APK"
     exit 1
 fi
-if ! print -r -- "${manifest}" | grep -q "android:icon"; then
+if ! grep -Fq "android:icon" <<< "${manifest}"; then
     print -u2 "FAIL: android:icon is missing from manifest"
     exit 1
 fi
@@ -75,15 +75,15 @@ if [[ ${abis} != "arm64-v8a" ]]; then
 fi
 
 if (( ! phone )); then
-    if ! print -r -- "${manifest}" | grep -q "org.khronos.openxr.intent.category.IMMERSIVE_HMD"; then
+    if ! grep -Fq "org.khronos.openxr.intent.category.IMMERSIVE_HMD" <<< "${manifest}"; then
         print -u2 "FAIL: headset APK is missing IMMERSIVE_HMD category"
         exit 1
     fi
 fi
 
 if (( require_entitlement )); then
-    if ! print -r -- "${manifest}" | grep -q "com.oculus.ossplash\|meta_app_id\|com.meta.horizon\|com.oculus.app_id\|cranpose.meta_app_id"; then
-        print -u2 "FAIL: Horizon store build is missing Meta entitlement app ID metadata in AndroidManifest.xml"
+    if ! grep -Fq "com.meta.horizon.platform.ovr.OCULUS_APP_ID" <<< "${manifest}"; then
+        print -u2 "FAIL: Horizon store build is missing com.meta.horizon.platform.ovr.OCULUS_APP_ID in AndroidManifest.xml"
         exit 1
     fi
 fi
@@ -93,7 +93,7 @@ if [[ -x ${apksigner} ]]; then
         print -u2 "FAIL: apksigner verify failed:\n${verify_out}"
         exit 1
     }
-    if print -r -- "${verify_out}" | grep -q "CN=Android Debug"; then
+    if grep -Fq "CN=Android Debug" <<< "${verify_out}"; then
         print "WARN: APK is signed with a debug key (fine for local dev, use CRANVR_KEYSTORE for store upload)"
     fi
 fi
