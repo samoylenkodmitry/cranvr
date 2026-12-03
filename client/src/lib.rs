@@ -38,6 +38,7 @@ mod hologram_ui;
 mod hover;
 mod keyboard_panel;
 mod mac_keyboard;
+mod media_sync;
 mod menu_hint;
 mod menu_model;
 mod menu_place;
@@ -52,6 +53,7 @@ mod panel_layout;
 mod phone;
 mod place;
 mod record_gem;
+mod screen_capture;
 #[cfg(all(feature = "scripted-hand", target_os = "android"))]
 mod scripted;
 mod settings;

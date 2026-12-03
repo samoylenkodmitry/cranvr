@@ -324,6 +324,8 @@ fn caps(tcp: bool, quest_view: bool, microphone: bool) -> ClientCaps {
         // The probe's TCP media stands for `adb reverse` over the cable
         cable: tcp,
         microphone,
+        screen_capture: false,
+        media_sync: false,
     }
 }
 

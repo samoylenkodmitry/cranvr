@@ -97,7 +97,7 @@ fn the_settings_tab_holds_the_connection_the_stream_the_sound_the_headset_and_th
     });
     let texts = robot.get_all_text();
     let pages = pages::pages(&settings, &model);
-    for id in [pages::CONNECTION, pages::STREAM, pages::SOUND, pages::HEADSET, pages::MAC] {
+    for id in [pages::CONNECTION, pages::STREAM, pages::RECORDING, pages::SOUND, pages::HEADSET, pages::MAC] {
         let page = pages.iter().find(|page| page.id == id).unwrap();
         for item in &page.items {
             for words in words_of(item) {

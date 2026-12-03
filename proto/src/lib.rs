@@ -95,7 +95,11 @@ pub use wire::{Error, Nanos};
 /// [`message::HostMsg::ScreenCutout`]).
 ///
 /// Version 23 adds headset screenshot state ([`message::HostMsg::Screenshot`]).
-pub const PROTOCOL_VERSION: u16 = 23;
+///
+/// Version 24 adds non-ADB client capture commands and file streaming
+/// ([`message::HostMsg::ClientCapture`], [`message::ClientMsg::ClientCapture`],
+/// `ClientCaps::screen_capture`, and `ClientCaps::media_sync`).
+pub const PROTOCOL_VERSION: u16 = 24;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

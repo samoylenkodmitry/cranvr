@@ -95,7 +95,14 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
             Effect::RunProgram(path) => backend::choose(backend::Chosen::Run(path)),
             Effect::WatchLog => model.log_until = Some(Instant::now() + crate::pages::LOG_TIME),
             Effect::ToggleRecording => crate::recorder::toggle(settings.recording_microphone),
+            Effect::StartCropRecording { stream, bounds_uv } => {
+                crate::recorder::start_crop(stream, bounds_uv, settings.recording_microphone);
+            }
             Effect::TakeScreenshot => crate::recorder::take_screenshot(),
+            Effect::SetCaptureConfig(source, sync) => {
+                crate::recorder::configure(source, sync);
+                let _ = backend::tell_host_client_capture(&serde_json::json!({"SetAutoSync": sync}));
+            }
             Effect::ForgetPairing(key) => backend::forget_pairing(&key),
             Effect::SetHeadsetCounters(on) => {
                 backend::set_headset_counters(on);
@@ -150,6 +157,7 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
     model.settings_problem = backend::settings_problem();
     model.settings_broken = backend::settings_broken();
     crate::recorder::start_thread();
+    crate::recorder::configure(settings.capture_source, settings.sync_headset_captures);
     model.recording = crate::recorder::view();
     model.recording_seconds = model.recording.since.map_or(0, |since| since.elapsed().as_secs());
     model.screenshot = crate::recorder::screenshot_view();

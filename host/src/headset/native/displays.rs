@@ -872,6 +872,28 @@ fn manage(displays: &Displays, session: &Session) {
     }
 }
 
+impl crate::mac_capture::DisplayLookup for Displays {
+    fn display_for_stream(&self, stream: u8) -> Option<crate::mac_capture::DisplaySource> {
+        let slots = self.slots.lock().unwrap();
+        slots.iter().find(|s| s.desktop.stream() == stream).map(|s| crate::mac_capture::DisplaySource {
+            display_id: s.display_id,
+            latest_frame: s.desktop.latest_frame(),
+        })
+    }
+
+    fn active_display(&self) -> Option<(u8, crate::mac_capture::DisplaySource)> {
+        let slots = self.slots.lock().unwrap();
+        let chosen = slots.iter().find(|s| s.desktop.is_running()).or_else(|| slots.first())?;
+        Some((
+            chosen.desktop.stream(),
+            crate::mac_capture::DisplaySource {
+                display_id: chosen.display_id,
+                latest_frame: chosen.desktop.latest_frame(),
+            },
+        ))
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/native_displays.rs"]
 mod tests;

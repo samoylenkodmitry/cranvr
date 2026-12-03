@@ -38,7 +38,7 @@
 //! state to the headset (`recording JSON` on its input, `HostMsg::Recording`). A recording stops by
 //! itself when the Mac's free disk falls under 5 GB.
 
-use crate::backend::{self, config_dir};
+use crate::backend::{self, config_dir, CaptureSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -195,6 +195,8 @@ pub(crate) fn mp4_writing(header: &[u8]) -> bool {
 pub(crate) trait Sound: Send {
     /// The headset's recorder answered that it started
     fn mark_start(&mut self);
+    /// Stamps the exact `mach_continuous_time` (ns) of the first video frame for frame-accurate muxing.
+    fn set_first_frame(&mut self, _ns: u64) {}
     /// Ends the sound's recording, which then writes its files, and waits up to `limit`
     fn end(&mut self, limit: Duration);
     /// The messages of the sound's process for the user since the last call
@@ -227,6 +229,22 @@ pub(crate) trait Device {
     /// numbers. The numbers say `checked` when the file passed its check.
     fn make_final(&self, video: &Path, dir: &Path, out: &Path) -> Result<Value, String>;
     fn wait(&self, time: Duration);
+    /// Triggers a direct Mac-side PNG screenshot via the running `cranvr-host`.
+    fn mac_screenshot(&self, _out: &Path, _crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+        Err("Mac screenshot is unavailable.".into())
+    }
+    /// Starts a direct Mac-side HEVC MP4 recording via the running `cranvr-host`.
+    fn mac_record_start(&self, _out: &Path, _crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+        Err("Mac recording is unavailable.".into())
+    }
+    /// Stops an active direct Mac-side HEVC MP4 recording via the running `cranvr-host`.
+    fn mac_record_stop(&self) -> Result<(), String> {
+        Err("Mac recording stop is unavailable.".into())
+    }
+    /// Sends a non-ADB client capture command (`HostMsg::ClientCapture`) via the running `cranvr-host`.
+    fn send_client_capture(&self, _cmd: &Value) -> Result<(), String> {
+        Err("Headset screen share is unavailable.".into())
+    }
 }
 
 /// Where the state, the log lines and the saved files go: the window, the headset and
@@ -299,8 +317,43 @@ enum Unsaved {
     Never(String),
 }
 
+/// Live host and headset capabilities visible to the recorder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostState {
+    pub host_running: bool,
+    pub headset_connected: bool,
+    pub headset_screen_capture: bool,
+    pub headset_media_sync: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectiveMode {
+    HeadsetAdb,
+    HeadsetScreenShare,
+    Mac,
+}
+
+/// A recording that runs through any supported capture backend.
+enum Active {
+    Adb(Running),
+    Mac {
+        dir: PathBuf,
+        raw_video: PathBuf,
+        name: String,
+        sound: Box<dyn Sound>,
+        stopping: bool,
+    },
+    ScreenShare {
+        dir: PathBuf,
+        name: String,
+        sound: Box<dyn Sound>,
+        confirmed: bool,
+        stopping: bool,
+    },
+}
+
 /// The recordings and headset screenshots of one Mac: the recording that runs and those that wait
-/// to be saved, plus one-shot headset photo capture.
+/// to be saved, plus one-shot screenshot capture across all capture sources.
 pub(crate) struct Recorder<D: Device, O: Out> {
     device: D,
     out: O,
@@ -310,7 +363,15 @@ pub(crate) struct Recorder<D: Device, O: Out> {
     pictures: PathBuf,
     view: View,
     screenshot: ScreenshotView,
-    running: Option<Running>,
+    active: Option<Active>,
+    /// User-selected capture source (`Auto`, `HeadsetAdb`, `HeadsetScreenShare`, or `Mac`)
+    capture_source: CaptureSource,
+    /// Whether native Quest captures auto-sync via `MediaStore`
+    sync_headset_captures: bool,
+    /// Current host and headset link state
+    host: HostState,
+    /// When an asynchronous Mac or Screen share screenshot began
+    pending_async_shot: Option<Instant>,
     /// Headset serials that already received `cranvr-quest-recorder.jar` in this session
     prepared: std::collections::HashSet<String>,
 }
@@ -324,8 +385,82 @@ impl<D: Device, O: Out> Recorder<D, O> {
             pictures,
             view: View::default(),
             screenshot: ScreenshotView::default(),
-            running: None,
+            active: None,
+            capture_source: CaptureSource::Auto,
+            sync_headset_captures: false,
+            host: HostState::default(),
+            pending_async_shot: None,
             prepared: std::collections::HashSet::new(),
+        }
+    }
+
+    pub fn set_config(&mut self, source: CaptureSource, sync_headset_captures: bool) {
+        if self.capture_source != source || self.sync_headset_captures != sync_headset_captures {
+            self.capture_source = source;
+            self.sync_headset_captures = sync_headset_captures;
+            self.look();
+        }
+    }
+
+    pub fn set_host_state(&mut self, state: HostState) {
+        let prev = self.host;
+        self.host = state;
+        if !state.host_running {
+            self.abort_host_driven("The host stopped before the capture finished.");
+        } else if prev.headset_connected && !state.headset_connected {
+            if matches!(self.active, Some(Active::ScreenShare { .. })) {
+                self.abort_active_non_adb("The headset disconnected before the screen share recording finished.");
+            }
+            if self.pending_async_shot.is_some() && self.capture_source == CaptureSource::HeadsetScreenShare {
+                self.pending_async_shot = None;
+                self.change_screenshot(|v| v.capturing = false);
+                self.screenshot_note("The headset disconnected before the screenshot finished.");
+            }
+        }
+        if prev != state {
+            self.look();
+        }
+    }
+
+    fn abort_host_driven(&mut self, reason: &str) {
+        if matches!(self.active, Some(Active::Mac { .. } | Active::ScreenShare { .. })) {
+            self.abort_active_non_adb(reason);
+        }
+        if self.pending_async_shot.take().is_some() {
+            self.change_screenshot(|v| v.capturing = false);
+            self.screenshot_note(reason);
+        }
+    }
+
+    fn abort_active_non_adb(&mut self, reason: &str) {
+        match self.active.take() {
+            Some(Active::Mac { dir, mut sound, .. }) | Some(Active::ScreenShare { dir, mut sound, .. }) => {
+                sound.end(Duration::from_secs(2));
+                remove_parts(&dir);
+                self.change(|v| {
+                    v.since = None;
+                    v.saving = false;
+                });
+                self.note(reason);
+            }
+            other => self.active = other,
+        }
+    }
+
+    fn resolve_mode(&self, headsets: &Result<Vec<String>, String>) -> EffectiveMode {
+        match self.capture_source {
+            CaptureSource::HeadsetAdb => EffectiveMode::HeadsetAdb,
+            CaptureSource::HeadsetScreenShare => EffectiveMode::HeadsetScreenShare,
+            CaptureSource::Mac => EffectiveMode::Mac,
+            CaptureSource::Auto => {
+                if headsets.as_ref().is_ok_and(|serials| !serials.is_empty()) {
+                    EffectiveMode::HeadsetAdb
+                } else if self.host.host_running {
+                    EffectiveMode::Mac
+                } else {
+                    EffectiveMode::HeadsetAdb
+                }
+            }
         }
     }
 
@@ -414,33 +549,73 @@ impl<D: Device, O: Out> Recorder<D, O> {
     /// A look every 2 s: the cable, the disk, the sound's messages, and the recordings that wait to
     /// be saved.
     pub fn look(&mut self) {
+        if let Some(started) = self.pending_async_shot {
+            if started.elapsed() > Duration::from_secs(20) {
+                self.pending_async_shot = None;
+                self.change_screenshot(|view| view.capturing = false);
+                self.screenshot_note("The screenshot timed out.");
+            }
+        }
         let headsets = self.device.headsets();
         let shot_blocked = self.blocked_screenshot(&headsets);
         self.change_screenshot(|view| view.blocked = shot_blocked);
-        if let Some(running) = self.running.as_mut() {
-            let messages = running.sound.messages();
-            // adb that gives no answer says nothing of the cable
-            let on_cable = headsets.as_ref().ok().map(|serials| serials.contains(&running.journal.serial));
-            running.missing = match on_cable {
-                Some(false) => running.missing + 1,
-                Some(true) => 0,
-                None => running.missing,
-            };
-            let (missing, cable_out) = (running.missing, running.cable_out);
-            for message in messages {
-                self.note(&message);
+        match self.active.as_mut() {
+            Some(Active::Adb(running)) => {
+                let messages = running.sound.messages();
+                // adb that gives no answer says nothing of the cable
+                let on_cable = headsets.as_ref().ok().map(|serials| serials.contains(&running.journal.serial));
+                running.missing = match on_cable {
+                    Some(false) => running.missing + 1,
+                    Some(true) => 0,
+                    None => running.missing,
+                };
+                let (missing, cable_out) = (running.missing, running.cable_out);
+                for message in messages {
+                    self.note(&message);
+                }
+                if missing >= OUT_LOOKS && !cable_out {
+                    if let Some(Active::Adb(r)) = self.active.as_mut() {
+                        r.cable_out = true;
+                    }
+                    self.note(CABLE_OUT);
+                } else if on_cable == Some(true) && cable_out {
+                    self.note(CABLE_BACK);
+                    self.stop_adb();
+                } else if let Some(free) = self.disk_short().filter(|_| on_cable == Some(true)) {
+                    self.note(&format!("The Mac has only {} free: the recording stops", gigabytes(free)));
+                    self.stop_adb();
+                }
+                return;
             }
-            if missing >= OUT_LOOKS && !cable_out {
-                self.running.as_mut().expect("a recording runs").cable_out = true;
-                self.note(CABLE_OUT);
-            } else if on_cable == Some(true) && cable_out {
-                self.note(CABLE_BACK);
-                self.stop();
-            } else if let Some(free) = self.disk_short().filter(|_| on_cable == Some(true)) {
-                self.note(&format!("The Mac has only {} free: the recording stops", gigabytes(free)));
-                self.stop();
+            Some(Active::Mac { sound, stopping, .. }) => {
+                let messages = sound.messages();
+                let is_stopping = *stopping;
+                for message in messages {
+                    self.note(&message);
+                }
+                if !is_stopping {
+                    if let Some(free) = self.disk_short() {
+                        self.note(&format!("The Mac has only {} free: the recording stops", gigabytes(free)));
+                        self.stop_mac();
+                    }
+                }
+                return;
             }
-            return;
+            Some(Active::ScreenShare { sound, stopping, .. }) => {
+                let messages = sound.messages();
+                let is_stopping = *stopping;
+                for message in messages {
+                    self.note(&message);
+                }
+                if !is_stopping {
+                    if let Some(free) = self.disk_short() {
+                        self.note(&format!("The Mac has only {} free: the recording stops", gigabytes(free)));
+                        self.stop_screen_share();
+                    }
+                }
+                return;
+            }
+            None => {}
         }
         let blocked = self.blocked(&headsets);
         self.change(|view| view.blocked = blocked);
@@ -453,35 +628,349 @@ impl<D: Device, O: Out> Recorder<D, O> {
 
     /// A press of the gem, the hand menu's row or the window's button.
     pub fn press(&mut self, microphone: bool) {
-        if let Some(running) = &self.running {
-            if running.cable_out {
-                self.note(CABLE_OUT);
-            } else {
-                self.stop();
+        match &self.active {
+            Some(Active::Adb(running)) => {
+                if running.cable_out {
+                    self.note(CABLE_OUT);
+                } else {
+                    self.stop_adb();
+                }
+                return;
             }
-            return;
+            Some(Active::Mac { stopping: true, .. } | Active::ScreenShare { stopping: true, .. }) => {
+                return;
+            }
+            Some(Active::Mac { .. }) => {
+                self.stop_mac();
+                return;
+            }
+            Some(Active::ScreenShare { .. }) => {
+                self.stop_screen_share();
+                return;
+            }
+            None => {}
         }
         let headsets = self.device.headsets();
         if let Some(why) = self.blocked(&headsets) {
             self.note(&why);
             return;
         }
-        // A recording that waits to be saved goes first: its headset's recorder may still run
-        for (dir, journal) in self.waiting(headsets.as_deref().unwrap_or_default()) {
-            self.finish(&dir, journal);
-        }
-        match self.start(microphone) {
-            Ok(running) => {
-                self.out.log(&format!("started ({}, the headset's file {})", running.journal.name, running.journal.video.as_deref().unwrap_or("?")));
-                self.running = Some(running);
-                self.change(|view| view.since = Some(Instant::now()));
+        match self.resolve_mode(&headsets) {
+            EffectiveMode::HeadsetAdb => {
+                // A recording that waits to be saved goes first: its headset's recorder may still run
+                for (dir, journal) in self.waiting(headsets.as_deref().unwrap_or_default()) {
+                    self.finish(&dir, journal);
+                }
+                match self.start(microphone) {
+                    Ok(running) => {
+                        self.out.log(&format!("started ({}, the headset's file {})", running.journal.name, running.journal.video.as_deref().unwrap_or("?")));
+                        self.active = Some(Active::Adb(running));
+                        self.change(|view| view.since = Some(Instant::now()));
+                    }
+                    Err(e) => self.note(&format!("The recording did not start: {e}")),
+                }
             }
-            Err(e) => self.note(&format!("The recording did not start: {e}")),
+            EffectiveMode::Mac => self.start_mac(microphone, None),
+            EffectiveMode::HeadsetScreenShare => self.start_screen_share(microphone),
         }
+    }
+
+    /// Starts a Mac-side cropped display MP4 recording of `bounds_uv` on display `stream`.
+    pub fn start_crop(&mut self, stream: u8, bounds_uv: [f32; 4], microphone: bool) {
+        if self.active.is_some() {
+            self.note("Stop the current recording before starting a display crop recording.");
+            return;
+        }
+        if !self.host.host_running {
+            self.note("Start cranvr before recording a display crop.");
+            return;
+        }
+        if let Some(free) = self.disk_short() {
+            self.note(&format!("The Mac has {} free: a recording needs 5 GB", gigabytes(free)));
+            return;
+        }
+        self.start_mac(microphone, Some((stream, bounds_uv)));
+    }
+
+    fn start_mac(&mut self, microphone: bool, crop: Option<(u8, [f32; 4])>) {
+        let prefix = if crop.is_some() { "cranvr-crop" } else { "cranvr" };
+        let name = free_named(&self.movies, prefix, &local_stamp());
+        let dir = self.movies.join(format!(".{}", name.trim_end_matches(".mp4")));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.note(&format!("The recording did not start: {}: {e}", dir.display()));
+            return;
+        }
+        let sound = match self.device.start_sound(&dir, microphone) {
+            Ok(sound) => sound,
+            Err(e) => {
+                remove_parts(&dir);
+                self.note(&format!("The recording did not start: the sound's recording: {e}"));
+                return;
+            }
+        };
+        let raw_video = dir.join("mac-raw.mp4");
+        if let Err(e) = self.device.mac_record_start(&raw_video, crop) {
+            let mut sound = sound;
+            sound.end(Duration::from_secs(2));
+            remove_parts(&dir);
+            self.note(&format!("The recording did not start: {e}"));
+            return;
+        }
+        self.out.log(&format!("started Mac recording ({name}, crop: {crop:?})"));
+        self.active = Some(Active::Mac { dir, raw_video, name, sound, stopping: false });
+        self.change(|view| view.since = Some(Instant::now()));
+    }
+
+    fn stop_mac(&mut self) {
+        if let Some(Active::Mac { stopping, .. }) = self.active.as_mut() {
+            if *stopping {
+                return;
+            }
+            *stopping = true;
+        } else {
+            return;
+        }
+        self.change(|view| {
+            view.since = None;
+            view.saving = true;
+        });
+        if let Err(e) = self.device.mac_record_stop() {
+            self.abort_active_non_adb(&format!("The Mac recording did not stop cleanly: {e}"));
+        }
+    }
+
+    fn start_screen_share(&mut self, microphone: bool) {
+        let name = free_name(&self.movies, &local_stamp());
+        let dir = self.movies.join(format!(".{}", name.trim_end_matches(".mp4")));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.note(&format!("The recording did not start: {}: {e}", dir.display()));
+            return;
+        }
+        let sound = match self.device.start_sound(&dir, microphone) {
+            Ok(sound) => sound,
+            Err(e) => {
+                remove_parts(&dir);
+                self.note(&format!("The recording did not start: the sound's recording: {e}"));
+                return;
+            }
+        };
+        let cmd = json!({
+            "StartVideo": {
+                "width": 1920,
+                "height": 1080,
+                "fps": 60,
+                "bitrate_bps": 12_000_000,
+            }
+        });
+        if let Err(e) = self.device.send_client_capture(&cmd) {
+            let mut sound = sound;
+            sound.end(Duration::from_secs(2));
+            remove_parts(&dir);
+            self.note(&format!("The recording did not start: {e}"));
+            return;
+        }
+        self.out.log(&format!("started Headset Screen share recording ({name})"));
+        self.active = Some(Active::ScreenShare { dir, name, sound, confirmed: false, stopping: false });
+        self.change(|view| view.since = Some(Instant::now()));
+    }
+
+    fn stop_screen_share(&mut self) {
+        if let Some(Active::ScreenShare { stopping, .. }) = self.active.as_mut() {
+            if *stopping {
+                return;
+            }
+            *stopping = true;
+        } else {
+            return;
+        }
+        self.change(|view| {
+            view.since = None;
+            view.saving = true;
+        });
+        if let Err(e) = self.device.send_client_capture(&json!("StopVideo")) {
+            self.abort_active_non_adb(&format!("Could not stop Screen share recording: {e}"));
+        }
+    }
+
+    /// Processes asynchronous Mac direct capture and headset client capture events emitted by `cranvr-host`.
+    pub fn on_host_event(&mut self, event: Value) {
+        match event["type"].as_str() {
+            Some("mac_screenshot") => {
+                self.pending_async_shot = None;
+                if event["ok"] == true {
+                    if let Some(path_str) = event["path"].as_str() {
+                        self.record_saved_screenshot(PathBuf::from(path_str), "Saved");
+                        return;
+                    }
+                }
+                let msg = event["message"].as_str().unwrap_or("Mac screenshot failed");
+                self.fail_screenshot(msg);
+            }
+            Some("mac_record") => match event["event"].as_str() {
+                Some("error") => {
+                    let msg = event["message"].as_str().unwrap_or("Mac recording failed");
+                    self.abort_active_non_adb(&format!("The recording failed: {msg}"));
+                }
+                Some("stopped") => {
+                    let Some(Active::Mac { dir, raw_video, name, mut sound, .. }) = self.active.take() else {
+                        return;
+                    };
+                    if event["ok"] != true {
+                        sound.end(Duration::from_secs(2));
+                        remove_parts(&dir);
+                        let msg = event["message"].as_str().unwrap_or("no frames captured");
+                        self.change(|v| {
+                            v.since = None;
+                            v.saving = false;
+                        });
+                        self.note(&format!("The recording {name} was not saved: {msg}"));
+                        return;
+                    }
+                    if let Some(first_ns) = event["first_frame_ns"].as_u64() {
+                        sound.set_first_frame(first_ns);
+                    }
+                    sound.end(Duration::from_secs(5));
+                    self.finalize_non_adb_video(&raw_video, &dir, &name);
+                }
+                _ => {}
+            },
+            Some("client_capture") => match event["event"].as_str() {
+                Some("state") => {
+                    if event["recording"] == true {
+                        if let Some(Active::ScreenShare { sound, confirmed, .. }) = self.active.as_mut() {
+                            if !*confirmed {
+                                *confirmed = true;
+                                sound.mark_start();
+                            }
+                        }
+                    }
+                }
+                Some("video_ready") => {
+                    let Some(raw_str) = event["path"].as_str() else { return };
+                    let raw_path = PathBuf::from(raw_str);
+                    let Some(Active::ScreenShare { dir, name, mut sound, .. }) = self.active.take() else {
+                        // Orphaned screen-share file without an active session: keep it directly in Movies.
+                        let name = free_name(&self.movies, &local_stamp());
+                        let out = free_file(&self.movies, &name);
+                        if std::fs::rename(&raw_path, &out).is_ok() {
+                            self.record_saved_video(out, "Saved");
+                        }
+                        return;
+                    };
+                    sound.end(Duration::from_secs(5));
+                    self.finalize_non_adb_video(&raw_path, &dir, &name);
+                    let _ = std::fs::remove_file(&raw_path);
+                }
+                Some("saved") => {
+                    let Some(path_str) = event["path"].as_str() else { return };
+                    let path = PathBuf::from(path_str);
+                    let origin = event["origin"].as_str().unwrap_or("");
+                    let kind = event["kind"].as_str().unwrap_or("");
+                    let verb = if origin == "library_sync" { "Synced" } else { "Saved" };
+                    if kind == "screenshot" {
+                        if origin == "screen_share" {
+                            self.pending_async_shot = None;
+                        }
+                        self.record_saved_screenshot(path, verb);
+                    } else if kind == "video" {
+                        self.record_saved_video(path, verb);
+                    }
+                }
+                Some("error") => {
+                    let msg = event["message"].as_str().unwrap_or("headset capture failed");
+                    let origin = event["origin"].as_str().unwrap_or("");
+                    let kind = event["kind"].as_str().unwrap_or("");
+                    if origin == "screen_share" && kind == "screenshot" {
+                        self.pending_async_shot = None;
+                        self.fail_screenshot(msg);
+                    } else if origin == "screen_share" && kind == "video" {
+                        self.abort_active_non_adb(&format!("The recording failed: {msg}"));
+                    } else {
+                        self.out.log(&format!("headset sync error: {msg}"));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn finalize_non_adb_video(&mut self, raw_video: &Path, dir: &Path, name: &str) {
+        self.change(|v| v.saving = true);
+        let out = free_file(&self.movies, name);
+        let made = dir.join("final.mp4");
+        let saved = match self.device.make_final(raw_video, dir, &made) {
+            Ok(numbers) if numbers["checked"] == true => {
+                match std::fs::rename(&made, &out) {
+                    Ok(()) => {
+                        self.out.log(&format!("saved {} ({numbers})", out.display()));
+                        Ok(out)
+                    }
+                    Err(e) => Err(format!("{}: {e}", out.display())),
+                }
+            }
+            failed => {
+                let why = match failed {
+                    Ok(numbers) => format!("check failed ({numbers})"),
+                    Err(e) => e,
+                };
+                self.out.log(&format!("mux fell back to raw video ({why})"));
+                let _ = std::fs::remove_file(&made);
+                std::fs::rename(raw_video, &out)
+                    .or_else(|_| std::fs::copy(raw_video, &out).map(drop))
+                    .map(|()| out)
+                    .map_err(|e| format!("{e}"))
+            }
+        };
+        remove_parts(dir);
+        self.change(|v| {
+            v.since = None;
+            v.saving = false;
+        });
+        match saved {
+            Ok(path) => self.record_saved_video(path, "Saved"),
+            Err(e) => self.note(&format!("The recording {name} was not saved: {e}")),
+        }
+    }
+
+    fn record_saved_video(&mut self, path: PathBuf, verb: &str) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let saved = path.clone();
+        self.change(|view| view.saved = Some(saved));
+        self.note(&format!("{verb}: {name}"));
+        self.out.saved(&path);
+    }
+
+    fn record_saved_screenshot(&mut self, path: PathBuf, verb: &str) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let note = format!("{verb}: {name}");
+        self.out.log_screenshot(&format!("{verb} screenshot {}", path.display()));
+        self.out.log_screenshot(&note);
+        let saved = path.clone();
+        self.change_screenshot(|view| {
+            view.capturing = false;
+            view.saved = Some(saved);
+            view.note = Some(note);
+            view.note_id += 1;
+        });
+        self.out.saved(&path);
+    }
+
+    fn fail_screenshot(&mut self, reason: &str) {
+        let note = format!("The screenshot failed: {reason}");
+        self.out.log_screenshot(&note);
+        self.change_screenshot(|view| {
+            view.capturing = false;
+            view.note = Some(note);
+            view.note_id += 1;
+        });
     }
 
     /// A press of the screenshot gem, the hand menu's Screenshot button, or the window's button.
     pub fn take_screenshot(&mut self) {
+        if self.pending_async_shot.is_some() {
+            return;
+        }
         let headsets = self.device.headsets();
         let blocked = self.blocked_screenshot(&headsets);
         self.change_screenshot(|view| view.blocked = blocked.clone());
@@ -489,35 +978,37 @@ impl<D: Device, O: Out> Recorder<D, O> {
             self.screenshot_note(&why);
             return;
         }
-        let Some(serial) = headsets.ok().and_then(|list| list.into_iter().next()) else {
-            self.screenshot_note("Screenshots need the headset on the USB cable with USB debugging");
-            return;
-        };
-        self.change_screenshot(|view| view.capturing = true);
-        let result = self.capture_screenshot(&serial);
-        match result {
-            Ok(path) => {
-                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                let note = format!("Saved: {name}");
-                self.out.log_screenshot(&format!("saved screenshot {}", path.display()));
-                self.out.log_screenshot(&note);
-                let saved = path.clone();
-                self.change_screenshot(|view| {
-                    view.capturing = false;
-                    view.saved = Some(saved);
-                    view.note = Some(note);
-                    view.note_id += 1;
-                });
-                self.out.saved(&path);
+        match self.resolve_mode(&headsets) {
+            EffectiveMode::HeadsetAdb => {
+                let Some(serial) = headsets.ok().and_then(|list| list.into_iter().next()) else {
+                    self.screenshot_note("Screenshots need the headset on the USB cable with USB debugging");
+                    return;
+                };
+                self.change_screenshot(|view| view.capturing = true);
+                match self.capture_screenshot(&serial) {
+                    Ok(path) => self.record_saved_screenshot(path, "Saved"),
+                    Err(e) => self.fail_screenshot(&e),
+                }
             }
-            Err(e) => {
-                let note = format!("The screenshot failed: {e}");
-                self.out.log_screenshot(&note);
-                self.change_screenshot(|view| {
-                    view.capturing = false;
-                    view.note = Some(note);
-                    view.note_id += 1;
-                });
+            EffectiveMode::Mac => {
+                if let Err(e) = std::fs::create_dir_all(&self.pictures) {
+                    self.fail_screenshot(&format!("{}: {e}", self.pictures.display()));
+                    return;
+                }
+                let out = free_prefixed_screenshot_file(&self.pictures, "cranvr-mac", &local_stamp(), "png");
+                self.change_screenshot(|view| view.capturing = true);
+                match self.device.mac_screenshot(&out, None) {
+                    Ok(()) => self.pending_async_shot = Some(Instant::now()),
+                    Err(e) => self.fail_screenshot(&e),
+                }
+            }
+            EffectiveMode::HeadsetScreenShare => {
+                self.change_screenshot(|view| view.capturing = true);
+                let cmd = json!({"TakeScreenshot": {"width": 1920, "height": 1080}});
+                match self.device.send_client_capture(&cmd) {
+                    Ok(()) => self.pending_async_shot = Some(Instant::now()),
+                    Err(e) => self.fail_screenshot(&e),
+                }
             }
         }
     }
@@ -591,23 +1082,46 @@ impl<D: Device, O: Out> Recorder<D, O> {
         Err(format!("the headset wrote no screenshot in {} s", SHOT_WAIT.as_secs()))
     }
 
-    /// The app ends: the headset's recorder and the sound stop, and the parts wait for the next start
-    /// of the app, which saves the recording.
+    /// The app ends: the active recorder and sound stop cleanly.
     pub fn quit(&mut self) {
-        let Some(mut running) = self.running.take() else { return };
-        let stopped = self.device.recorder(&running.journal.serial, "stop");
-        running.sound.end(Duration::from_secs(2));
-        // A recorder that did not answer may still record: the next start looks at its file
-        if stopped.is_ok() {
-            running.journal.phase = Phase::Stopped;
-            running.journal.write(&running.dir);
+        match self.active.take() {
+            Some(Active::Adb(mut running)) => {
+                let stopped = self.device.recorder(&running.journal.serial, "stop");
+                running.sound.end(Duration::from_secs(2));
+                // A recorder that did not answer may still record: the next start looks at its file
+                if stopped.is_ok() {
+                    running.journal.phase = Phase::Stopped;
+                    running.journal.write(&running.dir);
+                }
+                let how = match &stopped {
+                    Ok(()) => "the headset's recorder stopped".to_string(),
+                    Err(e) => format!("the headset's recorder did not answer ({e})"),
+                };
+                self.out.log(&format!("the app ends: {how}; the next start of cranvr saves {}", running.journal.name));
+                self.change(|view| view.since = None);
+            }
+            Some(Active::Mac { dir, mut sound, name, .. }) => {
+                let _ = self.device.mac_record_stop();
+                sound.end(Duration::from_secs(2));
+                remove_parts(&dir);
+                self.out.log(&format!("the app ends: stopped Mac recording {name}"));
+                self.change(|view| {
+                    view.since = None;
+                    view.saving = false;
+                });
+            }
+            Some(Active::ScreenShare { dir, mut sound, name, .. }) => {
+                let _ = self.device.send_client_capture(&json!("StopVideo"));
+                sound.end(Duration::from_secs(2));
+                remove_parts(&dir);
+                self.out.log(&format!("the app ends: stopped Screen share recording {name}"));
+                self.change(|view| {
+                    view.since = None;
+                    view.saving = false;
+                });
+            }
+            None => {}
         }
-        let how = match &stopped {
-            Ok(()) => "the headset's recorder stopped".to_string(),
-            Err(e) => format!("the headset's recorder did not answer ({e})"),
-        };
-        self.out.log(&format!("the app ends: {how}; the next start of cranvr saves {}", running.journal.name));
-        self.change(|view| view.since = None);
     }
 
     fn disk_short(&self) -> Option<u64> {
@@ -616,28 +1130,49 @@ impl<D: Device, O: Out> Recorder<D, O> {
     }
 
     fn blocked(&self, headsets: &Result<Vec<String>, String>) -> Option<String> {
-        self.device
-            .unready()
-            .or_else(|| match headsets {
-                Ok(serials) if serials.is_empty() => Some("Recording needs the headset on the USB cable with USB debugging".into()),
-                Ok(_) => None,
-                Err(e) => Some(e.clone()),
-            })
-            .or_else(|| self.disk_short().map(|free| format!("The Mac has {} free: a recording needs 5 GB", gigabytes(free))))
+        match self.resolve_mode(headsets) {
+            EffectiveMode::HeadsetAdb => self
+                .device
+                .unready()
+                .or_else(|| match headsets {
+                    Ok(serials) if serials.is_empty() => Some("Recording needs the headset on the USB cable with USB debugging".into()),
+                    Ok(_) => None,
+                    Err(e) => Some(e.clone()),
+                })
+                .or_else(|| self.disk_short().map(|free| format!("The Mac has {} free: a recording needs 5 GB", gigabytes(free)))),
+            EffectiveMode::Mac => (!self.host.host_running)
+                .then(|| "Start cranvr to record on the Mac".into())
+                .or_else(|| self.disk_short().map(|free| format!("The Mac has {} free: a recording needs 5 GB", gigabytes(free)))),
+            EffectiveMode::HeadsetScreenShare => (!self.host.host_running || !self.host.headset_connected)
+                .then(|| "Connect the headset to use Screen share".into())
+                .or_else(|| (!self.host.headset_screen_capture).then(|| "Update the cranvr app on the headset for Screen share".into()))
+                .or_else(|| self.disk_short().map(|free| format!("The Mac has {} free: a recording needs 5 GB", gigabytes(free)))),
+        }
     }
 
     fn blocked_screenshot(&self, headsets: &Result<Vec<String>, String>) -> Option<String> {
-        self.device
-            .unready()
-            .or_else(|| match headsets {
-                Ok(serials) if serials.is_empty() => Some("Screenshots need the headset on the USB cable with USB debugging".into()),
-                Ok(_) => None,
-                Err(e) => Some(e.clone()),
-            })
-            .or_else(|| {
-                let free = self.device.free_bytes(&self.pictures)?;
-                (free < LEAST_FREE_SHOT).then(|| format!("The Mac has {} free: a screenshot needs 50 MB", megabytes(free)))
-            })
+        let low_disk = || {
+            let free = self.device.free_bytes(&self.pictures)?;
+            (free < LEAST_FREE_SHOT).then(|| format!("The Mac has {} free: a screenshot needs 50 MB", megabytes(free)))
+        };
+        match self.resolve_mode(headsets) {
+            EffectiveMode::HeadsetAdb => self
+                .device
+                .unready()
+                .or_else(|| match headsets {
+                    Ok(serials) if serials.is_empty() => Some("Screenshots need the headset on the USB cable with USB debugging".into()),
+                    Ok(_) => None,
+                    Err(e) => Some(e.clone()),
+                })
+                .or_else(low_disk),
+            EffectiveMode::Mac => (!self.host.host_running)
+                .then(|| "Start cranvr to take screenshots on the Mac".into())
+                .or_else(low_disk),
+            EffectiveMode::HeadsetScreenShare => (!self.host.host_running || !self.host.headset_connected)
+                .then(|| "Connect the headset to use Screen share".into())
+                .or_else(|| (!self.host.headset_screen_capture).then(|| "Update the cranvr app on the headset for Screen share".into()))
+                .or_else(low_disk),
+        }
     }
 
     /// The recordings that wait to be saved on the headsets of `serials`, oldest first
@@ -709,16 +1244,16 @@ impl<D: Device, O: Out> Recorder<D, O> {
         Err(format!("the headset's recorder answered but wrote no file in {} s", START_WAIT.as_secs()))
     }
 
-    /// Stops the recording and saves its file. The recording runs on when the headset's recorder
+    /// Stops the ADB recording and saves its file. The recording runs on when the headset's recorder
     /// still records after its stop failed.
-    fn stop(&mut self) {
-        let Some(mut running) = self.running.take() else { return };
+    fn stop_adb(&mut self) {
+        let Some(Active::Adb(mut running)) = self.active.take() else { return };
         let serial = running.journal.serial.clone();
         if let Err(e) = self.run_recorder(&serial, "stop") {
             // A recorder that stopped by itself, such as from the headset's own menu, has a whole file
             let grows = self.growing(&serial).map(|(grows, _)| grows.is_some()).unwrap_or(true);
             if grows {
-                self.running = Some(running);
+                self.active = Some(Active::Adb(running));
                 self.note(&format!("The recording runs on: the headset's recorder did not stop ({e}). Press again."));
                 return;
             }
@@ -900,13 +1435,19 @@ fn numbered(name: &str, count: u32) -> String {
     if count == 1 { format!("{stem}.mp4") } else { format!("{stem}-{count}.mp4") }
 }
 
+/// The name of a new recording, `PREFIX-STAMP.mp4`, that neither a file nor the parts of another
+/// recording use.
+fn free_named(movies: &Path, prefix: &str, stamp: &str) -> String {
+    (1..)
+        .map(|count| numbered(&format!("{prefix}-{stamp}"), count))
+        .find(|name| !movies.join(name).exists() && !movies.join(format!(".{}", name.trim_end_matches(".mp4"))).exists())
+        .expect("a free name")
+}
+
 /// The name of a new recording, `cranvr-STAMP.mp4`, that neither a file nor the parts of another
 /// recording use
 fn free_name(movies: &Path, stamp: &str) -> String {
-    (1..)
-        .map(|count| numbered(&format!("cranvr-{stamp}"), count))
-        .find(|name| !movies.join(name).exists() && !movies.join(format!(".{}", name.trim_end_matches(".mp4"))).exists())
-        .expect("a free name")
+    free_named(movies, "cranvr", stamp)
 }
 
 /// The path of the final file `name`, or of `name-2` and so on when a file holds that name already
@@ -914,19 +1455,24 @@ fn free_file(movies: &Path, name: &str) -> PathBuf {
     (1..).map(|count| movies.join(numbered(name, count))).find(|path| !path.exists()).expect("a free name")
 }
 
-/// The path of a new headset screenshot, `cranvr-headset-STAMP.EXT` (or `-2`, `-3`, ...).
-fn free_screenshot_file(pictures: &Path, stamp: &str, ext: &str) -> PathBuf {
+/// The path of a new screenshot, `PREFIX-STAMP.EXT` (or `-2`, `-3`, ...).
+fn free_prefixed_screenshot_file(pictures: &Path, prefix: &str, stamp: &str, ext: &str) -> PathBuf {
     (1u32..)
         .map(|count| {
             let name = if count == 1 {
-                format!("cranvr-headset-{stamp}.{ext}")
+                format!("{prefix}-{stamp}.{ext}")
             } else {
-                format!("cranvr-headset-{stamp}-{count}.{ext}")
+                format!("{prefix}-{stamp}-{count}.{ext}")
             };
             pictures.join(name)
         })
         .find(|path| !path.exists())
         .expect("a free screenshot name")
+}
+
+/// The path of a new headset screenshot, `cranvr-headset-STAMP.EXT` (or `-2`, `-3`, ...).
+fn free_screenshot_file(pictures: &Path, stamp: &str, ext: &str) -> PathBuf {
+    free_prefixed_screenshot_file(pictures, "cranvr-headset", stamp, ext)
 }
 
 fn gigabytes(bytes: u64) -> String {
@@ -940,7 +1486,7 @@ fn megabytes(bytes: u64) -> String {
 /// Deletes the parts of a recording and their folder. The parts may hold the room, so none stays.
 fn remove_parts(dir: &Path) {
     let parts = [
-        "headset.mp4", "headset.mp4.part", "final.mp4", "sound.wav", "microphone.wav", "sound.json", "sound.json.part",
+        "headset.mp4", "headset.mp4.part", "mac-raw.mp4", "final.mp4", "sound.wav", "microphone.wav", "sound.json", "sound.json.part",
         "final-sound.wav", "final-sound.m4a", JOURNAL, "recording.json.part",
     ];
     for part in parts {
@@ -964,10 +1510,18 @@ enum Ask {
     // A test's press counts in `TOGGLES` and sends nothing
     #[cfg_attr(test, allow(dead_code))]
     Toggle { microphone: bool },
+    #[cfg_attr(test, allow(dead_code))]
+    StartCrop { stream: u8, bounds_uv: [f32; 4], microphone: bool },
     // A test's press counts in `SCREENSHOTS_TAKEN` and sends nothing
     #[cfg_attr(test, allow(dead_code))]
     Screenshot,
-    /// The app ends: stop the headset's recorder; the next start saves the recording
+    #[cfg_attr(test, allow(dead_code))]
+    Configure { source: CaptureSource, sync_headset_captures: bool },
+    #[cfg_attr(test, allow(dead_code))]
+    HostState(HostState),
+    #[cfg_attr(test, allow(dead_code))]
+    HostEvent(Value),
+    /// The app ends: stop the active recorder cleanly
     Quit(Sender<()>),
 }
 
@@ -1008,7 +1562,23 @@ pub fn toggle(microphone: bool) {
     }
 }
 
-/// Captures a screenshot of what the headset shows and saves it under `~/Pictures/cranvr`.
+/// Starts a cropped display MP4 recording on the Mac for `bounds_uv` of display `stream`.
+pub fn start_crop(stream: u8, bounds_uv: [f32; 4], microphone: bool) {
+    #[cfg(test)]
+    {
+        let _ = (stream, bounds_uv, microphone);
+        TOGGLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    {
+        start_thread();
+        if let Some(ask) = ASK.get() {
+            ask.lock().unwrap().send(Ask::StartCrop { stream, bounds_uv, microphone }).ok();
+        }
+    }
+}
+
+/// Captures a screenshot using the configured capture source and saves it under `~/Pictures/cranvr`.
 pub fn take_screenshot() {
     #[cfg(test)]
     {
@@ -1019,6 +1589,54 @@ pub fn take_screenshot() {
         start_thread();
         if let Some(ask) = ASK.get() {
             ask.lock().unwrap().send(Ask::Screenshot).ok();
+        }
+    }
+}
+
+/// Updates the active capture source and native capture auto-sync setting.
+pub fn configure(source: CaptureSource, sync_headset_captures: bool) {
+    #[cfg(test)]
+    {
+        let _ = (source, sync_headset_captures);
+    }
+    #[cfg(not(test))]
+    {
+        start_thread();
+        if let Some(ask) = ASK.get() {
+            ask.lock().unwrap().send(Ask::Configure { source, sync_headset_captures }).ok();
+        }
+    }
+}
+
+/// Updates the recorder with the running host and connected headset capabilities.
+pub fn set_host_state(host_running: bool, headset_connected: bool, headset_screen_capture: bool, headset_media_sync: bool) {
+    #[cfg(test)]
+    {
+        let _ = (host_running, headset_connected, headset_screen_capture, headset_media_sync);
+    }
+    #[cfg(not(test))]
+    {
+        start_thread();
+        if let Some(ask) = ASK.get() {
+            ask.lock()
+                .unwrap()
+                .send(Ask::HostState(HostState { host_running, headset_connected, headset_screen_capture, headset_media_sync }))
+                .ok();
+        }
+    }
+}
+
+/// Delivers an asynchronous `mac_screenshot`, `mac_record`, or `client_capture` host status event.
+pub fn on_host_event(event: Value) {
+    #[cfg(test)]
+    {
+        let _ = event;
+    }
+    #[cfg(not(test))]
+    {
+        start_thread();
+        if let Some(ask) = ASK.get() {
+            ask.lock().unwrap().send(Ask::HostEvent(event)).ok();
         }
     }
 }
@@ -1073,7 +1691,12 @@ fn run(asks: &mpsc::Receiver<Ask>) {
                 if pressed.elapsed() > LOOK_EVERY {
                     loop {
                         match asks.try_recv() {
-                            Ok(Ask::Toggle { .. } | Ask::Screenshot) => continue,
+                            Ok(Ask::Toggle { .. } | Ask::Screenshot | Ask::StartCrop { .. }) => continue,
+                            Ok(Ask::Configure { source, sync_headset_captures }) => {
+                                recorder.set_config(source, sync_headset_captures);
+                            }
+                            Ok(Ask::HostState(state)) => recorder.set_host_state(state),
+                            Ok(Ask::HostEvent(ev)) => recorder.on_host_event(ev),
                             Ok(Ask::Quit(done)) => {
                                 recorder.quit();
                                 done.send(()).ok();
@@ -1083,6 +1706,9 @@ fn run(asks: &mpsc::Receiver<Ask>) {
                         }
                     }
                 }
+            }
+            Ask::StartCrop { stream, bounds_uv, microphone } => {
+                recorder.start_crop(stream, bounds_uv, microphone);
             }
             Ask::Screenshot => {
                 recorder.take_screenshot();
@@ -1094,6 +1720,15 @@ fn run(asks: &mpsc::Receiver<Ask>) {
                             recorder.press(microphone);
                             break;
                         }
+                        Ask::StartCrop { stream, bounds_uv, microphone } => {
+                            recorder.start_crop(stream, bounds_uv, microphone);
+                            break;
+                        }
+                        Ask::Configure { source, sync_headset_captures } => {
+                            recorder.set_config(source, sync_headset_captures);
+                        }
+                        Ask::HostState(state) => recorder.set_host_state(state),
+                        Ask::HostEvent(ev) => recorder.on_host_event(ev),
                         Ask::Quit(done) => {
                             recorder.quit();
                             done.send(()).ok();
@@ -1102,6 +1737,11 @@ fn run(asks: &mpsc::Receiver<Ask>) {
                     }
                 }
             }
+            Ask::Configure { source, sync_headset_captures } => {
+                recorder.set_config(source, sync_headset_captures);
+            }
+            Ask::HostState(state) => recorder.set_host_state(state),
+            Ask::HostEvent(ev) => recorder.on_host_event(ev),
             Ask::Quit(done) => {
                 recorder.quit();
                 done.send(()).ok();
@@ -1340,6 +1980,22 @@ impl Device for Real {
     fn wait(&self, time: Duration) {
         thread::sleep(time);
     }
+
+    fn mac_screenshot(&self, out: &Path, crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+        backend::tell_host_mac_screenshot(out, crop)
+    }
+
+    fn mac_record_start(&self, out: &Path, crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+        backend::tell_host_mac_record_start(out, crop)
+    }
+
+    fn mac_record_stop(&self) -> Result<(), String> {
+        backend::tell_host_mac_record_stop()
+    }
+
+    fn send_client_capture(&self, cmd: &Value) -> Result<(), String> {
+        backend::tell_host_client_capture(cmd)
+    }
 }
 
 /// The process that records the Mac's sound (`cranvr-host --record-sound`)
@@ -1352,6 +2008,12 @@ impl Sound for SoundProcess {
     fn mark_start(&mut self) {
         if let Some(input) = self.child.stdin.as_mut() {
             input.write_all(b"start\n").and_then(|()| input.flush()).ok();
+        }
+    }
+
+    fn set_first_frame(&mut self, ns: u64) {
+        if let Some(input) = self.child.stdin.as_mut() {
+            input.write_all(format!("first_frame {ns}\n").as_bytes()).and_then(|()| input.flush()).ok();
         }
     }
 

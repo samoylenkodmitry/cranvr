@@ -43,7 +43,7 @@ pub struct Button {
 pub enum Event {
     /// A headset connected. `stream` is what the two sides agreed on. `cable` says that the link
     /// runs over a USB cable: `adb reverse` or the headset's USB network.
-    Connected { stream: Negotiated, ip: IpAddr, cable: bool },
+    Connected { stream: Negotiated, ip: IpAddr, cable: bool, screen_capture: bool, media_sync: bool },
     Disconnected,
     /// The headset sent a new tracking sample. The sample time is on the headset's clock. Frames
     /// carry it back.
@@ -263,6 +263,21 @@ pub trait Headset: Send + Sync {
     /// The state of the app's headset screenshoter. The link sends it to the headset now and at
     /// each new connection.
     fn set_screenshot(&self, _state: cranvr_proto::message::Screenshot) {}
+
+    /// Sends a non-ADB client capture or native media sync command to the connected headset.
+    /// Returns whether a connected headset accepted the command.
+    fn send_client_capture(&self, _command: cranvr_proto::message::ClientCaptureCommand) -> bool {
+        false
+    }
+
+    /// Takes a direct Mac-side PNG screenshot (game eye, display, or display crop).
+    fn mac_screenshot(&self, _out: std::path::PathBuf, _crop: Option<crate::mac_capture::CropTarget>) {}
+
+    /// Starts a direct Mac-side HEVC MP4 video recording (game eye, display, or display crop).
+    fn mac_record_start(&self, _out: std::path::PathBuf, _crop: Option<crate::mac_capture::CropTarget>) {}
+
+    /// Stops an active direct Mac-side video recording.
+    fn mac_record_stop(&self) {}
 
     /// What the game shows between its scenes (`game_screen.rs`), or `None` while it shows nothing.
     /// The link sends it to the headset now and at a new connection while a screen shows.

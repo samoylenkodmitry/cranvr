@@ -61,11 +61,13 @@ pub struct Options {
     /// The stream that carries this display's pictures. The first display has `DESKTOP_STREAM`. The
     /// displays that the client adds have the streams after it (see `displays.rs`).
     pub stream: u8,
+    /// Optional Mac direct capture coordinator fed whenever a Mac display/crop recording runs.
+    pub mac_capture: Option<Arc<crate::mac_capture::MacCapture>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { enabled: false, display_id: None, layer: Arc::default(), mbps: MBPS, stream: DESKTOP_STREAM }
+        Self { enabled: false, display_id: None, layer: Arc::default(), mbps: MBPS, stream: DESKTOP_STREAM, mac_capture: None }
     }
 }
 
@@ -892,6 +894,9 @@ fn step(inner: &Inner, session: &Session, run: &mut Running, captured: &Receiver
             run.counted_seq = *seq;
             inner.counters.captured.fetch_add(1, Ordering::Relaxed);
             *inner.latest_frame.lock().unwrap() = Some(buf.clone());
+            if let Some(cap) = &inner.options.mac_capture {
+                cap.on_display_frame(inner.options.stream, buf);
+            }
         }
     }
 

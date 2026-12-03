@@ -9,7 +9,7 @@
 //! game. Nothing here holds Cranpose state, so the tests run it directly.
 
 use crate::{
-    backend::{Model, Settings, StreamPath},
+    backend::{CaptureSource, Model, Settings, StreamPath},
     launch::{self, GameOptions, Graphics, OpenVr, Window},
     microphone::MicrophoneSource,
     pending,
@@ -30,6 +30,7 @@ pub const STEAM: &str = "steam";
 pub const STREAM: &str = "stream";
 pub const CONNECTION: &str = "connection";
 pub const DESKTOP: &str = "desktop";
+pub const RECORDING: &str = "recording";
 pub const SOUND: &str = "sound";
 pub const WINE: &str = "wine";
 pub const MAC: &str = "mac";
@@ -348,16 +349,47 @@ fn microphone_key(source: &MicrophoneSource) -> String {
     }
 }
 
-/// The game sound and the microphone. The microphone needs no restart: a game's stream reads the
-/// choice when it opens.
-const SOUND_SETTINGS: &[Setting] = &[
+fn capture_source_hint(settings: &Settings) -> &'static str {
+    match settings.capture_source {
+        CaptureSource::Auto => "Uses Headset (USB debugging) when the headset is on USB with debugging. Otherwise captures directly on the Mac without prompts. Display crop recordings always capture on the Mac.",
+        CaptureSource::HeadsetAdb => "Uses Meta's headset recorder over adb. Captures the full headset view with passthrough and floating panels. Needs the USB cable with USB debugging.",
+        CaptureSource::HeadsetScreenShare => "Uses Android screen sharing over cranvr's encrypted link without USB debugging. The headset asks once for permission when a capture starts.",
+        CaptureSource::Mac => "Captures directly on this Mac with hardware HEVC encoding: full-resolution game eye, Mac display, or a drawn display crop. Adds zero load to the headset and needs no USB debugging.",
+    }
+}
+
+/// Recording and screenshot settings, shown in both the Mac window and the VR console.
+const RECORDING_SETTINGS: &[Setting] = &[
+    Setting {
+        id: "capture_source",
+        label: "Capture source",
+        restarts: false,
+        hint: capture_source_hint,
+        kind: Kind::Choice {
+            options: |_, _| CaptureSource::ALL.iter().map(|source| Opt::new(source.key(), source.label())).collect(),
+            get: |s| s.capture_source.key().to_string(),
+            set: |s, _, v| s.capture_source = CaptureSource::from_key(v).unwrap_or(s.capture_source),
+        },
+    },
+    Setting {
+        id: "sync_headset_captures",
+        label: "Sync Quest captures",
+        restarts: false,
+        hint: |_| "Copies new Meta+Trigger screenshots and recordings from the headset to this Mac over cranvr's link without USB debugging. The headset asks once for media read permission.",
+        kind: Kind::Toggle { get: |s| s.sync_headset_captures, set: |s, on| s.sync_headset_captures = on },
+    },
     Setting {
         id: "recording_microphone",
         label: "Microphone in recordings",
         restarts: false,
-        hint: |_| "A recording of what the headset shows takes the headset's microphone too. Off by default: a recording then holds the game's sound only.",
+        hint: |_| "A recording takes the headset's microphone too. Off by default: a recording then holds the Mac's sound only.",
         kind: Kind::Toggle { get: |s| s.recording_microphone, set: |s, on| s.recording_microphone = on },
     },
+];
+
+/// The game sound and the microphone. The microphone needs no restart: a game's stream reads the
+/// choice when it opens.
+const SOUND_SETTINGS: &[Setting] = &[
     Setting {
         id: "game_audio",
         label: "Game sound in the headset",
@@ -489,7 +521,14 @@ const HEADSET_SETTINGS: &[Setting] = &[
 
 /// Every setting of the app, of every page.
 fn settings_table() -> impl Iterator<Item = &'static Setting> {
-    STREAM_SETTINGS.iter().chain(CONNECTION_SETTINGS).chain(DESKTOP_SETTINGS).chain(SOUND_SETTINGS).chain(WINE_SETTINGS).chain(HEADSET_SETTINGS)
+    STREAM_SETTINGS
+        .iter()
+        .chain(CONNECTION_SETTINGS)
+        .chain(DESKTOP_SETTINGS)
+        .chain(RECORDING_SETTINGS)
+        .chain(SOUND_SETTINGS)
+        .chain(WINE_SETTINGS)
+        .chain(HEADSET_SETTINGS)
 }
 
 fn setting(id: &str) -> Option<&'static Setting> {
@@ -732,6 +771,7 @@ pub fn pages(settings: &Settings, model: &Model) -> Vec<Page> {
         stream_page(settings, model),
         connection_page(settings, model),
         desktop_page(settings, model),
+        recording_page(settings, model),
         sound_page(settings, model),
         wine_page(settings, model),
         headset_page(settings, model),
@@ -980,6 +1020,18 @@ fn desktop_page(settings: &Settings, model: &Model) -> Page {
         items.push(Item::Buttons(row));
     }
     Page { id: DESKTOP.into(), title: "Mac desktop".into(), short: "Desktop".into(), listed: true, items }
+}
+
+fn recording_page(settings: &Settings, model: &Model) -> Page {
+    let mut items = vec![Item::Heading { text: "Recording and screenshots".into() }];
+    items.extend(RECORDING_SETTINGS.iter().map(|setting| setting.item(settings, model)));
+    if settings.sync_headset_captures && model.media_sync_blocked {
+        items.push(Item::Text {
+            text: "Media read permission is blocked on the headset. Allow Photos and videos in the headset's app settings to sync native captures.".into(),
+            tone: Tone::Warn,
+        });
+    }
+    Page { id: RECORDING.into(), title: "Recording".into(), short: "Record".into(), listed: true, items }
 }
 
 fn sound_page(settings: &Settings, model: &Model) -> Page {
@@ -1267,8 +1319,12 @@ pub enum Effect {
     WatchLog,
     /// Starts a recording of what the headset shows, or stops the one that runs (see recorder.rs)
     ToggleRecording,
+    /// Starts a Mac-side cropped video recording of one display rectangle (`[u0, v0, u1, v1]`)
+    StartCropRecording { stream: u8, bounds_uv: [f32; 4] },
     /// Takes a headset screenshot on the Mac (see recorder.rs)
     TakeScreenshot,
+    /// Updates capture source and native headset capture auto-sync without restarting the host
+    SetCaptureConfig(CaptureSource, bool),
     /// Forgets the paired headset with this key in the running host
     ForgetPairing(String),
     /// Tells the host whether the Mac window shows the Headset card and wants the headset's counters
@@ -1332,8 +1388,14 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 return Outcome::refused(format!("{} has no choice {value}", setting.label));
             }
             let changed = *settings != before;
-            // The host keeps running: the Connection choice counts from the headset's next connection
-            let effects = if changed && setting.id == "connection" { vec![Effect::TellConnection(settings.connection)] } else { Vec::new() };
+            // The host keeps running: Connection and Recording choices apply immediately.
+            let effects = if changed && setting.id == "connection" {
+                vec![Effect::TellConnection(settings.connection)]
+            } else if changed && matches!(setting.id, "capture_source" | "sync_headset_captures") {
+                vec![Effect::SetCaptureConfig(settings.capture_source, settings.sync_headset_captures)]
+            } else {
+                Vec::new()
+            };
             Outcome { changed, restart: changed && setting.restarts, effects, ..Default::default() }
         }
         Request::Set { id, subject: Some(program), value } => {
@@ -1428,6 +1490,10 @@ fn run(settings: &mut Settings, games: &[Game], id: &str, subject: Option<&str>)
         "host.restart" => Outcome { effects: vec![Effect::RestartHost], ..Default::default() },
         "log.watch" => Outcome { effects: vec![Effect::WatchLog], ..Default::default() },
         "recording.toggle" => Outcome { effects: vec![Effect::ToggleRecording], ..Default::default() },
+        "recording.crop" => match parse_crop_subject(subject) {
+            Some((stream, bounds_uv)) => Outcome { effects: vec![Effect::StartCropRecording { stream, bounds_uv }], ..Default::default() },
+            None => Outcome::refused("cranvr could not read the display crop bounds".into()),
+        },
         "screenshot.take" => Outcome { effects: vec![Effect::TakeScreenshot], ..Default::default() },
         "permission.ask" | "permission.settings" => match permission_of(subject) {
             Some(permission) if id == "permission.ask" => Outcome { effects: vec![Effect::AskPermission(permission)], ..Default::default() },
@@ -1444,6 +1510,27 @@ fn run(settings: &mut Settings, games: &[Game], id: &str, subject: Option<&str>)
         },
         _ => Outcome::refused(format!("cranvr has no action {id}")),
     }
+}
+
+/// Parses `"stream,u0,v0,u1,v1"` sent by `CutoutOverlay` in `Record crop` mode.
+fn parse_crop_subject(subject: Option<&str>) -> Option<(u8, [f32; 4])> {
+    let mut parts = subject?.split(',');
+    let stream = parts.next()?.trim().parse::<u8>().ok()?;
+    let mut bounds = [0.0f32; 4];
+    for slot in &mut bounds {
+        let value = parts.next()?.trim().parse::<f32>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value.clamp(0.0, 1.0);
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    if (bounds[2] - bounds[0]).abs() < 0.01 || (bounds[3] - bounds[1]).abs() < 0.01 {
+        return None;
+    }
+    Some((stream, bounds))
 }
 
 #[cfg(test)]

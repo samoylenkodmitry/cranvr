@@ -41,7 +41,7 @@ use cranvr_proto::{
     link::{HostLink, HostListener, HostSide, Incoming, MediaMode, Pending},
     media::{FrameMeta, DEFAULT_SHARD_LEN},
     message::{
-        buttons, is_panel_stream, negotiate, ClientDatagram, ClientMsg, FrameTiming, Focus, GameScreen, HostDatagram, HostMsg, HostWishes, Input,
+        buttons, is_panel_stream, negotiate, ClientCaptureCommand, ClientDatagram, ClientMsg, FrameTiming, Focus, GameScreen, HostDatagram, HostMsg, HostWishes, Input,
         InputHold, LossReport, Ping, Pong, Recording, RejectReason, Screenshot, Tracking, Views as ProtoViews, UPDATE_HEADSET, UPDATE_MAC,
     },
     motion::extrapolate,
@@ -141,6 +141,10 @@ struct Shared {
     game_screen: Mutex<Option<GameScreen>>,
     /// Whether the Mac's window shows the Headset card and wants the headset's counters.
     counters: AtomicBool,
+    /// Whether the headset should automatically sync native captures (`MediaStore`) over TCP.
+    auto_sync: AtomicBool,
+    /// Optional Mac direct capture coordinator shared with `frame_loop` and `desktop.rs`.
+    mac_capture: Option<Arc<crate::mac_capture::MacCapture>>,
 }
 
 /// The most threads that hold a client for the user's answer at once. A device that opens many
@@ -288,7 +292,8 @@ pub fn start(config: Config) -> std::io::Result<(Arc<dyn Headset>, Box<dyn Event
     }
     announce(&config);
     let (events, receiver) = mpsc::channel();
-    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), screenshot: Mutex::new(Screenshot::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false) });
+    let mac_capture = config.desktop.mac_capture.clone();
+    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), screenshot: Mutex::new(Screenshot::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false), auto_sync: AtomicBool::new(false), mac_capture });
     {
         let shared = Arc::clone(&shared);
         let config = Arc::new(config);
@@ -418,6 +423,22 @@ fn apply_command(
                 info!("Native protocol: no headset is connected for {request}");
             }
         }
+        Command::ClientCapture(cmd) => {
+            info!("Native protocol: client capture command {cmd:?}");
+            headset.send_client_capture(cmd);
+        }
+        Command::MacScreenshot { out, crop } => {
+            info!("Native protocol: mac screenshot -> {} (crop: {crop:?})", out.display());
+            headset.mac_screenshot(out, crop);
+        }
+        Command::MacRecordStart { out, crop } => {
+            info!("Native protocol: mac record start -> {} (crop: {crop:?})", out.display());
+            headset.mac_record_start(out, crop);
+        }
+        Command::MacRecordStop => {
+            info!("Native protocol: mac record stop");
+            headset.mac_record_stop();
+        }
     }
 }
 
@@ -442,11 +463,27 @@ enum Command {
     Screenshot(Screenshot),
     /// A game's screen to show in the headset, or `None` to hide it
     Screen(Option<GameScreen>),
+    /// A non-ADB headset capture or native media auto-sync command
+    ClientCapture(ClientCaptureCommand),
+    /// Direct Mac-side PNG screenshot request
+    MacScreenshot { out: std::path::PathBuf, crop: Option<crate::mac_capture::CropTarget> },
+    /// Start direct Mac-side HEVC MP4 video recording
+    MacRecordStart { out: std::path::PathBuf, crop: Option<crate::mac_capture::CropTarget> },
+    /// Stop direct Mac-side video recording
+    MacRecordStop,
+}
+
+#[derive(serde::Deserialize)]
+struct MacCaptureRequest {
+    out: std::path::PathBuf,
+    #[serde(default)]
+    crop: Option<crate::mac_capture::CropTarget>,
 }
 
 /// `allow KEY`, `deny KEY`, `forget KEY` (the key is 64 hex digits), `cable on`, `cable off`,
-/// `counters on`, `counters off`, `menu open`, `headset JSON`, `recording JSON`, `screenshot JSON`
-/// or `screen JSON`.
+/// `counters on`, `counters off`, `menu open`, `headset JSON`, `recording JSON`, `screenshot JSON`,
+/// `screen JSON`, `client_capture JSON`, `mac_screenshot JSON`, `mac_record start JSON`, or
+/// `mac_record stop`.
 fn parse_command(line: &str) -> Option<Command> {
     if let Some(state) = line.strip_prefix("recording ") {
         return serde_json::from_str(state.trim()).ok().map(Command::Recording);
@@ -456,6 +493,24 @@ fn parse_command(line: &str) -> Option<Command> {
     }
     if let Some(screen) = line.strip_prefix("screen ") {
         return serde_json::from_str(screen.trim()).ok().map(Command::Screen);
+    }
+    if let Some(cmd) = line.strip_prefix("client_capture ") {
+        return serde_json::from_str(cmd.trim()).ok().map(Command::ClientCapture);
+    }
+    if let Some(req) = line.strip_prefix("mac_screenshot ") {
+        let parsed: MacCaptureRequest = serde_json::from_str(req.trim()).ok()?;
+        return Some(Command::MacScreenshot { out: parsed.out, crop: parsed.crop });
+    }
+    if let Some(rest) = line.strip_prefix("mac_record ") {
+        let rest = rest.trim();
+        if rest == "stop" {
+            return Some(Command::MacRecordStop);
+        }
+        if let Some(req) = rest.strip_prefix("start ") {
+            let parsed: MacCaptureRequest = serde_json::from_str(req.trim()).ok()?;
+            return Some(Command::MacRecordStart { out: parsed.out, crop: parsed.crop });
+        }
+        return None;
     }
     if let Some(request) = line.strip_prefix("headset ") {
         let request = request.trim();
@@ -679,7 +734,14 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
     } else {
         (MediaMode::Udp, DEFAULT_SHARD_LEN)
     };
-    let (peer, caps_views, cable, can_record) = (pending.peer, pending.caps.views, pending.caps.cable, pending.caps.microphone);
+    let (peer, caps_views, cable, can_record, can_screen_capture, can_media_sync) = (
+        pending.peer,
+        pending.caps.views,
+        pending.caps.cable,
+        pending.caps.microphone,
+        pending.caps.screen_capture,
+        pending.caps.media_sync,
+    );
     let link = match pending.accept(stream.clone(), mode, shard_len) {
         Ok(link) => link,
         Err(e) => {
@@ -690,8 +752,14 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
     info!("Native protocol: {name} at {peer} connected, {} media, sealed", if link.duplex.has_udp() { "UDP" } else { "TCP" });
     let mut session = Session::new(link, &stream, config.display_lock, cable);
     session.microphone = can_record && config.microphone.is_some();
+    session.screen_capture = can_screen_capture;
+    session.media_sync = can_media_sync;
     let session = Arc::new(session);
-    session.displays.set(displays::Displays::start(config.desktop.clone(), Arc::clone(&session))).ok();
+    let displays = displays::Displays::start(config.desktop.clone(), Arc::clone(&session));
+    if let Some(cap) = &shared.mac_capture {
+        cap.set_display_lookup(Some(Arc::clone(&displays) as Arc<dyn crate::mac_capture::DisplayLookup>));
+    }
+    session.displays.set(displays).ok();
     if config.audio {
         audio::attach(&session);
     }
@@ -714,7 +782,13 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
         foveated: stream.foveation.is_some(),
         foveation: stream.foveation.map(FoveationConfig::from).unwrap_or_default(),
     };
-    shared.emit(Event::Connected { stream: negotiated, ip: peer.ip(), cable: session.cable });
+    shared.emit(Event::Connected {
+        stream: negotiated,
+        ip: peer.ip(),
+        cable: session.cable,
+        screen_capture: session.screen_capture,
+        media_sync: session.media_sync,
+    });
     shared.emit(Event::Views(views_config(&views)));
     if let Some(config) = shared.decoder_config.lock().unwrap().clone() {
         session.send_decoder_config(config);
@@ -723,6 +797,9 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     session.link.duplex.send_control(&HostMsg::Recording(recording)).ok();
     let screenshot = shared.screenshot.lock().unwrap().clone();
     session.link.duplex.send_control(&HostMsg::Screenshot(screenshot)).ok();
+    if shared.auto_sync.load(Ordering::Relaxed) && session.media_sync {
+        session.link.duplex.send_control(&HostMsg::ClientCapture(ClientCaptureCommand::SetAutoSync(true))).ok();
+    }
     // A headset that connects during a load sees the game's screen. With none it gets no message.
     let screen = shared.game_screen.lock().unwrap().clone();
     if screen.is_some() {
@@ -754,6 +831,10 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     if let Some(displays) = session.displays.get() {
         displays.stop();
     }
+    if let Some(cap) = &shared.mac_capture {
+        cap.set_display_lookup(None);
+    }
+    session.client_capture.abort_all();
     audio::detach(session);
     microphone::detach(session);
     *shared.session.lock().unwrap() = None;
@@ -884,6 +965,9 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
             if let Some(displays) = session.displays.get() {
                 displays.on_cutout_request(request);
             }
+        }
+        Incoming::Control(ClientMsg::ClientCapture(event)) => {
+            session.client_capture.on_event(event);
         }
         Incoming::Datagram(ClientDatagram::Microphone(sound)) => microphone::on_datagram(session, sound),
         Incoming::Datagram(ClientDatagram::DisplayMouse { stream, mouse }) => {
@@ -1380,6 +1464,9 @@ struct Session {
     /// The client records its microphone for games: it can record, and this host keeps the ring.
     /// The ring is one for the process, so the session of a host with no ring stays out of it.
     microphone: bool,
+    screen_capture: bool,
+    media_sync: bool,
+    client_capture: crate::client_capture::ClientCaptureReceiver,
     next_frame: AtomicU32,
     heard: Mutex<Instant>,
     stopped: Mutex<bool>,
@@ -1411,6 +1498,9 @@ impl Session {
             asked: Mutex::new(None),
             displays: std::sync::OnceLock::new(),
             microphone: false,
+            screen_capture: false,
+            media_sync: false,
+            client_capture: crate::client_capture::ClientCaptureReceiver::default(),
             next_frame: AtomicU32::new(0),
             heard: Mutex::new(Instant::now()),
             stopped: Mutex::new(false),
@@ -1842,6 +1932,38 @@ impl Headset for Native {
             if let Err(e) = session.link.duplex.send_control(&HostMsg::Screenshot(state)) {
                 warn!("Native protocol: the screenshot's state did not go out: {e}");
             }
+        }
+    }
+
+    fn send_client_capture(&self, command: ClientCaptureCommand) -> bool {
+        if let ClientCaptureCommand::SetAutoSync(on) = command {
+            self.shared.auto_sync.store(on, Ordering::Relaxed);
+        }
+        let Some(session) = self.shared.session() else { return false };
+        match session.link.duplex.send_control(&HostMsg::ClientCapture(command)) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("Native protocol: client capture command did not go out: {e}");
+                false
+            }
+        }
+    }
+
+    fn mac_screenshot(&self, out: std::path::PathBuf, crop: Option<crate::mac_capture::CropTarget>) {
+        if let Some(cap) = &self.shared.mac_capture {
+            cap.take_screenshot(out, crop);
+        }
+    }
+
+    fn mac_record_start(&self, out: std::path::PathBuf, crop: Option<crate::mac_capture::CropTarget>) {
+        if let Some(cap) = &self.shared.mac_capture {
+            cap.start_recording(out, crop);
+        }
+    }
+
+    fn mac_record_stop(&self) {
+        if let Some(cap) = &self.shared.mac_capture {
+            cap.stop_recording();
         }
     }
 

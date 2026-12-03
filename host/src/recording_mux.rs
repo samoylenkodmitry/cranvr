@@ -68,7 +68,9 @@ pub fn run(video: &Path, dir: &Path, out: &Path) -> Result<Value, String> {
     let with_sound = match (mac, at("sound_first_ns")) {
         (Some((_, mac)), Some(sound_first)) => {
             let heard = heard_track.as_ref().map(|track| read_pcm(&quest, track)).transpose()?;
-            let guess = at("start_mark_ns").map(|mark| (mark as f64 - sound_first as f64) * 1e-9 + FIRST_FRAME_AFTER_START);
+            let guess = at("first_frame_ns")
+                .map(|first| (first as f64 - sound_first as f64) * 1e-9)
+                .or_else(|| at("start_mark_ns").map(|mark| (mark as f64 - sound_first as f64) * 1e-9 + FIRST_FRAME_AFTER_START));
             let microphone = match (wav::read(&dir.join("microphone.wav")), at("microphone_first_ns")) {
                 (Ok((1, voice)), Some(first)) => Some((voice, (first as f64 - sound_first as f64) * 1e-9 - MICROPHONE_LATER)),
                 _ => None,

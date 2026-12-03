@@ -32,6 +32,8 @@ pub fn quest_3_caps() -> ClientCaps {
         tcp_only: false,
         cable: true,
         microphone: true,
+        screen_capture: true,
+        media_sync: true,
     }
 }
 
