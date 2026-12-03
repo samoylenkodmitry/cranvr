@@ -26,7 +26,7 @@ cranpose {
         label.set("cranvr phone")
         features.set(listOf("phone", "renderer-wgpu"))
     } else {
-        label.set("cranvr client")
+        label.set("cranvr")
         // `xr` makes the app an immersive headset app. The link uses plain sockets, so the app
         // needs no Cranpose service for them. Its manifest asks for the Internet permission.
         services.add("xr")

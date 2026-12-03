@@ -19,7 +19,7 @@ This list covers a first run with cranvr's Cranpose client on a Quest.
 
 ## Connect
 
-1. In the headset, open the app library and pick "cranvr client" under Unknown Sources. macOS may ask whether cranvr may use the local network: allow it. Without it the host sees no headset and answers no search.
+1. In the headset, open the app library and pick "cranvr" under Unknown Sources. macOS may ask whether cranvr may use the local network: allow it. Without it the host sees no headset and answers no search.
 2. The connect panel lists the Macs that run cranvr on the same network, each as a button. Press your Mac. The list needs a few seconds. It shows the name that the Mac has in System Settings, such as "Dmitry's MacBook Pro".
 3. A headset that the Mac does not know yet shows a code of six digits and "Allow it on the Mac". The cranvr window on the Mac comes to the front with a card: "Meta Quest 3 wants to connect. It shows the code 482 913." Compare the code in the card with the code in the headset. Press Allow only if the two codes are the same. A different code means that another device sits between the headset and the Mac. Press Deny then. The headset connects at once after Allow. The Mac waits three minutes for your answer.
 4. A later connection needs no answer. Press the Mac again. The panel shows the state of the link.

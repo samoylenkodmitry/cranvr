@@ -411,7 +411,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
             if matches!(self.active, Some(Active::ScreenShare { .. })) {
                 self.abort_active_non_adb("The headset disconnected before the screen share recording finished.");
             }
-            if self.pending_async_shot.is_some() && self.capture_source == CaptureSource::HeadsetScreenShare {
+            if self.pending_async_shot.is_some() && matches!(self.capture_source, CaptureSource::HeadsetScreenShare | CaptureSource::Auto) {
                 self.pending_async_shot = None;
                 self.change_screenshot(|v| v.capturing = false);
                 self.screenshot_note("The headset disconnected before the screenshot finished.");
@@ -455,8 +455,8 @@ impl<D: Device, O: Out> Recorder<D, O> {
             CaptureSource::Auto => {
                 if headsets.as_ref().is_ok_and(|serials| !serials.is_empty()) {
                     EffectiveMode::HeadsetAdb
-                } else if self.host.host_running {
-                    EffectiveMode::Mac
+                } else if self.host.headset_connected {
+                    EffectiveMode::HeadsetScreenShare
                 } else {
                     EffectiveMode::HeadsetAdb
                 }

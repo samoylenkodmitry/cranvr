@@ -643,13 +643,39 @@ fn screenshot_fails_fast_when_cable_unplugs_during_capture() {
 }
 
 #[test]
-fn auto_falls_back_to_mac_capture_when_usb_debugging_is_off() {
-    let (fake, movies) = (Fake::new(), Movies::new("auto-mac-fallback"));
+fn auto_falls_back_to_headset_screen_share_when_usb_debugging_is_off() {
+    let (fake, movies) = (Fake::new(), Movies::new("auto-screen-share-fallback"));
+    fake.quest().on_cable = false;
+    let (mut recorder, _) = recorder(&fake, &movies);
+    recorder.set_host_state(HostState { host_running: true, headset_connected: true, headset_screen_capture: true, ..Default::default() });
+    assert_eq!(recorder.view().blocked, None, "Record gem unblocks via Headset Screen share when USB debugging is off");
+    assert_eq!(recorder.screenshot_view().blocked, None, "Screenshot gem unblocks via Headset Screen share when USB debugging is off");
+
+    recorder.take_screenshot();
+    assert!(recorder.screenshot_view().capturing);
+    assert!(fake.quest().mac_screenshots.is_empty(), "Auto never captures the Mac desktop");
+    assert!(fake.quest().client_captures.last().unwrap().get("TakeScreenshot").is_some());
+    let shot_path = movies.0.join("headset-share.png");
+    std::fs::write(&shot_path, b"png").unwrap();
+    recorder.on_host_event(json!({"type": "client_capture", "event": "saved", "origin": "screen_share", "kind": "screenshot", "path": shot_path.to_string_lossy()}));
+    assert!(!recorder.screenshot_view().capturing);
+    assert_eq!(recorder.screenshot_view().saved.as_ref(), Some(&shot_path));
+
+    recorder.press(false);
+    assert!(recorder.view().running());
+    assert!(fake.quest().mac_records.is_empty(), "Auto video never falls back to Mac display");
+    assert!(fake.quest().client_captures.last().unwrap().get("StartVideo").is_some());
+}
+
+#[test]
+fn explicit_mac_capture_source_records_and_screenshots_on_mac() {
+    let (fake, movies) = (Fake::new(), Movies::new("explicit-mac-capture"));
     fake.quest().on_cable = false;
     let (mut recorder, lines) = recorder(&fake, &movies);
+    recorder.set_config(CaptureSource::Mac, false);
     recorder.set_host_state(HostState { host_running: true, headset_connected: true, ..Default::default() });
-    assert_eq!(recorder.view().blocked, None, "Record gem unblocks via Mac capture when host runs");
-    assert_eq!(recorder.screenshot_view().blocked, None, "Screenshot gem unblocks via Mac capture when host runs");
+    assert_eq!(recorder.view().blocked, None, "Record gem unblocks via explicit Mac capture when host runs");
+    assert_eq!(recorder.screenshot_view().blocked, None, "Screenshot gem unblocks via explicit Mac capture when host runs");
 
     // Take screenshot -> dispatches to host -> completes on host event
     recorder.take_screenshot();
