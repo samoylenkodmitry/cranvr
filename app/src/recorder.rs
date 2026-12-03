@@ -235,6 +235,9 @@ pub(crate) trait Out {
     fn view(&self, view: &View);
     fn screenshot_view(&self, view: &ScreenshotView);
     fn log(&self, line: &str);
+    fn log_screenshot(&self, line: &str) {
+        self.log(line);
+    }
     fn saved(&self, path: &Path);
 }
 
@@ -308,11 +311,22 @@ pub(crate) struct Recorder<D: Device, O: Out> {
     view: View,
     screenshot: ScreenshotView,
     running: Option<Running>,
+    /// Headset serials that already received `cranvr-quest-recorder.jar` in this session
+    prepared: std::collections::HashSet<String>,
 }
 
 impl<D: Device, O: Out> Recorder<D, O> {
     pub fn new(device: D, out: O, movies: PathBuf, pictures: PathBuf) -> Self {
-        Self { device, out, movies, pictures, view: View::default(), screenshot: ScreenshotView::default(), running: None }
+        Self {
+            device,
+            out,
+            movies,
+            pictures,
+            view: View::default(),
+            screenshot: ScreenshotView::default(),
+            running: None,
+            prepared: std::collections::HashSet::new(),
+        }
     }
 
     #[cfg(test)]
@@ -351,12 +365,50 @@ impl<D: Device, O: Out> Recorder<D, O> {
     }
 
     fn screenshot_note(&mut self, text: &str) {
-        self.out.log(text);
+        self.out.log_screenshot(text);
         let text = text.to_string();
         self.change_screenshot(|view| {
             view.note = Some(text);
             view.note_id += 1;
         });
+    }
+
+    /// Ensures `cranvr-quest-recorder.jar` has been pushed to `serial` at least once in this session.
+    fn ensure_prepared(&mut self, serial: &str) -> Result<(), String> {
+        if self.prepared.contains(serial) {
+            return Ok(());
+        }
+        self.device.prepare(serial).map_err(|e| format!("the push of the recorder: {e}"))?;
+        self.prepared.insert(serial.to_string());
+        Ok(())
+    }
+
+    /// Runs `verb` on the headset's recorder, re-pushing the helper jar once if a cached device
+    /// lost `/data/local/tmp/cranvr-quest-recorder.jar` (for example after a headset reboot).
+    fn run_recorder(&mut self, serial: &str, verb: &str) -> Result<(), String> {
+        let was_cached = self.prepared.contains(serial);
+        if !was_cached {
+            self.device.prepare(serial).map_err(|e| format!("the push of the recorder: {e}"))?;
+            self.prepared.insert(serial.to_string());
+        }
+        match self.device.recorder(serial, verb) {
+            Ok(()) => Ok(()),
+            Err(first) if was_cached => {
+                self.prepared.remove(serial);
+                if self.device.prepare(serial).is_ok() {
+                    self.prepared.insert(serial.to_string());
+                    if self.device.recorder(serial, verb).is_ok() {
+                        return Ok(());
+                    }
+                    self.prepared.remove(serial);
+                }
+                Err(first)
+            }
+            Err(e) => {
+                self.prepared.remove(serial);
+                Err(e)
+            }
+        }
     }
 
     /// A look every 2 s: the cable, the disk, the sound's messages, and the recordings that wait to
@@ -447,7 +499,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
         match result {
             Ok(path) => {
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                self.out.log(&format!("saved screenshot {}", path.display()));
+                self.out.log_screenshot(&format!("saved screenshot {}", path.display()));
                 let saved = path.clone();
                 self.change_screenshot(|view| view.saved = Some(saved));
                 self.screenshot_note(&format!("Saved: {name}"));
@@ -457,10 +509,10 @@ impl<D: Device, O: Out> Recorder<D, O> {
         }
     }
 
-    fn capture_screenshot(&self, serial: &str) -> Result<PathBuf, String> {
-        self.device.prepare(serial).map_err(|e| format!("the push of the recorder: {e}"))?;
+    fn capture_screenshot(&mut self, serial: &str) -> Result<PathBuf, String> {
+        self.ensure_prepared(serial)?;
         let before = self.device.screenshots(serial).map_err(|e| format!("the headset's screenshots: {e}"))?;
-        self.device.recorder(serial, "photo").map_err(|e| format!("the headset's recorder: {e}"))?;
+        self.run_recorder(serial, "photo").map_err(|e| format!("the headset's recorder: {e}"))?;
         let file = self.wait_screenshot(serial, &before)?;
         std::fs::create_dir_all(&self.pictures).map_err(|e| format!("{}: {e}", self.pictures.display()))?;
         let ext = Path::new(&file.name)
@@ -480,8 +532,8 @@ impl<D: Device, O: Out> Recorder<D, O> {
         }
         std::fs::rename(&part, &out).map_err(|e| format!("{}: {e}", out.display()))?;
         match self.device.remove_screenshot(serial, &file.name) {
-            Ok(()) => self.out.log(&format!("the headset's screenshot {} is deleted: the Mac's copy is saved", file.name)),
-            Err(e) => self.out.log(&format!("the headset keeps its screenshot {}: its delete failed ({e})", file.name)),
+            Ok(()) => self.out.log_screenshot(&format!("the headset's screenshot {} is deleted: the Mac's copy is saved", file.name)),
+            Err(e) => self.out.log_screenshot(&format!("the headset keeps its screenshot {}: its delete failed ({e})", file.name)),
         }
         Ok(out)
     }
@@ -490,9 +542,22 @@ impl<D: Device, O: Out> Recorder<D, O> {
     fn wait_screenshot(&self, serial: &str, before: &[ScreenshotFile]) -> Result<ScreenshotFile, String> {
         let started = Instant::now();
         let mut last: Option<ScreenshotFile> = None;
+        let mut errors = 0u32;
         while started.elapsed() < SHOT_WAIT {
             self.device.wait(SHOT_POLL);
-            let now = self.device.screenshots(serial).unwrap_or_default();
+            let now = match self.device.screenshots(serial) {
+                Ok(list) => {
+                    errors = 0;
+                    list
+                }
+                Err(e) => {
+                    errors += 1;
+                    if errors >= OUT_LOOKS {
+                        return Err(format!("the headset's screenshots: {e}"));
+                    }
+                    continue;
+                }
+            };
             let candidate = now
                 .into_iter()
                 .filter(|file| file.bytes > 0)
@@ -591,7 +656,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
 
     fn start(&mut self, microphone: bool) -> Result<Running, String> {
         let serial = self.device.headsets()?.into_iter().next().ok_or("Recording needs the headset on the USB cable with USB debugging")?;
-        self.device.prepare(&serial).map_err(|e| format!("the push of the recorder: {e}"))?;
+        self.ensure_prepared(&serial)?;
         let (grows, before) = self.growing(&serial).map_err(|e| format!("the headset's videos: {e}"))?;
         if grows.is_some() {
             return Err(RECORDS_ALREADY.into());
@@ -608,7 +673,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
                 return Err(format!("the sound's recording: {e}"));
             }
         };
-        if let Err(e) = self.device.recorder(&serial, "start") {
+        if let Err(e) = self.run_recorder(&serial, "start") {
             sound.end(Duration::from_secs(2));
             remove_parts(&dir);
             return Err(format!("the headset's recorder: {e}"));
@@ -636,7 +701,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
     fn stop(&mut self) {
         let Some(mut running) = self.running.take() else { return };
         let serial = running.journal.serial.clone();
-        if let Err(e) = self.device.recorder(&serial, "stop") {
+        if let Err(e) = self.run_recorder(&serial, "stop") {
             // A recorder that stopped by itself, such as from the headset's own menu, has a whole file
             let grows = self.growing(&serial).map(|(grows, _)| grows.is_some()).unwrap_or(true);
             if grows {
@@ -694,7 +759,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
                 journal.video = Self::grown(&journal.before, &now);
             }
             if grows.is_some() {
-                self.device.recorder(&serial, "stop").map_err(later("the stop of the headset's recorder"))?;
+                self.run_recorder(&serial, "stop").map_err(later("the stop of the headset's recorder"))?;
                 self.out.log(&format!("the recording {} of an earlier start of cranvr: the headset's recorder still ran, and it stopped now", journal.name));
             } else {
                 self.out.log(&format!("the recording {} of an earlier start of cranvr: the headset's recorder had stopped", journal.name));
@@ -1050,15 +1115,25 @@ impl Out for AppOut {
     /// A line of the recording for the Log tab, also kept in `recordings.log` in the cranvr folder: a
     /// recording's numbers and its failures stay there after the app ends.
     fn log(&self, line: &str) {
-        let stamp = local_stamp();
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(config_dir().join("recordings.log")) {
-            writeln!(file, "{stamp} {line}").ok();
-        }
-        backend::log(format!("Recording: {line}"));
+        self.write_log("Recording", line);
+    }
+
+    fn log_screenshot(&self, line: &str) {
+        self.write_log("Screenshot", line);
     }
 
     fn saved(&self, path: &Path) {
         backend::notify_saved(path);
+    }
+}
+
+impl AppOut {
+    fn write_log(&self, label: &str, line: &str) {
+        let stamp = local_stamp();
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(config_dir().join("recordings.log")) {
+            writeln!(file, "{stamp} {line}").ok();
+        }
+        backend::log(format!("{label}: {line}"));
     }
 }
 
@@ -1084,7 +1159,7 @@ impl Real {
     /// The adb tool and the serials of the devices on the USB cable. The cable thread knows them. The
     /// app with no window runs no cable thread: it asks adb itself.
     fn cabled() -> Result<(PathBuf, Vec<String>), String> {
-        const NO_ADB: &str = "Recording needs adb: press Add USB support in the Connection settings";
+        const NO_ADB: &str = "Recording and screenshots need adb: press Add USB support in the Connection settings";
         if crate::usb::watching() {
             let status = crate::usb::status();
             let adb = status.adb.ok_or(NO_ADB)?;
@@ -1099,7 +1174,7 @@ impl Real {
     /// The adb tool, as the cable thread found it, or found here for the app with no window
     fn tool() -> Result<PathBuf, String> {
         let tool = if crate::usb::watching() { crate::usb::status().adb } else { crate::usb::locate_adb() };
-        tool.ok_or_else(|| "Recording needs adb: press Add USB support in the Connection settings".to_string())
+        tool.ok_or_else(|| "Recording and screenshots need adb: press Add USB support in the Connection settings".to_string())
     }
 
     fn adb(serial: &str, args: &[&str], limit: Duration) -> Result<String, String> {

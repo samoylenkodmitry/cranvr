@@ -720,6 +720,11 @@ impl Model {
                 });
             }
             Some("vr_request") => self.vr_requests.push(v.clone()),
+            Some("saved") => {
+                if let Some(path) = v["path"].as_str().filter(|path| !path.is_empty()) {
+                    self.saved = Some((PathBuf::from(path), Instant::now()));
+                }
+            }
             Some("headset_page") => {
                 if let Ok(page) = serde_json::from_value::<cranvr_common::menu::Page>(v["page"].clone()) {
                     if page.id == HEADSET_STATS_PAGE {

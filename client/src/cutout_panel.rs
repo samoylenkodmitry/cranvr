@@ -14,7 +14,7 @@ use crate::{
     cutout::{cutouts, overlay_geometry, spawn_pose_and_width, SelectionDraft, ShapeMode, CUTOUT_WIDTH_RANGE},
     display_panel::{stick_lean, surface_point_pose, surface_size, RESIZE_SPEED},
     displays::displays,
-    hologram_ui::{GlassButton, Label, PanelStyle, Words},
+    hologram_ui::{note_pill_size, GlassButton, Label, PanelStyle, Words},
     hover,
     panel_layout::layer_rank,
     spatial_ui::KEY_DANGER,
@@ -26,11 +26,11 @@ use cranpose::{
     Brush, DrawStyle, Path, Point, PointerEventKind, Stroke, StrokeCap, StrokeJoin,
 };
 use cranpose_xr::{
-    GemGlow, HologramStage, MovePolicy, Pose, ResizeLimits, ResizePolicy, Sharpening,
-    SpatialFrameEffect, SpatialGem, SpatialHologram, SpatialImage, SpatialMoveEventType,
-    SpatialPanel, SubspaceModifier, SuperSamplingPattern, XrFrame, METERS_PER_DP,
+    ButtonShape, GemGlow, HologramStage, MovePolicy, Pose, ResizeLimits, ResizePolicy, Sharpening,
+    SpatialButton, SpatialFrameEffect, SpatialGem, SpatialHologram, SpatialImage, SpatialMoveEventType,
+    SpatialPanel, SpatialResizeEventType, SubspaceModifier, SuperSamplingPattern, XrFrame, METERS_PER_DP,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 /// Overlay lift in front of the display panel, in meters (6 mm).
 const OVERLAY_LIFT_M: f32 = 0.006;
@@ -40,12 +40,21 @@ const BAR_WIDTH_DP: f32 = 430.0;
 const BAR_HEIGHT_DP: f32 = 104.0;
 /// Size of the under-display cutout pyramid in dp (~29 mm octahedron).
 const CUTOUT_GEM_DP: f32 = 34.0;
+/// Width of the flat 2D under-display cutout button in dp.
+const CUTOUT_FLAT_W_DP: f32 = 112.0;
 /// Distance right of the center move sphere along the bottom display edge, in meters (9 cm).
 const CUTOUT_GEM_GAP_X_M: f32 = 0.09;
 /// Vertical drop below the display's bottom edge, aligned with Cranpose's bottom move sphere (4 cm).
 const CUTOUT_GEM_BELOW_M: f32 = 0.04;
-const CUTOUT_TIP_W_DP: f32 = 148.0;
-const CUTOUT_TIP_H_DP: f32 = 34.0;
+/// How long a cutout status notice shows beside the under-display trigger.
+const CUTOUT_NOTE_TIME: Duration = Duration::from_secs(3);
+/// How often the under-display trigger checks for new cutout notices.
+const CUTOUT_NOTE_POLL: Duration = Duration::from_millis(150);
+/// Brief grace period keeping the hover close button visible while moving the ray from the cutout
+/// image onto the close button.
+const CLOSE_HOVER_GRACE: Duration = Duration::from_millis(250);
+/// How long the toolbar reminds the user to drag a larger shape after an accidental tiny click.
+const TOO_SMALL_HINT_TIME: Duration = Duration::from_secs(2);
 const CUTOUT_GEM_GREEN: Color = Color(0.25, 1.0, 0.42, 1.0);
 const CUTOUT_GEM_ACTIVE: Color = Color(0.22, 0.96, 1.0, 1.0);
 const SCRIM_COLOR: Color = Color(0.02, 0.04, 0.08, 0.28);
@@ -74,7 +83,8 @@ pub fn cutout_gem_look(active: bool, hovered: bool, glass: Color) -> (Color, Gem
 
 /// Accessible cutout trigger sitting directly under a shown room display beside the bottom move
 /// sphere. Renders as a 3D glowing pyramid (`SpatialGem`) in 3D mode (with a hover-only label pill)
-/// or as a compact pill button in flat 2D mode.
+/// or as a compact pill button in flat 2D mode, and shows cutout status notices for 3 s beside it
+/// so feedback is visible without opening the hand menu.
 #[composable]
 pub fn CutoutGem(
     stream: u8,
@@ -91,17 +101,54 @@ pub fn CutoutGem(
     let toggle = move || {
         if active {
             log::info!("under-display pyramid cancels cutout on display {}", slot + 1);
-            cutouts().cancel_selecting();
+            cutouts().cancel_selecting_for(stream);
         } else {
             log::info!("under-display pyramid starts cutout on display {}", slot + 1);
             cutouts().start_selecting(stream);
         }
     };
+    let tip_hovered = rememberMutableStateOf(|| false);
+    // Track only new cutout status notices for this display; ignore any stale notice already
+    // present when the display mounted.
+    let notice = rememberMutableStateOf(|| None::<(String, u32)>);
+    LaunchedEffect(stream, async move |_| {
+        let mut seen_gen = cutouts().generation();
+        let mut seen_id = cutouts().notice_for_stream(stream).map_or(0, |n| n.id);
+        loop {
+            delay(CUTOUT_NOTE_POLL).await;
+            let next_gen = cutouts().generation();
+            if next_gen == seen_gen {
+                continue;
+            }
+            seen_gen = next_gen;
+            if let Some(next) = cutouts().notice_for_stream(stream) {
+                if next.id != seen_id {
+                    seen_id = next.id;
+                    notice.set(Some((next.text, next.id)));
+                }
+            } else if notice.get_non_reactive().is_some_and(|(text, _)| text == "Cutting screenshot...") {
+                notice.set(None);
+            }
+        }
+    });
+    let shown_notice = notice.get();
+    LaunchedEffect(shown_notice.as_ref().map(|(_, id)| *id), async move |_| {
+        if let Some((text, id)) = notice.get_non_reactive() {
+            // Keep "Cutting screenshot..." alive while waiting for the host; auto-dismiss results.
+            if text == "Cutting screenshot..." {
+                return;
+            }
+            delay(CUTOUT_NOTE_TIME).await;
+            if notice.get_non_reactive().is_some_and(|(_, now)| now == id) {
+                notice.set(None);
+            }
+        }
+    });
+
     let is_3d = style.is_3d();
     key(is_3d, move || {
         if is_3d {
             let colors = style.colors();
-            let tip_hovered = rememberMutableStateOf(|| false);
             let gem_mod = SubspaceModifier::new()
                 .size(CUTOUT_GEM_DP, CUTOUT_GEM_DP)
                 .with_pose(gem_pose)
@@ -122,31 +169,12 @@ pub fn CutoutGem(
                     source,
                 );
             });
-            if tip_hovered.get() {
-                let label = if active { "Cancel cut out" } else { "Cut out" };
-                let tip_x = (CUTOUT_GEM_DP * 0.5 + 8.0 + CUTOUT_TIP_W_DP * 0.5) * METERS_PER_DP;
-                let tip_pose = gem_pose.then(&Pose::at([tip_x, 0.0, 0.0]));
-                let tip_mod = SubspaceModifier::new()
-                    .size(CUTOUT_TIP_W_DP, CUTOUT_TIP_H_DP)
-                    .with_pose(tip_pose)
-                    .layer_priority(layer_rank::DISPLAY);
-                SpatialPanel(tip_mod, move || {
-                    Box(
-                        Modifier::empty()
-                            .fill_max_size()
-                            .background(PANEL_COLOR)
-                            .rounded_corners(CUTOUT_TIP_H_DP * 0.5)
-                            .padding_symmetric(10.0, 4.0),
-                        BoxSpec::default().content_alignment(Alignment::CENTER),
-                        move || {
-                            Text(label, Modifier::empty(), text_style(17.0, TEXT_COLOR, Some(FontWeight::BOLD)));
-                        },
-                    );
-                });
-            }
         } else {
+            if tip_hovered.get_non_reactive() {
+                tip_hovered.set(false);
+            }
             let flat_mod = SubspaceModifier::new()
-                .size(112.0, 36.0)
+                .size(CUTOUT_FLAT_W_DP, 36.0)
                 .with_pose(gem_pose)
                 .layer_priority(layer_rank::DISPLAY);
             SpatialPanel(flat_mod, move || {
@@ -167,6 +195,34 @@ pub fn CutoutGem(
             });
         }
     });
+
+    let pill_text = notice.get().map(|(text, _)| text).or_else(|| {
+        (is_3d && tip_hovered.get()).then(|| if active { "Cancel cut out" } else { "Cut out" }.to_string())
+    });
+    if let Some(text) = pill_text {
+        let [pill_w, pill_h] = note_pill_size(&text);
+        let trigger_w = if is_3d { CUTOUT_GEM_DP } else { CUTOUT_FLAT_W_DP };
+        let tip_x = (trigger_w * 0.5 + 8.0 + pill_w * 0.5) * METERS_PER_DP;
+        let tip_pose = gem_pose.then(&Pose::at([tip_x, 0.0, 0.0]));
+        let tip_mod = SubspaceModifier::new()
+            .size(pill_w, pill_h)
+            .with_pose(tip_pose)
+            .layer_priority(layer_rank::DISPLAY);
+        SpatialPanel(tip_mod, move || {
+            let text = text.clone();
+            Box(
+                Modifier::empty()
+                    .fill_max_size()
+                    .background(PANEL_COLOR)
+                    .rounded_corners(17.0)
+                    .padding_symmetric(12.0, 5.0),
+                BoxSpec::default().content_alignment(Alignment::CENTER_START),
+                move || {
+                    Text(text.clone(), Modifier::empty(), text_style(17.0, TEXT_COLOR, None));
+                },
+            );
+        });
+    }
 }
 
 /// Interactive transparent cutout overlay on one flat or curved display panel.
@@ -188,8 +244,20 @@ pub fn CutoutOverlay(
     let height_dp = (panel_size_m[1] / METERS_PER_DP).max(1.0);
     let mode = rememberMutableStateOf(|| ShapeMode::Freehand);
     let preview = rememberMutableStateOf(|| Vec::<[f32; 2]>::new());
+    let too_small = rememberMutableStateOf(|| 0u32);
     let draft = remember(|| Rc::new(RefCell::new(SelectionDraft::default()))).with(Clone::clone);
     draft.borrow_mut().mode = mode.get();
+
+    let small_seq = too_small.get();
+    LaunchedEffect(small_seq, async move |_| {
+        if small_seq == 0 {
+            return;
+        }
+        delay(TOO_SMALL_HINT_TIME).await;
+        if too_small.get_non_reactive() == small_seq {
+            too_small.set(0);
+        }
+    });
 
     // Clear hover bits cleanly whenever the overlay leaves the composition.
     DisposableEffect(stream, move |_| {
@@ -250,14 +318,21 @@ pub fn CutoutOverlay(
                                             }
                                         }
                                         PointerEventKind::Up | PointerEventKind::Exit => {
-                                            let finished = drag_draft.borrow_mut().finish();
+                                            let (was_drawing, finished) = {
+                                                let mut d = drag_draft.borrow_mut();
+                                                let was = d.drawing;
+                                                (was, d.finish())
+                                            };
                                             preview.set(Vec::new());
                                             if let Some(selection) = finished {
+                                                too_small.set(0);
                                                 let (pose, size_m, _, radius) = *drag_geom.borrow();
                                                 let (spawn_pose, spawn_width) =
                                                     spawn_pose_and_width(&pose, size_m, radius, selection.bounds_uv);
                                                 let req = cutouts().prepare_request(stream, selection, spawn_pose, spawn_width);
                                                 displays().request_cutout(req);
+                                            } else if was_drawing && event.kind == PointerEventKind::Up {
+                                                too_small.set(too_small.get_non_reactive().wrapping_add(1).max(1));
                                             }
                                         }
                                         PointerEventKind::Cancel => {
@@ -304,17 +379,18 @@ pub fn CutoutOverlay(
         .with_pose(bar_pose)
         .layer_priority(layer_rank::DISPLAY);
     let current_mode = mode.get();
+    let show_too_small = too_small.get() != 0;
     let clear_draft = draft;
     let colors = style.is_3d().then(|| style.colors());
     key(colors.is_some(), move || {
         let clear_draft = clear_draft.clone();
         if let Some(colors) = colors {
             SpatialHologram(bar_mod.clone(), true, colors, HologramStage::NONE, move || {
-                CutoutToolbarBody(current_mode, clear_draft.clone(), preview, mode, Some(colors));
+                CutoutToolbarBody(current_mode, show_too_small, clear_draft.clone(), preview, mode, Some(colors));
             });
         } else {
             SpatialPanel(bar_mod.clone(), move || {
-                CutoutToolbarBody(current_mode, clear_draft.clone(), preview, mode, None);
+                CutoutToolbarBody(current_mode, show_too_small, clear_draft.clone(), preview, mode, None);
             });
         }
     });
@@ -323,6 +399,7 @@ pub fn CutoutOverlay(
 #[composable]
 fn CutoutToolbarBody(
     current_mode: ShapeMode,
+    show_too_small: bool,
     draft: Rc<RefCell<SelectionDraft>>,
     preview: MutableState<Vec<[f32; 2]>>,
     mode: MutableState<ShapeMode>,
@@ -333,9 +410,13 @@ fn CutoutToolbarBody(
         Some(_) => Modifier::empty().fill_max_size().then(hovered).padding(12.0),
         None => Modifier::empty().fill_max_size().then(hovered).background(PANEL_COLOR).rounded_corners(18.0).padding(12.0),
     };
-    let hint = match current_mode {
-        ShapeMode::Freehand => "Hold trigger and draw any shape on the screen",
-        ShapeMode::Rectangle => "Hold trigger and drag a rectangle on the screen",
+    let hint = if show_too_small {
+        "Drag a larger shape on the screen to cut"
+    } else {
+        match current_mode {
+            ShapeMode::Freehand => "Hold trigger and draw any shape on the screen",
+            ShapeMode::Rectangle => "Hold trigger and drag a rectangle on the screen",
+        }
     };
     Column(container, ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)), move || {
         if hologram.is_some() {
@@ -419,20 +500,21 @@ fn CutoutToolbarButton(
 /// Renders the masked free-style bitmap at native resolution via a static OpenXR swapchain
 /// (`SpatialImage` with `Sharpening::Normal`), with a hover-only close button at its top-right corner.
 #[composable]
-pub fn CutoutPiecePanel(piece_id: u32) {
+pub fn CutoutPiecePanel(piece_id: u32, style: PanelStyle) {
     let Some(piece) = cutouts().piece(piece_id) else {
         return;
     };
     if !piece.visible {
         return;
     }
-    let init_pose = piece.initial_pose;
-    let init_width = piece.initial_width;
+    let init_pose = piece.pose;
+    let init_width = piece.width;
     let pose = rememberMutableStateOf(move || init_pose);
     let width = rememberMutableStateOf(move || init_width);
     let carrying = rememberMutableStateOf(|| false);
     let hovered_local = rememberMutableStateOf(|| false);
     let close_hovered = rememberMutableStateOf(|| false);
+    let close_visible = rememberMutableStateOf(|| false);
 
     let hover_id = hover::CUTOUT_PIECE + (piece_id % 8);
     let close_hover_id = hover::CUTOUT_CLOSE + (piece_id % 8);
@@ -441,6 +523,24 @@ pub fn CutoutPiecePanel(piece_id: u32) {
             hover::clear_panel(hover_id);
             hover::clear_panel(close_hover_id);
         })
+    });
+
+    // Keep the close button steady for a brief grace period so moving the ray from the cutout
+    // onto the X button never drops it for a frame, while hiding immediately when carrying starts.
+    let is_carrying = carrying.get();
+    let hovering_any = (hovered_local.get() || close_hovered.get()) && !is_carrying;
+    LaunchedEffect((hovering_any, is_carrying), async move |_| {
+        if is_carrying {
+            close_hovered.set(false);
+            close_visible.set(false);
+        } else if hovering_any {
+            close_visible.set(true);
+        } else {
+            delay(CLOSE_HOVER_GRACE).await;
+            if !(hovered_local.get_non_reactive() || close_hovered.get_non_reactive()) || carrying.get_non_reactive() {
+                close_visible.set(false);
+            }
+        }
     });
 
     // Thumbstick left/right resizes the cutout while carrying, matching displays and lifted windows.
@@ -452,6 +552,7 @@ pub fn CutoutPiecePanel(piece_id: u32) {
                 .clamp(CUTOUT_WIDTH_RANGE[0], CUTOUT_WIDTH_RANGE[1]);
             if after != before {
                 width.set(after);
+                cutouts().update_placement(piece_id, pose.get_non_reactive(), after);
             }
         }
     });
@@ -464,7 +565,11 @@ pub fn CutoutPiecePanel(piece_id: u32) {
         .maximum_size(largest[0], largest[1])
         .maintain_aspect_ratio(true);
     let resize = ResizePolicy::custom(move |event| {
-        width.set((event.size[0] * METERS_PER_DP).clamp(CUTOUT_WIDTH_RANGE[0], CUTOUT_WIDTH_RANGE[1]));
+        let next_w = (event.size[0] * METERS_PER_DP).clamp(CUTOUT_WIDTH_RANGE[0], CUTOUT_WIDTH_RANGE[1]);
+        width.set(next_w);
+        if event.event_type == SpatialResizeEventType::End {
+            cutouts().update_placement(piece_id, pose.get_non_reactive(), next_w);
+        }
     });
     let modifier = SubspaceModifier::new()
         .size(w_dp, h_dp)
@@ -474,6 +579,9 @@ pub fn CutoutPiecePanel(piece_id: u32) {
             let ended = event.event_type == SpatialMoveEventType::End;
             carrying.set(!ended);
             pose.set(event.pose);
+            if ended {
+                cutouts().update_placement(piece_id, event.pose, width.get_non_reactive());
+            }
         }))
         .layer_priority(layer_rank::TEXT);
 
@@ -495,8 +603,7 @@ pub fn CutoutPiecePanel(piece_id: u32) {
         },
     );
 
-    let show_close = (hovered_local.get() || close_hovered.get()) && !carrying.get();
-    if show_close {
+    if close_visible.get() && !is_carrying {
         let close_dp = 38.0_f32.min(h_dp * 0.45).max(24.0);
         let half_close_m = close_dp * 0.5 * METERS_PER_DP;
         let margin_m = 0.006;
@@ -507,40 +614,80 @@ pub fn CutoutPiecePanel(piece_id: u32) {
             .size(close_dp, close_dp)
             .with_pose(close_pose)
             .layer_priority(layer_rank::TEXT);
-        SpatialPanel(close_mod, move || {
-            let track_mod = Modifier::empty()
-                .fill_max_size()
-                .pointer_input((close_hover_id, piece_id), move |scope| async move {
-                    scope
-                        .await_pointer_event_scope(move |events| async move {
-                            loop {
-                                let event = events.await_pointer_event().await;
-                                if let Some(hovered) = hover::hover_of(event.kind) {
-                                    hover::set(close_hover_id, event.id.0, hovered);
-                                    let any = hover::is_panel_hovered(close_hover_id);
-                                    if close_hovered.get_non_reactive() != any {
-                                        close_hovered.set(any);
-                                    }
-                                }
-                            }
-                        })
-                        .await
+        let colors = style.is_3d().then(|| style.colors());
+        key(colors.is_some(), move || {
+            if let Some(colors) = colors {
+                SpatialHologram(close_mod.clone(), true, colors, HologramStage::NONE, move || {
+                    CutoutCloseBody(piece_id, close_hover_id, close_hovered, close_dp, true);
                 });
-            Box(track_mod, BoxSpec::default(), move || {
-                Button(
-                    Modifier::empty()
-                        .fill_max_size()
-                        .background(CLOSE_BG)
-                        .rounded_corners(close_dp * 0.5),
-                    ButtonSpec::default(),
-                    move || cutouts().remove(piece_id),
-                    move || {
-                        Text("X", Modifier::empty(), text_style((close_dp * 0.52).max(12.0), TEXT_COLOR, Some(FontWeight::BOLD)));
-                    },
-                );
-            });
+            } else {
+                SpatialPanel(close_mod.clone(), move || {
+                    CutoutCloseBody(piece_id, close_hover_id, close_hovered, close_dp, false);
+                });
+            }
         });
     }
+}
+
+#[composable]
+fn CutoutCloseBody(
+    piece_id: u32,
+    close_hover_id: u32,
+    close_hovered: MutableState<bool>,
+    close_dp: f32,
+    is_3d: bool,
+) {
+    DisposableEffect(close_hover_id, move |_| {
+        DisposableEffectResult::new(move || {
+            hover::clear_panel(close_hover_id);
+            close_hovered.set(false);
+        })
+    });
+    let track_mod = Modifier::empty()
+        .fill_max_size()
+        .pointer_input((close_hover_id, piece_id), move |scope| async move {
+            scope
+                .await_pointer_event_scope(move |events| async move {
+                    loop {
+                        let event = events.await_pointer_event().await;
+                        if let Some(hovered) = hover::hover_of(event.kind) {
+                            hover::set(close_hover_id, event.id.0, hovered);
+                            let any = hover::is_panel_hovered(close_hover_id);
+                            if close_hovered.get_non_reactive() != any {
+                                close_hovered.set(any);
+                            }
+                        }
+                    }
+                })
+                .await
+        });
+    let font_size = (close_dp * 0.52).max(12.0);
+    Box(track_mod, BoxSpec::default(), move || {
+        if is_3d {
+            SpatialButton(
+                move || cutouts().remove(piece_id),
+                Modifier::empty().fill_max_size(),
+                true,
+                ButtonShape::Ball,
+                KEY_DANGER,
+                move || {
+                    Text("X", Modifier::empty(), text_style(font_size, TEXT_COLOR, Some(FontWeight::BOLD)));
+                },
+            );
+        } else {
+            Button(
+                Modifier::empty()
+                    .fill_max_size()
+                    .background(CLOSE_BG)
+                    .rounded_corners(close_dp * 0.5),
+                ButtonSpec::default(),
+                move || cutouts().remove(piece_id),
+                move || {
+                    Text("X", Modifier::empty(), text_style(font_size, TEXT_COLOR, Some(FontWeight::BOLD)));
+                },
+            );
+        }
+    });
 }
 
 #[cfg(test)]

@@ -22,6 +22,12 @@ struct Quest {
     starts: u32,
     stops: u32,
     photos: u32,
+    prepares: u32,
+    /// Simulates a missing helper jar on the headset (for example after a reboot) until the next prepare.
+    jar_missing: bool,
+    /// Simulates cable unplug right after the photo command is sent.
+    drop_cable_on_photo: bool,
+    screenshot_polls: u32,
     removed: Vec<String>,
     removed_screenshots: Vec<String>,
     /// A start writes on into this file of an earlier name
@@ -66,6 +72,12 @@ impl Device for Fake {
     }
 
     fn prepare(&self, _: &str) -> Result<(), String> {
+        let mut quest = self.quest();
+        if !quest.on_cable {
+            return Err("no device".into());
+        }
+        quest.prepares += 1;
+        quest.jar_missing = false;
         Ok(())
     }
 
@@ -89,7 +101,8 @@ impl Device for Fake {
     }
 
     fn screenshots(&self, _: &str) -> Result<Vec<ScreenshotFile>, String> {
-        let quest = self.quest();
+        let mut quest = self.quest();
+        quest.screenshot_polls += 1;
         if !quest.on_cable {
             return Err("no device".into());
         }
@@ -100,6 +113,9 @@ impl Device for Fake {
         let mut quest = self.quest();
         if !quest.on_cable {
             return Err("no device".into());
+        }
+        if quest.jar_missing {
+            return Err("ClassNotFoundException: dev.cranvr.recorder.Main".into());
         }
         match verb {
             "start" if quest.recording.is_none() => {
@@ -116,6 +132,10 @@ impl Device for Fake {
             }
             "photo" => {
                 quest.photos += 1;
+                if quest.drop_cable_on_photo {
+                    quest.on_cable = false;
+                    return Ok(());
+                }
                 let n = quest.photos;
                 quest.screenshots.push(ScreenshotFile {
                     name: format!("com.oculus.vrshell-20261202-14000{n}.jpg"),
@@ -549,4 +569,33 @@ fn screenshot_blocks_without_cable_and_quotes_shell_delete_safely() {
     assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "video.mp4").is_err());
     assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "shot.jpg").is_ok());
     assert!(remove_screenshot_line("/sdcard/Oculus/Screenshots", "shot.png").is_ok());
+}
+
+#[test]
+fn screenshot_caches_helper_push_and_recovers_after_headset_reboot() {
+    let (fake, movies) = (Fake::new(), Movies::new("shot-cache"));
+    let (mut recorder, _) = recorder(&fake, &movies);
+    recorder.take_screenshot();
+    recorder.take_screenshot();
+    recorder.take_screenshot();
+    assert_eq!(fake.quest().photos, 3);
+    assert_eq!(fake.quest().prepares, 1, "helper jar pushes once per serial while present");
+
+    // Simulate a headset reboot wiping /data/local/tmp/cranvr-quest-recorder.jar.
+    fake.quest().jar_missing = true;
+    recorder.take_screenshot();
+    assert_eq!(fake.quest().photos, 4, "retry captures photo after re-push");
+    assert_eq!(fake.quest().prepares, 2, "missing jar triggers one re-push");
+}
+
+#[test]
+fn screenshot_fails_fast_when_cable_unplugs_during_capture() {
+    let (fake, movies) = (Fake::new(), Movies::new("shot-unplug"));
+    fake.quest().drop_cable_on_photo = true;
+    let (mut recorder, lines) = recorder(&fake, &movies);
+    recorder.take_screenshot();
+    assert!(recorder.screenshot_view().saved.is_none());
+    assert!(lines.any("The screenshot failed: the headset's screenshots: no device"), "{:?}", lines.0);
+    // 1 initial listing + OUT_LOOKS failed polls, never spinning for the full 6 s timeout.
+    assert_eq!(fake.quest().screenshot_polls, 1 + OUT_LOOKS);
 }

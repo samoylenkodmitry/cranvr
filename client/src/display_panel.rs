@@ -351,6 +351,9 @@ pub fn RoomDisplay(stream: u8, shapes: MutableState<[DisplayShape; crate::displa
     let cursor = rememberMutableStateOf(|| None::<[f32; 2]>);
     let pointer_menu = rememberMutableStateOf(|| None::<[f32; 2]>);
     let cutout_active = rememberMutableStateOf(move || crate::cutout::cutouts().selecting_stream() == Some(stream));
+    DisposableEffect(stream, move |_| {
+        DisposableEffectResult::new(move || crate::cutout::cutouts().cancel_selecting_for(stream))
+    });
     SpatialFrameEffect(move |frame: &XrFrame| {
         if !displays().view(stream).visible {
             displays().reset_pointers(stream);
@@ -363,13 +366,16 @@ pub fn RoomDisplay(stream: u8, shapes: MutableState<[DisplayShape; crate::displa
             }
             if cutout_active.get_non_reactive() {
                 cutout_active.set(false);
-                crate::cutout::cutouts().cancel_selecting();
+                crate::cutout::cutouts().cancel_selecting_for(stream);
             }
             return;
         }
         let want_cutout = crate::cutout::cutouts().selecting_stream() == Some(stream);
         if cutout_active.get_non_reactive() != want_cutout {
             cutout_active.set(want_cutout);
+            if want_cutout && pointer_menu.get_non_reactive().is_some() {
+                pointer_menu.set(None);
+            }
         }
         if carrying.get_non_reactive() {
             // The thumbstick's forward lean moves a carried panel away in Cranpose. Its lean across

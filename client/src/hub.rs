@@ -405,6 +405,9 @@ pub struct Hub {
     game_screen: Mutex<GameScreenSlot>,
     /// The headset asked the Mac to enable Desktop view, so display 1 should show on arrival
     show_desktop_pending: AtomicBool,
+    /// True once this launch has connected (automatically or manually) or explicitly disconnected,
+    /// preventing repeated automatic cable connects after user disconnect or a failed first attempt.
+    auto_connected: AtomicBool,
 }
 
 /// The game's screen, the connection that sent it and a count of its changes
@@ -483,6 +486,7 @@ impl Hub {
             screenshot: Mutex::new(ScreenshotSlot::default()),
             game_screen: Mutex::new(GameScreenSlot::default()),
             show_desktop_pending: AtomicBool::new(false),
+            auto_connected: AtomicBool::new(false),
         }
     }
 
@@ -523,7 +527,29 @@ impl Hub {
     /// of the host's key fingerprint when the host came from the search. An earlier connection ends
     /// first.
     pub fn connect(&'static self, host: String, fingerprint: Option<[u8; 8]>, media: MediaChoice) {
+        self.auto_connected.store(true, Ordering::Release);
         self.start(host, fingerprint, media, false);
+    }
+
+    /// Connects once at launch to a paired Mac answering behind the USB cable when no explicit
+    /// `connect` launch argument was given and the user has not disconnected yet.
+    pub fn try_auto_connect_usb(&'static self, mac: &UsbMac) -> bool {
+        if !self.device().is_live() || !settings::auto_connect_usb() || self.auto_connected.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.snapshot.lock().unwrap().state != LinkState::Idle {
+            return false;
+        }
+        let known = mac.fingerprint().is_some_and(|fp| settings::host_key_by_fingerprint(&fp).is_some());
+        if !crate::usb::should_auto_connect(mac, known) {
+            return false;
+        }
+        if self.auto_connected.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        log::info!("auto-connecting to paired Mac behind the USB cable at {}", mac.address);
+        self.start(mac.address.to_string(), mac.fingerprint(), settings::media_choice(), false);
+        true
     }
 
     fn start(&'static self, host: String, fingerprint: Option<[u8; 8]>, media: MediaChoice, streamed: bool) {
@@ -537,6 +563,7 @@ impl Hub {
 
     /// Ends the connection, because the user asked. Its threads end in the background.
     pub fn disconnect(&self) {
+        self.auto_connected.store(true, Ordering::Release);
         *self.wanted.lock().unwrap() = None;
         self.end_connection();
     }
@@ -549,6 +576,7 @@ impl Hub {
             connection.stop();
         }
         self.console.lock().unwrap().clear();
+        crate::cutout::cutouts().on_disconnect();
         *self.snapshot.lock().unwrap() = Snapshot::idle();
     }
 
@@ -561,6 +589,7 @@ impl Hub {
         self.counters_for.store(0, Ordering::Release);
         *self.counters_sent.lock().unwrap() = None;
         self.console.lock().unwrap().clear();
+        crate::cutout::cutouts().on_disconnect();
         let mut screen = self.game_screen.lock().unwrap();
         if screen.link == id && screen.screen.take().is_some() {
             screen.changes += 1;

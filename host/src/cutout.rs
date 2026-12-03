@@ -16,6 +16,9 @@ use std::{
 /// Maximum output width or height in pixels. Matches Quest 3's 4096 swapchain limit so 4K display
 /// cutouts keep every native pixel 1:1 while oversized selections downscale cleanly.
 pub const MAX_CUTOUT_DIM: u32 = 4096;
+/// Maximum PNG payload size in bytes so every cutout fits inside one sealed TCP control packet
+/// (`cranvr_proto::wire::MAX_TCP_PACKET`) with headroom for postcard and framing bytes.
+pub const MAX_CUTOUT_PNG_BYTES: usize = cranvr_proto::wire::MAX_TCP_PACKET - 64 * 1024;
 
 const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
@@ -116,11 +119,15 @@ pub fn cut_from_nv12(
 }
 
 /// Atomically saves `png` under `dir` as `cranvr-cutout-YYYY-MM-DD-HHMMSS-<id>.png`.
+/// Adds a numeric suffix when a file with the same name already exists.
 pub fn save_png(dir: &Path, id: u32, png: &[u8]) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("Could not create screenshot directory: {e}"))?;
     let stamp = local_timestamp();
-    let filename = format!("cranvr-cutout-{stamp}-{id}.png");
-    let final_path = dir.join(&filename);
+    let final_path = free_cutout_file(dir, &stamp, id);
+    let filename = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cranvr-cutout.png");
     let tmp_path = dir.join(format!(".{filename}.tmp"));
     fs::write(&tmp_path, png).map_err(|e| format!("Could not write screenshot file: {e}"))?;
     if let Err(e) = fs::rename(&tmp_path, &final_path) {
@@ -128,6 +135,20 @@ pub fn save_png(dir: &Path, id: u32, png: &[u8]) -> Result<PathBuf, String> {
         return Err(format!("Could not finalize screenshot file: {e}"));
     }
     Ok(final_path)
+}
+
+fn free_cutout_file(dir: &Path, stamp: &str, id: u32) -> PathBuf {
+    let base = dir.join(format!("cranvr-cutout-{stamp}-{id}.png"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..1000u32 {
+        let next = dir.join(format!("cranvr-cutout-{stamp}-{id}-{n}.png"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    base
 }
 
 fn local_timestamp() -> String {
@@ -160,7 +181,7 @@ struct CropPlan {
     local_poly: Vec<[f32; 2]>,
 }
 
-fn plan_crop(width: u32, height: u32, polygon_uv: &[[f32; 2]]) -> Result<CropPlan, String> {
+fn plan_crop(width: u32, height: u32, polygon_uv: &[[f32; 2]], max_dim_cap: u32) -> Result<CropPlan, String> {
     if width < 2 || height < 2 {
         return Err("Display frame is too small.".to_string());
     }
@@ -200,10 +221,11 @@ fn plan_crop(width: u32, height: u32, polygon_uv: &[[f32; 2]]) -> Result<CropPla
         return Err("Selection is too small.".to_string());
     }
 
+    let cap = max_dim_cap.clamp(2, MAX_CUTOUT_DIM);
     let max_dim = crop_w.max(crop_h);
-    let (out_w, out_h) = if max_dim > MAX_CUTOUT_DIM {
-        let scale = MAX_CUTOUT_DIM as f32 / max_dim as f32;
-        (((crop_w as f32 * scale).round() as u32).clamp(2, MAX_CUTOUT_DIM), ((crop_h as f32 * scale).round() as u32).clamp(2, MAX_CUTOUT_DIM))
+    let (out_w, out_h) = if max_dim > cap {
+        let scale = cap as f32 / max_dim as f32;
+        (((crop_w as f32 * scale).round() as u32).clamp(2, cap), ((crop_h as f32 * scale).round() as u32).clamp(2, cap))
     } else {
         (crop_w, crop_h)
     };
@@ -220,7 +242,42 @@ fn plan_crop(width: u32, height: u32, polygon_uv: &[[f32; 2]]) -> Result<CropPla
 }
 
 fn cut_with_sampler(width: u32, height: u32, polygon_uv: &[[f32; 2]], sample: impl Fn(u32, u32) -> [u8; 3]) -> Result<CutoutOutput, String> {
-    let plan = plan_crop(width, height, polygon_uv)?;
+    cut_with_budget(width, height, polygon_uv, MAX_CUTOUT_PNG_BYTES, sample)
+}
+
+pub(crate) fn cut_with_budget(
+    width: u32,
+    height: u32,
+    polygon_uv: &[[f32; 2]],
+    max_png_bytes: usize,
+    sample: impl Fn(u32, u32) -> [u8; 3],
+) -> Result<CutoutOutput, String> {
+    let mut dim_cap = MAX_CUTOUT_DIM;
+    for attempt in 0..4 {
+        let plan = plan_crop(width, height, polygon_uv, dim_cap)?;
+        let rgba = render_rgba(&plan, width, height, &sample)?;
+        let compression = if attempt == 0 { png::Compression::Fast } else { png::Compression::Balanced };
+        let mut png = encode_png_rgba(plan.out_w, plan.out_h, &rgba, compression)?;
+        if png.len() > max_png_bytes && attempt == 0 {
+            // Re-encode with balanced compression before shrinking dimensions so sharp 4K cutouts
+            // keep full native pixels whenever stronger deflate fits the wire budget.
+            png = encode_png_rgba(plan.out_w, plan.out_h, &rgba, png::Compression::Balanced)?;
+        }
+        if png.len() <= max_png_bytes || plan.out_w.max(plan.out_h) <= 64 {
+            if png.len() > max_png_bytes {
+                return Err("The cutout PNG exceeds the protocol message size limit.".to_string());
+            }
+            return Ok(CutoutOutput { size_px: [plan.out_w, plan.out_h], bounds_uv: plan.bounds_uv, png });
+        }
+        let ratio = (max_png_bytes as f32 / png.len() as f32).sqrt() * 0.9;
+        let current_max = plan.out_w.max(plan.out_h);
+        let next_cap = ((current_max as f32 * ratio).floor() as u32).clamp(64, current_max.saturating_sub(1).max(64));
+        dim_cap = next_cap;
+    }
+    Err("The cutout PNG exceeds the protocol message size limit.".to_string())
+}
+
+fn render_rgba(plan: &CropPlan, width: u32, height: u32, sample: &impl Fn(u32, u32) -> [u8; 3]) -> Result<Vec<u8>, String> {
     let alpha = rasterize_polygon_mask(plan.out_w, plan.out_h, &plan.local_poly);
     if !alpha.iter().any(|&a| a > 0) {
         return Err("Selection encloses no pixels.".to_string());
@@ -250,7 +307,7 @@ fn cut_with_sampler(width: u32, height: u32, polygon_uv: &[[f32; 2]], sample: im
                     plan.crop_y0 as f32 + (py + 1) as f32 * inv_scale_y,
                     max_sx,
                     max_sy,
-                    &sample,
+                    sample,
                 )
             };
             let dst = (row_offset + px as usize) * 4;
@@ -260,9 +317,7 @@ fn cut_with_sampler(width: u32, height: u32, polygon_uv: &[[f32; 2]], sample: im
             rgba[dst + 3] = a;
         }
     }
-
-    let png = encode_png_rgba(plan.out_w, plan.out_h, &rgba)?;
-    Ok(CutoutOutput { size_px: [plan.out_w, plan.out_h], bounds_uv: plan.bounds_uv, png })
+    Ok(rgba)
 }
 
 fn sample_area(
@@ -361,8 +416,18 @@ fn rasterize_polygon_mask(width: u32, height: u32, poly: &[[f32; 2]]) -> Vec<u8>
                 if end_sub < start_sub as isize {
                     continue;
                 }
-                for sx in start_sub..=(end_sub as usize) {
-                    row_cov[sx / SUBPIXEL] += 1;
+                let end_sub = end_sub as usize;
+                let first_px = start_sub / SUBPIXEL;
+                let last_px = end_sub / SUBPIXEL;
+                if first_px == last_px {
+                    row_cov[first_px] += (end_sub - start_sub + 1) as u8;
+                } else {
+                    let first_end = (first_px + 1) * SUBPIXEL;
+                    row_cov[first_px] += (first_end - start_sub) as u8;
+                    for cov in &mut row_cov[first_px + 1..last_px] {
+                        *cov += SUBPIXEL as u8;
+                    }
+                    row_cov[last_px] += (end_sub - last_px * SUBPIXEL + 1) as u8;
                 }
             }
         }
@@ -374,13 +439,13 @@ fn rasterize_polygon_mask(width: u32, height: u32, poly: &[[f32; 2]]) -> Vec<u8>
     alpha
 }
 
-fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8], compression: png::Compression) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
+        encoder.set_compression(compression);
         let mut writer = encoder.write_header().map_err(|e| format!("PNG header failed: {e}"))?;
         writer.write_image_data(rgba).map_err(|e| format!("PNG encode failed: {e}"))?;
     }

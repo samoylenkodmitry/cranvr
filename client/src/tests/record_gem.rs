@@ -84,3 +84,18 @@ fn screenshot_gem_shows_distinct_resting_hover_capturing_and_blocked_looks() {
     assert_eq!(screenshot_blocked(Some(&blocked_state)).as_deref(), Some("Screenshots need the USB cable"));
     assert_eq!(screenshot_blocked(Some(&ready)), None);
 }
+
+#[test]
+fn note_pill_sizes_grow_for_filenames_and_wrap_long_blocked_reasons() {
+    let hover = crate::hologram_ui::note_pill_size("Screenshot");
+    assert!(hover[0] < 180.0 && hover[1] == 34.0, "{hover:?}");
+
+    let saved = crate::hologram_ui::note_pill_size("Saved: cranvr-headset-2026-12-03-031200.jpg");
+    assert!(saved[0] > 380.0 && saved[0] <= 440.0 && saved[1] == 34.0, "{saved:?}");
+
+    let blocked = crate::hologram_ui::note_pill_size("Screenshots need the headset on the USB cable with USB debugging");
+    assert!(blocked[0] == 440.0 && blocked[1] >= 56.0, "{blocked:?}");
+
+    let lost = crate::hologram_ui::note_pill_size(LINK_LOST);
+    assert!(lost[0] == 440.0 && lost[1] >= 78.0, "{lost:?}");
+}

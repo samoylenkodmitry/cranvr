@@ -52,8 +52,6 @@ const ABOVE_HAND: f32 = 45.0;
 const NOTE_TIME: Duration = Duration::from_secs(3);
 /// How often the gems look at the Mac's state
 const POLL: Duration = Duration::from_millis(250);
-/// The status line beside the gems, in dp
-const NOTE_SIZE: [f32; 2] = [300.0, 34.0];
 
 /// What a press says while the link that ran a recording is gone
 pub const LINK_LOST: &str = "No link to the Mac: the headset records on, and the Mac saves the recording when the link is back";
@@ -307,12 +305,13 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
                 }
             });
             if let Some(text) = display_text {
+                let [note_w, note_h] = hologram_ui::note_pill_size(&text);
                 // The line stands to the left of both gems, away from the ball and the menu
-                let x = shot_at[0] - GEM / 2.0 - 8.0 - NOTE_SIZE[0] / 2.0;
-                let modifier = SubspaceModifier::new().size(NOTE_SIZE[0], NOTE_SIZE[1]).offset(x, at[1], at[2]).rotate(turn, 0.0, 0.0).layer_priority(layer_rank::HAND_MENU);
+                let x = shot_at[0] - GEM / 2.0 - 8.0 - note_w / 2.0;
+                let modifier = SubspaceModifier::new().size(note_w, note_h).offset(x, at[1], at[2]).rotate(turn, 0.0, 0.0).layer_priority(layer_rank::HAND_MENU);
                 SpatialPanel(modifier, move || {
                     let text = text.clone();
-                    Box(Modifier::empty().fill_max_size().background(PANEL_COLOR).rounded_corners(NOTE_SIZE[1] / 2.0).padding_symmetric(12.0, 5.0), BoxSpec::default().content_alignment(Alignment::CENTER_END), move || {
+                    Box(Modifier::empty().fill_max_size().background(PANEL_COLOR).rounded_corners(17.0).padding_symmetric(12.0, 5.0), BoxSpec::default().content_alignment(Alignment::CENTER_END), move || {
                         Text(text.clone(), Modifier::empty(), text_style(17.0, TEXT_COLOR, None));
                     });
                 });

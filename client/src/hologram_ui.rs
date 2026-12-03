@@ -38,6 +38,25 @@ const WAVE: [f32; 2] = [190.0, 56.0];
 /// a short wave, so its title keeps room
 const WAVE_PER_HEIGHT: f32 = 2.2;
 
+/// Compact width and height in dp for a floating status or hover pill (beside hand gems and
+/// under-display pyramids) so short labels stay compact and long filenames or blocked reasons wrap
+/// cleanly without clipping.
+pub fn note_pill_size(text: &str) -> [f32; 2] {
+    const MIN_W: f32 = 124.0;
+    const MAX_W: f32 = 440.0;
+    const PAD_X: f32 = 28.0;
+    const CHAR_DP: f32 = 9.5;
+    const SINGLE_H: f32 = 34.0;
+    let chars = text.chars().count().max(1);
+    let natural_w = (chars as f32 * CHAR_DP + PAD_X).ceil();
+    if natural_w <= MAX_W {
+        return [natural_w.clamp(MIN_W, MAX_W), SINGLE_H];
+    }
+    let chars_per_line = ((MAX_W - PAD_X) / CHAR_DP).floor().max(24.0) as usize;
+    let lines = chars.div_ceil(chars_per_line).min(4);
+    [MAX_W, 14.0 + lines as f32 * 22.0]
+}
+
 /// The colors of a theme.
 pub fn colors(theme: Theme) -> HologramColors {
     match theme {

@@ -190,10 +190,20 @@ fn run(hub: &'static Hub) {
                 Some(mac) => log::info!("a Mac answers behind the USB cable at {}", mac.address),
                 None => log::info!("the USB cable no longer answers"),
             }
-            hub.set_usb(found);
+            hub.set_usb(found.clone());
+        }
+        if let Some(mac) = &found {
+            hub.try_auto_connect_usb(mac);
         }
         thread::sleep(ASK_EVERY);
     }
+}
+
+/// Whether a normal launch should automatically connect to `mac` behind the USB cable (issue #80).
+/// Connects only when the Mac accepts USB, speaks this client's protocol version, and its host
+/// key is already paired on this headset.
+pub fn should_auto_connect(mac: &UsbMac, key_known: bool) -> bool {
+    !mac.wifi_only && mac.as_found().update_advice().is_none() && key_known
 }
 
 /// Which way a link goes.
@@ -300,6 +310,10 @@ pub fn target(aim: &Aim, usb: Option<&UsbMac>, found: &[FoundHost]) -> Target {
 pub fn mac_set_to_wifi(address: &str, usb: Option<&UsbMac>) -> Option<[u8; FINGERPRINT_LEN]> {
     usb.filter(|mac| mac.wifi_only && is_loopback(address) && port_of(address) == mac.address.port())?.fingerprint()
 }
+
+#[cfg(test)]
+#[path = "tests/usb_auto_connect.rs"]
+mod auto_connect_tests;
 
 #[cfg(test)]
 mod tests {

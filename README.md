@@ -32,7 +32,7 @@ cranvr plays Windows VR games from Steam on a Meta Quest 3. The games run on an 
 2. The headset lists the Macs that run cranvr. Press your Mac.
 3. The first time, the headset and the Mac show a code of six digits. Press Allow on the Mac when the two codes match.
 
-With a USB cable, the headset lists "This Mac by USB cable" first. The first time, macOS asks "Allow accessory to connect?". Click Allow.
+With a USB cable, the headset lists "This Mac by USB cable" first. A headset that already paired with that Mac connects automatically over the cable at launch. The first time, macOS asks "Allow accessory to connect?". Click Allow.
 
 ## Play a game
 
@@ -47,12 +47,12 @@ Beat Saber and Serious Sam VR: The Last Hope run. Other Steam VR games may run. 
 - Hold the left controller's menu button or B to open the hand menu. A press on the ball above the left controller opens it too. The menu shows or hides the panels, starts games and opens the settings.
 - The Mac's displays show as panels. Point at a panel to move the Mac's mouse. Pull the trigger to click. Push the thumbstick to scroll.
 - Point at the handle under a panel and hold the trigger to move the panel.
-- Press Grip on a display panel and press Cut out (or press Cut out in the hand menu) to draw any shape on the screen. The cut piece floats as a transparent panel in VR. You can move and resize the piece anywhere in the room. The Mac saves a transparent PNG in `~/Pictures/cranvr`.
+- Press the cutout pyramid under a display panel beside the move sphere to draw any shape on the screen. You can also press Grip on a display panel and press Cut out, or press Cut out in the hand menu. The cut piece floats as a transparent panel in VR. You can move and resize the piece anywhere in the room. The Mac saves a transparent PNG in `~/Pictures/cranvr`.
 - With your hands and no controller, touch a button, the ball, the gem or a display's panel with your index fingertip to press it. A touch on a display clicks the Mac's mouse at that point. From farther away, point with your hand and pinch.
 
-## Record what you see
+## Record and screenshot
 
-Press the gem above your left hand to start a recording. The gem glows red while it records. Press it again to stop. The hand menu and the Mac window have a "Record what I see" button too. The video goes to `~/Movies/cranvr` on the Mac, with the game sound. Recording needs the USB cable and Developer Mode on the headset.
+Press the recording gem above your left hand to start a recording. The gem glows red while it records. Press it again to stop. Press the screenshot gem beside the recording gem to take a headset photo. The hand menu and the Mac window have Record and Screenshot buttons too. Videos go to `~/Movies/cranvr` on the Mac with the game sound. Headset photos go to `~/Pictures/cranvr` on the Mac. Recording and headset photos need the USB cable and Developer Mode on the headset.
 
 ## Build from source
 

@@ -39,6 +39,8 @@
 //! - `vr_request`: a button of the console in VR (see desktop_layer.rs): action "set" with id and
 //!   value, or "run" with id, each with the game's program as subject when the item names a game
 //!   (`cranvr_common::menu::Request`)
+//! - `saved`: path of a file that the host saved for the user (such as a screen cutout PNG in
+//!   `~/Pictures/cranvr`), so the Mac app can show "Saved: NAME" with Show in Finder.
 //!
 //! The host keeps the newest line of each type for the console, also without `--status`.
 
