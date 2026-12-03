@@ -107,6 +107,7 @@ fn the_settings_tab_holds_the_connection_the_stream_the_sound_the_headset_and_th
     }
     // The headset's room and volume, which the Mac keeps for the headset
     assert!(texts.iter().any(|text| text == "Room") && texts.iter().any(|text| text == "Volume"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Open GitHub") && texts.iter().any(|text| text == "Releases"), "{texts:?}");
 }
 
 #[test]

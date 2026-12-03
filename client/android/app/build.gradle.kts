@@ -15,6 +15,8 @@ plugins {
 val phone = providers.gradleProperty("cranvrPhone").map { it == "true" }.orElse(false).get()
 // A test build for a headset on a desk: a scripted hand types into the address field (src/scripted.rs)
 val scriptedHand = providers.gradleProperty("cranvrScriptedHand").map { it == "true" }.orElse(false).get()
+// Meta Horizon Store app id. When set, enables Cranpose's `meta-entitlement` service for store uploads.
+val horizonAppId = providers.gradleProperty("cranposeMetaAppId").orNull?.trim()?.takeIf { it.isNotEmpty() }
 
 cranpose {
     // The Cargo workspace is the client/ directory: two levels above this module.
@@ -28,8 +30,17 @@ cranpose {
         // `xr` makes the app an immersive headset app. The link uses plain sockets, so the app
         // needs no Cranpose service for them. Its manifest asks for the Internet permission.
         services.add("xr")
-        if (scriptedHand) {
-            features.set(listOf("android", "renderer-wgpu", "scripted-hand"))
+        if (horizonAppId != null) {
+            services.add("meta-entitlement")
+            metaAppId.set(horizonAppId)
+        }
+        if (scriptedHand || horizonAppId != null) {
+            features.set(buildList {
+                add("android")
+                add("renderer-wgpu")
+                if (scriptedHand) add("scripted-hand")
+                if (horizonAppId != null) add("meta-entitlement")
+            })
         }
     }
 }

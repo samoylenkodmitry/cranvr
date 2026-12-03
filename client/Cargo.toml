@@ -36,6 +36,8 @@ android = ["renderer-wgpu", "cranpose/android", "cranpose-xr/openxr", "cranpose-
 phone = ["renderer-wgpu", "cranpose/android"]
 # A test build for a headset on a desk: a scripted hand types into the address field (src/scripted.rs)
 scripted-hand = ["cranpose-xr/scripted-hand"]
+# Meta Horizon Store entitlement check (enabled only by `--horizon-store <META_APP_ID>`)
+meta-entitlement = ["cranpose-xr/meta-entitlement"]
 
 [dependencies]
 cranvr-proto = { path = "../proto" }

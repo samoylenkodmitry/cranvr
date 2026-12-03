@@ -1,0 +1,32 @@
+{
+  "app_name": "cranvr",
+  "application_id": "dev.cranvr.client",
+  "phone_application_id": "dev.cranvr.client.phone",
+  "pricing": "Free",
+  "category": "Productivity",
+  "genres": ["Utilities", "Productivity"],
+  "short_description": "Stream Steam VR games and sharp Mac displays from your Apple Silicon Mac to Meta Quest 3 over Wi-Fi or USB.",
+  "full_description": "cranvr connects your Meta Quest 3 to an Apple Silicon Mac over Wi-Fi or a USB cable.\n\nRequires an Apple Silicon Mac running macOS 14.2 or newer and the free open-source cranvr Mac app from https://github.com/samoylenkodmitry/cranvr/releases.\n\nMac displays in VR\n- Show your Mac's displays as sharp, curved or flat movable panels in passthrough or a virtual room.\n- Add up to four HiDPI virtual Mac displays and resize or place them anywhere around you or on your hand.\n- Point and click with Touch controllers or direct hand touch, and type with the built-in floating keyboard.\n- Lift individual Mac windows onto panels of their own, or cut out freehand regions into floating transparent notes.\n\nVR games from your Mac\n- Launch and stream Windows VR games from Steam running on your Apple Silicon Mac.\n- Hardware HEVC streaming with centered foveated encoding, low-latency AAudio game sound and headset microphone support.\n- Full controller, hand, body and face tracking forwarding when supported games request them.\n\nPrivate and local\n- Every session encrypts directly between your Mac and headset with ChaCha20-Poly1305.\n- No account, no cloud relay, no analytics and no telemetry.\n- Free and open source (Apache-2.0 / MIT).",
+  "whats_new": "Multi-source recording and screenshots without USB debugging, display crop video recording from the cutout toolbar, automatic sync of native Quest captures over the encrypted link, and the new VR cat app icon.",
+  "privacy_policy_url": "https://github.com/samoylenkodmitry/cranvr/blob/main/docs/privacy.md",
+  "support_url": "https://github.com/samoylenkodmitry/cranvr/issues",
+  "website_url": "https://github.com/samoylenkodmitry/cranvr",
+  "keywords": [
+    "mac",
+    "macos",
+    "desktop",
+    "virtual displays",
+    "streaming",
+    "pcvr",
+    "steamvr",
+    "productivity"
+  ],
+  "supported_devices": [
+    "Meta Quest 3",
+    "Meta Quest 3S",
+    "Meta Quest Pro"
+  ],
+  "play_modes": ["Sitting", "Standing", "Roomscale"],
+  "input_methods": ["Touch Controllers", "Hand Tracking"],
+  "internet_required": "Local Wi-Fi network or USB cable to your Mac (no internet required)"
+}

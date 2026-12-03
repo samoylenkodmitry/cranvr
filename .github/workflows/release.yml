@@ -13,6 +13,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "scripts/release/**"
+      - "scripts/store/**"
       - "scripts/release-app.sh"
       - "scripts/bundle-app.sh"
       - "scripts/build-client.sh"
@@ -128,12 +129,21 @@ jobs:
         env:
           CRANVR_KEYSTORE_PASSWORD: ${{ secrets.CRANVR_KEYSTORE_PASSWORD }}
           CRANVR_KEY_ALIAS: ${{ secrets.CRANVR_KEY_ALIAS }}
+          CRANVR_META_APP_ID: ${{ vars.CRANVR_META_APP_ID }}
         run: |
           export ORG_GRADLE_PROJECT_cranvrVersionName="$CRANVR_VERSION"
           export ORG_GRADLE_PROJECT_cranvrVersionCode="$CRANVR_VERSION_CODE"
           zsh scripts/build-client.sh
-          mkdir -p dist
+          zsh scripts/store/validate-horizon-apk.sh target/client/cranvr-client.apk
+          mkdir -p dist store-dist
           cp target/client/cranvr-client.apk "dist/cranvr-client-$CRANVR_VERSION.apk"
+          if [ -n "${CRANVR_META_APP_ID:-}" ]; then
+            zsh scripts/build-client.sh --horizon-store "$CRANVR_META_APP_ID"
+            zsh scripts/store/validate-horizon-apk.sh --require-entitlement target/client/cranvr-client-horizon.apk
+            cp target/client/cranvr-client-horizon.apk "store-dist/cranvr-client-horizon-$CRANVR_VERSION.apk"
+          fi
+          zsh scripts/build-client.sh --phone --aab
+          cp target/client/cranvr-phone.aab "store-dist/cranvr-phone-$CRANVR_VERSION.aab"
           echo "signed=$SIGN" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -141,6 +151,12 @@ jobs:
           path: dist/cranvr-client-*.apk
           if-no-files-found: error
           retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cranvr-store-packages
+          path: store-dist/*
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Remove the upload key
         if: always() && env.SIGN == 'true'
         run: rm -f "$RUNNER_TEMP/cranvr-upload.jks"
