@@ -63,6 +63,12 @@ if [[ -n ${store} ]]; then
     gradle_args+=("-PcranposeXrStore=${store}")
     name=${name}-${store}
 fi
+if [[ -z ${ORG_GRADLE_PROJECT_cranvrVersionCode:-} ]]; then
+    latest_tag=$(git -C "${root}" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)
+    if [[ ${latest_tag} =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        gradle_args+=("-PcranvrVersionName=${latest_tag#v}" "-PcranvrVersionCode=$(( 10#${match[1]} * 1000000 + 10#${match[2]} * 1000 + 10#${match[3]} ))")
+    fi
+fi
 apk=${work}/${name}.apk
 mkdir -p "${work}"
 
