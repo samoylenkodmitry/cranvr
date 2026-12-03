@@ -79,6 +79,15 @@ if (( ! phone )); then
         print -u2 "FAIL: headset APK is missing IMMERSIVE_HMD category"
         exit 1
     fi
+    if ! grep -Eq "android:installLocation.*=(0|0x0)([^0-9a-fA-F]|$)" <<< "${manifest}"; then
+        print -u2 "FAIL: headset APK must set android:installLocation=\"auto\" (0) in AndroidManifest.xml"
+        exit 1
+    fi
+    target_sdk=$(sed -n "s/^targetSdkVersion:'\([0-9]*\)'$/\1/p" <<< "${badging}" | head -1)
+    if [[ -z ${target_sdk} || ${target_sdk} -gt 34 ]]; then
+        print -u2 "FAIL: Meta Horizon Store requires targetSdkVersion <= 34, got '${target_sdk:-missing}'"
+        exit 1
+    fi
 fi
 
 if (( require_entitlement )); then
