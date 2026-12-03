@@ -1046,6 +1046,18 @@ fn GeneralSettings(settings: MutableState<Settings>, model: MutableState<Model>)
             PageItems(items.clone(), settings, model);
         });
     }
+    Card(move || {
+        Heading("About cranvr".into());
+        Hint("cranvr is free and open source. Releases, docs, issues and sponsorship live on GitHub.".into());
+        FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+            Action("Open GitHub".into(), move || {
+                let _ = std::process::Command::new("open").arg("https://github.com/samoylenkodmitry/cranvr").spawn();
+            });
+            Action("Releases".into(), move || {
+                let _ = std::process::Command::new("open").arg("https://github.com/samoylenkodmitry/cranvr/releases").spawn();
+            });
+        });
+    });
 }
 
 #[composable]
