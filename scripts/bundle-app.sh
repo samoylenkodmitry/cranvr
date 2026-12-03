@@ -37,6 +37,18 @@ mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources/scripts"
 cp target/release/cranvr target/release/cranvr-host "${app}/Contents/MacOS/"
 cp scripts/setup-wine.sh scripts/setup-steam.sh scripts/install-game-support.sh scripts/run-game.sh scripts/game-support-version.txt scripts/game-support-sha256.txt "${app}/Contents/Resources/scripts/"
 cp target/quest-recorder/cranvr-quest-recorder.jar "${app}/Contents/Resources/"
+if [[ -f assets/icon-macos-1024.png ]]; then
+    iconset=${root}/target/release/cranvr.iconset
+    rm -rf "${iconset}"
+    mkdir -p "${iconset}"
+    for px in 16 32 128 256 512; do
+        sips -z "${px}" "${px}" assets/icon-macos-1024.png --out "${iconset}/icon_${px}x${px}.png" >/dev/null
+        px2=$((px * 2))
+        sips -z "${px2}" "${px2}" assets/icon-macos-1024.png --out "${iconset}/icon_${px}x${px}@2x.png" >/dev/null
+    done
+    iconutil -c icns "${iconset}" -o "${app}/Contents/Resources/cranvr.icns"
+    rm -rf "${iconset}"
+fi
 version=${CRANVR_VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}
 
 cat > "${app}/Contents/Info.plist" <<EOF
@@ -48,6 +60,7 @@ cat > "${app}/Contents/Info.plist" <<EOF
     <key>CFBundleName</key><string>cranvr</string>
     <key>CFBundleDisplayName</key><string>cranvr</string>
     <key>CFBundleExecutable</key><string>cranvr</string>
+    <key>CFBundleIconFile</key><string>cranvr</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${version}</string>
     <key>CFBundleVersion</key><string>${version}</string>

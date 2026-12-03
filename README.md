@@ -66,3 +66,4 @@ Choose [Apache-2.0](LICENSE) or [MIT](LICENSE-MIT). Third-party code keeps its o
 - The OpenVR headers in `steamvr/openvr/` keep Valve's license (`steamvr/openvr/LICENSE`).
 - The foveation math follows ALVR v20.14.1 (MIT, `third_party/licenses/ALVR-MIT.txt`). BasaltVR is MIT.
 - The game support download carries [OpenComposite](https://gitlab.com/znixian/OpenOVR) (GPL 3) as a separate program. The GPL covers it and cranvr's patches of it in `third_party/opencomposite/`. Each release of [cranvr-game-support](https://github.com/samoylenkodmitry/cranvr-game-support) carries its source and its license.
+- The cranvr app icon (`assets/icon-1024.png`) was drawn by HomeStarRunnerTron.

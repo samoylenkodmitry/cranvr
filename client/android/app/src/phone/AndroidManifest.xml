@@ -10,6 +10,8 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true">
         <!-- The Cranpose library declares this activity in full. The phone's picture has the
              screen's shape in landscape, so the activity turns to landscape with the sensor. The
