@@ -495,17 +495,30 @@ impl<D: Device, O: Out> Recorder<D, O> {
         };
         self.change_screenshot(|view| view.capturing = true);
         let result = self.capture_screenshot(&serial);
-        self.change_screenshot(|view| view.capturing = false);
         match result {
             Ok(path) => {
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let note = format!("Saved: {name}");
                 self.out.log_screenshot(&format!("saved screenshot {}", path.display()));
+                self.out.log_screenshot(&note);
                 let saved = path.clone();
-                self.change_screenshot(|view| view.saved = Some(saved));
-                self.screenshot_note(&format!("Saved: {name}"));
+                self.change_screenshot(|view| {
+                    view.capturing = false;
+                    view.saved = Some(saved);
+                    view.note = Some(note);
+                    view.note_id += 1;
+                });
                 self.out.saved(&path);
             }
-            Err(e) => self.screenshot_note(&format!("The screenshot failed: {e}")),
+            Err(e) => {
+                let note = format!("The screenshot failed: {e}");
+                self.out.log_screenshot(&note);
+                self.change_screenshot(|view| {
+                    view.capturing = false;
+                    view.note = Some(note);
+                    view.note_id += 1;
+                });
+            }
         }
     }
 

@@ -193,17 +193,23 @@ impl Device for Fake {
 }
 
 #[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<String>>>);
+struct Lines(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<ScreenshotView>>>);
 
 impl Lines {
     fn any(&self, part: &str) -> bool {
         self.0.lock().unwrap().iter().any(|line| line.contains(part))
     }
+
+    fn screenshot_updates(&self) -> usize {
+        self.1.lock().unwrap().len()
+    }
 }
 
 impl Out for Lines {
     fn view(&self, _: &View) {}
-    fn screenshot_view(&self, _: &ScreenshotView) {}
+    fn screenshot_view(&self, view: &ScreenshotView) {
+        self.1.lock().unwrap().push(view.clone());
+    }
     fn log(&self, line: &str) {
         self.0.lock().unwrap().push(line.to_string());
     }
@@ -536,6 +542,7 @@ fn screenshot_captures_pulls_saves_and_removes_headset_copy() {
     assert!(saved.file_name().unwrap().to_string_lossy().ends_with(".jpg"));
     assert!(recorder.screenshot_view().note.as_deref().is_some_and(|note| note.starts_with("Saved: cranvr-headset-")));
     assert!(!recorder.screenshot_view().capturing);
+    assert_eq!(lines.screenshot_updates(), 2, "one update for capturing=true and one combined update for Saved");
     assert!(lines.any("notice for"));
 }
 
