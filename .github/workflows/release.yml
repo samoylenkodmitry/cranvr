@@ -9,6 +9,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional MAJOR.MINOR.PATCH version override for store APK builds"
+        required: false
+        type: string
   pull_request:
     paths:
       - ".github/workflows/release.yml"
@@ -28,6 +34,7 @@ env:
 jobs:
   mac:
     name: Mac app
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "macOS", "ARM64", "idle-mac", "apple-signing"]') || 'macos-latest' }}
     timeout-minutes: 60
     outputs:
@@ -45,6 +52,8 @@ jobs:
         with:
           cache-bin: false
       - name: Version
+        env:
+          CRANVR_VERSION_OVERRIDE: ${{ inputs.version }}
         run: bash scripts/release/version.sh >> "$GITHUB_ENV"
       - name: Import the Developer ID certificate
         if: env.SIGN == 'true'
@@ -81,12 +90,12 @@ jobs:
 
   headset:
     name: Headset APK
-    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "Linux", "X64", "samarch1"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["self-hosted", "Linux", "X64", "samarch1"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     outputs:
       signed: ${{ steps.build.outputs.signed }}
     env:
-      SIGN: ${{ github.event_name == 'push' && secrets.CRANVR_KEYSTORE_BASE64 != '' }}
+      SIGN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && secrets.CRANVR_KEYSTORE_BASE64 != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -115,6 +124,8 @@ jobs:
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           [ -x "$HOME/.cargo/bin/cargo-ndk" ] || cargo install cargo-ndk --version 4.1.2 --locked
       - name: Version
+        env:
+          CRANVR_VERSION_OVERRIDE: ${{ inputs.version }}
         run: bash scripts/release/version.sh >> "$GITHUB_ENV"
       - name: Restore the upload key
         if: env.SIGN == 'true'
@@ -142,8 +153,6 @@ jobs:
             zsh scripts/store/validate-horizon-apk.sh --require-entitlement target/client/cranvr-client-horizon.apk
             cp target/client/cranvr-client-horizon.apk "store-dist/cranvr-client-horizon-$CRANVR_VERSION.apk"
           fi
-          zsh scripts/build-client.sh --phone --aab
-          cp target/client/cranvr-phone.aab "store-dist/cranvr-phone-$CRANVR_VERSION.aab"
           echo "signed=$SIGN" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

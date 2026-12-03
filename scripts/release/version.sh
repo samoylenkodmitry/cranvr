@@ -4,7 +4,9 @@
 #   CRANVR_VERSION_CODE  the Android version code: major * 1000000 + minor * 1000 + patch
 # A release tag must be vMAJOR.MINOR.PATCH, because the store needs a version code that grows.
 set -euo pipefail
-if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
+if [[ -n ${CRANVR_VERSION_OVERRIDE:-} ]]; then
+  version=${CRANVR_VERSION_OVERRIDE#v}
+elif [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
   version=${GITHUB_REF_NAME#v}
 else
   version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
