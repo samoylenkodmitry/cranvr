@@ -21,6 +21,15 @@ pub struct PixelBuffer(CVPixelBufferRef);
 unsafe impl Send for PixelBuffer {}
 
 impl PixelBuffer {
+    /// Wraps a CVPixelBuffer that the caller already owns (+1 retained) without retaining it again.
+    ///
+    /// # Safety
+    /// `raw` must be a valid, non-null `CVPixelBufferRef` whose ownership (+1 retain count) is
+    /// transferred to the returned `PixelBuffer`.
+    pub unsafe fn adopt_raw(raw: CVPixelBufferRef) -> Self {
+        Self(raw)
+    }
+
     pub fn raw(&self) -> CVPixelBufferRef {
         self.0
     }

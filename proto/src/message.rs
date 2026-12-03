@@ -108,6 +108,11 @@ pub struct ClientCaps {
     pub cable: bool,
     /// The client can record its microphone for the host's games (see [`HostMsg::Microphone`])
     pub microphone: bool,
+    /// The client can capture its screen through the platform screen-sharing service
+    /// ([`HostMsg::ClientCapture`]).
+    pub screen_capture: bool,
+    /// The client can read and sync native device screenshots and recordings over the cranvr link.
+    pub media_sync: bool,
 }
 
 /// The two eyes' field of view and their place relative to the head.
@@ -259,6 +264,8 @@ pub enum ClientMsg {
     Window(WindowRequest),
     /// Cut a free-style polygon from one display into a transparent PNG screenshot.
     ScreenCutout(CutoutRequest),
+    /// State updates and streamed files for non-ADB headset capture and native media library sync.
+    ClientCapture(ClientCaptureEvent),
 }
 
 /// Modifier keys held during a [`ClientMsg::Key`] press.
@@ -465,6 +472,70 @@ pub enum HostMsg {
     /// when the client connects and when it changes. The client requests a screenshot with the
     /// console's request `{"action": "run", "id": "screenshot.take"}`.
     Screenshot(Screenshot),
+    /// Non-ADB client screen capture and native media library auto-sync commands.
+    ClientCapture(ClientCaptureCommand),
+}
+
+/// Which artifact a client-side capture or native media sync produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureKind {
+    Screenshot,
+    Video,
+}
+
+/// How a client-transferred capture was produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureOrigin {
+    /// Consent-gated screen-sharing capture (`MediaProjection`).
+    ScreenShare,
+    /// Synced from the device's native screenshot or recording library (`MediaStore`).
+    LibrarySync,
+}
+
+/// Commands from the host to the client for non-ADB headset capture and native media sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientCaptureCommand {
+    /// Captures one PNG screenshot through the client's screen-sharing service.
+    TakeScreenshot { width: u32, height: u32 },
+    /// Starts an MP4 video recording through the client's screen-sharing service.
+    StartVideo { width: u32, height: u32, fps: u32, bitrate_bps: u32 },
+    /// Stops an active screen-sharing video recording.
+    StopVideo,
+    /// Enables or disables automatic syncing of native device screenshots and recordings.
+    SetAutoSync(bool),
+}
+
+/// State updates, errors, and streamed file chunks from client capture or native media sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientCaptureEvent {
+    /// Live state of the client's screen-sharing session.
+    State {
+        /// Requesting consent or actively recording video.
+        recording: bool,
+        /// Requesting consent or capturing one screenshot.
+        capturing: bool,
+        /// Stopping the recorder and finalizing the MP4 file before transfer.
+        finalizing: bool,
+    },
+    /// Begins streaming a captured PNG, JPEG, or MP4 file over TCP.
+    FileStart {
+        transfer_id: u32,
+        kind: CaptureKind,
+        origin: CaptureOrigin,
+        /// Original file name or extension hint (sanitized by the host).
+        name: String,
+        total_bytes: u64,
+        /// Client monotonic timestamp (ns) when recording started, or 0 if not applicable.
+        started_at_client_ns: u64,
+    },
+    /// Sequential raw file bytes (chunks stay well below `MAX_TCP_PACKET`).
+    FileChunk { transfer_id: u32, data: Vec<u8> },
+    /// Completes a file transfer started by [`ClientCaptureEvent::FileStart`].
+    FileEnd { transfer_id: u32 },
+    /// Reports a screen-sharing capture or native library sync error.
+    Error { kind: CaptureKind, origin: CaptureOrigin, message: String },
+    /// Reports the current permission and active status of native library auto-sync.
+    SyncStatus { enabled: bool, permitted: bool, blocked: bool },
 }
 
 /// Maximum number of vertices allowed in one free-style cutout polygon.

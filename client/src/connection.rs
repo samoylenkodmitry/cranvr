@@ -153,6 +153,8 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
             tcp_only,
             cable,
             microphone: false,
+            screen_capture: cranpose::screen_capture_supported(),
+            media_sync: cranpose::media_captures_permission() != cranpose::MediaCapturePermission::Unsupported,
         };
     }
     let (name, recommended, refresh_rates) = match headset {
@@ -180,6 +182,8 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
         cable,
         // A headset records for the host's games. The flat window on a desktop has no backend for it.
         microphone: headset.is_some() && cranpose_audio::has_device_backend(),
+        screen_capture: cranpose::screen_capture_supported(),
+        media_sync: cranpose::media_captures_permission() != cranpose::MediaCapturePermission::Unsupported,
     }
 }
 
@@ -522,6 +526,8 @@ fn run(
     let reason = session(hub, id, &link, device, views, stop);
     // The threads of the session stop on this flag
     stop.store(true, Ordering::Relaxed);
+    crate::screen_capture::on_disconnect();
+    crate::media_sync::on_disconnect();
     link.duplex.close();
     hub.report(id, |snapshot| {
         if !matches!(snapshot.state, LinkState::Failed(_)) {
@@ -817,6 +823,12 @@ fn read_loop(s: &Shared<'_>, units: mpsc::Sender<Received>, udp: bool) -> Error 
         Incoming::Control(HostMsg::Screenshot(state)) => s.hub.set_screenshot(s.id, state),
         Incoming::Control(HostMsg::GameScreen(screen)) => s.hub.set_game_screen(s.id, screen),
         Incoming::Control(HostMsg::ScreenCutout(image)) => crate::cutout::cutouts().on_image(image),
+        Incoming::Control(HostMsg::ClientCapture(cmd)) => match cmd {
+            cranvr_proto::message::ClientCaptureCommand::SetAutoSync(enabled) => {
+                crate::media_sync::set_enabled(s.link, enabled);
+            }
+            other => crate::screen_capture::on_command(s.link, other),
+        },
         Incoming::Control(HostMsg::Bye) => {
             s.stop.store(true, Ordering::Relaxed);
             s.link.duplex.close();

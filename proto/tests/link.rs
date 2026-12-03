@@ -639,3 +639,72 @@ fn a_client_that_trickles_its_preamble_is_cut_at_the_handshake_deadline() {
     assert!(cut.is_err());
     assert!(took >= HANDSHAKE_TIMEOUT && took < HANDSHAKE_TIMEOUT + Duration::from_millis(500), "the handshake ended after {took:?}");
 }
+
+#[test]
+fn client_capture_commands_and_file_chunks_round_trip_over_sealed_tcp() {
+    use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureCommand, ClientCaptureEvent, ClientMsg, HostMsg};
+
+    let listener = HostListener::bind("127.0.0.1:0", host_identity()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = thread::spawn(move || {
+        let pending = listener.accept().unwrap();
+        assert!(pending.caps.screen_capture && pending.caps.media_sync);
+        let stream = negotiate(&wishes(), &pending.caps).unwrap();
+        pending.accept(stream, MediaMode::Tcp, DEFAULT_SHARD_LEN).unwrap()
+    });
+    let mut client_caps = caps();
+    client_caps.screen_capture = true;
+    client_caps.media_sync = true;
+    let client = Arc::new(ClientLink::connect(addr, &client_caps, &identity(), None, WAIT).unwrap());
+    let host = Arc::new(host.join().unwrap());
+
+    let (client_tx, client_rx) = mpsc::channel();
+    let c = Arc::clone(&client);
+    thread::spawn(move || {
+        let _ = c.duplex.read_tcp(|m| {
+            if let Incoming::Control(msg) = m {
+                let _ = client_tx.send(msg);
+            }
+        });
+    });
+    let (host_tx, host_rx) = mpsc::channel();
+    let h = Arc::clone(&host);
+    thread::spawn(move || {
+        let _ = h.duplex.read_tcp(|m| {
+            if let Incoming::Control(msg) = m {
+                let _ = host_tx.send(msg);
+            }
+        });
+    });
+
+    let cmd = HostMsg::ClientCapture(ClientCaptureCommand::StartVideo {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 12_000_000,
+    });
+    host.duplex.send_control(&cmd).unwrap();
+    assert_eq!(client_rx.recv_timeout(WAIT).unwrap(), cmd);
+
+    let events = [
+        ClientMsg::ClientCapture(ClientCaptureEvent::State { recording: true, capturing: false, finalizing: false }),
+        ClientMsg::ClientCapture(ClientCaptureEvent::SyncStatus { enabled: true, permitted: true, blocked: false }),
+        ClientMsg::ClientCapture(ClientCaptureEvent::FileStart {
+            transfer_id: 7,
+            kind: CaptureKind::Video,
+            origin: CaptureOrigin::ScreenShare,
+            name: "quest-rec.mp4".into(),
+            total_bytes: 5,
+            started_at_client_ns: 42,
+        }),
+        ClientMsg::ClientCapture(ClientCaptureEvent::FileChunk { transfer_id: 7, data: b"hello".to_vec() }),
+        ClientMsg::ClientCapture(ClientCaptureEvent::FileEnd { transfer_id: 7 }),
+    ];
+    for ev in &events {
+        client.duplex.send_control(ev).unwrap();
+        assert_eq!(&host_rx.recv_timeout(WAIT).unwrap(), ev);
+    }
+
+    host.duplex.close();
+    client.duplex.close();
+}

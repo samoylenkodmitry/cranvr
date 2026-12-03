@@ -153,3 +153,19 @@ fn concentric_overlay_preserves_angle() {
     // Angular span w / r equals original 3.0 / 1.5 = 2.0 rad.
     assert!((w / r - 2.0).abs() < 1e-5);
 }
+
+#[test]
+fn record_crop_selection_normalizes_rectangle_and_exits_overlay_without_spawning_piece() {
+    let mut draft = SelectionDraft { mode: ShapeMode::RecordCrop, ..Default::default() };
+    draft.begin([0.75, 0.8]);
+    draft.drag([0.25, 0.2]);
+    let finished = draft.finish().expect("valid crop rectangle");
+    assert_eq!(finished.bounds_uv, [0.25, 0.2, 0.75, 0.8]);
+
+    let store = CutoutStore::new();
+    store.start_selecting(1);
+    store.finish_crop_record(1);
+    assert_eq!(store.selecting_stream(), None);
+    assert!(store.visible_ids().is_empty(), "crop recording must not spawn a floating cutout");
+    assert!(store.notice_for_stream(1).is_some_and(|n| n.text.contains("Recording crop")));
+}

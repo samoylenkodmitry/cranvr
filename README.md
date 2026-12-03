@@ -52,7 +52,15 @@ Beat Saber and Serious Sam VR: The Last Hope run. Other Steam VR games may run. 
 
 ## Record and screenshot
 
-Press the recording gem above your left hand to start a recording. The gem glows red while it records. Press it again to stop. Press the screenshot gem beside the recording gem to take a headset photo. The hand menu and the Mac window have Record and Screenshot buttons too. Videos go to `~/Movies/cranvr` on the Mac with the game sound. Headset photos go to `~/Pictures/cranvr` on the Mac. Recording and headset photos need the USB cable and Developer Mode on the headset.
+Press the recording gem above your left hand to start a recording. The gem glows red while it records. Press it again to stop. Press the screenshot gem beside the recording gem to take a photo. The hand menu and the Mac window have Record and Screenshot buttons too. Videos go to `~/Movies/cranvr` on the Mac with the game sound. Photos go to `~/Pictures/cranvr` on the Mac.
+
+Choose the capture source on the Record page in Settings or in the VR console:
+- **Automatic** (default): uses the headset recorder over USB debugging when available. Falls back to Mac direct capture when USB debugging is off or over Wi-Fi.
+- **Headset (USB debugging)**: captures the full headset view (passthrough and overlays included) through `adb` over a USB cable.
+- **Headset (Screen share)**: captures the headset display over Wi-Fi or non-ADB USB through Android's screen-sharing consent dialog.
+- **Mac (Game / Display)**: encodes the game eye or Mac desktop directly on the Mac with hardware VideoToolbox HEVC and zero headset load.
+
+Turn on **Sync Quest captures** on the Record page to copy native headset captures (`Meta + Trigger`) to `~/Pictures/cranvr` and `~/Movies/cranvr` automatically over the cranvr link. To record a cropped region of a Mac display, open the cutout toolbar under a display panel, choose **Record crop** and drag a rectangle. Press the recording gem or the Record button to stop.
 
 ## Build from source
 

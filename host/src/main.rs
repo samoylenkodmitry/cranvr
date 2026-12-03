@@ -3,6 +3,7 @@
 //! game it shows a head-tracked test scene.
 
 mod bitrate;
+mod client_capture;
 mod crop;
 mod cutout;
 mod desktop;
@@ -20,7 +21,9 @@ mod hand_mask;
 mod headset;
 mod keyboard;
 mod logger;
+mod mac_capture;
 mod missed_edges;
+mod mp4_writer;
 mod network;
 mod pacer;
 mod pairing;
@@ -520,12 +523,14 @@ fn main() {
         }
     }
 
+    let mac_capture = Arc::new(mac_capture::MacCapture::new());
     let (headset, mut events) = {
         let panel = headset::native::desktop::Options {
             enabled: desktop_panel,
             display_id: desktop.display_id,
             layer: Arc::clone(&layer),
             mbps: headset::native::desktop::MBPS,
+            mac_capture: Some(Arc::clone(&mac_capture)),
             ..Default::default()
         };
         let config = native_config(&options, &config_dir, panel);
@@ -574,9 +579,10 @@ fn main() {
         let headset = Arc::clone(&headset);
         let shared = Arc::clone(&shared);
         let link = Arc::clone(&link);
+        let mac_capture = Arc::clone(&mac_capture);
         thread::Builder::new()
             .name("frames".into())
-            .spawn(move || frame_loop(headset, shared, link, game_events, (options.mbps, options.strict_rate, options.unscale_displays), desktop))
+            .spawn(move || frame_loop(headset, shared, link, game_events, (options.mbps, options.strict_rate, options.unscale_displays), desktop, mac_capture))
             .unwrap();
     }
 
@@ -593,7 +599,7 @@ fn main() {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match event {
-            Event::Connected { stream: negotiated, ip: client_ip, cable } => {
+            Event::Connected { stream: negotiated, ip: client_ip, cable, screen_capture, media_sync } => {
                 watch.connected();
                 console.connected();
                 info!("Headset address: {client_ip}");
@@ -622,7 +628,7 @@ fn main() {
                     warn!("{message}");
                     status::emit(json!({"type": "game_eye", "kept": [kept.0, kept.1], "eye": [link.written().0 .0, link.written().0 .1], "message": message}));
                 }
-                status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable}));
+                status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable, "screen_capture": screen_capture, "media_sync": media_sync}));
                 *shared.stream.lock().unwrap() = Some(negotiated).filter(|n| n.codec == Codec::Hevc);
                 shared.force_idr.store(true, Ordering::Relaxed);
             }
@@ -1282,6 +1288,7 @@ fn frame_loop(
     game_events: mpsc::Receiver<GameEvent>,
     (mbps, strict_rate, unscale_displays): (u64, bool, bool),
     desktop_options: DesktopOptions,
+    mac_capture: Arc<mac_capture::MacCapture>,
 ) {
     realtime_thread();
     let mut renderer = match Renderer::new() {
@@ -1665,7 +1672,9 @@ fn frame_loop(
         let gpu_start = Instant::now();
 
         // A connected game hides the desktop, also while it loads and sends no frames
-        shared.layer.game.store(game.hides_desktop(game_frame.is_some()), Ordering::Relaxed);
+        let game_active = game.hides_desktop(game_frame.is_some());
+        shared.layer.game.store(game_active, Ordering::Relaxed);
+        mac_capture.set_game_running(game_frame.is_some() || game.holds_picture());
         // The eye stream needs the desktop capture only without a game and without the layer
         if let Some(c) = &capture {
             c.set_running(!game.connected && game_frame.is_none() && !shared.layer.active.load(Ordering::Relaxed));
@@ -1678,6 +1687,7 @@ fn frame_loop(
                 let result = match images {
                     (Some(left), Some(right)) => {
                         watch_eyes(&mut game.eye_watch, game.program.as_deref(), &game.name, frame, left, right);
+                        mac_capture.on_game_eye(left, frame.views[0].rect);
                         let mut params = ComposeParams {
                             fov: views.fov,
                             eye_w,
@@ -1780,6 +1790,9 @@ fn frame_loop(
         };
         match drawn {
             Ok(true) => {
+                if game_frame.is_none() {
+                    mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range);
+                }
                 if let Some(line) = gpu_health.drew(renderer.last_wall_s * 1000.0, renderer.last_gpu_s * 1000.0, Instant::now()) {
                     warn!("{line}");
                 }

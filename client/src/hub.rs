@@ -975,6 +975,12 @@ impl Hub {
         self.send_request(&cranvr_common::menu::Request::Run { id: "recording.toggle".into(), subject: None });
     }
 
+    /// Asks the Mac to start recording a cropped rectangle (`[u0, v0, u1, v1]`) of display `stream`.
+    pub fn start_crop_recording(&self, stream: u8, bounds_uv: [f32; 4]) {
+        let subject = format!("{stream},{:.5},{:.5},{:.5},{:.5}", bounds_uv[0], bounds_uv[1], bounds_uv[2], bounds_uv[3]);
+        self.send_request(&cranvr_common::menu::Request::Run { id: "recording.crop".into(), subject: Some(subject) });
+    }
+
     /// A count that changes with the screenshoter's state and with the link.
     pub fn screenshot_changes(&self) -> (u64, u64) {
         (self.screenshot.lock().unwrap().changes, self.current.load(Ordering::Acquire))

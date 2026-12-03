@@ -41,6 +41,58 @@ pub fn config_dir() -> PathBuf {
     })
 }
 
+/// Where recordings and screenshots are captured from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSource {
+    /// Uses Headset (USB debugging) when available over adb, otherwise Mac (Game / Display).
+    #[default]
+    Auto,
+    /// Meta's headset recorder over adb (requires USB cable with USB debugging).
+    HeadsetAdb,
+    /// Android MediaProjection screen share over cranvr's encrypted link (no USB debugging).
+    HeadsetScreenShare,
+    /// Direct hardware HEVC / PNG capture on the Mac (game eye, display, or display crop).
+    Mac,
+}
+
+impl CaptureSource {
+    pub const ALL: [CaptureSource; 4] = [
+        CaptureSource::Auto,
+        CaptureSource::HeadsetAdb,
+        CaptureSource::HeadsetScreenShare,
+        CaptureSource::Mac,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CaptureSource::Auto => "auto",
+            CaptureSource::HeadsetAdb => "headset_adb",
+            CaptureSource::HeadsetScreenShare => "headset_screen_share",
+            CaptureSource::Mac => "mac",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "auto" => Some(CaptureSource::Auto),
+            "headset_adb" => Some(CaptureSource::HeadsetAdb),
+            "headset_screen_share" => Some(CaptureSource::HeadsetScreenShare),
+            "mac" => Some(CaptureSource::Mac),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureSource::Auto => "Auto",
+            CaptureSource::HeadsetAdb => "Headset (USB debugging)",
+            CaptureSource::HeadsetScreenShare => "Headset (Screen share)",
+            CaptureSource::Mac => "Mac (Game / Display)",
+        }
+    }
+}
+
 /// A program that the user added from a folder ("Add a game from a folder" in the Play tab). cranvr starts
 /// it like a Steam game: the Play tab and the console in VR list it, and it has launch options of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +167,10 @@ pub struct Settings {
     pub headset_theme: Option<String>,
     /// A recording of what the headset shows takes the headset's microphone too. Off by default.
     pub recording_microphone: bool,
+    /// Where recordings and screenshots capture from (Auto, Headset USB debugging, Headset Screen share, or Mac).
+    pub capture_source: CaptureSource,
+    /// Automatically copies native Quest screenshots and recordings (`Meta+Trigger`) over cranvr's link.
+    pub sync_headset_captures: bool,
 }
 
 impl Default for Settings {
@@ -146,6 +202,8 @@ impl Default for Settings {
             headset_interface: None,
             headset_theme: None,
             recording_microphone: false,
+            capture_source: CaptureSource::Auto,
+            sync_headset_captures: false,
         }
     }
 }
@@ -596,6 +654,12 @@ pub struct Model {
     pub recording_seconds: u64,
     /// The headset screenshoter state (see recorder.rs)
     pub screenshot: crate::recorder::ScreenshotView,
+    /// Connected headset supports non-ADB MediaProjection screen sharing
+    pub headset_screen_capture: bool,
+    /// Connected headset supports non-ADB MediaStore capture auto-sync
+    pub headset_media_sync: bool,
+    /// Native capture sync media permission is blocked in Android Settings on the headset
+    pub media_sync_blocked: bool,
 }
 
 impl Model {
@@ -661,12 +725,19 @@ impl Model {
     fn apply_status(&mut self, v: &Value) {
         match v["type"].as_str() {
             Some("headset") => {
-                self.headset = v["connected"].as_bool().unwrap_or(false).then(|| Headset {
+                let connected = v["connected"].as_bool().unwrap_or(false);
+                self.headset = connected.then(|| Headset {
                     eye: (v["eye"][0].as_u64().unwrap_or(0) as u32, v["eye"][1].as_u64().unwrap_or(0) as u32),
                     fps: v["fps"].as_f64().unwrap_or(0.0),
                     foveation: v["foveation"].as_str().and_then(FoveationLevel::parse).filter(|level| *level != FoveationLevel::Off),
                     path: v["cable"].as_bool().map(StreamPath::of),
                 });
+                self.headset_screen_capture = connected && v["screen_capture"].as_bool().unwrap_or(false);
+                self.headset_media_sync = connected && v["media_sync"].as_bool().unwrap_or(false);
+                if !connected {
+                    self.media_sync_blocked = false;
+                }
+                crate::recorder::set_host_state(true, connected, self.headset_screen_capture, self.headset_media_sync);
                 self.stats_at = self.headset.is_some().then(Instant::now);
                 if self.headset.is_none() {
                     self.stats = None;
@@ -724,6 +795,15 @@ impl Model {
                 if let Some(path) = v["path"].as_str().filter(|path| !path.is_empty()) {
                     self.saved = Some((PathBuf::from(path), Instant::now()));
                 }
+            }
+            Some("mac_screenshot") | Some("mac_record") => {
+                crate::recorder::on_host_event(v.clone());
+            }
+            Some("client_capture") => {
+                if v["event"].as_str() == Some("sync_status") {
+                    self.media_sync_blocked = v["blocked"].as_bool().unwrap_or(false);
+                }
+                crate::recorder::on_host_event(v.clone());
             }
             Some("headset_page") => {
                 if let Ok(page) = serde_json::from_value::<cranvr_common::menu::Page>(v["page"].clone()) {
@@ -1017,6 +1097,58 @@ pub fn tell_host_screenshot(state: &Value) {
     }
 }
 
+/// Sends a non-ADB headset capture or media-sync command to the host (`HostMsg::ClientCapture`).
+pub fn tell_host_client_capture(cmd: &Value) -> Result<(), String> {
+    let mut input = HOST_INPUT.lock().unwrap();
+    let Some(input) = input.as_mut() else {
+        return Err("The host is not running.".into());
+    };
+    input
+        .write_all(format!("client_capture {cmd}\n").as_bytes())
+        .and_then(|()| input.flush())
+        .map_err(|e| format!("could not send capture command to host: {e}"))
+}
+
+/// Requests a direct Mac-side PNG screenshot from the running host.
+pub fn tell_host_mac_screenshot(out: &Path, crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+    let mut input = HOST_INPUT.lock().unwrap();
+    let Some(input) = input.as_mut() else {
+        return Err("The host is not running.".into());
+    };
+    let crop_json = crop.map(|(stream, bounds_uv)| serde_json::json!({"stream": stream, "bounds_uv": bounds_uv}));
+    let payload = serde_json::json!({"out": out.to_string_lossy(), "crop": crop_json});
+    input
+        .write_all(format!("mac_screenshot {payload}\n").as_bytes())
+        .and_then(|()| input.flush())
+        .map_err(|e| format!("could not send mac screenshot request: {e}"))
+}
+
+/// Starts a direct Mac-side HEVC MP4 recording on the running host.
+pub fn tell_host_mac_record_start(out: &Path, crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+    let mut input = HOST_INPUT.lock().unwrap();
+    let Some(input) = input.as_mut() else {
+        return Err("The host is not running.".into());
+    };
+    let crop_json = crop.map(|(stream, bounds_uv)| serde_json::json!({"stream": stream, "bounds_uv": bounds_uv}));
+    let payload = serde_json::json!({"out": out.to_string_lossy(), "crop": crop_json});
+    input
+        .write_all(format!("mac_record start {payload}\n").as_bytes())
+        .and_then(|()| input.flush())
+        .map_err(|e| format!("could not start mac recording: {e}"))
+}
+
+/// Stops an active direct Mac-side HEVC MP4 recording on the running host.
+pub fn tell_host_mac_record_stop() -> Result<(), String> {
+    let mut input = HOST_INPUT.lock().unwrap();
+    let Some(input) = input.as_mut() else {
+        return Err("The host is not running.".into());
+    };
+    input
+        .write_all(b"mac_record stop\n")
+        .and_then(|()| input.flush())
+        .map_err(|e| format!("could not stop mac recording: {e}"))
+}
+
 /// Tells the window that a recording saved its file, from any thread.
 pub fn notify_saved(path: &Path) {
     channel().0.send(HostLine::Saved(path.to_path_buf())).ok();
@@ -1090,8 +1222,11 @@ pub fn start_host(settings: &Settings) -> Result<(), String> {
         watch.ended_at = None;
     }
     *HOST_INPUT.lock().unwrap() = child.stdin.take();
-    // A new host knows nothing of a recording that runs or whether the window already shows counters
+    // A new host knows nothing of a recording that runs, auto-sync, or whether the window shows counters
+    crate::recorder::configure(settings.capture_source, settings.sync_headset_captures);
+    crate::recorder::set_host_state(true, false, false, false);
     crate::recorder::announce();
+    let _ = tell_host_client_capture(&serde_json::json!({"SetAutoSync": settings.sync_headset_captures}));
     if COUNTERS_WANTED.load(Ordering::Relaxed) {
         if let Some(input) = HOST_INPUT.lock().unwrap().as_mut() {
             input.write_all(counters_line(true).as_bytes()).and_then(|()| input.flush()).ok();
@@ -1233,6 +1368,9 @@ pub fn pump(model: &mut Model) {
             HostLine::Log(l) => model.log(l),
             HostLine::Exited => {
                 model.headset = None;
+                model.headset_screen_capture = false;
+                model.headset_media_sync = false;
+                model.media_sync_blocked = false;
                 model.game = None;
                 model.game_program = None;
                 model.stats = None;
@@ -1241,6 +1379,7 @@ pub fn pump(model: &mut Model) {
                 // The line of an old host can arrive after the first line of its successor
                 if !host_running() {
                     model.native = None;
+                    crate::recorder::set_host_state(false, false, false, false);
                 }
             }
             HostLine::Message(text) => model.note_message(text),

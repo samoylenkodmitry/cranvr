@@ -370,7 +370,7 @@ fn every_setting_stands_on_one_page_only() {
         assert!(seen.contains_key(&(setting.id.to_string(), None)), "{} has no page", setting.id);
     }
     let listed: Vec<&str> = pages.iter().filter(|page| page.listed).map(|page| page.short.as_str()).collect();
-    assert_eq!(listed, ["Play", "Steam", "Stream", "Connection", "Desktop", "Sound", "Wine", "Headset", "Mac", "Add game", "Log"]);
+    assert_eq!(listed, ["Play", "Steam", "Stream", "Connection", "Desktop", "Record", "Sound", "Wine", "Headset", "Mac", "Add game", "Log"]);
 }
 
 #[test]
@@ -778,4 +778,38 @@ fn broken_settings_and_missing_steamvr_offer_one_click_actions() {
     let clean = pages(&settings, &model);
     assert!(page(&clean, MAC).find("settings.reset", None).is_none());
     assert!(page(&clean, &game_page(&program)).find("steam.install_steamvr", None).is_none());
+}
+
+#[test]
+fn recording_page_exposes_capture_source_sync_and_crop_request() {
+    let mut settings = Settings::default();
+    let mut model = Model::default();
+    let all = pages(&settings, &model);
+    let rec = page(&all, RECORDING);
+    assert_eq!(rec.find("capture_source", None).and_then(Item::value), Some("auto"));
+    assert_eq!(rec.find("sync_headset_captures", None).and_then(Item::value), Some("off"));
+    assert_eq!(rec.find("recording_microphone", None).and_then(Item::value), Some("off"));
+
+    let out = apply(&mut settings, &model, &Request::set("capture_source", "mac"));
+    assert_eq!((out.changed, out.restart), (true, false));
+    assert_eq!(settings.capture_source, CaptureSource::Mac);
+    assert_eq!(out.effects, vec![Effect::SetCaptureConfig(CaptureSource::Mac, false)]);
+
+    let out = apply(&mut settings, &model, &Request::set("capture_source", "headset_screen_share"));
+    assert_eq!(settings.capture_source, CaptureSource::HeadsetScreenShare);
+    assert!(out.changed && !out.restart);
+    assert!(apply(&mut settings, &model, &Request::set("capture_source", "invalid")).refused.is_some());
+
+    let out = apply(&mut settings, &model, &Request::set("sync_headset_captures", "on"));
+    assert!(out.changed && settings.sync_headset_captures);
+    assert_eq!(out.effects, vec![Effect::SetCaptureConfig(CaptureSource::HeadsetScreenShare, true)]);
+
+    model.media_sync_blocked = true;
+    let warned = pages(&settings, &model);
+    assert!(page(&warned, RECORDING).items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("Media read permission is blocked"))));
+
+    let crop = apply(&mut settings, &model, &Request::run("recording.crop").of("1,0.1,0.2,0.8,0.9"));
+    assert!(crop.refused.is_none());
+    assert_eq!(crop.effects, vec![Effect::StartCropRecording { stream: 1, bounds_uv: [0.1, 0.2, 0.8, 0.9] }]);
+    assert!(apply(&mut settings, &model, &Request::run("recording.crop").of("bad")).refused.is_some());
 }

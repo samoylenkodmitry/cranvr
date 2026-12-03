@@ -67,6 +67,8 @@ pub fn caps() -> ClientCaps {
         tcp_only: false,
         cable: false,
         microphone: false,
+        screen_capture: false,
+        media_sync: false,
     }
 }
 

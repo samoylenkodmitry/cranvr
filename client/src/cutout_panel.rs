@@ -16,6 +16,7 @@ use crate::{
     displays::displays,
     hologram_ui::{note_pill_size, GlassButton, Label, PanelStyle, Words},
     hover,
+    hub::hub,
     panel_layout::layer_rank,
     spatial_ui::KEY_DANGER,
     ui::{text_style, ACCENT_COLOR, KEY_COLOR, PANEL_COLOR, STOP_COLOR, TEXT_COLOR},
@@ -36,7 +37,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 const OVERLAY_LIFT_M: f32 = 0.006;
 /// Toolbar lift in front of the display top edge, in meters (2.5 cm).
 const BAR_LIFT_M: f32 = 0.025;
-const BAR_WIDTH_DP: f32 = 430.0;
+const BAR_WIDTH_DP: f32 = 576.0;
 const BAR_HEIGHT_DP: f32 = 104.0;
 /// Size of the under-display cutout pyramid in dp (~29 mm octahedron).
 const CUTOUT_GEM_DP: f32 = 34.0;
@@ -60,6 +61,8 @@ const CUTOUT_GEM_ACTIVE: Color = Color(0.22, 0.96, 1.0, 1.0);
 const SCRIM_COLOR: Color = Color(0.02, 0.04, 0.08, 0.28);
 const FILL_COLOR: Color = Color(0.22, 0.88, 1.0, 0.22);
 const STROKE_COLOR: Color = Color(0.35, 0.96, 1.0, 0.98);
+const RECORD_FILL_COLOR: Color = Color(1.0, 0.18, 0.14, 0.22);
+const RECORD_STROKE_COLOR: Color = Color(1.0, 0.26, 0.20, 0.98);
 const CLOSE_BG: Color = Color(0.10, 0.12, 0.16, 0.92);
 
 /// Computes the world pose of the under-display cutout pyramid, aligned with the bottom move
@@ -318,19 +321,25 @@ pub fn CutoutOverlay(
                                             }
                                         }
                                         PointerEventKind::Up | PointerEventKind::Exit => {
-                                            let (was_drawing, finished) = {
+                                            let (was_drawing, finished, finished_mode) = {
                                                 let mut d = drag_draft.borrow_mut();
                                                 let was = d.drawing;
-                                                (was, d.finish())
+                                                let m = d.mode;
+                                                (was, d.finish(), m)
                                             };
                                             preview.set(Vec::new());
                                             if let Some(selection) = finished {
                                                 too_small.set(0);
-                                                let (pose, size_m, _, radius) = *drag_geom.borrow();
-                                                let (spawn_pose, spawn_width) =
-                                                    spawn_pose_and_width(&pose, size_m, radius, selection.bounds_uv);
-                                                let req = cutouts().prepare_request(stream, selection, spawn_pose, spawn_width);
-                                                displays().request_cutout(req);
+                                                if finished_mode == ShapeMode::RecordCrop {
+                                                    cutouts().finish_crop_record(stream);
+                                                    hub().start_crop_recording(stream, selection.bounds_uv);
+                                                } else {
+                                                    let (pose, size_m, _, radius) = *drag_geom.borrow();
+                                                    let (spawn_pose, spawn_width) =
+                                                        spawn_pose_and_width(&pose, size_m, radius, selection.bounds_uv);
+                                                    let req = cutouts().prepare_request(stream, selection, spawn_pose, spawn_width);
+                                                    displays().request_cutout(req);
+                                                }
                                             } else if was_drawing && event.kind == PointerEventKind::Up {
                                                 too_small.set(too_small.get_non_reactive().wrapping_add(1).max(1));
                                             }
@@ -359,11 +368,13 @@ pub fn CutoutOverlay(
                     }
                     if points_now.len() >= 3 {
                         path.close();
-                        scope.draw_path(&path, Brush::solid(FILL_COLOR), DrawStyle::Fill);
+                        let fill = if mode.get_non_reactive() == ShapeMode::RecordCrop { RECORD_FILL_COLOR } else { FILL_COLOR };
+                        scope.draw_path(&path, Brush::solid(fill), DrawStyle::Fill);
                     }
+                    let stroke = if mode.get_non_reactive() == ShapeMode::RecordCrop { RECORD_STROKE_COLOR } else { STROKE_COLOR };
                     scope.draw_path(
                         &path,
-                        Brush::solid(STROKE_COLOR),
+                        Brush::solid(stroke),
                         DrawStyle::Stroke(Stroke { width: 4.0, cap: StrokeCap::Round, join: StrokeJoin::Round }),
                     );
                 }
@@ -416,6 +427,7 @@ fn CutoutToolbarBody(
         match current_mode {
             ShapeMode::Freehand => "Hold trigger and draw any shape on the screen",
             ShapeMode::Rectangle => "Hold trigger and drag a rectangle on the screen",
+            ShapeMode::RecordCrop => "Hold trigger and drag a rectangle to record video",
         }
     };
     Column(container, ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)), move || {
@@ -430,7 +442,11 @@ fn CutoutToolbarBody(
             Modifier::empty().fill_max_width().height(46.0),
             RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
             move || {
-                for (label, target_mode) in [("Freehand", ShapeMode::Freehand), ("Rectangle", ShapeMode::Rectangle)] {
+                for (label, target_mode) in [
+                    ("Freehand", ShapeMode::Freehand),
+                    ("Rectangle", ShapeMode::Rectangle),
+                    ("Record crop", ShapeMode::RecordCrop),
+                ] {
                     let selected = current_mode == target_mode;
                     let d = row_draft.clone();
                     CutoutToolbarButton(

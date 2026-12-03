@@ -41,6 +41,7 @@ struct Times {
     sound_first: Option<u64>,
     microphone_first: Option<u64>,
     start_mark: Option<u64>,
+    first_frame: Option<u64>,
     /// When the process started
     began: u64,
     /// The starts of the tap: more than one means the output device changed
@@ -56,6 +57,7 @@ impl Times {
             "sound_first_ns": self.sound_first,
             "microphone_first_ns": self.microphone_first,
             "start_mark_ns": self.start_mark,
+            "first_frame_ns": self.first_frame,
             "first_sound_after_ms": self.sound_first.map(|first| first.saturating_sub(self.began) as f64 / 1e6),
             "tap_starts": self.tap_starts,
             "gaps": self.gaps,
@@ -132,10 +134,17 @@ pub fn run(dir: &Path, microphone: Option<&Path>) -> Result<(), String> {
         thread::spawn(move || read_microphone(&ring, &dir, &times, &ending))
     });
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-        if line.trim() == "start" {
+        let trimmed = line.trim();
+        if trimmed == "start" {
             let mut times = times.lock().unwrap();
             times.start_mark = Some(continuous_ns());
             write_times(dir, &times, false);
+        } else if let Some(raw) = trimmed.strip_prefix("first_frame ") {
+            if let Ok(ns) = raw.trim().parse::<u64>() {
+                let mut times = times.lock().unwrap();
+                times.first_frame = Some(ns);
+                write_times(dir, &times, false);
+            }
         }
     }
     ending.store(true, Ordering::Relaxed);

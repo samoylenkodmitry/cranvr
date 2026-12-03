@@ -24,6 +24,8 @@ fn caps(name: &str) -> ClientCaps {
         tcp_only: false,
         cable: false,
         microphone: false,
+        screen_capture: false,
+        media_sync: false,
     }
 }
 
@@ -360,7 +362,7 @@ fn a_native_client_connects_and_the_host_serves_it() {
     let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &caps("Test headset"), &identity(), None, Duration::from_secs(10)).unwrap();
     let client = Arc::new(client);
 
-    let Event::Connected { stream, ip, cable } = wait_for(&mut *events, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
+    let Event::Connected { stream, ip, cable, .. } = wait_for(&mut *events, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
     assert_eq!((stream.eye_width, stream.eye_height, stream.fps), (2064, 2208, 120.0));
     assert!(stream.foveated && stream.codec == Codec::Hevc);
     assert_eq!(ip, std::net::IpAddr::from([127, 0, 0, 1]));

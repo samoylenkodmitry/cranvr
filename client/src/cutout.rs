@@ -33,14 +33,16 @@ const DEFAULT_MAX_SPAWN_HEIGHT_M: f32 = 1.4;
 const DEFAULT_MIN_SPAWN_WIDTH_M: f32 = 0.24;
 const DEFAULT_MAX_SPAWN_WIDTH_M: f32 = 2.0;
 
-/// Selection tool used while cutting a region from a virtual display.
+/// Selection tool used while cutting or recording a region from a virtual display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShapeMode {
-    /// Drag any free-style closed loop.
+    /// Drag any free-style closed loop to cut out a floating PNG.
     #[default]
     Freehand,
-    /// Drag opposite corners of an axis-aligned rectangle.
+    /// Drag opposite corners of an axis-aligned rectangle to cut out a floating PNG.
     Rectangle,
+    /// Drag opposite corners of an axis-aligned rectangle to record a cropped MP4 video on Mac.
+    RecordCrop,
 }
 
 /// Completed, validated selection ready to send to the host.
@@ -101,7 +103,7 @@ impl SelectionDraft {
         }
         match self.mode {
             ShapeMode::Freehand => self.points.clone(),
-            ShapeMode::Rectangle => match (self.anchor, self.current) {
+            ShapeMode::Rectangle | ShapeMode::RecordCrop => match (self.anchor, self.current) {
                 (Some(a), Some(b)) => rect_polygon(a, b).to_vec(),
                 _ => Vec::new(),
             },
@@ -115,7 +117,7 @@ impl SelectionDraft {
         }
         let raw = match self.mode {
             ShapeMode::Freehand => self.points.clone(),
-            ShapeMode::Rectangle => match (self.anchor, self.current) {
+            ShapeMode::Rectangle | ShapeMode::RecordCrop => match (self.anchor, self.current) {
                 (Some(a), Some(b)) => rect_polygon(a, b).to_vec(),
                 _ => Vec::new(),
             },
@@ -470,6 +472,16 @@ impl CutoutStore {
     /// Which display stream is currently in cutout selection mode, if any.
     pub fn selecting_stream(&self) -> Option<u8> {
         self.inner.lock().unwrap().selecting_stream
+    }
+
+    /// Leaves selection mode after starting a cropped display video recording on the Mac.
+    pub fn finish_crop_record(&self, stream: u8) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.selecting_stream = None;
+            inner.set_notice(Some(stream), "Recording crop...".to_string());
+        }
+        self.bump();
     }
 
     /// Registers a pending cutout request and returns the protocol message to send to the host.

@@ -15,7 +15,12 @@ use cranpose_capabilities::{declare, Use};
 
 fn main() {
     if std::env::var_os("CARGO_FEATURE_PHONE").is_some() {
-        declare(&[Use::device_motion()]).emit();
+        declare(&[
+            Use::device_motion(),
+            Use::screen_capture(),
+            Use::media_captures("cranvr copies your screenshots and recordings to your Mac over the cranvr link."),
+        ])
+        .emit();
     } else {
         declare(&[
             Use::hand_tracking(),
@@ -25,6 +30,8 @@ fn main() {
             Use::controller_models(),
             Use::network_request(),
             Use::microphone("Games on your Mac hear your voice through the headset's microphone."),
+            Use::screen_capture(),
+            Use::media_captures("cranvr copies your headset screenshots and recordings to your Mac over the cranvr link."),
         ])
         .emit();
     }

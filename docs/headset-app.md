@@ -130,6 +130,7 @@ The Console row of the hand menu shows or hides the console, a movable panel wit
 - Stream: the refresh rate, the bitrate, the foveation, the game's render size and anti-aliasing, the panel pixels, the controllers from the hands, the host's start and the learned game sizes with their Forget button.
 - Connection: Automatic, Wi-Fi or USB cable, the path of the stream now, the cable's notes, Add USB support and the network's notes.
 - Desktop: the desktop view, the screen in VR (the main display or an added one), the added display's settings, the screen updates and the three permissions, each with Ask and Open Settings. macOS asks on the Mac's screen.
+- Record: the capture source (Automatic, Headset USB debugging, Headset Screen share or Mac Game / Display), automatic sync of native headset captures and microphone inclusion in recordings.
 - Sound: the game sound and the microphone in games (the headset, each input of the Mac, or off).
 - Wine: its paths, the game window on the Mac, the OpenVR choice for every program and what the text fields of the window hold.
 - Headset: the Room (Passthrough or Scene) and the Volume (100% to 300%), which the headset applies.

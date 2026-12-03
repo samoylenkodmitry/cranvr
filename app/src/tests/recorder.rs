@@ -1,7 +1,8 @@
 use super::{
-    local_stamp, mp4_writing, parse_screenshot, parse_video, remove_line, remove_screenshot_line, Device, Journal, Out, Phase, Recorder,
+    local_stamp, mp4_writing, parse_screenshot, parse_video, remove_line, remove_screenshot_line, Device, HostState, Journal, Out, Phase, Recorder,
     ScreenshotFile, ScreenshotView, Sound, Video, View, CABLE_OUT, JOURNAL, OUT_LOOKS,
 };
+use crate::backend::CaptureSource;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -10,6 +11,8 @@ use std::{
 };
 
 const SERIAL: &str = "SERIAL0000001";
+
+type MacCaptureCall = (PathBuf, Option<(u8, [f32; 4])>);
 
 // The headset's recorder as the tests play it: the file of a recording grows at each look
 #[derive(Default)]
@@ -37,6 +40,12 @@ struct Quest {
     /// The final file fails
     final_fails: bool,
     free: u64,
+    mac_screenshots: Vec<MacCaptureCall>,
+    mac_records: Vec<MacCaptureCall>,
+    mac_stops: u32,
+    client_captures: Vec<Value>,
+    sound_marks: u32,
+    first_frame_ns: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -52,10 +61,15 @@ impl Fake {
     }
 }
 
-struct Silent;
+struct Silent(Arc<Mutex<Quest>>);
 
 impl Sound for Silent {
-    fn mark_start(&mut self) {}
+    fn mark_start(&mut self) {
+        self.0.lock().unwrap().sound_marks += 1;
+    }
+    fn set_first_frame(&mut self, ns: u64) {
+        self.0.lock().unwrap().first_frame_ns = Some(ns);
+    }
     fn end(&mut self, _: Duration) {}
     fn messages(&mut self) -> Vec<String> {
         Vec::new()
@@ -178,7 +192,7 @@ impl Device for Fake {
 
     fn start_sound(&self, dir: &Path, _: bool) -> Result<Box<dyn Sound>, String> {
         std::fs::write(dir.join("sound.wav"), b"RIFF").map_err(|e| e.to_string())?;
-        Ok(Box::new(Silent))
+        Ok(Box::new(Silent(self.0.clone())))
     }
 
     fn make_final(&self, video: &Path, _: &Path, out: &Path) -> Result<Value, String> {
@@ -190,6 +204,27 @@ impl Device for Fake {
     }
 
     fn wait(&self, _: Duration) {}
+
+    fn mac_screenshot(&self, out: &Path, crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+        self.quest().mac_screenshots.push((out.to_path_buf(), crop));
+        Ok(())
+    }
+
+    fn mac_record_start(&self, out: &Path, crop: Option<(u8, [f32; 4])>) -> Result<(), String> {
+        std::fs::write(out, b"fake-mp4").map_err(|e| e.to_string())?;
+        self.quest().mac_records.push((out.to_path_buf(), crop));
+        Ok(())
+    }
+
+    fn mac_record_stop(&self) -> Result<(), String> {
+        self.quest().mac_stops += 1;
+        Ok(())
+    }
+
+    fn send_client_capture(&self, cmd: &Value) -> Result<(), String> {
+        self.quest().client_captures.push(cmd.clone());
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -605,4 +640,126 @@ fn screenshot_fails_fast_when_cable_unplugs_during_capture() {
     assert!(lines.any("The screenshot failed: the headset's screenshots: no device"), "{:?}", lines.0);
     // 1 initial listing + OUT_LOOKS failed polls, never spinning for the full 6 s timeout.
     assert_eq!(fake.quest().screenshot_polls, 1 + OUT_LOOKS);
+}
+
+#[test]
+fn auto_falls_back_to_mac_capture_when_usb_debugging_is_off() {
+    let (fake, movies) = (Fake::new(), Movies::new("auto-mac-fallback"));
+    fake.quest().on_cable = false;
+    let (mut recorder, lines) = recorder(&fake, &movies);
+    recorder.set_host_state(HostState { host_running: true, headset_connected: true, ..Default::default() });
+    assert_eq!(recorder.view().blocked, None, "Record gem unblocks via Mac capture when host runs");
+    assert_eq!(recorder.screenshot_view().blocked, None, "Screenshot gem unblocks via Mac capture when host runs");
+
+    // Take screenshot -> dispatches to host -> completes on host event
+    recorder.take_screenshot();
+    assert!(recorder.screenshot_view().capturing);
+    assert_eq!(fake.quest().mac_screenshots.len(), 1);
+    let shot_path = fake.quest().mac_screenshots[0].0.clone();
+    std::fs::write(&shot_path, b"png").unwrap();
+    recorder.on_host_event(json!({"type": "mac_screenshot", "ok": true, "path": shot_path.to_string_lossy()}));
+    assert!(!recorder.screenshot_view().capturing);
+    assert_eq!(recorder.screenshot_view().saved.as_ref(), Some(&shot_path));
+    assert!(recorder.screenshot_view().note.as_deref().is_some_and(|n| n.starts_with("Saved: cranvr-mac-")));
+
+    // Start + stop video -> stamps exact first_frame_ns -> muxes and saves final MP4
+    recorder.press(false);
+    assert!(recorder.view().running());
+    assert_eq!(fake.quest().mac_records.len(), 1);
+    assert_eq!(fake.quest().mac_records[0].1, None);
+    recorder.press(false);
+    assert_eq!(fake.quest().mac_stops, 1);
+    assert!(recorder.view().saving);
+    recorder.on_host_event(json!({"type": "mac_record", "event": "stopped", "ok": true, "first_frame_ns": 123_456_789u64}));
+    assert!(!recorder.view().running());
+    assert!(!recorder.view().saving);
+    assert_eq!(fake.quest().first_frame_ns, Some(123_456_789));
+    let saved = recorder.view().saved.clone().expect("saved Mac recording");
+    assert!(saved.exists(), "{saved:?}");
+    assert!(lines.any("Saved: cranvr-"));
+}
+
+#[test]
+fn crop_recording_starts_with_crop_bounds_refuses_overlap_and_saves_prefixed_mp4() {
+    let (fake, movies) = (Fake::new(), Movies::new("crop-rec"));
+    fake.quest().on_cable = false;
+    let (mut recorder, _) = recorder(&fake, &movies);
+    recorder.start_crop(1, [0.1, 0.2, 0.8, 0.9], false);
+    assert!(fake.quest().mac_records.is_empty(), "refuses crop recording when host is stopped");
+
+    recorder.set_host_state(HostState { host_running: true, headset_connected: true, ..Default::default() });
+    recorder.start_crop(1, [0.1, 0.2, 0.8, 0.9], true);
+    assert!(recorder.view().running());
+    assert_eq!(fake.quest().mac_records.len(), 1);
+    assert_eq!(fake.quest().mac_records[0].1, Some((1, [0.1, 0.2, 0.8, 0.9])));
+
+    // Second crop while active is refused
+    recorder.start_crop(0, [0.0, 0.0, 0.5, 0.5], false);
+    assert_eq!(fake.quest().mac_records.len(), 1);
+
+    // Stop via gem/button press and finalize
+    recorder.press(false);
+    assert_eq!(fake.quest().mac_stops, 1);
+    recorder.on_host_event(json!({"type": "mac_record", "event": "stopped", "ok": true, "first_frame_ns": 999u64}));
+    let saved = recorder.view().saved.clone().expect("saved crop MP4");
+    assert!(saved.file_name().unwrap().to_string_lossy().starts_with("cranvr-crop-"));
+    assert!(saved.exists());
+}
+
+#[test]
+fn headset_screen_share_records_takes_screenshots_and_handles_cancel_and_disconnect() {
+    let (fake, movies) = (Fake::new(), Movies::new("screen-share"));
+    fake.quest().on_cable = false;
+    let (mut recorder, lines) = recorder(&fake, &movies);
+    recorder.set_config(CaptureSource::HeadsetScreenShare, false);
+    recorder.set_host_state(HostState { host_running: true, headset_connected: true, headset_screen_capture: false, ..Default::default() });
+    assert!(recorder.view().blocked.as_deref().is_some_and(|w| w.contains("Update the cranvr app")));
+
+    recorder.set_host_state(HostState { host_running: true, headset_connected: true, headset_screen_capture: true, ..Default::default() });
+    assert_eq!(recorder.view().blocked, None);
+    assert_eq!(recorder.screenshot_view().blocked, None);
+
+    // Screenshot over screen share -> error clears capturing
+    recorder.take_screenshot();
+    assert!(recorder.screenshot_view().capturing);
+    assert!(fake.quest().client_captures.last().unwrap().get("TakeScreenshot").is_some());
+    recorder.on_host_event(json!({"type": "client_capture", "event": "error", "origin": "screen_share", "kind": "screenshot", "message": "user cancelled"}));
+    assert!(!recorder.screenshot_view().capturing);
+    assert!(recorder.screenshot_view().note.as_deref().is_some_and(|n| n.contains("user cancelled")));
+
+    // Start video -> state{recording:true} marks sound start -> stop -> video_ready muxes
+    recorder.press(false);
+    assert!(recorder.view().running());
+    assert!(fake.quest().client_captures.last().unwrap().get("StartVideo").is_some());
+    recorder.on_host_event(json!({"type": "client_capture", "event": "state", "recording": true}));
+    assert_eq!(fake.quest().sound_marks, 1);
+    recorder.press(false);
+    assert_eq!(fake.quest().client_captures.last().unwrap(), &json!("StopVideo"));
+    let incoming = movies.0.join("incoming-share.mp4");
+    std::fs::write(&incoming, b"screen-share-mp4").unwrap();
+    recorder.on_host_event(json!({"type": "client_capture", "event": "video_ready", "path": incoming.to_string_lossy()}));
+    assert!(!recorder.view().running());
+    assert!(!recorder.view().saving);
+    assert!(recorder.view().saved.as_ref().is_some_and(|p| p.exists()));
+    assert!(!incoming.exists(), "temporary incoming screen-share file removed after mux");
+
+    // Host disconnect aborts active recording cleanly
+    recorder.press(false);
+    assert!(recorder.view().running());
+    recorder.set_host_state(HostState { host_running: true, headset_connected: false, headset_screen_capture: false, ..Default::default() });
+    assert!(!recorder.view().running());
+    assert!(lines.any("headset disconnected"));
+}
+
+#[test]
+fn library_sync_events_report_synced_notices_for_screenshots_and_videos() {
+    let (fake, movies) = (Fake::new(), Movies::new("lib-sync"));
+    let (mut recorder, lines) = recorder(&fake, &movies);
+    let shot = movies.0.join("quest-shot.jpg");
+    let vid = movies.0.join("quest-vid.mp4");
+    recorder.on_host_event(json!({"type": "client_capture", "event": "saved", "origin": "library_sync", "kind": "screenshot", "path": shot.to_string_lossy()}));
+    assert_eq!(recorder.screenshot_view().note.as_deref(), Some("Synced: quest-shot.jpg"));
+    recorder.on_host_event(json!({"type": "client_capture", "event": "saved", "origin": "library_sync", "kind": "video", "path": vid.to_string_lossy()}));
+    assert_eq!(recorder.view().note.as_deref(), Some("Synced: quest-vid.mp4"));
+    assert!(lines.any("notice for"));
 }
