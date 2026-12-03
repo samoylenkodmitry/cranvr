@@ -351,7 +351,7 @@ fn microphone_key(source: &MicrophoneSource) -> String {
 
 fn capture_source_hint(settings: &Settings) -> &'static str {
     match settings.capture_source {
-        CaptureSource::Auto => "Uses Headset (USB debugging) when the headset is on USB with debugging. Otherwise captures directly on the Mac without prompts. Display crop recordings always capture on the Mac.",
+        CaptureSource::Auto => "Uses Headset (USB debugging) when the headset is on USB with debugging. Otherwise uses Headset (Screen share) over cranvr's encrypted link so captures always record what you see in VR. Display crop recordings always capture on the Mac.",
         CaptureSource::HeadsetAdb => "Uses Meta's headset recorder over adb. Captures the full headset view with passthrough and floating panels. Needs the USB cable with USB debugging.",
         CaptureSource::HeadsetScreenShare => "Uses Android screen sharing over cranvr's encrypted link without USB debugging. The headset asks once for permission when a capture starts.",
         CaptureSource::Mac => "Captures directly on this Mac with hardware HEVC encoding: full-resolution game eye, Mac display, or a drawn display crop. Adds zero load to the headset and needs no USB debugging.",

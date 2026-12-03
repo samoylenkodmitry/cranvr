@@ -206,6 +206,23 @@ def make_icon_512(out: Path) -> None:
     canvas.save(out, format="PNG", optimize=True)
 
 
+def make_spatial_tile_bg(out: Path) -> None:
+    canvas = vertical_gradient((512, 512))
+    add_glow(canvas, (256, 256), 220, 220, CYAN, 72)
+    add_glow(canvas, (256, 320), 180, 140, MINT, 32)
+    canvas.convert("RGB").save(out, format="PNG", optimize=True)
+
+
+def make_spatial_tile_fg(out: Path) -> None:
+    # Meta Spatialized tile foreground: 512x512 transparent PNG with 392x392 safe area (60px margin).
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    cat_size = 376
+    cat = load_cat(cat_size)
+    offset = (512 - cat_size) // 2
+    canvas.paste(cat, (offset, offset), cat)
+    canvas.save(out, format="PNG", optimize=True)
+
+
 def make_transparent_logo(out: Path) -> None:
     w, h = 1440, 480
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -249,6 +266,8 @@ def main() -> None:
         (HORIZON_OUT / "hero-3000x900.png", (3000, 900), "RGB", lambda p, s: make_wide(s, p, compact=True)),
         (HORIZON_OUT / "vr-landscape-1080x360.png", (1080, 360), "RGB", lambda p, s: make_wide(s, p, compact=True)),
         (HORIZON_OUT / "icon-512x512.png", (512, 512), "RGB", lambda p, _: make_icon_512(p)),
+        (HORIZON_OUT / "spatial-tile-bg-512x512.png", (512, 512), "RGB", lambda p, _: make_spatial_tile_bg(p)),
+        (HORIZON_OUT / "spatial-tile-fg-512x512.png", (512, 512), "RGBA", lambda p, _: make_spatial_tile_fg(p)),
         (HORIZON_OUT / "logo-transparent-1440x480.png", (1440, 480), "RGBA", lambda p, _: make_transparent_logo(p)),
         (PLAY_OUT / "feature-graphic-1024x500.png", (1024, 500), "RGB", lambda p, s: make_wide(s, p, compact=True)),
     ]
