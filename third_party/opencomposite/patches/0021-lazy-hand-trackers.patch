@@ -1,0 +1,95 @@
+From: cranvr
+Subject: Create OpenXR hand trackers lazily and identify OpenVR layer to cranvr-host
+
+OpenComposite previously created both XR_EXT_hand_tracking trackers unconditionally
+at every session start, causing cranvr-host to see Features::HANDS for controller-only
+OpenVR games and suppress hand-to-controller emulation.
+
+Create each hand tracker only when the OpenVR game actually queries skeletal hand data
+(GetSkeletalBoneData or GetSkeletalSummaryData), reset handles across session restarts,
+and send a cranvr/layer mailbox marker so cranvr-host knows an OpenVR compatibility
+layer still requires controller poses and buttons even when skeletal hands run.
+
+diff --git a/OpenOVR/Reimpl/BaseInput.cpp b/OpenOVR/Reimpl/BaseInput.cpp
+--- a/OpenOVR/Reimpl/BaseInput.cpp
++++ b/OpenOVR/Reimpl/BaseInput.cpp
+@@ -751,15 +751,30 @@
+ 	attachInfo.countActionSets = sets.size();
+ 	OOVR_FAILED_XR_ABORT(xrAttachSessionActionSets(xr_session.get(), &attachInfo));
+ 
+-	// Setup hand tracking if supported
+-	if (xr_gbl->handTrackingProperties.supportsHandTracking) {
+-		XrHandTrackerCreateInfoEXT createInfo = { XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT };
+-		for (int i = 0; i < 2; i++) {
+-			createInfo.hand = i == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+-			createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+-			OOVR_FAILED_XR_ABORT(xr_ext->xrCreateHandTrackerEXT(xr_session.get(), &createInfo, &handTrackers[i]));
+-		}
++	// The previous session (and any hand trackers attached to it) was destroyed. Create hand
++	// trackers lazily only if the OpenVR game queries skeletal hand input.
++	handTrackers[0] = XR_NULL_HANDLE;
++	handTrackers[1] = XR_NULL_HANDLE;
++
++	// Tell cranvr-host this session runs an OpenVR compatibility layer so bare hands still
++	// emulate controller poses and buttons even if the game queries skeletal finger bones.
++	if (xr_ext != nullptr && xr_ext->xrSendMailboxMessageCRANVR_Available()) {
++		xr_ext->xrSendMailboxMessageCRANVR(xr_instance, "cranvr/layer", "{\"type\":\"openvr\"}");
+ 	}
+ }
++
++XrHandTrackerEXT BaseInput::ensureHandTracker(ITrackedDevice::TrackedDeviceType hand)
++{
++	const int index = static_cast<int>(hand);
++	if (index < 0 || index >= 2 || !xr_gbl->handTrackingProperties.supportsHandTracking || xr_session.get() == XR_NULL_HANDLE)
++		return XR_NULL_HANDLE;
++	if (handTrackers[index] == XR_NULL_HANDLE) {
++		XrHandTrackerCreateInfoEXT createInfo = { XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT };
++		createInfo.hand = index == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
++		createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
++		OOVR_FAILED_XR_ABORT(xr_ext->xrCreateHandTrackerEXT(xr_session.get(), &createInfo, &handTrackers[index]));
++	}
++	return handTrackers[index];
++}
+ 
+ void BaseInput::LoadBindingsSet(const InteractionProfile& profile, const std::string& bindingsPath)
+@@ -2095,7 +2110,13 @@
+ 	std::vector<XrHandJointLocationEXT> jointLocations(locations.jointCount);
+ 	locations.jointLocations = jointLocations.data();
+ 
+-	OOVR_FAILED_XR_ABORT(xr_ext->xrLocateHandJointsEXT(handTrackers[(int)action->skeletalHand], &locateInfo, &locations));
++	XrHandTrackerEXT tracker = ensureHandTracker(action->skeletalHand);
++	if (tracker == XR_NULL_HANDLE) {
++		dev->SetHandTrackingValid(false);
++		return getEstimatedBoneData(hand, eTransformSpace, eMotionRange, std::span<VRBoneTransform_t, eBone_Count>(pTransformArray, eBone_Count));
++	}
++
++	OOVR_FAILED_XR_ABORT(xr_ext->xrLocateHandJointsEXT(tracker, &locateInfo, &locations));
+ 
+ 	if (!locations.isActive) {
+ 		// Fallback to estimated bone data (e.g. for controllers)
+@@ -2156,7 +2177,12 @@
+ 	std::vector<XrHandJointLocationEXT> jointLocations(locations.jointCount);
+ 	locations.jointLocations = jointLocations.data();
+ 
+-	OOVR_FAILED_XR_ABORT(xr_ext->xrLocateHandJointsEXT(handTrackers[hand], &locateInfo, &locations));
++	XrHandTrackerEXT tracker = ensureHandTracker(hand);
++	if (tracker == XR_NULL_HANDLE) {
++		return getEstimatedSkeletalSummary(hand, pSkeletalSummaryData);
++	}
++
++	OOVR_FAILED_XR_ABORT(xr_ext->xrLocateHandJointsEXT(tracker, &locateInfo, &locations));
+ 
+ 	if (!locations.isActive) {
+ 		// Fallback to estimated skeletal summary data (e.g. for controllers)
+diff --git a/OpenOVR/Reimpl/BaseInput.h b/OpenOVR/Reimpl/BaseInput.h
+--- a/OpenOVR/Reimpl/BaseInput.h
++++ b/OpenOVR/Reimpl/BaseInput.h
+@@ -854,6 +854,8 @@
+ 	 */
+ 	XrResult getBooleanOrDpadData(const InteractionProfile* profile, Action& action, const XrActionStateGetInfo* getInfo, XrActionStateBoolean* state);
+ 
++	XrHandTrackerEXT ensureHandTracker(ITrackedDevice::TrackedDeviceType hand);
++
+ 	/**
+ 	 * Uses the finger tracking extensions to generate a skeletal summary.
+ 	 */
