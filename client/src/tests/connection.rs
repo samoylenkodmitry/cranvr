@@ -123,6 +123,53 @@ fn a_silent_host_ends_the_session_and_returns_the_backdrop_to_the_room() {
 }
 
 #[test]
+fn a_hidden_session_survives_host_silence_and_gets_a_fresh_window_on_resume() {
+    use std::sync::atomic::AtomicU8;
+    let _guard = SESSION_TEST_LOCK.lock().unwrap();
+    let (host, client) = loopback_pair();
+    let hub: &'static Hub = Box::leak(Box::new(Hub::new()));
+    hub.activate_for_test(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    // 0 = Focused, 1 = Visible, 2 = Hidden
+    let focus_code = Arc::new(AtomicU8::new(2));
+    let session_stop = Arc::clone(&stop);
+    let session_link = Arc::clone(&client);
+    let session_focus = Arc::clone(&focus_code);
+    let handle = thread::spawn(move || {
+        let focus_now = move || match session_focus.load(Ordering::Relaxed) {
+            1 => cranvr_proto::message::Focus::Visible,
+            2 => cranvr_proto::message::Focus::Hidden,
+            _ => cranvr_proto::message::Focus::Focused,
+        };
+        session_with(
+            hub,
+            1,
+            &session_link,
+            Device::Window,
+            tracking::placeholder_views(),
+            &session_stop,
+            SessionConfig { silence: Duration::from_millis(200), focus_now: &focus_now },
+        )
+    });
+
+    // Stay Hidden past the 200 ms focused silence window while the host sends nothing
+    thread::sleep(Duration::from_millis(450));
+    assert!(!stop.load(Ordering::Relaxed), "a hidden session must not time out while Hidden");
+
+    // Return to Focused: upkeep grants a fresh 200 ms grace window, and a host pong keeps the session alive
+    focus_code.store(0, Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(60));
+    host.duplex.send_datagram(&HostDatagram::Pong(Pong { id: 0, ping_sent: 1, received: 2, sent: 3 })).unwrap();
+    thread::sleep(Duration::from_millis(80));
+    assert!(!stop.load(Ordering::Relaxed), "session should stay alive when the host answers after resume");
+
+    // If the host then stays silent while Focused, the session times out normally
+    let reason = handle.join().unwrap();
+    assert!(matches!(reason, Error::Timeout), "expected timeout once Focused host stays silent, got {reason:?}");
+    drop(host);
+}
+
+#[test]
 fn a_closed_link_clears_the_game_state_and_returns_the_backdrop_to_the_room() {
     let _guard = SESSION_TEST_LOCK.lock().unwrap();
     let (host, client) = loopback_pair();

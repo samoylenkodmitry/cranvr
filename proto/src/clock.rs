@@ -14,6 +14,9 @@ use std::{sync::OnceLock, time::Instant};
 pub const WINDOW: usize = 32;
 /// Exchanges among them that count: the ones with the shortest round trip.
 pub const BEST: usize = 8;
+/// Extra allowance above the round-trip bound before an offset jump resets the window. A monotonic
+/// clock that pauses while one side sleeps steps the offset beyond any possible network asymmetry.
+const STEP_MARGIN_NS: i128 = 50_000_000;
 
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -60,6 +63,14 @@ impl ClockSync {
             return None;
         }
         let offset = ((t1 - t0) + (t2 - t3)) / 2;
+        if let Some(prev) = self.estimate {
+            // Without a clock step, |offset - prev.offset| cannot exceed (rtt + prev.rtt) / 2.
+            let max_drift = (rtt + i128::from(prev.rtt_ns)) / 2 + STEP_MARGIN_NS;
+            if (offset - i128::from(prev.offset_ns)).abs() > max_drift {
+                self.len = 0;
+                self.next = 0;
+            }
+        }
         self.ring[self.next] = Exchange { offset: offset as i64, rtt: rtt as u64 };
         self.next = (self.next + 1) % WINDOW;
         self.len = (self.len + 1).min(WINDOW);
