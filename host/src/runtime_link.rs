@@ -613,13 +613,18 @@ impl RuntimeLink {
     }
 
     fn send(&self, kind: u16, payload: &[u8]) {
+        let mut buf = Vec::with_capacity(6 + payload.len());
+        append_message(&mut buf, kind, payload);
+        self.send_raw(&buf);
+    }
+
+    fn send_raw(&self, buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
         let mut writer = self.writer.lock().unwrap();
         let Some(stream) = writer.as_mut() else { return };
-        let mut buf = Vec::with_capacity(6 + payload.len());
-        buf.extend_from_slice(&(2 + payload.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&kind.to_le_bytes());
-        buf.extend_from_slice(payload);
-        if stream.write_all(&buf).is_err() {
+        if stream.write_all(buf).is_err() {
             *writer = None;
         }
         *self.last_sent.lock().unwrap() = Instant::now();
@@ -629,23 +634,48 @@ impl RuntimeLink {
         self.send(msg::FRAME_CONSUMED, &number.to_le_bytes());
     }
 
-    pub fn head_pose(&self, timestamp_ns: u64, motion: &DeviceMotion) {
-        let motion = crate::test_input::game_head(motion);
-        let mut p = timestamp_ns.to_le_bytes().to_vec();
-        put_pose(&mut p, &motion);
-        self.send(msg::HEAD_POSE, &p);
-    }
-
     /// The pose of a controller's grip with its velocities and, when the headset reports one, the
     /// aim pose. A hand without an aim pose sends the grip pose alone, and a game then finds its aim
     /// space at the grip pose.
     pub fn controller(&self, timestamp_ns: u64, hand: u32, grip: &DeviceMotion, aim: Option<&DeviceMotion>) {
-        let grip = &crate::test_input::game_controller(grip);
-        let aim = aim.map(crate::test_input::game_controller);
-        let aim = aim.as_ref();
         if self.profiles_dropped.swap(false, Ordering::Relaxed) {
             self.send_profiles();
         }
+        let mut buf = Vec::with_capacity(6 + 16 + 26 * 4);
+        self.encode_controller(&mut buf, timestamp_ns, hand, grip, aim);
+        self.send_raw(&buf);
+    }
+
+    /// Sends one tracking sample's head pose, tracked controllers and controller mask in a single
+    /// write so the runtime updates them together without tearing between samples.
+    pub fn send_tracking_batch(
+        &self,
+        timestamp_ns: u64,
+        head: Option<&DeviceMotion>,
+        controllers: [Option<(&DeviceMotion, Option<&DeviceMotion>)>; 2],
+        mask: u32,
+    ) {
+        if controllers.iter().any(Option::is_some) && self.profiles_dropped.swap(false, Ordering::Relaxed) {
+            self.send_profiles();
+        }
+        let mut buf = Vec::with_capacity(320);
+        if let Some(head) = head {
+            encode_head_pose(&mut buf, timestamp_ns, head);
+        }
+        for (hand, state) in controllers.into_iter().enumerate() {
+            if let Some((grip, aim)) = state {
+                self.encode_controller(&mut buf, timestamp_ns, hand as u32, grip, aim);
+            }
+        }
+        self.counters.mask.store(mask, Ordering::Relaxed);
+        encode_controller_mask(&mut buf, timestamp_ns, mask);
+        self.send_raw(&buf);
+    }
+
+    fn encode_controller(&self, out: &mut Vec<u8>, timestamp_ns: u64, hand: u32, grip: &DeviceMotion, aim: Option<&DeviceMotion>) {
+        let grip = &crate::test_input::game_controller(grip);
+        let aim = aim.map(crate::test_input::game_controller);
+        let aim = aim.as_ref();
         let index = (hand as usize).min(1);
         self.counters.poses[index].fetch_add(1, Ordering::Relaxed);
         {
@@ -657,7 +687,8 @@ impl RuntimeLink {
             }
             track.at = Some([at.x, at.y, at.z]);
         }
-        let mut p = timestamp_ns.to_le_bytes().to_vec();
+        let mut p = Vec::with_capacity(16 + if aim.is_some() { 26 * 4 } else { 13 * 4 });
+        p.extend_from_slice(&timestamp_ns.to_le_bytes());
         p.extend_from_slice(&hand.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
         put_motion(&mut p, grip);
@@ -665,19 +696,18 @@ impl RuntimeLink {
             Some(aim) => {
                 self.counters.aim_poses[index].fetch_add(1, Ordering::Relaxed);
                 put_motion(&mut p, aim);
-                self.send(msg::CONTROLLER_MOTION_AIM, &p);
+                append_message(out, msg::CONTROLLER_MOTION_AIM, &p);
             }
-            None => self.send(msg::CONTROLLER_MOTION, &p),
+            None => append_message(out, msg::CONTROLLER_MOTION, &p),
         }
     }
 
     /// Which controllers are tracked: bit 0 left, bit 1 right.
     pub fn controller_mask(&self, timestamp_ns: u64, mask: u32) {
         self.counters.mask.store(mask, Ordering::Relaxed);
-        let mut p = timestamp_ns.to_le_bytes().to_vec();
-        p.extend_from_slice(&mask.to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        self.send(msg::CONTROLLER_MASK, &p);
+        let mut buf = Vec::with_capacity(6 + 16);
+        encode_controller_mask(&mut buf, timestamp_ns, mask);
+        self.send_raw(&buf);
     }
 
     /// A button or an axis by its path id: `scalar` false sends a binary value (0 or 1).
@@ -847,6 +877,28 @@ impl RuntimeLink {
         let p: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
         self.send(msg::VIEW_CONFIG, &p);
     }
+}
+
+fn append_message(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    out.extend_from_slice(&(2 + payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn encode_head_pose(out: &mut Vec<u8>, timestamp_ns: u64, motion: &DeviceMotion) {
+    let motion = crate::test_input::game_head(motion);
+    let mut p = Vec::with_capacity(8 + 7 * 4);
+    p.extend_from_slice(&timestamp_ns.to_le_bytes());
+    put_pose(&mut p, &motion);
+    append_message(out, msg::HEAD_POSE, &p);
+}
+
+fn encode_controller_mask(out: &mut Vec<u8>, timestamp_ns: u64, mask: u32) {
+    let mut p = Vec::with_capacity(16);
+    p.extend_from_slice(&timestamp_ns.to_le_bytes());
+    p.extend_from_slice(&mask.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes());
+    append_message(out, msg::CONTROLLER_MASK, &p);
 }
 
 fn put_pose(p: &mut Vec<u8>, motion: &DeviceMotion) {
@@ -1053,10 +1105,11 @@ mod tests {
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
         };
-        link.head_pose(123_456, &motion);
+        link.send_tracking_batch(123_456, Some(&motion), [None, None], 0);
         let (kind, payload) = read_message(&mut runtime).unwrap();
         assert_eq!(kind, msg::HEAD_POSE);
         assert_eq!(payload.len(), 8 + 7 * 4);
+        assert_eq!(read_message(&mut runtime).unwrap().0, msg::CONTROLLER_MASK);
         link.frame_consumed(42);
         assert_eq!(read_message(&mut runtime).unwrap(), (msg::FRAME_CONSUMED, 42u64.to_le_bytes().to_vec()));
         fs::remove_dir_all(&dir).ok();

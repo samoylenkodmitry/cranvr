@@ -12,6 +12,7 @@ mod display_modes;
 mod eye_check;
 mod game_audio;
 mod game_eye;
+mod game_pose;
 mod game_screen;
 mod game_sizes;
 mod gpu_health;
@@ -589,6 +590,9 @@ fn main() {
     let mut watch = network::StreamWatch::default();
     // Hands, body, face and eyes between the headset and the game (tracking.rs)
     let mut tracking = tracking::Hub::new(Arc::clone(&link), Arc::clone(&headset), options.hand_controllers);
+    // Predicts head and controller poses separately for a connected game (game_pose.rs)
+    let mut game_predictor = game_pose::GamePredictor::default();
+    let mut game_was_connected = false;
     // The console in the headset gets the menu when it connects and when it changes
     let mut console = ConsoleMenu::default();
     loop {
@@ -635,6 +639,8 @@ fn main() {
             Event::Disconnected => {
                 info!("Headset disconnected");
                 console.disconnected();
+                game_predictor.reset();
+                game_was_connected = false;
                 if let Some(display) = virtual_display.as_mut().filter(|d| d.is_main()) {
                     match display.restore() {
                         Ok(()) => status::emit(json!({"type": "vr_display", "main": false, "display": display.id})),
@@ -673,25 +679,40 @@ fn main() {
                     }
                 }
                 link.new_pose();
-                if link.is_connected() {
-                    if let Some(head) = headset.motion(Device::Head, ns) {
-                        link.head_pose(ns, &head);
-                    }
+                let connected = link.is_connected();
+                if game_was_connected && !connected {
+                    game_predictor.reset();
+                    headset.reset_game_horizon();
                 }
+                game_was_connected = connected;
+                let horizon_s = if connected { headset.game_horizon_s(ns).unwrap_or(0.0) } else { 0.0 };
+                let display_time = if connected { headset.sample_display_time(ns).unwrap_or(ns) } else { ns };
+                let head = connected
+                    .then(|| headset.motion(Device::Head, ns).map(|m| game_pose::GamePredictor::predict_head(&m, horizon_s)))
+                    .flatten();
                 let mut mask = 0;
+                let mut predicted_controllers: [Option<(pose::DeviceMotion, Option<pose::DeviceMotion>)>; 2] = [None, None];
                 for (hand, device) in [Device::LeftHand, Device::RightHand].into_iter().enumerate() {
                     if let Some(grip) = headset.motion(device, ns) {
-                        if link.is_connected() {
-                            link.controller(ns, hand as u32, &grip, headset.aim_motion(device, ns).as_ref());
+                        if connected {
+                            let aim = headset.aim_motion(device, ns);
+                            predicted_controllers[hand] =
+                                Some(game_predictor.predict_controller(hand, display_time, &grip, aim.as_ref(), horizon_s));
                         }
                         mask |= 1 << hand;
+                    } else if connected {
+                        game_predictor.reset_hand(hand);
                     }
                 }
                 // A hand that makes a controller counts as tracked. The hub also sets the wish for
                 // the headset's tracking from what the game uses.
                 let mask = tracking.on_sample(ns, mask);
-                if link.is_connected() {
-                    link.controller_mask(ns, mask);
+                if connected {
+                    let refs = [
+                        predicted_controllers[0].as_ref().map(|(g, a)| (g, a.as_ref())),
+                        predicted_controllers[1].as_ref().map(|(g, a)| (g, a.as_ref())),
+                    ];
+                    link.send_tracking_batch(ns, head.as_ref(), refs, mask);
                 }
             }
             Event::Views(config) => {
@@ -749,6 +770,7 @@ fn main() {
                         link.controller_mask(last_sample, 0);
                     }
                     tracking.pause();
+                    game_predictor.reset();
                 } else {
                     // The headset's decoder may have dropped what came while the app was away
                     shared.force_idr.store(true, Ordering::Relaxed);
@@ -760,7 +782,10 @@ fn main() {
             Event::RequestIdr => shared.force_idr.store(true, Ordering::Relaxed),
             // The headset's new origin makes the old screen place wrong: put the screen in front
             // of the user again, as a click of the right thumbstick does
-            Event::Recenter => shared.inputs.lock().unwrap().recenter = true,
+            Event::Recenter => {
+                game_predictor.reset();
+                shared.inputs.lock().unwrap().recenter = true;
+            }
         }
     }
 }

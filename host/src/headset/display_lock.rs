@@ -262,6 +262,11 @@ impl DisplayLock {
         percentile(&self.lead, PERCENTILE).unwrap_or(2.0 * self.period)
     }
 
+    /// The planner's current estimate of compositor pick-to-display lead, in ns.
+    pub fn lead_ns(&self) -> Nanos {
+        self.lead() as Nanos
+    }
+
     /// The next frame's start and target, given the time `now` on the headset's clock. `None`
     /// while the grid is unknown.
     pub fn plan(&self, now: Nanos) -> Option<Plan> {
