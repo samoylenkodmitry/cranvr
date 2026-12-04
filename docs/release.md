@@ -23,6 +23,7 @@ The signatures come from the repository's secrets (Settings, Secrets and variabl
 | `CRANVR_KEY_ALIAS` | The key's alias |
 | `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` | SSH deploy key with write access to `samoylenkodmitry/homebrew-cranvr` |
 | `CRANVR_META_APP_SECRET` | Meta Horizon App Secret for automatic `ovr-platform-util` uploads |
+| `BUTLER_API_KEY` | itch.io API key for automatic `butler` uploads to `samoylenkodmitry/cranvr` |
 
 Without the Apple secrets the Mac app gets an ad-hoc signature and no notarization. The release notes then tell the user to clear the quarantine flag. Without the keystore secrets the APK carries the runner's debug key, which differs on each run. The release notes then tell the user to uninstall the old app first.
 

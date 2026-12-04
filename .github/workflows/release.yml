@@ -179,6 +179,7 @@ jobs:
       contents: write
     env:
       HAS_TAP_KEY: ${{ secrets.CRANVR_HOMEBREW_TAP_DEPLOY_KEY != '' }}
+      HAS_ITCH_KEY: ${{ secrets.BUTLER_API_KEY != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -242,6 +243,16 @@ jobs:
       - name: Remove the Homebrew deploy key
         if: always() && env.HAS_TAP_KEY == 'true'
         run: rm -f "$RUNNER_TEMP/homebrew-tap.key"
+      - name: Upload to itch.io
+        if: env.HAS_ITCH_KEY == 'true'
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/release/upload-itch.sh \
+            "$version" \
+            "artifacts/mac/cranvr-$version.dmg" \
+            "artifacts/headset/cranvr-client-$version.apk"
 
   horizon:
     name: Meta Horizon Store
