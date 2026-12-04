@@ -5,7 +5,7 @@
 //! (`adb shell am start -n dev.cranvr.client/dev.cranvr.client.AdbStart --es host 192.168.1.20:9950
 //! --ez connect true`), on the desktop the command line (`--host=192.168.1.20:9950 --connect`).
 
-use crate::console::{Interface, Room, Theme, Volume};
+use crate::console::{Interface, Room, SuperResolutionLevel, Theme, Volume};
 use crate::hub::MediaChoice;
 use crate::launch;
 use cranpose::preferences;
@@ -20,6 +20,7 @@ const VOLUME_KEY: &str = "volume";
 const CONTROLS_KEY: &str = "controls";
 const INTERFACE_KEY: &str = "interface";
 const THEME_KEY: &str = "theme";
+const SUPER_RESOLUTION_KEY: &str = "super_resolution";
 /// The address that works over USB with `adb reverse tcp:9950 tcp:9950`, and on the same Mac
 const DEFAULT_HOST: &str = "127.0.0.1:9950";
 
@@ -136,6 +137,29 @@ pub fn remember_theme(theme: Theme) {
     }
     if let Err(e) = preferences().set(THEME_KEY, theme.key()) {
         log::warn!("the theme setting was not saved: {e}");
+    }
+}
+
+/// On-headset super-resolution level. The launch argument `super_resolution` (`off`, `low`,
+/// `medium`, `high`) decides for one launch and saves nothing, for A/B tests.
+pub fn super_resolution() -> SuperResolutionLevel {
+    if let Some(level) = launch::args().string("super_resolution").and_then(SuperResolutionLevel::from_key) {
+        return level;
+    }
+    preferences().get(SUPER_RESOLUTION_KEY).and_then(|text| SuperResolutionLevel::from_key(&text)).unwrap_or_default()
+}
+
+/// Whether the launch fixes the super-resolution level for a test.
+pub fn super_resolution_fixed() -> bool {
+    launch::args().string("super_resolution").is_some()
+}
+
+pub fn remember_super_resolution(level: SuperResolutionLevel) {
+    if !saves_choices() || super_resolution_fixed() {
+        return;
+    }
+    if let Err(e) = preferences().set(SUPER_RESOLUTION_KEY, level.key()) {
+        log::warn!("the super resolution setting was not saved: {e}");
     }
 }
 
