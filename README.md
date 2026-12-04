@@ -8,7 +8,8 @@ https://github.com/user-attachments/assets/8c58fbfc-4ba8-43ad-a4a8-9bc6d51156b0
 
 cranvr plays Windows VR games from Steam on a Meta Quest 3. The games run on an Apple Silicon Mac. The headset shows them as a stream over Wi-Fi or a USB cable. The headset can also show the Mac's displays as panels.
 
-Get the headset app on [SideQuest](https://sidequestvr.com/app/64888/cranvr), [itch.io](https://samoylenkodmitry.itch.io/cranvr) or the [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review). Install the Mac app with Homebrew (`brew install --cask samoylenkodmitry/cranvr/cranvr`), from [itch.io](https://samoylenkodmitry.itch.io/cranvr) or from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases).
+- **Mac app:** `brew install --cask samoylenkodmitry/cranvr/cranvr`, [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases), [itch.io](https://samoylenkodmitry.itch.io/cranvr)
+- **Quest app:** [SideQuest](https://sidequestvr.com/app/64888/cranvr), [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review), [itch.io](https://samoylenkodmitry.itch.io/cranvr), [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases)
 
 <p>
   <img src="docs/images/hand-menu.png" width="49%" alt="The hand menu in the headset">
@@ -24,9 +25,33 @@ Get the headset app on [SideQuest](https://sidequestvr.com/app/64888/cranvr), [i
 
 ## Install
 
-1. Install the Mac app with Homebrew (`brew install --cask samoylenkodmitry/cranvr/cranvr`), or download `cranvr-*.dmg` from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases) or [itch.io](https://samoylenkodmitry.itch.io/cranvr). Open the disk image and drag cranvr to Applications.
-2. Install the headset app from [SideQuest](https://sidequestvr.com/app/64888/cranvr) or the [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review). You can also download `cranvr-client-*.apk` from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases) or [itch.io](https://samoylenkodmitry.itch.io/cranvr) and install it with `adb install`. Sideloading needs Developer Mode on the headset.
-3. Open cranvr on the Mac. macOS asks for Screen Recording, System Audio Recording and Accessibility. Allow all three. The game sound needs System Audio Recording. Accessibility lets a controller work as the Mac's mouse.
+### Mac app
+
+Choose one option:
+
+- **Homebrew (recommended):**
+  ```sh
+  brew install --cask samoylenkodmitry/cranvr/cranvr
+  ```
+  Run `brew upgrade --cask cranvr` for updates.
+- **GitHub Releases:** Download the newest `cranvr-*.dmg` from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases). Open the disk image and drag cranvr to Applications.
+- **itch.io:** Download `cranvr-*.dmg` from [itch.io](https://samoylenkodmitry.itch.io/cranvr). Open the disk image and drag cranvr to Applications.
+
+Open cranvr on the Mac. macOS asks for Screen Recording, System Audio Recording and Accessibility. Allow all three. The game sound needs System Audio Recording. Accessibility lets a controller work as the Mac's mouse.
+
+### Quest headset app
+
+Choose one option:
+
+- **Meta Horizon Store:** Install from the [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review). This option needs no Developer Mode.
+- **SideQuest:** Install from [SideQuest](https://sidequestvr.com/app/64888/cranvr). SideQuest tracks the newest GitHub release automatically.
+- **itch.io:** Download `cranvr-client-*.apk` from [itch.io](https://samoylenkodmitry.itch.io/cranvr) and install it with `adb install -r` or SideQuest.
+- **GitHub Releases (`adb`):** Download `cranvr-client-*.apk` from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases) and run:
+  ```sh
+  adb install -r cranvr-client-*.apk
+  ```
+
+Sideloading through SideQuest or `adb` needs Developer Mode on the headset. Match the Mac app and the headset app to the same release version.
 
 ## Connect the headset
 
@@ -57,7 +82,7 @@ Beat Saber and Serious Sam VR: The Last Hope run. Other Steam VR games may run. 
 Press the recording gem above your left hand to start a recording. The gem glows red while it records. Press it again to stop. Press the screenshot gem beside the recording gem to take a photo. The hand menu and the Mac window have Record and Screenshot buttons too. Videos go to `~/Movies/cranvr` on the Mac with the game sound. Photos go to `~/Pictures/cranvr` on the Mac.
 
 Choose the capture source on the Record page in Settings or in the VR console:
-- **Automatic** (default): uses the headset recorder over USB debugging when available. Falls back to Mac direct capture when USB debugging is off or over Wi-Fi.
+- **Automatic** (default): uses the headset recorder over USB debugging when available. It falls back to Headset (Screen share) when USB debugging is off or over Wi-Fi.
 - **Headset (USB debugging)**: captures the full headset view (passthrough and overlays included) through `adb` over a USB cable.
 - **Headset (Screen share)**: captures the headset display over Wi-Fi or non-ADB USB through Android's screen-sharing consent dialog.
 - **Mac (Game / Display)**: encodes the game eye or Mac desktop directly on the Mac with hardware VideoToolbox HEVC and zero headset load.
