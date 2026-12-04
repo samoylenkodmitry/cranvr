@@ -205,6 +205,7 @@ jobs:
             echo
             echo "Stores:"
             echo "- [SideQuest](https://sidequestvr.com/app/64888/cranvr)"
+            echo "- [itch.io](https://samoylenkodmitry.itch.io/cranvr)"
             if [ -n "${CRANVR_META_APP_ID:-}" ]; then
               echo "- [Meta Horizon Store](https://www.meta.com/experiences/quest/$CRANVR_META_APP_ID/)"
             fi
