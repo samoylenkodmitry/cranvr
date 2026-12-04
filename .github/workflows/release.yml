@@ -180,8 +180,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: artifacts
-          merge-multiple: true
+          name: cranvr-mac
+          path: artifacts/mac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cranvr-headset
+          path: artifacts/headset
       - name: Write the notes
         env:
           MAC_SIGNED: ${{ needs.mac.outputs.signed }}
@@ -210,5 +214,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" artifacts/mac/* artifacts/headset/* --repo "$GITHUB_REPOSITORY" \
             --title "cranvr ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

@@ -54,7 +54,7 @@ The store needs the owner's Meta developer account. See [`store/horizon/README.m
 1. Pick the final application id. Today it is `dev.cranvr.client` in `client/android/app/build.gradle.kts`. The store keeps the id of the first upload for good.
 2. Make an upload key once and keep it safe. A lost key blocks every later update:
    `keytool -genkeypair -v -keystore cranvr-upload.jks -alias cranvr -keyalg RSA -keysize 4096 -validity 10000`
-3. Create the app in the Meta Horizon developer dashboard and save its numeric App ID as the repository variable `CRANVR_META_APP_ID`. Every `v*` tag release then builds both the sideload APK and the entitlement-checked Horizon Store APK (`cranvr-client-horizon-VERSION.apk` in the `cranvr-store-packages` artifact), plus `cranvr-phone-VERSION.aab` for Google Play.
+3. Create the app in the Meta Horizon developer dashboard and save its numeric App ID as the repository variable `CRANVR_META_APP_ID`. Every `v*` tag release then builds both the sideload APK and the entitlement-checked Horizon Store APK (`cranvr-client-horizon-VERSION.apk` in the `cranvr-store-packages` artifact).
 4. To build and validate locally:
    `CRANVR_KEYSTORE=/path/cranvr-upload.jks CRANVR_KEYSTORE_PASSWORD=... CRANVR_KEY_ALIAS=cranvr scripts/build-client.sh --horizon-store <META_APP_ID>`
    `scripts/store/validate-horizon-apk.sh --require-entitlement target/client/cranvr-client-horizon.apk`

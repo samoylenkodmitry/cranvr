@@ -24,7 +24,6 @@ cranvr is free and open source (Apache-2.0 / MIT). Each platform ships through i
 5. From the next `v*` tag push onward, `.github/workflows/release.yml` automatically builds and validates both:
    - `cranvr-client-VERSION.apk` (public GitHub Release sideload APK, no Meta SDK)
    - `cranvr-client-horizon-VERSION.apk` (entitlement-checked Meta Horizon Store APK in the `cranvr-store-packages` workflow artifact)
-   - `cranvr-phone-VERSION.aab` (Google Play Android App Bundle in `cranvr-store-packages`)
 
 ## 2. Build & validate locally
 
@@ -69,8 +68,10 @@ Generated assets in `store/horizon/assets/`:
 - `vr-landscape-1080x360.png` (1080×360, 24-bit PNG)
 - `icon-512x512.png` (512×512, 24-bit PNG)
 - `logo-transparent-1440x480.png` (1440×480, 32-bit RGBA PNG)
+- `spatial-tile-bg-512x512.png` (512×512, 24-bit PNG background for the 3D spatialized tile)
+- `spatial-tile-fg-512x512.png` (512×512, 32-bit RGBA PNG foreground with VR cat inside the 392×392 safe area)
 
-Screenshots (5 required at `2560×1440` 24-bit PNG): capture 5 clean in-headset screenshots of cranvr in VR (no personal desktop windows or watermarks)—for example: Connect panel, Mac desktop panel in passthrough/scene, 3D hand menu, Stream settings hologram, and a floating screen cutout.
+Store screenshots (5 images at `2560×1440`, 24-bit PNG) live in `store/horizon/assets/screenshots/`.
 
 Copy listing metadata from [`listing-en-US.json`](listing-en-US.json) and complete the Data Use Checkup and IARC age rating using [`data-use-checkup.md`](data-use-checkup.md).
 
