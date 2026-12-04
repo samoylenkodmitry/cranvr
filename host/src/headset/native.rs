@@ -864,12 +864,13 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     session.client_capture.abort_all();
     audio::detach(session);
     microphone::detach(session);
-    *shared.session.lock().unwrap() = None;
-    shared.session_ended.notify_all();
-    // No panel of a gone headset holds a hand back
+    // No panel of a gone headset holds a hand back. Emit disconnect before clearing `shared.session`
+    // so a replacing session cannot emit Connected before this session's Disconnected.
     shared.emit(Event::Held([false; 2]));
     shared.emit(Event::TrackingOffer(Features::NONE));
     shared.emit(Event::Disconnected);
+    *shared.session.lock().unwrap() = None;
+    shared.session_ended.notify_all();
 }
 
 /// Sends clock pings and ends a session whose client is silent.
