@@ -13,15 +13,15 @@
 
 use crate::{
     hub::{
-        streamed_views, DecoderView, Device, HeadsetInfo, Hub, LinkState, MediaChoice, PhoneInfo, Sent, Snapshot, Stats, StreamInfo,
-        StreamLayout,
+        streamed_views_for_slices, DecoderView, Device, HeadsetInfo, Hub, LinkState, MediaChoice, PhoneInfo, Sent, Snapshot, Stats,
+        StreamFrames, StreamInfo, StreamLayout,
     },
     phone, sizing, tracking,
     usb::{self, Aim, Path, UsbMac},
     usb_network::{self, NetworkRoute},
 };
 use cranpose::{
-    AccessUnit, DecodedFrames, DecoderCapabilities, DecoderConfig, DecoderError, DecoderOutput, VideoCodec, VideoDecoder,
+    AccessUnit, DecoderCapabilities, DecoderConfig, DecoderError, DecoderOutput, VideoCodec, VideoDecoder,
 };
 use cranpose_xr::{Hand, StreamCounts, Vibration};
 use cranvr_proto::{
@@ -37,6 +37,7 @@ use cranvr_proto::{
     wire::{Codec, Error, Nanos},
 };
 use std::{
+    collections::VecDeque,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -177,7 +178,7 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
         views,
         refresh_rates,
         codecs: vec![Codec::Hevc],
-        decoders: 1,
+        decoders: if headset.is_some() { 2 } else { 1 },
         // The headset's streamed scene unwarps the foveated encoding in its shader
         foveation: true,
         tcp_only,
@@ -591,14 +592,14 @@ struct Shared<'a> {
     period_ns: AtomicU64,
     receiver: Mutex<FrameReceiver>,
     clock: Mutex<ClockSync>,
-    /// Frames wait for a key frame at the start and after a lost frame
-    waiting_key: AtomicBool,
+    /// Each slice waits for a key frame at the start and after a lost frame
+    waiting_key: [AtomicBool; 2],
     last_key_request: Mutex<Instant>,
     counters: Counters,
     totals: Mutex<Totals>,
     averages: Mutex<Averages>,
     view: Mutex<DecoderView>,
-    decoder_frames: Mutex<Option<DecodedFrames>>,
+    decoder_frames: Mutex<Option<StreamFrames>>,
     /// What the app runs on. A headset and a phone decode. A window does not.
     device: Device,
     /// The orientation of the left eye in the newest frame that arrived. It is the pose for which
@@ -615,6 +616,12 @@ struct Shared<'a> {
 impl Shared<'_> {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn set_all_waiting_key(&self) {
+        for flag in &self.waiting_key {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     fn request_key_frame(&self, frame: u32) {
@@ -721,7 +728,7 @@ fn session_with(
         period_ns: AtomicU64::new(0),
         receiver: Mutex::new(FrameReceiver::new()),
         clock: Mutex::new(ClockSync::new()),
-        waiting_key: AtomicBool::new(true),
+        waiting_key: [AtomicBool::new(true), AtomicBool::new(true)],
         last_key_request: Mutex::new(Instant::now() - KEY_REQUEST_GAP),
         counters: Counters::default(),
         totals: Mutex::new(Totals::default()),
@@ -893,7 +900,7 @@ fn on_media(s: &Shared<'_>, packet: &[u8], units: &mpsc::Sender<Received>) {
 /// have their own.
 fn on_lost(s: &Shared<'_>, lost: &[LostUnit]) {
     if let Some(first) = lost.iter().find(|unit| unit.stream == 0) {
-        s.waiting_key.store(true, Ordering::Relaxed);
+        s.set_all_waiting_key();
         s.request_key_frame(first.frame);
     }
     for unit in lost.iter().filter(|unit| is_panel_stream(unit.stream)) {
@@ -983,18 +990,23 @@ impl From<&Sent> for Arrival {
     }
 }
 
-/// The decoder thread's state.
+/// The decoder thread's state: one combined decoder for 1-slice streams, or two parallel per-eye
+/// decoders for 2-slice streams.
 struct Decode<'s, 'a> {
     s: &'s Shared<'a>,
-    decoder: Option<VideoDecoder>,
-    /// The frames of the decoder, as the hub holds them for the UI
-    frames: Option<DecodedFrames>,
+    decoders: Vec<VideoDecoder>,
+    /// Number of slices per frame the current decoder set was created for (1 or 2)
+    slice_count: u8,
+    /// The frames of the decoder(s), as the hub holds them for the UI
+    frames: Option<StreamFrames>,
     /// The epoch that the decoder was made for
     built_for: Option<u64>,
     /// How the pictures lie in the decoder's frames, for the stream that the decoder was made for
     layout: StreamLayout,
-    last_pts_us: u64,
-    last_frame: Option<u32>,
+    last_pts_us: [u64; 2],
+    last_frame: [Option<u32>; 2],
+    /// Maps recent wire frame numbers to the shared Cranpose `metadata` across sibling slices
+    frame_meta: VecDeque<(u32, u64)>,
     /// Holds a key frame's parameter sets and its bytes together
     scratch: Vec<u8>,
     /// A decoder that failed to start is tried again at this time. The decoder of an earlier
@@ -1006,11 +1018,23 @@ struct Decode<'s, 'a> {
 const RETRY_AFTER: Duration = Duration::from_millis(500);
 
 fn decode_loop(s: &Shared<'_>, units: &mpsc::Receiver<Received>) {
-    let layout = {
+    let (layout, slice_count) = {
         let stream = s.stream.lock().unwrap();
-        StreamLayout::new(stream.eye_size, stream.foveation)
+        (StreamLayout::new(stream.eye_size, stream.foveation), stream.slices.clamp(1, 2))
     };
-    let mut d = Decode { s, decoder: None, frames: None, built_for: None, layout, last_pts_us: 0, last_frame: None, scratch: Vec::new(), retry_at: None };
+    let mut d = Decode {
+        s,
+        decoders: Vec::new(),
+        slice_count,
+        frames: None,
+        built_for: None,
+        layout,
+        last_pts_us: [0; 2],
+        last_frame: [None; 2],
+        frame_meta: VecDeque::with_capacity(16),
+        scratch: Vec::new(),
+        retry_at: None,
+    };
     while !s.stopped() {
         d.sync_decoder();
         match units.recv_timeout(Duration::from_millis(2)) {
@@ -1024,9 +1048,10 @@ fn decode_loop(s: &Shared<'_>, units: &mpsc::Receiver<Received>) {
 }
 
 impl Decode<'_, '_> {
-    /// Lets go of the decoder and takes its frames from the headset's streamed scene.
+    /// Lets go of the decoder(s) and takes their frames from the headset's streamed scene.
     fn release(&mut self) {
-        self.decoder = None;
+        self.decoders.clear();
+        self.frame_meta.clear();
         *self.s.decoder_frames.lock().unwrap() = None;
         if let Some(frames) = self.frames.take() {
             self.s.hub.clear_stream(&frames);
@@ -1037,7 +1062,7 @@ impl Decode<'_, '_> {
         *self.s.view.lock().unwrap() = view;
     }
 
-    /// Makes a decoder when the parameter sets are there. Makes a new one when they change. Only a
+    /// Makes decoder(s) when the parameter sets are there. Makes new ones when they change. Only a
     /// headset or a phone decodes: its streamed scene draws the decoder's frames.
     fn sync_decoder(&mut self) {
         let s = self.s;
@@ -1046,6 +1071,8 @@ impl Decode<'_, '_> {
             return;
         }
         self.retry_at = None;
+        let stream = s.stream.lock().unwrap().clone();
+        self.slice_count = stream.slices.clamp(1, 2);
         if !s.device.is_live() {
             self.built_for = Some(wanted);
             self.set_view(DecoderView::NoHeadset);
@@ -1058,26 +1085,45 @@ impl Decode<'_, '_> {
         // The first decoder replaces none. The next one replaces the one that ran
         self.release();
         self.built_for = Some(wanted);
-        let stream = s.stream.lock().unwrap().clone();
         let layout = StreamLayout::new(stream.eye_size, stream.foveation);
-        let [width, height] = layout.frame();
-        let config = DecoderConfig::new(video_codec(stream.codec), width, height, DecoderOutput::Frames { depth: DECODER_DEPTH });
-        match VideoDecoder::new(config) {
-            Ok(decoder) => {
+        let count = usize::from(self.slice_count);
+        let [width, height] = if count == 2 { layout.eye_picture() } else { layout.frame() };
+        let mut decoders = Vec::with_capacity(count);
+        let mut failed = None;
+        for _ in 0..count {
+            let config = DecoderConfig::new(video_codec(stream.codec), width, height, DecoderOutput::Frames { depth: DECODER_DEPTH });
+            match VideoDecoder::new(config) {
+                Ok(decoder) => decoders.push(decoder),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        match failed {
+            None => {
                 self.layout = layout;
-                log::info!("decoder started for {width}x{height}{}", if stream.foveation.is_some() { " (foveated)" } else { "" });
-                let frames = decoder.frames();
+                log::info!(
+                    "decoder started for {width}x{height}x{count}{}",
+                    if stream.foveation.is_some() { " (foveated)" } else { "" }
+                );
+                let frames = if count == 2 {
+                    StreamFrames::Stereo([decoders[0].frames(), decoders[1].frames()])
+                } else {
+                    StreamFrames::Combined(decoders[0].frames())
+                };
                 *s.decoder_frames.lock().unwrap() = Some(frames.clone());
-                self.decoder = Some(decoder);
-                // The decoder starts at a key frame
-                s.waiting_key.store(true, Ordering::Relaxed);
-                s.request_key_frame(self.last_frame.unwrap_or(0));
-                self.last_pts_us = 0;
+                self.decoders = decoders;
+                // Each decoder starts at a key frame
+                s.set_all_waiting_key();
+                s.request_key_frame(self.last_frame[0].unwrap_or(0));
+                self.last_pts_us = [0; 2];
+                self.last_frame = [None; 2];
                 self.set_view(DecoderView::Running);
                 s.hub.set_stream(frames.clone());
                 self.frames = Some(frames);
             }
-            Err(e) => {
+            Some(e) => {
                 log::warn!("no decoder: {e}");
                 self.set_view(DecoderView::Failed(e.to_string()));
                 self.built_for = None;
@@ -1086,44 +1132,62 @@ impl Decode<'_, '_> {
         }
     }
 
+    fn metadata_for(&mut self, frame: u32) -> u64 {
+        if let Some(&(_, meta)) = self.frame_meta.iter().rev().find(|&&(f, _)| f == frame) {
+            return meta;
+        }
+        let meta = self.s.hub.new_metadata();
+        if self.frame_meta.len() >= 16 {
+            self.frame_meta.pop_front();
+        }
+        self.frame_meta.push_back((frame, meta));
+        meta
+    }
+
     fn on_unit(&mut self, unit: &Received) {
         let s = self.s;
-        s.counters.frames.fetch_add(1, Ordering::Relaxed);
-        s.counters.bytes.fetch_add(unit.payload().len() as u64, Ordering::Relaxed);
         let meta = &unit.meta;
+        let expected_slices = usize::from(self.slice_count);
+        if meta.slices.len() != expected_slices || usize::from(meta.slice) >= expected_slices {
+            return;
+        }
+        let slice_idx = usize::from(meta.slice);
+        if slice_idx == 0 {
+            s.counters.frames.fetch_add(1, Ordering::Relaxed);
+        }
+        s.counters.bytes.fetch_add(unit.payload().len() as u64, Ordering::Relaxed);
         // The host numbers its frames one by one. A gap means that a frame never came, so the
         // next one refers to a picture that the decoder does not have.
-        let in_order = self.last_frame.is_none_or(|last| meta.frame == last.wrapping_add(1));
-        self.last_frame = Some(meta.frame);
+        let in_order = self.last_frame[slice_idx].is_none_or(|last| meta.frame == last.wrapping_add(1));
+        self.last_frame[slice_idx] = Some(meta.frame);
         if meta.key {
-            s.waiting_key.store(false, Ordering::Relaxed);
+            s.waiting_key[slice_idx].store(false, Ordering::Relaxed);
         } else if !in_order {
-            s.waiting_key.store(true, Ordering::Relaxed);
+            s.set_all_waiting_key();
         }
-        if !meta.key && s.waiting_key.load(Ordering::Relaxed) {
+        if !meta.key && s.waiting_key[slice_idx].load(Ordering::Relaxed) {
             s.request_key_frame(meta.frame);
             return;
         }
-        if meta.slices.len() != 1 {
-            return;
-        }
-        if let Some(sent) = s.clock.lock().unwrap().to_local(meta.sent) {
-            let mut averages = s.averages.lock().unwrap();
-            averages.network_ms += unit.completed.saturating_sub(sent) as f64 / 1e6;
-            averages.network_n += 1;
+        if slice_idx + 1 == expected_slices {
+            if let Some(sent) = s.clock.lock().unwrap().to_local(meta.sent) {
+                let mut averages = s.averages.lock().unwrap();
+                averages.network_ms += unit.completed.saturating_sub(sent) as f64 / 1e6;
+                averages.network_n += 1;
+            }
         }
         *s.rendered.lock().unwrap() = Some(meta.eye_poses[0].orientation);
-        if self.decoder.is_some() {
-            if self.submit(unit) && s.device == Device::Phone {
+        if !self.decoders.is_empty() {
+            if self.submit(unit, slice_idx) && slice_idx + 1 == expected_slices && s.device == Device::Phone {
                 self.send_phone_timing(unit);
             }
-        } else {
-            // Without a decoder, as in a flat window, a frame counts as decoded when it arrives.
+        } else if slice_idx + 1 == expected_slices {
+            // Without a decoder, as in a flat window, a frame counts as decoded when its last slice arrives.
             // The host still gets its timing and keeps its pace.
             s.counters.decoded.fetch_add(1, Ordering::Relaxed);
             let sent = Sent {
                 metadata: 0,
-                views: streamed_views(&meta.eye_poses, &self.host_fov(), &self.layout),
+                views: streamed_views_for_slices(&meta.eye_poses, &self.host_fov(), &self.layout, self.slice_count),
                 frame: meta.frame,
                 tracking_sample: meta.tracking_sample,
                 received: unit.completed,
@@ -1163,8 +1227,8 @@ impl Decode<'_, '_> {
         self.s.hub.feed.host_views().unwrap_or_else(tracking::placeholder_views).fov
     }
 
-    /// Puts the frame into the decoder. Returns whether the decoder took it.
-    fn submit(&mut self, unit: &Received) -> bool {
+    /// Puts the slice into its decoder. Returns whether the decoder took it.
+    fn submit(&mut self, unit: &Received, slice_idx: usize) -> bool {
         let s = self.s;
         let meta = &unit.meta;
         // The decoder wants the parameter sets in front of each key frame
@@ -1179,22 +1243,22 @@ impl Decode<'_, '_> {
         };
         // The timestamp must rise from one frame to the next, so it comes from the arrival time
         // and not from the tracking sample, which may repeat.
-        let pts_us = (unit.completed / 1000).max(self.last_pts_us + 1);
-        self.last_pts_us = pts_us;
-        let metadata = s.hub.new_metadata();
+        let pts_us = (unit.completed / 1000).max(self.last_pts_us[slice_idx] + 1);
+        self.last_pts_us[slice_idx] = pts_us;
+        let metadata = self.metadata_for(meta.frame);
         let submitted = now_ns();
         // The headset asks for the views as soon as the decoder outputs the picture, so the table
         // gets them first
         s.hub.frame_sent(Sent {
             metadata,
-            views: streamed_views(&meta.eye_poses, &self.host_fov(), &self.layout),
+            views: streamed_views_for_slices(&meta.eye_poses, &self.host_fov(), &self.layout, self.slice_count),
             frame: meta.frame,
             tracking_sample: meta.tracking_sample,
             received: unit.completed,
             submitted,
             target_display: meta.target_display,
         });
-        let result = match self.decoder.as_mut() {
+        let result = match self.decoders.get_mut(slice_idx) {
             Some(decoder) => decoder.submit(AccessUnit { data, timestamp: Duration::from_micros(pts_us), metadata }),
             None => Err(DecoderError::Unavailable),
         };
@@ -1203,9 +1267,9 @@ impl Decode<'_, '_> {
             // A frame that the decoder did not take breaks the chain of references
             s.counters.refused.fetch_add(1, Ordering::Relaxed);
             if !matches!(e, DecoderError::Full) {
-                log::warn!("the decoder refused frame {}: {e}", meta.frame);
+                log::warn!("the decoder refused frame {} slice {slice_idx}: {e}", meta.frame);
             }
-            s.waiting_key.store(true, Ordering::Relaxed);
+            s.set_all_waiting_key();
             s.request_key_frame(meta.frame);
             return false;
         }
@@ -1272,7 +1336,7 @@ fn stats_loop(s: &Shared<'_>) {
         }
         last = Instant::now();
         let seconds = elapsed.as_secs_f32();
-        let decoder = s.decoder_frames.lock().unwrap().as_ref().map(DecodedFrames::stats).unwrap_or_default();
+        let decoder = s.decoder_frames.lock().unwrap().as_ref().map(StreamFrames::stats).unwrap_or_default();
         decoder_total += if decoder.decoded >= decoder_seen { decoder.decoded - decoder_seen } else { decoder.decoded };
         decoder_seen = decoder.decoded;
         let (now_frames, now_decoded, now_bytes) =

@@ -467,7 +467,11 @@ fn a_native_client_connects_and_the_host_serves_it() {
                 RoomPose { orientation: Quat::from_rotation_y(0.5), position: Vec3::new(0.468, 1.6, -0.25) },
                 RoomPose { orientation: Quat::from_rotation_y(0.5), position: Vec3::new(0.532, 1.6, -0.25) },
             ],
-            slices: vec![FrameSlice { rect: [0, 0, 2432, 1152], data: data.clone() }],
+            slices: vec![FrameSlice {
+                rect: [0, 0, 2432, 1152],
+                data: data.clone(),
+            }],
+            wire_slice: None,
         });
         if let Ok(Heard::Frame(meta, bytes)) = from_client.recv_timeout(Duration::from_millis(500)) {
             seen = Some((meta, bytes));
@@ -527,7 +531,11 @@ fn a_native_client_connects_and_the_host_serves_it() {
                 RoomPose { orientation: Quat::IDENTITY, position: Vec3::new(0.468, 2.0, -0.25) },
                 RoomPose { orientation: Quat::IDENTITY, position: Vec3::new(0.532, 2.0, -0.25) },
             ],
-            slices: vec![FrameSlice { rect: [0, 0, 2432, 1152], data: data.clone() }],
+            slices: vec![FrameSlice {
+                rect: [0, 0, 2432, 1152],
+                data: data.clone(),
+            }],
+            wire_slice: None,
         });
         if let Ok(Heard::Frame(meta, _)) = from_client.recv_timeout(Duration::from_millis(500)) {
             seen = Some(meta);
@@ -550,7 +558,11 @@ fn a_native_client_connects_and_the_host_serves_it() {
             ltr_refresh: false,
             ltr_token: None,
             eye_poses: Default::default(),
-            slices: vec![FrameSlice { rect: [0, 0, 2432, 1152], data: data.clone() }],
+            slices: vec![FrameSlice {
+                rect: [0, 0, 2432, 1152],
+                data: data.clone(),
+            }],
+            wire_slice: None,
         });
         if let Ok(Heard::Frame(later, _)) = from_client.recv_timeout(Duration::from_millis(500)) {
             if later.target_display >= later.sent + 17_000_000 {
@@ -1461,7 +1473,11 @@ fn game_horizon_measures_actual_display_time_above_sample_display_time() {
             ltr_refresh: false,
             ltr_token: None,
             eye_poses: [RoomPose::default(); 2],
-            slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
+            slices: vec![FrameSlice {
+                rect: [0, 0, 64, 64],
+                data: vec![0, 0, 0, 1, 0x26],
+            }],
+            wire_slice: None,
         });
         client
             .duplex
@@ -1513,7 +1529,11 @@ fn ltr_tokens_confirm_via_frame_timing_and_refresh_sets_recovery_key_flag() {
         ltr_refresh: false,
         ltr_token: Some(42),
         eye_poses: [RoomPose::default(); 2],
-        slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
+        slices: vec![FrameSlice {
+            rect: [0, 0, 64, 64],
+            data: vec![0, 0, 0, 1, 0x26],
+        }],
+        wire_slice: None,
     });
 
     // Headset confirms frame 0 via FrameTiming
@@ -1534,7 +1554,7 @@ fn ltr_tokens_confirm_via_frame_timing_and_refresh_sets_recovery_key_flag() {
     // Wait for token 42 to be confirmed and drained
     let mut acks = Vec::new();
     for _ in 0..40 {
-        acks = headset.take_ltr_acks();
+        acks = headset.take_ltr_acks_for(0);
         if !acks.is_empty() {
             break;
         }
@@ -1566,10 +1586,143 @@ fn ltr_tokens_confirm_via_frame_timing_and_refresh_sets_recovery_key_flag() {
         ltr_refresh: true,
         ltr_token: Some(43),
         eye_poses: [RoomPose::default(); 2],
-        slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x02] }],
+        slices: vec![FrameSlice {
+            rect: [0, 0, 64, 64],
+            data: vec![0, 0, 0, 1, 0x02],
+        }],
+        wire_slice: None,
     });
-    let meta = rx.recv_timeout(Duration::from_secs(5)).expect("LTR refresh frame arrived");
-    assert!(meta.key, "LTR refresh frame must set meta.key so client accepts recovery");
+    let meta = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("LTR refresh frame arrived");
+    assert!(
+        meta.key,
+        "LTR refresh frame must set meta.key so client accepts recovery"
+    );
+    client.duplex.close();
+    reader.join().ok();
+}
+
+#[test]
+fn two_slices_share_wire_frame_index_and_arrive_independently() {
+    let port = free_port();
+    let mut cfg = config(port);
+    cfg.wishes.slices = 2;
+    let (headset, mut events) = start(cfg).unwrap();
+    let mut client_caps = caps("Quest 3");
+    client_caps.decoders = 2;
+    let client = ClientLink::connect(
+        ([127, 0, 0, 1], port).into(),
+        &client_caps,
+        &identity(),
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(client.welcome.stream.slices, 2);
+    wait_for(
+        &mut *events,
+        |e| matches!(e, Event::Connected { stream, .. } if stream.slices == 2),
+    );
+
+    let client = Arc::new(client);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader_client = Arc::clone(&client);
+    let reader = thread::spawn(move || {
+        let mut frames = cranvr_proto::media::FrameReceiver::new();
+        reader_client.duplex.read_udp(|incoming| {
+            if let Incoming::Media(p) = incoming {
+                if let Ok(Some(u)) = frames.push(p, now_ns()) {
+                    let payload = u.payload().to_vec();
+                    tx.send((u.meta, payload)).ok();
+                }
+            }
+        });
+    });
+
+    let frame_idx = headset.next_frame_index();
+    let rects = vec![[0, 0, 992, 928], [992, 0, 992, 928]];
+    headset.send_frame(OutFrame {
+        plan: None,
+        sample_ns: 2_000_000_000,
+        idr: true,
+        ltr_refresh: false,
+        ltr_token: Some(10),
+        eye_poses: [RoomPose::default(); 2],
+        slices: vec![FrameSlice {
+            rect: rects[0],
+            data: vec![0, 0, 0, 1, 0x26, 0xAA],
+        }],
+        wire_slice: Some(crate::headset::WireSlice {
+            frame: frame_idx,
+            slice: 0,
+            rects: rects.clone(),
+        }),
+    });
+    // Slice 0 arrives BEFORE slice 1 is even sent
+    let (m0, p0) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slice 0 arrived independently");
+    assert_eq!(m0.frame, frame_idx);
+    assert_eq!(m0.slice, 0);
+    assert_eq!(m0.slices.len(), 2);
+    assert_eq!(p0, vec![0, 0, 0, 1, 0x26, 0xAA]);
+
+    headset.send_frame(OutFrame {
+        plan: None,
+        sample_ns: 2_000_000_000,
+        idr: true,
+        ltr_refresh: false,
+        ltr_token: Some(20),
+        eye_poses: [RoomPose::default(); 2],
+        slices: vec![FrameSlice {
+            rect: rects[1],
+            data: vec![0, 0, 0, 1, 0x26, 0xBB],
+        }],
+        wire_slice: Some(crate::headset::WireSlice {
+            frame: frame_idx,
+            slice: 1,
+            rects,
+        }),
+    });
+    let (m1, p1) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slice 1 arrived");
+    assert_eq!(m1.frame, frame_idx);
+    assert_eq!(m1.slice, 1);
+    assert_eq!(p1, vec![0, 0, 0, 1, 0x26, 0xBB]);
+
+    // Confirming the frame acknowledges both slice LTR tokens
+    client
+        .duplex
+        .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+            stream: 0,
+            frame: frame_idx,
+            tracking_sample: 2_000_000_000,
+            received: 2_005_000_000,
+            decode_end: 2_008_000_000,
+            picked: 2_010_000_000,
+            display_time: 2_020_000_000,
+            next_display_time: 2_028_333_333,
+        }))
+        .unwrap();
+    let (mut a0, mut a1) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        if a0.is_empty() {
+            a0 = headset.take_ltr_acks_for(0);
+        }
+        if a1.is_empty() {
+            a1 = headset.take_ltr_acks_for(1);
+        }
+        if !a0.is_empty() && !a1.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(a0, vec![10]);
+    assert_eq!(a1, vec![20]);
+    assert!(headset.request_ltr_recovery());
+
     client.duplex.close();
     reader.join().ok();
 }

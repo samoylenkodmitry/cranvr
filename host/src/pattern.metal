@@ -18,7 +18,8 @@ struct Params {
     uint foveated;
     uint full_range;
     uint scene;         // 0: test scene with eye badges; 1: dim room for the desktop
-    uint pad[3];
+    uint eye_offset;    // 0: left or stereo, 1: right eye only
+    uint pad[2];
 };
 
 // The port of ALVR's CompressAxisAlignedPixelShader: a point of the encoded eye (mirrored for the right
@@ -163,15 +164,16 @@ kernel void pattern(texture2d<float, access::write> luma [[texture(0)]],
                     texture2d<float, access::sample> desk [[texture(2)]],
                     constant Params &p [[buffer(0)]],
                     uint2 gid [[thread_position_in_grid]]) {
-    uint width = p.eye_w * 2;
+    uint width = luma.get_width();
     if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
         return;
     }
     float3 sum = float3(0.0);
     for (uint k = 0; k < 4; k++) {
         uint2 px = gid * 2 + uint2(k & 1, k >> 1);
-        uint eye = px.x >= p.eye_w ? 1 : 0;
-        float2 uv = float2((float(px.x - eye * p.eye_w) + 0.5) / float(p.eye_w), (float(px.y) + 0.5) / float(p.eye_h));
+        uint right_half = px.x >= p.eye_w ? 1 : 0;
+        uint eye = right_half + p.eye_offset;
+        float2 uv = float2((float(px.x - right_half * p.eye_w) + 0.5) / float(p.eye_w), (float(px.y) + 0.5) / float(p.eye_h));
         // The size of this pixel in the full view, as a multiple of the center's pixel
         float squeeze = 1.0;
         if (p.foveated != 0) {
@@ -213,6 +215,8 @@ struct ComposeParams {
     uint eye_h;
     uint foveated;
     uint full_range;
+    uint eye_offset;
+    uint pad[3];
 };
 
 // One tap of `compose`: the game's color at the point of the full view that the encoded eye
@@ -243,15 +247,16 @@ kernel void compose(texture2d<float, access::write> luma [[texture(0)]],
                     constant ComposeParams &p [[buffer(0)]],
                     uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(filter::linear, address::clamp_to_zero, coord::normalized);
-    uint width = p.eye_w * 2;
+    uint width = luma.get_width();
     if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
         return;
     }
     float3 sum = float3(0.0);
     for (uint k = 0; k < 4; k++) {
         uint2 px = gid * 2 + uint2(k & 1, k >> 1);
-        uint eye = px.x >= p.eye_w ? 1 : 0;
-        float2 pe = float2(float(px.x - eye * p.eye_w), float(px.y));
+        uint right_half = px.x >= p.eye_w ? 1 : 0;
+        uint eye = right_half + p.eye_offset;
+        float2 pe = float2(float(px.x - right_half * p.eye_w), float(px.y));
         // An edge pixel stands for several pixels of the game's image. Averaging taps over the
         // pixel, laid out in the encoded picture, keeps a thin line that the compression squeezes
         // below one pixel. One tap would show the line in some pixels and miss it in others, and
@@ -281,8 +286,8 @@ kernel void compose(texture2d<float, access::write> luma [[texture(0)]],
 }
 
 // World-space eye ray and angular pixel size for a skybox override sample.
-static float3 sky_ray(uint2 px, uint eye, constant Params &p, thread float &pixel_size) {
-    float2 uv = float2((float(px.x - eye * p.eye_w) + 0.5) / float(p.eye_w), (float(px.y) + 0.5) / float(p.eye_h));
+static float3 sky_ray(uint2 px, uint right_half, uint eye, constant Params &p, thread float &pixel_size) {
+    float2 uv = float2((float(px.x - right_half * p.eye_w) + 0.5) / float(p.eye_w), (float(px.y) + 0.5) / float(p.eye_h));
     float squeeze = 1.0;
     if (p.foveated != 0) {
         float2 e = float2(eye == 1 ? 1.0 - uv.x : uv.x, uv.y) / p.fov_edge.zw;
@@ -312,7 +317,7 @@ kernel void skybox_cube(texture2d<float, access::write> luma [[texture(0)]],
                         texturecube<float, access::sample> sky [[texture(2)]],
                         constant Params &p [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
-    uint width = p.eye_w * 2;
+    uint width = luma.get_width();
     if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
         return;
     }
@@ -320,9 +325,10 @@ kernel void skybox_cube(texture2d<float, access::write> luma [[texture(0)]],
     float3 sum = float3(0.0);
     for (uint k = 0; k < 4; k++) {
         uint2 px = gid * 2 + uint2(k & 1, k >> 1);
-        uint eye = px.x >= p.eye_w ? 1 : 0;
+        uint right_half = px.x >= p.eye_w ? 1 : 0;
+        uint eye = right_half + p.eye_offset;
         float pixel_size = 0.0;
-        float3 d = sky_ray(px, eye, p, pixel_size);
+        float3 d = sky_ray(px, right_half, eye, p, pixel_size);
         float texels = pixel_size * 0.5 * float(sky.get_width());
         float3 rgb = saturate(sky.sample(s, float3(d.x, d.y, -d.z), level(max(log2(texels), 0.0))).rgb);
         float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
@@ -339,7 +345,7 @@ kernel void skybox_equirect(texture2d<float, access::write> luma [[texture(0)]],
                             texture2d_array<float, access::sample> sky [[texture(2)]],
                             constant Params &p [[buffer(0)]],
                             uint2 gid [[thread_position_in_grid]]) {
-    uint width = p.eye_w * 2;
+    uint width = luma.get_width();
     if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
         return;
     }
@@ -347,9 +353,10 @@ kernel void skybox_equirect(texture2d<float, access::write> luma [[texture(0)]],
     float3 sum = float3(0.0);
     for (uint k = 0; k < 4; k++) {
         uint2 px = gid * 2 + uint2(k & 1, k >> 1);
-        uint eye = px.x >= p.eye_w ? 1 : 0;
+        uint right_half = px.x >= p.eye_w ? 1 : 0;
+        uint eye = right_half + p.eye_offset;
         float pixel_size = 0.0;
-        float3 d = sky_ray(px, eye, p, pixel_size);
+        float3 d = sky_ray(px, right_half, eye, p, pixel_size);
         float lon = atan2(d.x, -d.z);
         float lat = asin(clamp(d.y, -1.0, 1.0));
         float2 uv = float2(lon / 6.2831853 + 0.5, 0.5 - lat / 3.14159265);

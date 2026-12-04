@@ -108,7 +108,9 @@ pub struct Params {
     pub full_range: u32,
     /// 0: test scene with eye badges; 1: dim room for the desktop
     pub scene: u32,
-    pub pad: [u32; 3],
+    /// First eye rendered into the output buffer (0 = left/stereo, 1 = right eye only)
+    pub eye_offset: u32,
+    pub pad: [u32; 2],
 }
 
 /// Must match `ComposeParams` in pattern.metal.
@@ -127,6 +129,9 @@ pub struct ComposeParams {
     pub eye_h: u32,
     pub foveated: u32,
     pub full_range: u32,
+    /// First eye rendered into the output buffer (0 = left/stereo, 1 = right eye only)
+    pub eye_offset: u32,
+    pub pad: [u32; 3],
 }
 
 fn foveation_fields(f: Option<&Foveation>) -> (u32, [f32; 4], [f32; 4]) {

@@ -98,6 +98,15 @@ pub struct FramePlan {
     pub start: u64,
 }
 
+/// Identifies one slice of a multi-slice frame when slices go on the wire independently as each
+/// slice encoder finishes, sharing one wire `frame` index and the full frame's slice layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireSlice {
+    pub frame: u32,
+    pub slice: u8,
+    pub rects: Vec<[u32; 4]>,
+}
+
 /// An encoded frame and what the headset needs to show it.
 pub struct OutFrame {
     /// The plan that the frame followed, when the link locks its frames to the display
@@ -112,6 +121,8 @@ pub struct OutFrame {
     /// The pose that each eye was rendered from. Only links that `wants_eye_poses` read them.
     pub eye_poses: [Pose; 2],
     pub slices: Vec<FrameSlice>,
+    /// Present when one slice of a multi-slice frame is sent on its own as soon as it finishes.
+    pub wire_slice: Option<WireSlice>,
 }
 
 /// What the headset reported about the eye stream since the last look (`Headset::take_link_window`).
@@ -229,6 +240,11 @@ pub trait Headset: Send + Sync {
     /// The parameter sets of the HEVC stream (VPS, SPS and PPS in Annex B).
     fn set_decoder_config(&self, config: Vec<u8>);
 
+    /// Allocates the next wire frame index so multi-slice frames share one index across slices.
+    fn next_frame_index(&self) -> u32 {
+        0
+    }
+
     /// Sends an encoded frame.
     fn send_frame(&self, frame: OutFrame);
 
@@ -249,8 +265,8 @@ pub trait Headset: Send + Sync {
         None
     }
 
-    /// Drains newly confirmed VideoToolbox LTR tokens reported by the headset.
-    fn take_ltr_acks(&self) -> Vec<i64> {
+    /// Drains newly confirmed VideoToolbox LTR tokens reported by the headset for `slice`.
+    fn take_ltr_acks_for(&self, _slice: usize) -> Vec<i64> {
         Vec::new()
     }
 

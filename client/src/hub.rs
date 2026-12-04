@@ -217,10 +217,38 @@ pub enum MediaChoice {
     Tcp,
 }
 
+/// One combined stereo decoder stream or two parallel per-eye decoder streams (`[left, right]`).
+#[derive(Clone, PartialEq)]
+pub enum StreamFrames {
+    Combined(DecodedFrames),
+    Stereo([DecodedFrames; 2]),
+}
+
+impl StreamFrames {
+    pub(crate) fn stats(&self) -> cranpose::DecoderStats {
+        match self {
+            StreamFrames::Combined(frames) => frames.stats(),
+            StreamFrames::Stereo([left, right]) => {
+                let (l, r) = (left.stats(), right.stats());
+                cranpose::DecoderStats {
+                    submitted: l.submitted.min(r.submitted),
+                    decoded: l.decoded.min(r.decoded),
+                    dropped: l.dropped + r.dropped,
+                    refused: l.refused + r.refused,
+                    late: l.late + r.late,
+                    last_decode: l.last_decode.max(r.last_decode),
+                    mean_decode: l.mean_decode.max(r.mean_decode),
+                    max_decode: l.max_decode.max(r.max_decode),
+                }
+            }
+        }
+    }
+}
+
 /// The decoded frames of the running session and a counter that changes with them
 #[derive(Default)]
 struct StreamSlot {
-    frames: Option<DecodedFrames>,
+    frames: Option<StreamFrames>,
     /// Counts each change, so the UI sees a new decoder
     generation: u64,
 }
@@ -724,7 +752,7 @@ impl Hub {
     }
 
     /// Hands the decoder's frames to the UI, which gives them to the streamed scene.
-    pub(crate) fn set_stream(&self, frames: DecodedFrames) {
+    pub(crate) fn set_stream(&self, frames: StreamFrames) {
         let mut slot = self.stream.lock().unwrap();
         slot.frames = Some(frames);
         slot.generation += 1;
@@ -732,7 +760,7 @@ impl Hub {
 
     /// Takes the frames of a decoder back from the UI. A newer decoder may have replaced them
     /// already, as when a new session starts while the last one ends. Its frames then stay.
-    pub(crate) fn clear_stream(&self, frames: &DecodedFrames) {
+    pub(crate) fn clear_stream(&self, frames: &StreamFrames) {
         let mut slot = self.stream.lock().unwrap();
         if slot.frames.as_ref() == Some(frames) {
             slot.frames = None;
@@ -741,7 +769,7 @@ impl Hub {
     }
 
     /// The decoder's frames and the count of changes
-    pub fn stream(&self) -> (u64, Option<DecodedFrames>) {
+    pub fn stream(&self) -> (u64, Option<StreamFrames>) {
         let slot = self.stream.lock().unwrap();
         (slot.generation, slot.frames.clone())
     }
@@ -752,8 +780,15 @@ impl Hub {
     }
 
     /// Notes a frame that goes into the decoder, before the decoder can return it.
+    /// When a second slice of the same stereo frame arrives later, updates its arrival and
+    /// submission timestamps in place while keeping the same `metadata`.
     pub(crate) fn frame_sent(&self, sent: Sent) {
         let mut table = self.table.lock().unwrap();
+        if let Some(existing) = table.sent.iter_mut().rev().find(|s| s.metadata == sent.metadata) {
+            existing.received = existing.received.max(sent.received);
+            existing.submitted = existing.submitted.max(sent.submitted);
+            return;
+        }
         if table.sent.len() >= TABLE_LEN {
             table.sent.pop_front();
         }
@@ -767,7 +802,7 @@ impl Hub {
     /// The views carry the host's target display time on the runtime's clock, so the scene shows
     /// the frame at its point. The call also gives the frame's timing: the frame loop took the
     /// frame now. The headset frame that does so reaches the display `lead` after this moment.
-    pub fn views_of(&self, frames: &DecodedFrames, metadata: u64) -> StreamedViews {
+    pub fn views_of(&self, frames: &StreamFrames, metadata: u64) -> StreamedViews {
         let mut table = self.table.lock().unwrap();
         let Some(sent) = table.sent.iter().rev().find(|sent| sent.metadata == metadata).copied() else {
             // A frame that the table lost has views that the headset refuses and logs
@@ -1409,12 +1444,16 @@ impl StreamLayout {
 /// side in the picture. A foveated picture has the host's compressed layout. The right eye is
 /// mirrored, as the foveated layout stores it. `fov` is the field of view of the full view that the host rendered.
 /// The poses are in the headset's room. The target display time comes later (see `views_of`).
-pub fn streamed_views(eye_poses: &[Pose; 2], fov: &[Fov; 2], layout: &StreamLayout) -> StreamedViews {
+/// The views of a frame from the render poses that the host sent with it. With 1 slice the two eyes
+/// lie side by side in one frame; with 2 slices each eye fills its own decoder frame starting at
+/// `x = 0`. A foveated picture has the host's compressed layout with the right eye mirrored.
+pub fn streamed_views_for_slices(eye_poses: &[Pose; 2], fov: &[Fov; 2], layout: &StreamLayout, slices: u8) -> StreamedViews {
     let [width, height] = layout.eye_picture();
+    let stereo = slices >= 2;
     let view = |i: usize| StreamedView {
         pose: XrPose { position: eye_poses[i].position, orientation: eye_poses[i].orientation },
         fov: FieldOfView { angle_left: fov[i].left, angle_right: fov[i].right, angle_up: fov[i].up, angle_down: fov[i].down },
-        rect: CropRect { x: width * i as u32, y: 0, width, height },
+        rect: CropRect { x: if stereo { 0 } else { width * i as u32 }, y: 0, width, height },
         foveation: layout.foveation.map(|f| FoveatedEncoding {
             full_size: (layout.eye[0], layout.eye[1]),
             center_size: f.center_size,
@@ -1443,9 +1482,12 @@ mod tests {
     #[test]
     fn the_two_eyes_lie_side_by_side_in_the_picture() {
         let layout = StreamLayout::new([1248, 1306], None);
-        let views = streamed_views(&poses(), &fov(), &layout);
+        let views = streamed_views_for_slices(&poses(), &fov(), &layout, 1);
         assert_eq!(views.left.rect, CropRect { x: 0, y: 0, width: 1248, height: 1306 });
         assert_eq!(views.right.rect, CropRect { x: 1248, y: 0, width: 1248, height: 1306 });
+        let sliced = streamed_views_for_slices(&poses(), &fov(), &layout, 2);
+        assert_eq!(sliced.left.rect, CropRect { x: 0, y: 0, width: 1248, height: 1306 });
+        assert_eq!(sliced.right.rect, CropRect { x: 0, y: 0, width: 1248, height: 1306 });
         assert_eq!(views.right.pose.position, [0.03, 1.0, 0.0]);
         assert_eq!((views.left.fov.angle_left, views.left.fov.angle_down), (-0.8, -0.9));
         assert!(views.left.foveation.is_none() && views.target_display_time.is_none());
@@ -1458,7 +1500,7 @@ mod tests {
         let params = FoveationParams { center_size: [0.45, 0.4], center_shift: [0.4, 0.1], edge_ratio: [4.0, 5.0] };
         let layout = StreamLayout::new([640, 720], Some(params));
         assert_eq!(layout.eye_picture(), [384, 384]);
-        let views = streamed_views(&poses(), &fov(), &layout);
+        let views = streamed_views_for_slices(&poses(), &fov(), &layout, 1);
         let left = views.left.foveation.unwrap();
         assert_eq!(left.full_size, (640, 720));
         assert!((left.center_size[0] - 0.45).abs() < 1e-3 && (left.center_size[1] - 0.3889).abs() < 1e-3);
