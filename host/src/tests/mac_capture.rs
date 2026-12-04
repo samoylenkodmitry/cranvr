@@ -85,7 +85,11 @@ fn mp4_writer_encodes_valid_hevc_video_from_bgra_frames() {
                 }
             }
         });
-        writer.append(&buf, (idx * 33_333) as i64).expect("append frame");
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !writer.is_ready() && std::time::Instant::now() < ready_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(writer.append(&buf, (idx * 33_333) as i64).expect("append frame"), "frame {idx} should append once writer is ready");
     }
     let summary = writer.finish().expect("finish mp4");
     assert_eq!((summary.width, summary.height), (320, 240));

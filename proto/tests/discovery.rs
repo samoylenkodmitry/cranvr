@@ -8,11 +8,13 @@ use cranvr_proto::{
     PROTOCOL_VERSION,
 };
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{atomic::AtomicBool, Arc},
     thread,
     time::Duration,
 };
+#[cfg(target_os = "macos")]
+use std::net::SocketAddrV6;
 
 fn answer(name: &str, port: u16, seed: u8) -> Answer {
     Answer {
