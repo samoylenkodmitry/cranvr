@@ -1485,6 +1485,8 @@ struct Session {
     lock_on: bool,
     /// Measured game render-to-display horizon on the headset's clock (`game_pose.rs`)
     game_horizon: Mutex<crate::game_pose::GameHorizon>,
+    /// Tracks VideoToolbox LTR tokens confirmed by `FrameTiming` (`ltr.rs`)
+    ltr: Mutex<crate::ltr::LtrTracker>,
     /// The height of the headset's floor in its room, once the client says it
     floor: Mutex<Option<f32>>,
     /// How much of the headset the app has. A client that never says is focused.
@@ -1532,6 +1534,7 @@ impl Session {
             lock: Mutex::new(DisplayLock::new(period)),
             lock_on,
             game_horizon: Mutex::new(crate::game_pose::GameHorizon::default()),
+            ltr: Mutex::new(crate::ltr::LtrTracker::default()),
             floor: Mutex::new(None),
             focus: Mutex::new(FocusState { focus: Focus::Focused, since: Instant::now(), frames_at: 0 }),
             frames_sent: AtomicU64::new(0),
@@ -1771,6 +1774,7 @@ impl Session {
             display_time: t.display_time,
         });
         self.game_horizon.lock().unwrap().on_shown(t.tracking_sample, t.display_time);
+        self.ltr.lock().unwrap().on_frame_confirmed(t.frame);
     }
 
     fn on_loss(&self, report: &LossReport) {
@@ -1921,12 +1925,13 @@ impl Headset for Native {
         let send_started = Instant::now();
         let mut sent_bytes = 0;
         let (mut data_packets, mut parity_packets) = (0u64, 0u64);
+        let recovery_key = frame.idr || frame.ltr_refresh;
         for (i, slice) in frame.slices.iter().enumerate().filter(|_| !lost) {
             let meta = FrameMeta {
                 stream: 0,
                 frame: index,
                 slice: i as u8,
-                key: frame.idr,
+                key: recovery_key,
                 tracking_sample: frame.sample_ns,
                 target_display,
                 sent: now,
@@ -1944,6 +1949,11 @@ impl Headset for Native {
                     session.stop();
                     return;
                 }
+            }
+        }
+        if !lost {
+            if let Some(token) = frame.ltr_token {
+                session.ltr.lock().unwrap().note_sent(index, token, send_started);
             }
         }
         {
@@ -2002,6 +2012,28 @@ impl Headset for Native {
 
     fn link_is_cable(&self) -> Option<bool> {
         Some(self.shared.session()?.cable)
+    }
+
+    fn media_is_udp(&self) -> Option<bool> {
+        Some(self.shared.session()?.link.duplex.has_udp())
+    }
+
+    fn take_ltr_acks(&self) -> Vec<i64> {
+        let Some(session) = self.shared.session() else { return Vec::new() };
+        let acks = session.ltr.lock().unwrap().take_acknowledged();
+        acks
+    }
+
+    fn request_ltr_recovery(&self) -> bool {
+        let Some(session) = self.shared.session() else { return false };
+        let use_ltr = session.ltr.lock().unwrap().request_recovery(Instant::now()) == crate::ltr::Recovery::LtrRefresh;
+        use_ltr
+    }
+
+    fn reset_ltr(&self) {
+        if let Some(session) = self.shared.session() {
+            session.ltr.lock().unwrap().reset();
+        }
     }
 
     fn send_haptics(&self, haptic: Haptic) {
@@ -2157,9 +2189,12 @@ impl Headset for Native {
         let sent_frames = stats.sent_frames.max(1) as f64;
         let slots = session.lock.lock().unwrap().take_stats();
         let game_horizon_ms = session.game_horizon.lock().unwrap().median_seconds().map(|s| f64::from(s) * 1e3);
+        let (ltr_refreshes, idr_recoveries) = session.ltr.lock().unwrap().take_counts();
         let share = |n: u32| 100.0 * f64::from(n) / f64::from(slots.frames().max(1));
         Some(json!({
             "lock": session.lock_on,
+            "ltr_refreshes": ltr_refreshes,
+            "idr_recoveries": idr_recoveries,
             "slot_on_target_pct": share(slots.on_time),
             "slot_late_pct": share(slots.late),
             "slot_early_pct": share(slots.early),

@@ -461,6 +461,8 @@ fn a_native_client_connects_and_the_host_serves_it() {
             plan: Some(FramePlan { start_in: Duration::ZERO, target: 7_000_000_000, start: 6_990_000_000 }),
             sample_ns: sample,
             idr: true,
+            ltr_refresh: false,
+            ltr_token: None,
             eye_poses: [
                 RoomPose { orientation: Quat::from_rotation_y(0.5), position: Vec3::new(0.468, 1.6, -0.25) },
                 RoomPose { orientation: Quat::from_rotation_y(0.5), position: Vec3::new(0.532, 1.6, -0.25) },
@@ -518,6 +520,8 @@ fn a_native_client_connects_and_the_host_serves_it() {
             plan: None,
             sample_ns: sample,
             idr: false,
+            ltr_refresh: false,
+            ltr_token: None,
             // The scene's eyes 2.0 m above the floor are 1.6 m above the room's origin
             eye_poses: [
                 RoomPose { orientation: Quat::IDENTITY, position: Vec3::new(0.468, 2.0, -0.25) },
@@ -543,6 +547,8 @@ fn a_native_client_connects_and_the_host_serves_it() {
             plan: None,
             sample_ns: sample,
             idr: false,
+            ltr_refresh: false,
+            ltr_token: None,
             eye_poses: Default::default(),
             slices: vec![FrameSlice { rect: [0, 0, 2432, 1152], data: data.clone() }],
         });
@@ -1452,6 +1458,8 @@ fn game_horizon_measures_actual_display_time_above_sample_display_time() {
             plan: None,
             sample_ns,
             idr: idx == 0,
+            ltr_refresh: false,
+            ltr_token: None,
             eye_poses: [RoomPose::default(); 2],
             slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
         });
@@ -1485,4 +1493,83 @@ fn game_horizon_measures_actual_display_time_above_sample_display_time() {
 
     headset.reset_game_horizon();
     client.duplex.close();
+}
+
+#[test]
+fn ltr_tokens_confirm_via_frame_timing_and_refresh_sets_recovery_key_flag() {
+    let port = free_port();
+    let (headset, mut events) = start(config(port)).unwrap();
+    let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &caps("Quest"), &identity(), None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+
+    // Before any LTR confirmation, recovery must fall back to a full IDR
+    assert!(!headset.request_ltr_recovery());
+
+    // Send frame 0 carrying VideoToolbox LTR token 42
+    headset.send_frame(OutFrame {
+        plan: None,
+        sample_ns: 1_000_000_000,
+        idr: true,
+        ltr_refresh: false,
+        ltr_token: Some(42),
+        eye_poses: [RoomPose::default(); 2],
+        slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
+    });
+
+    // Headset confirms frame 0 via FrameTiming
+    client
+        .duplex
+        .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+            stream: 0,
+            frame: 0,
+            tracking_sample: 1_000_000_000,
+            received: 1_005_000_000,
+            decode_end: 1_008_000_000,
+            picked: 1_010_000_000,
+            display_time: 1_020_000_000,
+            next_display_time: 1_028_333_333,
+        }))
+        .unwrap();
+
+    // Wait for token 42 to be confirmed and drained
+    let mut acks = Vec::new();
+    for _ in 0..40 {
+        acks = headset.take_ltr_acks();
+        if !acks.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(acks, vec![42]);
+
+    // Packet loss now chooses LTR refresh rather than full IDR
+    assert!(headset.request_ltr_recovery());
+
+    // An LTR refresh frame sets FrameMeta.key = true so the client clears waiting_key
+    let client = Arc::new(client);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader_client = Arc::clone(&client);
+    let reader = thread::spawn(move || {
+        let mut frames = cranvr_proto::media::FrameReceiver::new();
+        reader_client.duplex.read_udp(|incoming| {
+            if let Incoming::Media(p) = incoming {
+                if let Ok(Some(u)) = frames.push(p, now_ns()) {
+                    tx.send(u.meta).ok();
+                }
+            }
+        });
+    });
+    headset.send_frame(OutFrame {
+        plan: None,
+        sample_ns: 1_008_000_000,
+        idr: false,
+        ltr_refresh: true,
+        ltr_token: Some(43),
+        eye_poses: [RoomPose::default(); 2],
+        slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x02] }],
+    });
+    let meta = rx.recv_timeout(Duration::from_secs(5)).expect("LTR refresh frame arrived");
+    assert!(meta.key, "LTR refresh frame must set meta.key so client accepts recovery");
+    client.duplex.close();
+    reader.join().ok();
 }

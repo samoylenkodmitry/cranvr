@@ -204,12 +204,25 @@ impl PixelBuffer {
 pub struct EncodedFrame {
     pub timestamp_ns: u64,
     pub is_idr: bool,
+    /// True when the frame was encoded via `ForceLTRRefresh` and came back as a non-IDR P-frame
+    /// referencing a previously acknowledged LTR frame.
+    pub is_ltr_refresh: bool,
+    /// VideoToolbox LTR acknowledgement token attached to this frame (`kVTSampleAttachmentKey_RequireLTRAcknowledgementToken`).
+    pub ltr_token: Option<i64>,
     /// VPS, SPS and PPS in Annex-B form. Set on IDR frames only.
     pub config_nals: Option<Vec<u8>>,
     /// The frame NALs in Annex-B form, without the parameter sets.
     pub data: Vec<u8>,
     /// From the encode call to the encoded frame
     pub encode_time: Duration,
+}
+
+/// Per-frame encoding controls for [`Encoder::encode_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EncodeOptions<'a> {
+    pub force_idr: bool,
+    pub force_ltr_refresh: bool,
+    pub acknowledged_ltr_tokens: &'a [i64],
 }
 
 pub struct EncoderConfig {
@@ -247,15 +260,15 @@ const RATE_WINDOWS: [(f64, f64); 1] = [(1.0, 1.0)];
 /// What the output callback needs: where frames go, and when each frame went in.
 struct Output {
     deliver: Box<dyn Fn(EncodedFrame) + Send + Sync>,
-    submitted: Mutex<VecDeque<(u64, Instant)>>,
+    submitted: Mutex<VecDeque<(u64, Instant, bool)>>,
 }
 
 impl Output {
-    // The frame's submit time, which also leaves the count of frames in flight
-    fn take_submitted(&self, timestamp_ns: u64) -> Option<Instant> {
+    // The frame's submit time and whether an LTR refresh was requested for it
+    fn take_submitted(&self, timestamp_ns: u64) -> Option<(Instant, bool)> {
         let mut submitted = self.submitted.lock().unwrap();
-        let index = submitted.iter().position(|(t, _)| *t == timestamp_ns)?;
-        submitted.remove(index).map(|(_, at)| at)
+        let index = submitted.iter().position(|(t, _, _)| *t == timestamp_ns)?;
+        submitted.remove(index).map(|(_, at, ltr_refresh)| (at, ltr_refresh))
     }
 }
 
@@ -264,6 +277,7 @@ pub struct Encoder {
     output: *mut Output,
     full_range: bool,
     strict_rate: bool,
+    ltr_enabled: bool,
 }
 
 unsafe impl Send for Encoder {}
@@ -282,6 +296,16 @@ impl Encoder {
     /// Encoded frames go to `deliver`, on a VideoToolbox thread. A caller whose
     /// consumer may fall behind bounds what waits for it there (the host's eye stream, #157).
     pub fn with_output(config: &EncoderConfig, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
+        Self::create(config, false, deliver)
+    }
+
+    /// Like [`Encoder::with_output`], enabling VideoToolbox Long-Term Reference (LTR) frames when
+    /// the hardware encoder supports `kVTCompressionPropertyKey_EnableLTR`.
+    pub fn with_ltr_output(config: &EncoderConfig, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
+        Self::create(config, true, deliver)
+    }
+
+    fn create(config: &EncoderConfig, want_ltr: bool, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
         unsafe {
             let output = Box::into_raw(Box::new(Output { deliver: Box::new(deliver), submitted: Mutex::new(VecDeque::new()) }));
             let format = if config.full_range {
@@ -327,7 +351,7 @@ impl Encoder {
                 return Err(format!("VTCompressionSessionCreate failed: {status}"));
             }
 
-            let encoder = Self { session, output, full_range: config.full_range, strict_rate: config.strict_rate };
+            let mut encoder = Self { session, output, full_range: config.full_range, strict_rate: config.strict_rate, ltr_enabled: false };
             encoder.set(kVTCompressionPropertyKey_RealTime, if config.real_time { kCFBooleanTrue } else { kCFBooleanFalse })?;
             encoder.set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)?;
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
@@ -344,10 +368,17 @@ impl Encoder {
             if let Some(qp) = config.max_qp {
                 encoder.set_number(kVTCompressionPropertyKey_MaxAllowedFrameQP, f64::from(qp)).ok();
             }
+            if want_ltr {
+                encoder.ltr_enabled = encoder.set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue).is_ok();
+            }
             encoder.set_bitrate(config.bitrate_bps);
             VTCompressionSessionPrepareToEncodeFrames(session);
             Ok(encoder)
         }
+    }
+
+    pub fn ltr_enabled(&self) -> bool {
+        self.ltr_enabled
     }
 
     pub fn full_range(&self) -> bool {
@@ -430,9 +461,32 @@ impl Encoder {
     /// stand 1 ms apart on it get the bits of 1 ms each, whatever time passes between the calls.
     /// `timestamp_ns` comes back with the output.
     pub fn encode(&self, buffer: &PixelBuffer, presentation: Duration, timestamp_ns: u64, force_idr: bool) -> Result<(), String> {
+        self.encode_with(buffer, presentation, timestamp_ns, EncodeOptions { force_idr, ..Default::default() })
+    }
+
+    /// Queues one frame with explicit keyframe and LTR refresh / acknowledgement options.
+    pub fn encode_with(&self, buffer: &PixelBuffer, presentation: Duration, timestamp_ns: u64, options: EncodeOptions<'_>) -> Result<(), String> {
         unsafe {
-            (*self.output).submitted.lock().unwrap().push_back((timestamp_ns, Instant::now()));
-            let props = force_idr.then(|| dictionary(&[(kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue)]));
+            let ltr_refresh = self.ltr_enabled && options.force_ltr_refresh && !options.force_idr;
+            (*self.output).submitted.lock().unwrap().push_back((timestamp_ns, Instant::now(), ltr_refresh));
+            let mut pairs: Vec<(CFStringRef, CFTypeRef)> = Vec::with_capacity(3);
+            let mut owned: Vec<CFTypeRef> = Vec::new();
+            if options.force_idr {
+                pairs.push((kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue));
+            }
+            if ltr_refresh {
+                pairs.push((kVTEncodeFrameOptionKey_ForceLTRRefresh, kCFBooleanTrue));
+            }
+            if self.ltr_enabled && !options.acknowledged_ltr_tokens.is_empty() {
+                let nums: Vec<CFNumberRef> = options.acknowledged_ltr_tokens.iter().map(|&t| number_i64(t)).collect();
+                let array = CFArrayCreate(kCFAllocatorDefault, nums.as_ptr(), nums.len() as CFIndex, &kCFTypeArrayCallBacks);
+                for n in nums {
+                    CFRelease(n);
+                }
+                owned.push(array);
+                pairs.push((kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, array));
+            }
+            let props = (!pairs.is_empty()).then(|| dictionary(&pairs));
             let status = VTCompressionSessionEncodeFrame(
                 self.session,
                 buffer.0,
@@ -444,6 +498,9 @@ impl Encoder {
             );
             if let Some(p) = props {
                 CFRelease(p);
+            }
+            for cf in owned {
+                CFRelease(cf);
             }
             match status {
                 0 => Ok(()),
@@ -482,19 +539,38 @@ extern "C" fn output_callback(
         return;
     }
     if let Some(mut frame) = unsafe { read_sample(sample, timestamp_ns) } {
-        frame.encode_time = submitted.map_or(Duration::ZERO, |at| at.elapsed());
+        let (encode_time, wanted_ltr_refresh) = submitted.map_or((Duration::ZERO, false), |(at, r)| (at.elapsed(), r));
+        frame.encode_time = encode_time;
+        frame.is_ltr_refresh = wanted_ltr_refresh && !frame.is_idr;
         (output.deliver)(frame);
     }
 }
 
 unsafe fn read_sample(sample: CMSampleBufferRef, timestamp_ns: u64) -> Option<EncodedFrame> {
     let mut is_idr = true;
+    let mut ltr_token = None;
     let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, 0);
     if !attachments.is_null() && CFArrayGetCount(attachments) > 0 {
         let first = CFArrayGetValueAtIndex(attachments, 0);
         let not_sync = CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync);
         if !not_sync.is_null() && CFBooleanGetValue(not_sync) != 0 {
             is_idr = false;
+        }
+        let token_ref = CFDictionaryGetValue(first, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken);
+        if !token_ref.is_null() {
+            let mut value: i64 = 0;
+            if CFNumberGetValue(token_ref, kCFNumberSInt64Type, &mut value as *mut i64 as *mut c_void) != 0 {
+                ltr_token = Some(value);
+            }
+        }
+    }
+    if ltr_token.is_none() {
+        let token_ref = CMGetAttachment(sample as CFTypeRef, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken, ptr::null_mut());
+        if !token_ref.is_null() {
+            let mut value: i64 = 0;
+            if CFNumberGetValue(token_ref, kCFNumberSInt64Type, &mut value as *mut i64 as *mut c_void) != 0 {
+                ltr_token = Some(value);
+            }
         }
     }
 
@@ -509,7 +585,15 @@ unsafe fn read_sample(sample: CMSampleBufferRef, timestamp_ns: u64) -> Option<En
     if CMBlockBufferCopyDataBytes(block, 0, len, avcc.as_mut_ptr() as *mut c_void) != 0 {
         return None;
     }
-    Some(EncodedFrame { timestamp_ns, is_idr, config_nals, data: avcc_to_annex_b(&avcc), encode_time: Duration::ZERO })
+    Some(EncodedFrame {
+        timestamp_ns,
+        is_idr,
+        is_ltr_refresh: false,
+        ltr_token,
+        config_nals,
+        data: avcc_to_annex_b(&avcc),
+        encode_time: Duration::ZERO,
+    })
 }
 
 unsafe fn parameter_sets(format: CMFormatDescriptionRef) -> Option<Vec<u8>> {
