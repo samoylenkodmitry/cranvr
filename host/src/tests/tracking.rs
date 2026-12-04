@@ -118,6 +118,25 @@ impl Rig {
         panic!("the host did not take the request");
     }
 
+    /// Identifies the connected runtime client as OpenComposite (an OpenVR compatibility layer).
+    fn identify_openvr_layer(&mut self) {
+        let address = b"cranvr/layer";
+        let text = br#"{"type":"openvr"}"#;
+        let mut p = Vec::new();
+        p.extend_from_slice(&(address.len() as u16).to_le_bytes());
+        p.extend_from_slice(address);
+        p.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        p.extend_from_slice(text);
+        self.runtime.write_all(&message(msg::MAILBOX_MESSAGE, &p)).unwrap();
+        for _ in 0..200 {
+            if self.link.is_openvr_layer() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the host did not note the OpenVR layer");
+    }
+
     /// The next message from the host that is not the keepalive's reset
     fn next(&mut self) -> (u16, Vec<u8>) {
         self.runtime.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -493,4 +512,31 @@ fn a_game_that_binds_the_hand_interaction_profile_gets_it_made_of_the_hands() {
         assert_eq!((kind, payload.len()), (msg::HAND_INTERACTION, 16));
         assert_eq!((&payload[..8], &payload[8..12]), (&6_000_000_000u64.to_le_bytes()[..], &hand.to_le_bytes()[..]));
     }
+}
+
+#[test]
+fn an_openvr_game_through_opencomposite_keeps_hand_controllers_even_when_skeletal_hands_run() {
+    let mut rig = rig("openvr-hands", true);
+    rig.hub.on_offer(Features::HANDS);
+    rig.identify_openvr_layer();
+    rig.game_uses(Features::HANDS);
+    let ms = |n: u64| n * 1_000_000;
+    assert_eq!(rig.hub.on_sample(ms(0), 0), 0);
+    assert_eq!(rig.hub.on_sample(ms(3400), 0), 0);
+    assert_eq!(rig.headset.last_wish(), Features::HANDS);
+
+    // Without physical controllers, OpenComposite receives both raw skeletal hand joints and
+    // synthesized controller poses plus pinch trigger buttons.
+    rig.hub.on_tracked(hands(ms(3410), None, Some(tracked_hand([0.25, 1.25, -0.35], 0.018))));
+    let mut kinds = Vec::new();
+    for _ in 0..6 {
+        kinds.push(rig.next().0);
+    }
+    assert!(kinds.contains(&msg::HAND_TRACKING), "skeletal hand joints must reach OpenComposite: {kinds:?}");
+    assert!(kinds.contains(&msg::CONTROLLER_MOTION_AIM), "hand controller pose must reach OpenComposite: {kinds:?}");
+    assert!(kinds.contains(&msg::BUTTON_STATE), "hand controller buttons must reach OpenComposite: {kinds:?}");
+    assert_eq!(rig.hub.on_sample(ms(3420), 0), 2, "right hand counts as a tracked controller");
+
+    // Once a real controller appears, synthetic controller emulation stops while skeletal data continues.
+    assert_eq!(rig.hub.on_sample(ms(3430), 2), 2);
 }

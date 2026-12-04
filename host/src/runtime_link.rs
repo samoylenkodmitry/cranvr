@@ -275,6 +275,8 @@ pub struct RuntimeLink {
     requested: AtomicU8,
     /// The connected game has bindings for the hand interaction profile
     hand_interaction: AtomicBool,
+    /// True when the connected client is an OpenVR compatibility layer (OpenComposite)
+    openvr_layer: AtomicBool,
     /// The tracking features that the connected headset offers, as the file tells the runtime
     offered: AtomicU8,
     /// The runtime dropped the controllers' interaction profiles at an INPUT_RESET. The next pose
@@ -317,6 +319,7 @@ impl RuntimeLink {
             counters: InputCounters::default(),
             requested: AtomicU8::new(0),
             hand_interaction: AtomicBool::new(false),
+            openvr_layer: AtomicBool::new(false),
             offered: AtomicU8::new(0),
             profiles_dropped: AtomicBool::new(false),
             control_file: control_file.to_owned(),
@@ -342,6 +345,7 @@ impl RuntimeLink {
                     *link.game_eye.lock().unwrap() = None;
                     link.requested.store(0, Ordering::Relaxed);
                     link.hand_interaction.store(false, Ordering::Relaxed);
+                    link.openvr_layer.store(false, Ordering::Relaxed);
                     events.send(GameEvent::Disconnected).ok();
                     link.hide_screen_unless_reconnected();
                 }
@@ -434,6 +438,7 @@ impl RuntimeLink {
         fs::remove_file(&program_file).ok();
         self.requested.store(0, Ordering::Relaxed);
         self.hand_interaction.store(false, Ordering::Relaxed);
+        self.openvr_layer.store(false, Ordering::Relaxed);
         // The runtime connects when its game creates the session, close after the game read its view size
         *self.game_eye.lock().unwrap() = Some(self.written().0);
         info!("Game runtime connected: {renderer}, {}", program.as_deref().unwrap_or("program not named"));
@@ -555,6 +560,15 @@ impl RuntimeLink {
 
     /// A message that the game sent to a mailbox: the screen changes as `game_screen.rs` reads it.
     fn on_mailbox(&self, address: &str, text: &str) {
+        if address == "cranvr/layer" {
+            let kind = serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| v["type"].as_str().map(str::to_owned));
+            if kind.as_deref() == Some("openvr") && !self.openvr_layer.swap(true, Ordering::Relaxed) {
+                info!("Game runtime: OpenVR compatibility layer (OpenComposite)");
+            }
+            return;
+        }
         // The messages are JSON over several lines: the log keeps them on one
         let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         info!("Game mailbox: {} bytes to {address}: {flat}", text.len());
@@ -733,6 +747,11 @@ impl RuntimeLink {
 
     pub fn requested_tracking(&self) -> Features {
         Features(self.requested.load(Ordering::Relaxed))
+    }
+
+    /// True when the connected runtime client identified itself as an OpenVR compatibility layer.
+    pub fn is_openvr_layer(&self) -> bool {
+        self.openvr_layer.load(Ordering::Relaxed)
     }
 
     /// Tells the runtime which features the headset offers: a file next to the control file, which

@@ -142,8 +142,13 @@ impl Hub {
         }
     }
 
-    /// The game has hand code: it creates a hand tracker or binds the hand interaction profile
+    /// The game has hand code: it creates a hand tracker or binds the hand interaction profile.
+    /// OpenVR games through OpenComposite still need controller poses and buttons alongside skeletal
+    /// hand data, so they never suppress hand-to-controller emulation.
     fn game_has_hand_code(&self) -> bool {
+        if self.link.is_openvr_layer() {
+            return false;
+        }
         self.link.requested_tracking().contains(Features::HANDS) || self.link.wants_hand_interaction()
     }
 
