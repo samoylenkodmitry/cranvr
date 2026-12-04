@@ -1,0 +1,112 @@
+name: CI
+
+# Runs on every pull request and push to main using GitHub-hosted runners only.
+# Fork pull requests never run on self-hosted machines.
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scripts:
+    name: Scripts and workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install zsh
+        run: command -v zsh >/dev/null || { sudo apt-get update && sudo apt-get install -y zsh; }
+      - name: Check shell scripts
+        run: |
+          set -euo pipefail
+          for f in scripts/release/*.sh; do
+            bash -n "$f"
+          done
+          for f in scripts/*.sh scripts/*.zsh scripts/store/*.sh scripts/perf/*.sh scripts/sharpness/*.sh; do
+            zsh -n "$f"
+          done
+      - name: Check Python scripts and workflow YAML
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py scripts/store/*.py
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |p| YAML.safe_load_file(p) }'
+
+  client:
+    name: Client and protocol (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Linux audio and window dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            client -> client/target
+          cache-bin: false
+      - name: Clippy common and proto
+        run: cargo clippy -p cranvr-common -p cranvr-proto --all-targets -- -D warnings
+      - name: Test common and proto
+        run: cargo test -p cranvr-common -p cranvr-proto
+      - name: Clippy client (desktop)
+        run: cargo clippy --manifest-path client/Cargo.toml --all-targets -- -D warnings
+      - name: Test client
+        run: cargo test --manifest-path client/Cargo.toml
+      - name: Clippy client (Android headset and phone)
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
+          export CXX_aarch64_linux_android="$bin/aarch64-linux-android29-clang++"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          cargo clippy --manifest-path client/Cargo.toml --target aarch64-linux-android --no-default-features --features android --lib -- -D warnings
+          cargo clippy --manifest-path client/Cargo.toml --target aarch64-linux-android --no-default-features --features phone --lib -- -D warnings
+
+  mac:
+    name: Mac workspace
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: |
+          # GitHub-hosted macOS runners block L2 broadcast/multicast (255.255.255.255 and ff02::1)
+          # under Sequoia Local Network privacy; two_hosts_on_one_port_both_hear_a_broadcast still
+          # runs on the Linux job and both tests run locally on developer Macs.
+          cargo test --workspace -- \
+            --skip two_hosts_on_one_port_both_hear_a_broadcast \
+            --skip a_query_to_all_nodes_on_a_link_finds_the_host_by_its_link_local_address
