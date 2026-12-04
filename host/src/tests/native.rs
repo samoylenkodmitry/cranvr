@@ -1432,3 +1432,57 @@ fn a_quest_3_link_gives_the_game_the_size_that_the_host_wrote_before_the_link() 
         client.duplex.close();
     }
 }
+
+#[test]
+fn game_horizon_measures_actual_display_time_above_sample_display_time() {
+    let port = free_port();
+    let (headset, mut events) = start(config(port)).unwrap();
+    let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &caps("Quest"), &identity(), None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+
+    // Send three tracking samples and unplanned (game) frames whose FrameTiming reports show
+    // actual display 26 ms, 30 ms and 34 ms after each sample's display_time.
+    for (idx, extra_ms) in [(0u64, 26u64), (1, 30), (2, 34)] {
+        let sample_ns = 1_000_000_000 + idx * 8_000_000;
+        let sample = tracking(sample_ns, 0.0);
+        let sample_display = sample.display_time;
+        client.duplex.send_datagram(&ClientDatagram::Tracking(sample)).unwrap();
+        wait_for(&mut *events, |e| matches!(e, Event::Tracking { sample_ns: s } if *s == sample_ns));
+        headset.send_frame(OutFrame {
+            plan: None,
+            sample_ns,
+            idr: idx == 0,
+            eye_poses: [RoomPose::default(); 2],
+            slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
+        });
+        client
+            .duplex
+            .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+                stream: 0,
+                frame: idx as u32,
+                tracking_sample: sample_ns,
+                received: sample_display + extra_ms * 1_000_000 - 18_000_000,
+                decode_end: sample_display + extra_ms * 1_000_000 - 14_000_000,
+                picked: sample_display + extra_ms * 1_000_000 - 12_000_000,
+                display_time: sample_display + extra_ms * 1_000_000,
+                next_display_time: sample_display + extra_ms * 1_000_000 + 8_333_333,
+            }))
+            .unwrap();
+    }
+    // Wait until the third timing report is processed
+    let mut horizon = None;
+    for _ in 0..40 {
+        if let Some(h) = headset.game_horizon_s(1_016_000_000) {
+            if (h - 0.030).abs() < 0.002 {
+                horizon = Some(h);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let h = horizon.expect("game_horizon_s should converge to 30 ms median");
+    assert!((h - 0.030).abs() < 0.002, "expected ~30 ms, got {h}");
+
+    headset.reset_game_horizon();
+    client.duplex.close();
+}

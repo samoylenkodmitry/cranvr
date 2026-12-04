@@ -175,6 +175,19 @@ pub trait Headset: Send + Sync {
         self.aim_motion(device, sample_ns)
     }
 
+    /// The headset display time at which `sample_ns`'s poses are valid, on the headset's clock.
+    fn sample_display_time(&self, _sample_ns: u64) -> Option<u64> {
+        None
+    }
+
+    /// How far ahead of `sample_ns`'s display time a game's poses should be predicted, in seconds.
+    fn game_horizon_s(&self, _sample_ns: u64) -> Option<f32> {
+        None
+    }
+
+    /// Clears learned game display horizons when a game session ends.
+    fn reset_game_horizon(&self) {}
+
     /// Where the next frame of the host's own scene should start so that it reaches the headset's
     /// display on its grid. `None` when the link does not lock its frames to the display, or does
     /// not know the display yet. The frame loop then renders at the arrival of a pose.

@@ -84,3 +84,41 @@ fn valid_projection_view_poses_arrive_and_malformed_poses_yield_none() {
     }
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn send_tracking_batch_delivers_head_controllers_and_mask_in_order() {
+    let dir = std::env::temp_dir().join(format!("cranvr-batch-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (link, events) = RuntimeLink::start(&dir.join("control.txt"), (1600, 1700), 120, |_| (), |_| ()).unwrap();
+    let mut runtime = connect(&link);
+    assert!(matches!(events.recv_timeout(Duration::from_secs(2)), Ok(GameEvent::Connected { .. })));
+
+    let head = DeviceMotion { pose: Pose { orientation: Quat::IDENTITY, position: Vec3::new(0.1, 1.6, -0.2) }, ..Default::default() };
+    let grip = DeviceMotion {
+        pose: Pose { orientation: Quat::IDENTITY, position: Vec3::new(0.3, 1.1, -0.4) },
+        linear_velocity: Vec3::new(1.0, 0.0, 0.0),
+        angular_velocity: Vec3::new(0.0, 2.0, 0.0),
+    };
+    let aim = DeviceMotion {
+        pose: Pose { orientation: Quat::from_rotation_x(-0.2), position: Vec3::new(0.3, 1.05, -0.5) },
+        linear_velocity: Vec3::new(1.0, 0.0, 0.0),
+        angular_velocity: Vec3::new(0.0, 2.0, 0.0),
+    };
+    link.send_tracking_batch(123_456, Some(&head), [None, Some((&grip, Some(&aim)))], 0b10);
+
+    let (m1, p1) = read_message(&mut runtime).unwrap();
+    let (m2, p2) = read_message(&mut runtime).unwrap();
+    let (m3, p3) = read_message(&mut runtime).unwrap();
+    assert_eq!(m1, msg::HEAD_POSE);
+    assert_eq!(u64::from_le_bytes(p1[0..8].try_into().unwrap()), 123_456);
+    assert_eq!(m2, msg::CONTROLLER_MOTION_AIM);
+    assert_eq!(u32::from_le_bytes(p2[8..12].try_into().unwrap()), 1);
+    assert_eq!(m3, msg::CONTROLLER_MASK);
+    assert_eq!(u32::from_le_bytes(p3[8..12].try_into().unwrap()), 0b10);
+
+    let counts = link.take_counts();
+    assert_eq!(counts.poses, [0, 1]);
+    assert_eq!(counts.aim_poses, [0, 1]);
+    assert_eq!(counts.mask, 0b10);
+    fs::remove_dir_all(&dir).ok();
+}

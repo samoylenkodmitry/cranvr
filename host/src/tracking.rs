@@ -11,6 +11,7 @@
 //!   `hand_interaction.rs`) for a game that binds that profile. Such a game has hand code too.
 
 use crate::{
+    game_pose::GamePredictor,
     hand_controller, hand_interaction,
     hand_mask::PinchMask,
     headset::{Device, Headset},
@@ -99,6 +100,8 @@ pub struct Hub {
     /// The sample time of the newest hand interaction sent to the runtime: a pause sends the hands'
     /// loss with it, as the runtime takes no older sample
     interaction_ns: Nanos,
+    /// Predicts hand-made controller poses for the game's display horizon
+    predictor: GamePredictor,
 }
 
 impl Hub {
@@ -118,6 +121,7 @@ impl Hub {
             pinch_mask: PinchMask::default(),
             interaction_mask: PinchMask::default(),
             interaction_ns: 0,
+            predictor: GamePredictor::default(),
         }
     }
 
@@ -131,6 +135,7 @@ impl Hub {
     pub fn pause(&mut self) {
         self.pinch_mask.reset();
         self.interaction_mask.reset();
+        self.predictor.reset();
         self.seen = [None, None];
         for hand in 0..2 {
             self.release(hand);
@@ -277,6 +282,7 @@ impl Hub {
     fn on_hand(&mut self, ns: Nanos, index: usize, hand: Option<&(Hand, [Joint; HAND_JOINTS])>) {
         let Some((hand, joints)) = hand else {
             self.seen[index] = None;
+            self.predictor.reset_hand(index);
             self.release(index);
             return;
         };
@@ -284,9 +290,13 @@ impl Hub {
         let controller = hand_controller::controller(index == 0, &motion(&hand.root), joints, head.as_ref());
         self.seen[index] = Some(ns);
         if !self.making_controllers(ns) || self.real[index] {
+            self.predictor.reset_hand(index);
             return;
         }
-        self.link.controller(ns, index as u32, &controller.grip, Some(&controller.aim));
+        let horizon_s = self.headset.game_horizon_s(ns).unwrap_or(0.0);
+        let display_time = self.headset.sample_display_time(ns).unwrap_or(ns);
+        let (grip, aim) = self.predictor.predict_controller(index, display_time, &controller.grip, Some(&controller.aim), horizon_s);
+        self.link.controller(ns, index as u32, &grip, aim.as_ref());
         let (trigger, squeeze) = self.pinch_mask.apply(index, self.held[index], controller.trigger, controller.squeeze);
         let values = [trigger, squeeze, f32::from(trigger > TOUCHING)];
         let last = self.made[index].get_or_insert_with(|| {

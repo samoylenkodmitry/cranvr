@@ -1,0 +1,206 @@
+diff --git i/runtime/pe/control.cpp w/runtime/pe/control.cpp
+index c01b75f..71ab596 100644
+--- i/runtime/pe/control.cpp
++++ w/runtime/pe/control.cpp
+@@ -201,6 +201,10 @@ SRWLOCK gSendLock = SRWLOCK_INIT;
+ SRWLOCK gRequestLock = SRWLOCK_INIT;
+ CONDITION_VARIABLE gAckCondition = CONDITION_VARIABLE_INIT;
+ CONDITION_VARIABLE gFrameDeliveryCondition = CONDITION_VARIABLE_INIT;
++// cranvr: wakes xrWaitFrame as soon as a fresh tracking sample completes
++CONDITION_VARIABLE gPoseCondition = CONDITION_VARIABLE_INIT;
++uint64_t gPoseReadySample = 0;
++bool gSawControllerMask = false;
+ bool gWsaStarted = false;
+ SOCKET gSocket = INVALID_SOCKET;
+ XrSession gControlSession = XR_NULL_HANDLE;
+@@ -295,6 +299,8 @@ void resetTrackingStateLocked() {
+     gHeadPoseValid = false;
+     gHeadPoseQuestTimestamp = 0;
+     gHeadPoseArrival = 0;
++    gPoseReadySample = 0;
++    gSawControllerMask = false;
+     gRawHeadPose = {};
+     gLocalOriginValid = false;
+     gLocalFromQuest = basalt::identityPose();
+@@ -533,6 +539,10 @@ bool parseHeadPose(
+     const XrTime now = monotonicTime();
+     gHeadPoseArrival = now;
+     gHeadPoseValid = true;
++    if (!gSawControllerMask && timestamp > gPoseReadySample) {
++        gPoseReadySample = timestamp;
++        WakeAllConditionVariable(&gPoseCondition);
++    }
+     if (!gLocalOriginValid) {
+         establishInitialLocalOriginLocked();
+     }
+@@ -797,6 +807,11 @@ bool parseControllerMask(const uint8_t* payload, size_t payloadLength) {
+         record.rawAngularVelocity = {};
+         record.aimValid = false;
+     }
++    gSawControllerMask = true;
++    if (gHeadPoseValid && timestamp >= gHeadPoseQuestTimestamp && timestamp > gPoseReadySample) {
++        gPoseReadySample = timestamp;
++        WakeAllConditionVariable(&gPoseCondition);
++    }
+     return true;
+ }
+ 
+@@ -1053,6 +1068,7 @@ void markReceiverFailedLocked() {
+     }
+     WakeAllConditionVariable(&gAckCondition);
+     WakeAllConditionVariable(&gFrameDeliveryCondition);
++    WakeAllConditionVariable(&gPoseCondition);
+ }
+ 
+ DWORD WINAPI receiverThreadProc(LPVOID) {
+@@ -1226,6 +1242,7 @@ DisconnectState beginDisconnectLocked() {
+     gPendingCount = 0;
+     WakeAllConditionVariable(&gAckCondition);
+     WakeAllConditionVariable(&gFrameDeliveryCondition);
++    WakeAllConditionVariable(&gPoseCondition);
+     return state;
+ }
+ 
+@@ -1918,6 +1935,49 @@ bool controlWaitForFrameBudget(XrSession session) {
+     return active;
+ }
+ 
++bool controlWaitForNextPose(
++    XrSession session,
++    uint64_t* lastSample,
++    XrTime minWake,
++    XrTime deadline) {
++    if (lastSample == nullptr) {
++        return false;
++    }
++    AcquireSRWLockExclusive(&gControlLock);
++    const auto connected = [&]() {
++        return session != XR_NULL_HANDLE && gControlSession == session &&
++               gSocket != INVALID_SOCKET && !gReceiverFailed;
++    };
++    if (!connected() || !gHeadPoseValid) {
++        ReleaseSRWLockExclusive(&gControlLock);
++        return false;
++    }
++    bool wokeOnPose = false;
++    for (;;) {
++        const XrTime now = monotonicTime();
++        if (gPoseReadySample > *lastSample && now >= minWake) {
++            *lastSample = gPoseReadySample;
++            wokeOnPose = true;
++            break;
++        }
++        if (now >= deadline || !connected()) {
++            if (gPoseReadySample > *lastSample) {
++                *lastSample = gPoseReadySample;
++            }
++            break;
++        }
++        const XrTime wakeTarget =
++            gPoseReadySample > *lastSample && minWake < deadline ? minWake : deadline;
++        const XrDuration remainingNs = wakeTarget - now;
++        const DWORD waitMs = remainingNs <= 1'000'000
++            ? 1
++            : static_cast<DWORD>(remainingNs / 1'000'000);
++        SleepConditionVariableSRW(&gPoseCondition, &gControlLock, waitMs, 0);
++    }
++    ReleaseSRWLockExclusive(&gControlLock);
++    return wokeOnPose;
++}
++
+ bool controlHeadPose(
+     XrSession session,
+     XrTime locateTime,
+diff --git i/runtime/pe/control.hpp w/runtime/pe/control.hpp
+index 8e9c5fb..69fce85 100644
+--- i/runtime/pe/control.hpp
++++ w/runtime/pe/control.hpp
+@@ -85,6 +85,15 @@ uint32_t controlConfiguredRefreshHz();
+ // covers the GPU fence, control socket, compositor, and encoder admission
+ // instead of allowing latency to accumulate in any of those queues.
+ bool controlWaitForFrameBudget(XrSession session);
++// cranvr: waits until a tracking sample newer than *lastSample arrives (at or
++// after minWake to ignore burst packets) or deadline passes. Returns true when
++// a fresh pose woke the wait, so xrWaitFrame locks its phase to incoming poses
++// rather than an unaligned local timer.
++bool controlWaitForNextPose(
++    XrSession session,
++    uint64_t* lastSample,
++    XrTime minWake,
++    XrTime deadline);
+ // Records a predictedDisplayTime returned by xrWaitFrame, so a later recenter
+ // takes effect only after every frame the application may be rendering.
+ void controlNotePredictedDisplayTime(XrSession session, XrTime predictedDisplayTime);
+diff --git i/runtime/pe/frame.cpp w/runtime/pe/frame.cpp
+index 8a23ada..a5b0684 100644
+--- i/runtime/pe/frame.cpp
++++ w/runtime/pe/frame.cpp
+@@ -40,6 +40,8 @@ bool gSessionRunning = false;
+ bool gWaitToken = false;
+ bool gFrameBegun = false;
+ XrTime gNextWaitDeadline = 0;
++XrTime gLastFrameWake = 0;
++uint64_t gLastWaitedPoseSample = 0;
+ XrTime gLastPrediction = 0;
+ XrTime gLastEventTime = 0;
+ XrEventDataBuffer gEvents[kEventCapacity]{};
+@@ -111,6 +113,8 @@ void resetFrameStateLocked() {
+     gWaitToken = false;
+     gFrameBegun = false;
+     gNextWaitDeadline = 0;
++    gLastFrameWake = 0;
++    gLastWaitedPoseSample = 0;
+     gLastPrediction = 0;
+     WakeAllConditionVariable(&gFrameCondition);
+ }
+@@ -530,10 +534,32 @@ XrResult XRAPI_CALL waitFrame(
+     }
+ 
+     const XrTime waitDeadline = gNextWaitDeadline;
++    const XrTime minWake = gLastFrameWake == 0 ? 0 : gLastFrameWake + displayPeriod() / 2;
++    uint64_t lastPoseSample = gLastWaitedPoseSample;
+     XrTime now = monotonicTime();
++    bool wokeOnPose = false;
+     if (waitDeadline > now) {
+         ReleaseSRWLockExclusive(&gLifecycleLock);
+-        waitUntil(waitDeadline);
++        wokeOnPose = controlWaitForNextPose(session, &lastPoseSample, minWake, waitDeadline);
++        if (!wokeOnPose) {
++            const XrTime after = monotonicTime();
++            if (waitDeadline > after) {
++                waitUntil(waitDeadline);
++            }
++        }
++        AcquireSRWLockExclusive(&gLifecycleLock);
++        if (!lifecycleMatchesLocked(session)) {
++            ReleaseSRWLockExclusive(&gLifecycleLock);
++            return XR_ERROR_HANDLE_INVALID;
++        }
++        if (!gSessionRunning) {
++            ReleaseSRWLockExclusive(&gLifecycleLock);
++            return XR_ERROR_SESSION_NOT_RUNNING;
++        }
++        now = monotonicTime();
++    } else {
++        ReleaseSRWLockExclusive(&gLifecycleLock);
++        controlWaitForNextPose(session, &lastPoseSample, 0, now);
+         AcquireSRWLockExclusive(&gLifecycleLock);
+         if (!lifecycleMatchesLocked(session)) {
+             ReleaseSRWLockExclusive(&gLifecycleLock);
+@@ -545,11 +571,13 @@ XrResult XRAPI_CALL waitFrame(
+         }
+         now = monotonicTime();
+     }
++    gLastWaitedPoseSample = lastPoseSample;
++    gLastFrameWake = now;
+ 
+     // Advance the scheduled deadline, not the actual (possibly late) wake
+-    // time. This preserves the requested average cadence without issuing
+-    // catch-up frames when the process misses a whole display period.
+-    XrTime nextDeadline = waitDeadline == 0
++    // time, except when a fresh tracking sample woke the wait: re-anchor to
++    // the headset's real cadence so the fallback timer stays in phase.
++    XrTime nextDeadline = (wokeOnPose || waitDeadline == 0)
+                               ? now + displayPeriod()
+                               : waitDeadline + displayPeriod();
+     if (nextDeadline <= now) {

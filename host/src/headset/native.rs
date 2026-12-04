@@ -1483,6 +1483,8 @@ struct Session {
     /// its plans only when `lock_on` is set.
     lock: Mutex<DisplayLock>,
     lock_on: bool,
+    /// Measured game render-to-display horizon on the headset's clock (`game_pose.rs`)
+    game_horizon: Mutex<crate::game_pose::GameHorizon>,
     /// The height of the headset's floor in its room, once the client says it
     floor: Mutex<Option<f32>>,
     /// How much of the headset the app has. A client that never says is focused.
@@ -1529,6 +1531,7 @@ impl Session {
             sent: Mutex::new(VecDeque::new()),
             lock: Mutex::new(DisplayLock::new(period)),
             lock_on,
+            game_horizon: Mutex::new(crate::game_pose::GameHorizon::default()),
             floor: Mutex::new(None),
             focus: Mutex::new(FocusState { focus: Focus::Focused, since: Instant::now(), frames_at: 0 }),
             frames_sent: AtomicU64::new(0),
@@ -1767,6 +1770,7 @@ impl Session {
             picked: t.picked,
             display_time: t.display_time,
         });
+        self.game_horizon.lock().unwrap().on_shown(t.tracking_sample, t.display_time);
     }
 
     fn on_loss(&self, report: &LossReport) {
@@ -1817,6 +1821,40 @@ impl Headset for Native {
 
     fn aim_motion_at(&self, device: Device, sample_ns: u64, target: u64) -> Option<DeviceMotion> {
         self.pose(device, HandPose::Aim, sample_ns, Some(target))
+    }
+
+    fn sample_display_time(&self, sample_ns: u64) -> Option<u64> {
+        let session = self.shared.session()?;
+        let display_time = session.history.lock().unwrap().find(sample_ns)?.display_time;
+        (display_time != 0).then_some(display_time)
+    }
+
+    fn game_horizon_s(&self, sample_ns: u64) -> Option<f32> {
+        let session = self.shared.session()?;
+        if let Some(measured) = session.game_horizon.lock().unwrap().median_seconds() {
+            return Some(measured);
+        }
+        // Cold start before the first game FrameTiming arrives: estimate one game frame plus
+        // network, decode and compositor lead ahead of the sample's display time.
+        let sample_display = session.history.lock().unwrap().find(sample_ns)?.display_time;
+        if sample_display == 0 {
+            return None;
+        }
+        let client_now = session.client_time(now_ns())?;
+        let rtt_half = session.clock.lock().unwrap().estimate().map_or(0, |e| e.rtt_ns / 2);
+        let (net_decode, period) = {
+            let display = session.display.lock().unwrap();
+            (display.network_ns(rtt_half) + display.decode as Nanos, display.period)
+        };
+        let lead = session.lock.lock().unwrap().lead_ns();
+        let expected_display = client_now + period + net_decode + lead + DISPLAY_MARGIN.as_nanos() as Nanos;
+        horizon_seconds(sample_display, expected_display)
+    }
+
+    fn reset_game_horizon(&self) {
+        if let Some(session) = self.shared.session() {
+            session.game_horizon.lock().unwrap().clear();
+        }
     }
 
     fn frame_plan(&self) -> Option<FramePlan> {
@@ -1917,17 +1955,19 @@ impl Headset for Native {
         }
         // The planner counts the frame. A frame without a plan teaches it the lead only: the
         // frame's measured need would start at its send and read shorter than a planned frame's.
+        let sample_display = session.history.lock().unwrap().find(frame.sample_ns).map(|t| t.display_time).unwrap_or(0);
+        if frame.plan.is_none() && sample_display != 0 {
+            session.game_horizon.lock().unwrap().note_sent(frame.sample_ns, sample_display);
+        }
         if target_display != 0 {
             match frame.plan {
                 Some(plan) => session.lock.lock().unwrap().sent(frame.sample_ns, target_display, plan.start),
                 None => session.lock.lock().unwrap().sent_unplanned(frame.sample_ns, target_display),
             }
-            if let Some(t) = session.history.lock().unwrap().find(frame.sample_ns) {
-                if let Some(seconds) = horizon_seconds(t.display_time, target_display) {
-                    let mut stats = session.stats.lock().unwrap();
-                    stats.horizon += f64::from(seconds) * 1e3;
-                    stats.horizon_frames += 1;
-                }
+            if let Some(seconds) = horizon_seconds(sample_display, target_display) {
+                let mut stats = session.stats.lock().unwrap();
+                stats.horizon += f64::from(seconds) * 1e3;
+                stats.horizon_frames += 1;
             }
         }
         session.frames_sent.fetch_add(1, Ordering::Relaxed);
@@ -2116,6 +2156,7 @@ impl Headset for Native {
         let loss_pct = if stats.loss.packets_expected > 0 { 100.0 * lost as f64 / stats.loss.packets_expected as f64 } else { 0.0 };
         let sent_frames = stats.sent_frames.max(1) as f64;
         let slots = session.lock.lock().unwrap().take_stats();
+        let game_horizon_ms = session.game_horizon.lock().unwrap().median_seconds().map(|s| f64::from(s) * 1e3);
         let share = |n: u32| 100.0 * f64::from(n) / f64::from(slots.frames().max(1));
         Some(json!({
             "lock": session.lock_on,
@@ -2132,6 +2173,7 @@ impl Headset for Native {
             "lock_lead_ms": slots.lead_ms,
             "lock_margin_ms": slots.margin_ms,
             "horizon_ms": stats.horizon / f64::from(stats.horizon_frames.max(1)),
+            "game_horizon_ms": game_horizon_ms,
             "frames": stats.frames,
             "client_fps": fps,
             "video_mbps": stats.sent_bytes as f64 * 8.0 / seconds / 1e6,
