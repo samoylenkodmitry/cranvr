@@ -79,7 +79,9 @@
 
 ### Release
 
-- Release: a bare `v*` tag at green main, never a hand bump. The tag sets the version. `.github/workflows/release.yml` builds the Mac app and the headset APK and publishes them as a GitHub release: [runbook](docs/release.md).
+- Release: push a bare `vMAJOR.MINOR.PATCH` tag on green `main` (`git tag v0.2.0 && git push origin v0.2.0`). Never bump versions by hand: the tag sets the version and Android version code (`major * 1000000 + minor * 1000 + patch`).
+- `.github/workflows/release.yml` builds the notarized Mac DMG (`idle-mac`) and signed headset APKs (`samarch1`). The workflow publishes the GitHub release (`cranvr-VERSION.dmg` and `cranvr-client-VERSION.apk`). It updates the Homebrew tap (`samoylenkodmitry/homebrew-cranvr`) via `scripts/release/update-homebrew-cask.sh`. It pushes both files to itch.io via `scripts/release/upload-itch.sh`. It uploads the Horizon Store APK (`cranvr-client-horizon-VERSION.apk`) to Meta via `scripts/release/upload-horizon-store.sh`. A GitHub `release` webhook updates SideQuest automatically. See [runbook](docs/release.md).
+- Meta Horizon Store uploads target the repository variable `CRANVR_META_RELEASE_CHANNEL` (`ALPHA` before store approval). Set `CRANVR_META_RELEASE_CHANNEL` to `LIVE` and remove `(pending review)` from `README.md` once Meta approves the app and you click Release in the Meta dashboard.
 
 ## Simple speech
 

@@ -7,7 +7,14 @@ A tag `vMAJOR.MINOR.PATCH` on a green commit of main makes a release: `git tag v
 - the Mac app as `cranvr-VERSION.dmg` (`scripts/release-app.sh`);
 - the headset app as `cranvr-client-VERSION.apk` (`scripts/build-client.sh`), with the version code `major * 1000000 + minor * 1000 + patch` (`scripts/release/version.sh`).
 
-It publishes both as the GitHub release of the tag. A pull request that changes the release setup runs the same builds on GitHub's runners and publishes nothing: code from a fork never runs on the owner's machines. A pull request from an outside contributor runs no workflow until the owner approves it.
+It publishes `cranvr-VERSION.dmg` and `cranvr-client-VERSION.apk` as the GitHub release of the tag (excluding the entitlement-locked Horizon Store APK). The same tag run then updates the other channels automatically:
+
+- **SideQuest:** a repository `release` webhook updates `https://sidequestvr.com/app/64888/cranvr` from the new GitHub release.
+- **Homebrew:** `scripts/release/update-homebrew-cask.sh` updates `Casks/cranvr.rb` in `samoylenkodmitry/homebrew-cranvr` when `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` is set.
+- **itch.io:** `scripts/release/upload-itch.sh` pushes the DMG (`macos-arm64`) and sideload APK (`quest-android`) to `samoylenkodmitry/cranvr` with `butler` when `BUTLER_API_KEY` is set.
+- **Meta Horizon Store:** the `horizon` job on `samarch1` runs `scripts/release/upload-horizon-store.sh` to upload `cranvr-client-horizon-VERSION.apk` to the channel in `CRANVR_META_RELEASE_CHANNEL` when `CRANVR_META_APP_ID` and `CRANVR_META_APP_SECRET` are set.
+
+A pull request that changes the release setup runs the builds on GitHub's runners and publishes nothing: code from a fork never runs on the owner's machines. A pull request from an outside contributor runs no workflow until the owner approves it.
 
 The signatures come from the repository's secrets (Settings, Secrets and variables, Actions). The owner of the Apple and Meta accounts adds them once:
 
@@ -58,11 +65,14 @@ The store needs the owner's Meta developer account. See [`store/horizon/README.m
 2. Make an upload key once and keep it safe. A lost key blocks every later update:
    `keytool -genkeypair -v -keystore cranvr-upload.jks -alias cranvr -keyalg RSA -keysize 4096 -validity 10000`
 3. Create the app in the Meta Horizon developer dashboard and save its numeric App ID as the repository variable `CRANVR_META_APP_ID`. Every `v*` tag release then builds both the sideload APK and the entitlement-checked Horizon Store APK (`cranvr-client-horizon-VERSION.apk` in the `cranvr-store-packages` artifact).
-4. To automate Meta Horizon Store uploads on every `v*` tag, add `CRANVR_META_APP_SECRET` in GitHub Actions secrets and set repository variable `CRANVR_META_RELEASE_CHANNEL` (`ALPHA` during testing, `LIVE` once the store approves the app). The `horizon` job runs `scripts/release/upload-horizon-store.sh` on `samarch1` after the GitHub Release publishes.
-5. SideQuest updates automatically on every GitHub Release through the repository `release` webhook (`https://sidequestvr.com/app/64888/cranvr`). The Homebrew tap (`samoylenkodmitry/homebrew-cranvr`) updates automatically in `publish` via `scripts/release/update-homebrew-cask.sh` when `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` is set.
-6. To build and validate locally:
+4. To automate Meta Horizon Store uploads on every `v*` tag, add `CRANVR_META_APP_SECRET` in GitHub Actions secrets and set repository variable `CRANVR_META_RELEASE_CHANNEL` (`ALPHA` before initial store approval). The `horizon` job runs `scripts/release/upload-horizon-store.sh` on `samarch1` after the GitHub Release publishes.
+5. Meta does not switch `CRANVR_META_RELEASE_CHANNEL` automatically. Meta requires clicking Release in the developer dashboard after initial approval. Its app-secret API does not expose live release approval state. Run these two steps once the app is live on the Meta Horizon Store:
+   - `gh variable set CRANVR_META_RELEASE_CHANNEL --body LIVE --repo samoylenkodmitry/cranvr`
+   - Remove `(pending review)` from `README.md` and the current GitHub release notes.
+6. SideQuest updates automatically on every GitHub Release through the repository `release` webhook (`https://sidequestvr.com/app/64888/cranvr`). The Homebrew tap (`samoylenkodmitry/homebrew-cranvr`) updates automatically in `publish` via `scripts/release/update-homebrew-cask.sh` when `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` is set. itch.io updates automatically in `publish` via `scripts/release/upload-itch.sh` when `BUTLER_API_KEY` is set.
+7. To build and validate locally:
    `CRANVR_KEYSTORE=/path/cranvr-upload.jks CRANVR_KEYSTORE_PASSWORD=... CRANVR_KEY_ALIAS=cranvr scripts/build-client.sh --horizon-store <META_APP_ID>`
    `scripts/store/validate-horizon-apk.sh --require-entitlement target/client/cranvr-client-horizon.apk`
-7. Upload `cranvr-client-horizon.apk` in the Meta Horizon developer dashboard (or via `scripts/release/upload-horizon-store.sh`). Set the store privacy policy URL to [docs/privacy.md](privacy.md) on GitHub.
+8. Upload `cranvr-client-horizon.apk` in the Meta Horizon developer dashboard (or via `scripts/release/upload-horizon-store.sh`). Set the store privacy policy URL to [docs/privacy.md](privacy.md) on GitHub.
 
 The Mac app and the headset app of one release come from one commit. cranvr supports one protocol version. Both sides name the side to update when their protocol versions differ.
