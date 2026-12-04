@@ -17,6 +17,7 @@ mod steam;
 mod steam_cloud;
 mod system;
 mod ui;
+mod update;
 mod usb;
 mod vr_system;
 mod vr_window;
@@ -31,7 +32,7 @@ use cranpose::AppLauncher;
 /// no destructor on the app closure. At a real logout, macOS ends every process. The host's
 /// parent-watch thread (`host/src/status.rs`) also ends the host when its parent exits. The
 /// recorder's journal (`recorder.rs`) keeps a running recording whole after a kill.
-fn stop_at_exit() {
+pub(crate) fn stop_at_exit() {
     static STOPPED: std::sync::Once = std::sync::Once::new();
     STOPPED.call_once(|| {
         recorder::stop_at_exit();

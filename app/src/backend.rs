@@ -660,6 +660,8 @@ pub struct Model {
     pub headset_media_sync: bool,
     /// Native capture sync media permission is blocked in Android Settings on the headset
     pub media_sync_blocked: bool,
+    /// Latest Mac release check and one-click updater state (see update.rs)
+    pub update: crate::update::Status,
 }
 
 impl Model {
