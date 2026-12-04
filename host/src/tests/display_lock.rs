@@ -406,3 +406,28 @@ fn the_first_report_after_a_silence_counts_the_frames_before_it_as_replaced() {
     assert_eq!(lock.take_counts(), Counts { frames: 32, late: 0, replaced: 31 });
     assert_eq!(lock.take_counts(), Counts::default());
 }
+
+#[test]
+fn space_warp_half_rate_halves_host_plan_cadence_and_returns_to_full_rate() {
+    let mut lock = lock_with_grid();
+    let double = PERIOD * 2;
+    assert!(lock.on_pace_period(double));
+    assert!(!lock.on_pace_period(double), "repeated same cadence does not reset");
+    let first = lock.plan(1_100_000_000).unwrap();
+    lock.commit(first.target, 0);
+    let second = lock.plan(first.start + 5 * MS as u64).unwrap();
+    assert!((second.target - first.target).abs_diff(double) < 3, "expected 2x period spacing");
+    // Tracking samples arriving at 60 Hz keep the 2x period stable
+    let mut t = 1_000_000_000 + double;
+    for _ in 0..40 {
+        lock.on_tracking(t);
+        t += double;
+    }
+    assert!(lock.period().abs_diff(double) < 20_000, "{}", lock.period());
+    // Turning SpaceWarp off returns immediately to 120 Hz spacing
+    assert!(lock.on_pace_period(PERIOD));
+    let full1 = lock.plan(t + 10_000_000).unwrap();
+    lock.commit(full1.target, 0);
+    let full2 = lock.plan(full1.start + 2 * MS as u64).unwrap();
+    assert!((full2.target - full1.target).abs_diff(PERIOD) < 3, "expected 1x period spacing");
+}

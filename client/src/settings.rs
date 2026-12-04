@@ -5,7 +5,7 @@
 //! (`adb shell am start -n dev.cranvr.client/dev.cranvr.client.AdbStart --es host 192.168.1.20:9950
 //! --ez connect true`), on the desktop the command line (`--host=192.168.1.20:9950 --connect`).
 
-use crate::console::{Interface, Room, SuperResolutionLevel, Theme, Volume};
+use crate::console::{Interface, Room, SpaceWarpMode, SuperResolutionLevel, Theme, Volume};
 use crate::hub::MediaChoice;
 use crate::launch;
 use cranpose::preferences;
@@ -21,6 +21,7 @@ const CONTROLS_KEY: &str = "controls";
 const INTERFACE_KEY: &str = "interface";
 const THEME_KEY: &str = "theme";
 const SUPER_RESOLUTION_KEY: &str = "super_resolution";
+const SPACE_WARP_KEY: &str = "space_warp";
 /// The address that works over USB with `adb reverse tcp:9950 tcp:9950`, and on the same Mac
 const DEFAULT_HOST: &str = "127.0.0.1:9950";
 
@@ -161,6 +162,39 @@ pub fn remember_super_resolution(level: SuperResolutionLevel) {
     if let Err(e) = preferences().set(SUPER_RESOLUTION_KEY, level.key()) {
         log::warn!("the super resolution setting was not saved: {e}");
     }
+}
+
+/// On-headset Application SpaceWarp (`XR_FB_space_warp`) mode. The launch argument `space_warp`
+/// (`true`/`false` or `on`/`off`) decides for one launch and saves nothing, for A/B tests.
+pub fn space_warp() -> SpaceWarpMode {
+    if let Some(enabled) = launch::args().boolean("space_warp") {
+        return if enabled { SpaceWarpMode::On } else { SpaceWarpMode::Off };
+    }
+    if let Some(mode) = launch::args().string("space_warp").and_then(SpaceWarpMode::from_key) {
+        return mode;
+    }
+    preferences().get(SPACE_WARP_KEY).and_then(|text| SpaceWarpMode::from_key(&text)).unwrap_or_default()
+}
+
+/// Whether the launch fixes SpaceWarp for a test.
+pub fn space_warp_fixed() -> bool {
+    launch::args().boolean("space_warp").is_some() || launch::args().string("space_warp").is_some()
+}
+
+pub fn remember_space_warp(mode: SpaceWarpMode) {
+    if !saves_choices() || space_warp_fixed() {
+        return;
+    }
+    if let Err(e) = preferences().set(SPACE_WARP_KEY, mode.key()) {
+        log::warn!("the space warp setting was not saved: {e}");
+    }
+}
+
+/// Whether unfoveated headset streams without SGSR or SpaceWarp decode directly into
+/// `XR_KHR_android_surface_swapchain` (zero GPU copy pass). Enabled by default; pass
+/// `--ez direct_surface false` for A/B comparisons against the buffered GLES path.
+pub fn direct_surface() -> bool {
+    launch::args().boolean("direct_surface").unwrap_or(true)
 }
 
 /// What the buttons of the controllers did when a Mac last sent the mapping. The Mac's app keeps the

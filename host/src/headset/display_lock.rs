@@ -143,6 +143,9 @@ struct InFlight {
 
 pub struct DisplayLock {
     nominal_period: Nanos,
+    /// Target cadence period: `nominal_period` at full refresh rate or `2 * nominal_period` while
+    /// Application SpaceWarp runs the headset at half rate.
+    pace_period: Nanos,
     /// A display time from a tracking sample. `period` is the time between two
     origin: Option<Nanos>,
     period: f64,
@@ -199,6 +202,7 @@ impl DisplayLock {
     pub fn new(nominal_period: Nanos) -> Self {
         Self {
             nominal_period,
+            pace_period: nominal_period,
             origin: None,
             period: nominal_period as f64,
             lead: VecDeque::new(),
@@ -210,6 +214,31 @@ impl DisplayLock {
             counts: Counts::default(),
             late_starts: (0.0, 0),
         }
+    }
+
+    /// Notes the effective app frame period reported by the headset (`next_display_time - display_time`).
+    /// Accepts either full refresh cadence (`1x`) or SpaceWarp half cadence (`2x`) so the host
+    /// halves its render and encode rate dynamically when SpaceWarp turns on.
+    pub fn on_pace_period(&mut self, gap: Nanos) -> bool {
+        let nominal = self.nominal_period as f64;
+        if nominal < 1.0 || gap == 0 {
+            return false;
+        }
+        let ratio = gap as f64 / nominal;
+        let target = if (0.8..=1.2).contains(&ratio) {
+            self.nominal_period
+        } else if (1.6..=2.4).contains(&ratio) {
+            self.nominal_period.saturating_mul(2)
+        } else {
+            return false;
+        };
+        if target != self.pace_period {
+            self.pace_period = target;
+            self.period = gap as f64;
+            self.last_target = 0;
+            return true;
+        }
+        false
     }
 
     /// Notes the display time of a tracking sample. Samples may arrive out of order: a sample that
@@ -228,7 +257,7 @@ impl DisplayLock {
             let points = (gap / self.period).round();
             if (1.0..=4.0).contains(&points) {
                 let one = gap / points;
-                if (one - self.nominal_period as f64).abs() < 0.2 * self.nominal_period as f64 {
+                if (one - self.pace_period as f64).abs() < 0.2 * self.pace_period as f64 {
                     self.period += 0.02 * (one - self.period);
                 }
             }

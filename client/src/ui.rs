@@ -26,7 +26,7 @@ use crate::{
     hover,
     menu_place::{self, PlaceFrame, Placer},
     palm::{PalmFrame, PalmWatch},
-    hub::{hub, LinkState, Snapshot, StreamFrames},
+    hub::{hub, LinkState, Snapshot, StreamFrames, StreamTarget},
     panel_layout::{layers, Layout, PanelId},
     phone::{self, PhoneFrames},
     place, settings,
@@ -37,9 +37,9 @@ use crate::tracking::FrameReader;
 use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
 use cranpose_xr::{
-    local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, ButtonShape, FollowMode, FollowTarget,
-    FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel, SpatialRibbon, StereoStreamedScene, StreamedScene, SubspaceModifier,
-    TrackedDimensions,
+    local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, ButtonShape, DirectStereoStreamedScene,
+    DirectStreamedScene, FollowMode, FollowTarget, FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel,
+    SpatialRibbon, StereoStreamedScene, StreamedScene, SubspaceModifier, TrackedDimensions,
 };
 use cranvr_common::controls::Action as ControlAction;
 use cranvr_proto::{clock::now_ns, message::GameScreen};
@@ -492,7 +492,7 @@ fn run_fire(
 /// no passthrough. A headset that cannot show the room keeps the scene, because the app's own
 /// background is black.
 #[composable]
-fn Behind(backdrop: MutableState<Backdrop>, frames: MutableState<Option<StreamFrames>>) {
+fn Behind(backdrop: MutableState<Backdrop>, frames: MutableState<Option<StreamTarget>>) {
     let environment = local_spatial_environment().current();
     let available = environment.is_some() && local_spatial_capabilities().current().is_passthrough_control_enabled();
     let room = backdrop.get().shows_room(available);
@@ -550,7 +550,7 @@ fn Phone() {
 
 /// The picture of the host: the left eye of each frame, fitted to the screen.
 #[composable]
-fn PhonePicture(frames: MutableState<Option<StreamFrames>>) {
+fn PhonePicture(frames: MutableState<Option<StreamTarget>>) {
     Stream(frames);
 }
 
@@ -617,7 +617,7 @@ fn PhoneButtons(panels: MutableState<bool>) {
 #[derive(Clone, Copy)]
 struct Link {
     snapshot: MutableState<Snapshot>,
-    frames: MutableState<Option<StreamFrames>>,
+    frames: MutableState<Option<StreamTarget>>,
     /// The game's loading screen and its message (see `game_screen.rs`)
     game_screen: MutableState<Option<GameScreen>>,
 }
@@ -650,7 +650,7 @@ fn link() -> Link {
         hub().reconnect_if_due();
         delay(POLL).await;
     });
-    let frames = rememberMutableStateOf(|| None::<StreamFrames>);
+    let frames = rememberMutableStateOf(|| None::<StreamTarget>);
     LaunchedEffect((), async move |_| {
         let mut seen = None;
         loop {
@@ -691,6 +691,9 @@ fn HeadsetFrames(hand: HandState) {
     SpatialFrameEffect(move |frame| {
         let now = now_ns();
         let mut read = reader.borrow_mut().read(frame, now);
+        if read.recenter.is_some() {
+            hub().mark_space_warp_cut();
+        }
         let open = menu_open.get_non_reactive();
         // A system menu over the app takes the controllers' poses away: that loses no controller
         if frame.focused {
@@ -838,15 +841,53 @@ fn held_hands(hold: &mut PanelHold, frame: &cranpose_xr::XrFrame, now: u64, menu
 /// The game's picture. The decoder outputs frames. The headset's compositor shows each one from
 /// the pose that the host rendered it for. It corrects the picture for the head's newer pose.
 #[composable]
-fn Stream(frames: MutableState<Option<StreamFrames>>) {
-    match frames.get() {
-        Some(StreamFrames::Combined(frames)) => {
+fn Stream(target: MutableState<Option<StreamTarget>>) {
+    match target.get() {
+        Some(StreamTarget::Buffered(StreamFrames::Combined(frames))) => {
             let source = StreamFrames::Combined(frames.clone());
             StreamedScene(frames, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
         }
-        Some(StreamFrames::Stereo([left, right])) => {
+        Some(StreamTarget::Buffered(StreamFrames::Stereo([left, right]))) => {
             let source = StreamFrames::Stereo([left.clone(), right.clone()]);
             StereoStreamedScene(left, right, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
+        }
+        Some(StreamTarget::Direct { size, slices, frames }) => {
+            DisposableEffect((size, slices), move |_| {
+                DisposableEffectResult::new(move || hub().clear_direct_surfaces())
+            });
+            if slices >= 2 {
+                let source = frames.clone();
+                let stereo = match frames {
+                    Some(StreamFrames::Stereo(pair)) => Some(pair),
+                    _ => None,
+                };
+                DirectStereoStreamedScene(
+                    size,
+                    move |surfaces| hub().set_direct_surfaces(size, surfaces),
+                    stereo,
+                    move |metadata| match &source {
+                        Some(source) => hub().views_of(source, metadata),
+                        None => hub().empty_views(),
+                    },
+                    hub().stream_stats.clone(),
+                );
+            } else {
+                let source = frames.clone();
+                let combined = match frames {
+                    Some(StreamFrames::Combined(frames)) => Some(frames),
+                    _ => None,
+                };
+                DirectStreamedScene(
+                    size,
+                    move |surface| hub().set_direct_surface(size, surface),
+                    combined,
+                    move |metadata| match &source {
+                        Some(source) => hub().views_of(source, metadata),
+                        None => hub().empty_views(),
+                    },
+                    hub().stream_stats.clone(),
+                );
+            }
         }
         None => {}
     }
