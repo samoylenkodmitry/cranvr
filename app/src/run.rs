@@ -161,6 +161,10 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
     model.recording = crate::recorder::view();
     model.recording_seconds = model.recording.since.map_or(0, |since| since.elapsed().as_secs());
     model.screenshot = crate::recorder::screenshot_view();
+    model.update = crate::update::view();
+    if model.network.iter().any(|note| note.contains("Update cranvr on the Mac.")) {
+        crate::update::check_if_idle();
+    }
     usb::set_choice(settings.connection);
     model.usb = usb::status();
     for request in std::mem::take(&mut model.vr_requests) {

@@ -381,6 +381,7 @@ fn Window() {
         // The choice comes first: a Mac set to Wi-Fi must not get a link in the thread's first look
         usb::set_choice(connection_of(settings));
         usb::start(backend::native_port());
+        crate::update::start_auto_check();
         refresh(settings, model, true);
         // macOS asks for each missing permission once, when cranvr starts
         if system::in_app_bundle() {
@@ -410,6 +411,7 @@ fn Window() {
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(14.0)),
         move || {
             Header(settings, model);
+            UpdateCard(model);
             PermissionCard(model);
             PairingCard(model);
             HeadsetCard(settings, model);
@@ -461,6 +463,85 @@ fn Header(settings: MutableState<Settings>, model: MutableState<Model>) {
             });
         }
     });
+}
+
+#[composable]
+fn ColoredHeading(text: String, r: u8, g: u8, b: u8) {
+    let mut style = sized(18.0, true);
+    style.span_style.color = Some(Color::from_rgb_u8(r, g, b));
+    Text(text, Modifier::empty(), style);
+}
+
+/// Shows an available Mac release at the top of the window with a one-click update action.
+#[composable]
+fn UpdateCard(model: MutableState<Model>) {
+    let status = model.with(|m| m.update.clone());
+    if !status.show_banner() {
+        return;
+    }
+    Card(move || match status.state.clone() {
+        crate::update::State::Available(release) => {
+            ColoredHeading(format!("cranvr {} is available", release.version), 110, 200, 140);
+            Hint(format!("This Mac runs cranvr {}. Update the headset app too so both apps match.", status.current));
+            let install_label = update_action_label(&status.install, &release);
+            let page_url = release.page_url.clone();
+            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+                Primary(install_label.clone(), crate::update::start_install);
+                let url = page_url.clone();
+                Action("Release notes".into(), move || crate::update::open_url(&url));
+                Action("Dismiss".into(), crate::update::dismiss);
+            });
+        }
+        crate::update::State::Installing(release) => {
+            Heading(format!("Updating cranvr to {}", release.version));
+            Hint(match status.install {
+                crate::update::InstallKind::Homebrew { .. } => "Running brew upgrade --cask samoylenkodmitry/cranvr/cranvr...".into(),
+                crate::update::InstallKind::DiskImage => format!("Downloading cranvr-{}.dmg...", release.version),
+            });
+        }
+        crate::update::State::HomebrewInstalled(release) => {
+            ColoredHeading(format!("cranvr {} is installed", release.version), 110, 200, 140);
+            Label("Restart cranvr to run the new version.".into());
+            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+                Primary("Restart cranvr".into(), crate::update::relaunch_app);
+                Action("Dismiss".into(), crate::update::dismiss);
+            });
+        }
+        crate::update::State::DiskImageOpened { release, path } => {
+            ColoredHeading(format!("Opened cranvr-{}.dmg", release.version), 110, 200, 140);
+            Label("Drag cranvr to Applications in Finder, then reopen cranvr.".into());
+            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+                let path = path.clone();
+                Action("Show in Finder".into(), move || {
+                    let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+                });
+                Action("Dismiss".into(), crate::update::dismiss);
+            });
+        }
+        crate::update::State::InstallFailed { release, reason } => {
+            ColoredHeading(format!("Could not install cranvr {}", release.version), 240, 170, 90);
+            Text(reason, Modifier::empty(), colored(240, 170, 90));
+            let page_url = release.page_url.clone();
+            FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+                Primary("Try again".into(), crate::update::start_install);
+                let url = page_url.clone();
+                Action("Open release page".into(), move || crate::update::open_url(&url));
+                Action("Dismiss".into(), crate::update::dismiss);
+            });
+        }
+        crate::update::State::Idle
+        | crate::update::State::Checking
+        | crate::update::State::UpToDate
+        | crate::update::State::CheckFailed(_) => {}
+    });
+}
+
+fn update_action_label(install: &crate::update::InstallKind, release: &crate::update::Release) -> String {
+    match install {
+        crate::update::InstallKind::Homebrew { .. } => "Update with Homebrew".into(),
+        crate::update::InstallKind::DiskImage if release.dmg_url.is_some() => format!("Download {}", release.version),
+        crate::update::InstallKind::DiskImage => "Open release page".into(),
+    }
 }
 
 /// The permissions macOS has not given yet, each with a button that asks for it.
@@ -1046,10 +1127,57 @@ fn GeneralSettings(settings: MutableState<Settings>, model: MutableState<Model>)
             PageItems(items.clone(), settings, model);
         });
     }
+    let update = model.with(|m| m.update.clone());
     Card(move || {
         Heading("About cranvr".into());
+        let origin = if !update.bundled {
+            "development build"
+        } else {
+            match update.install {
+                crate::update::InstallKind::Homebrew { .. } => "Homebrew",
+                crate::update::InstallKind::DiskImage => "Applications",
+            }
+        };
+        Label(format!("Version {} ({origin})", update.current));
+        match &update.state {
+            crate::update::State::Idle => {}
+            crate::update::State::Checking => Hint("Checking GitHub releases...".into()),
+            crate::update::State::UpToDate => {
+                Text("cranvr is up to date.", Modifier::empty(), colored(110, 200, 140));
+            }
+            crate::update::State::Available(release) => {
+                Text(format!("cranvr {} is available.", release.version), Modifier::empty(), colored(110, 200, 140));
+            }
+            crate::update::State::Installing(release) => Hint(format!("Updating to {}...", release.version)),
+            crate::update::State::HomebrewInstalled(release) => {
+                Text(format!("cranvr {} is installed. Restart cranvr to use it.", release.version), Modifier::empty(), colored(110, 200, 140));
+            }
+            crate::update::State::DiskImageOpened { release, .. } => {
+                Text(format!("Opened cranvr-{}.dmg.", release.version), Modifier::empty(), colored(110, 200, 140));
+            }
+            crate::update::State::CheckFailed(reason) => {
+                Text(format!("Update check failed: {reason}"), Modifier::empty(), colored(240, 170, 90));
+            }
+            crate::update::State::InstallFailed { release, reason } => {
+                Text(format!("Install of {} failed: {reason}", release.version), Modifier::empty(), colored(240, 170, 90));
+            }
+        }
         Hint("cranvr is free and open source. Releases, docs, issues and sponsorship live on GitHub.".into());
+        let state = update.state.clone();
+        let install = update.install.clone();
         FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
+            match &state {
+                crate::update::State::Available(release) | crate::update::State::InstallFailed { release, .. } => {
+                    Primary(update_action_label(&install, release), crate::update::start_install);
+                }
+                crate::update::State::HomebrewInstalled(_) => {
+                    Primary("Restart cranvr".into(), crate::update::relaunch_app);
+                }
+                _ => {}
+            }
+            if !matches!(state, crate::update::State::Checking | crate::update::State::Installing(_)) {
+                Action("Check for updates".into(), crate::update::check_now);
+            }
             Action("Open GitHub".into(), move || {
                 let _ = std::process::Command::new("open").arg("https://github.com/samoylenkodmitry/cranvr").spawn();
             });
@@ -1107,3 +1235,7 @@ mod pages_render_tests;
 #[cfg(test)]
 #[path = "record_button_tests.rs"]
 mod record_button_tests;
+
+#[cfg(test)]
+#[path = "tests/update_ui.rs"]
+mod update_ui_tests;
