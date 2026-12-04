@@ -73,7 +73,7 @@ struct FakeEncoder {
 }
 
 impl FakeEncoder {
-    fn encode(&mut self, queue: &SendQueue<EncodedFrame>) {
+    fn encode(&mut self, queue: &SendQueue<EncodedSlice>) {
         let is_idr = self.force_idr.swap(false, Ordering::Relaxed);
         let frame = EncodedFrame {
             timestamp_ns: self.next,
@@ -172,4 +172,46 @@ fn a_game_that_stalls_holds_the_headsets_picture_until_it_gives_the_desktop_back
     // A game that has not sent a frame, or is gone, holds nothing
     assert!(!game(true, None).holds_picture_at(now));
     assert!(!game(false, Some(100)).holds_picture_at(now));
+}
+
+#[test]
+fn interleaved_two_slice_notes_keep_both_frames_intact() {
+    let notes = Mutex::new(VecDeque::new());
+    let rects = vec![[0, 0, 992, 928], [992, 0, 992, 928]];
+    FrameNote::push(
+        &notes,
+        FrameNote {
+            sample: 100,
+            eye_poses: Default::default(),
+            rects: rects.clone(),
+            plan: None,
+            wire_frame: Some(10),
+            remaining: 2,
+        },
+    );
+    FrameNote::push(
+        &notes,
+        FrameNote {
+            sample: 101,
+            eye_poses: Default::default(),
+            rects: rects.clone(),
+            plan: None,
+            wire_frame: Some(11),
+            remaining: 2,
+        },
+    );
+
+    // Frame 100 slice 0, then frame 101 slice 0 beats frame 100 slice 1, then both slice 1s finish.
+    let f100_s0 = FrameNote::take(&notes, 100);
+    let f101_s0 = FrameNote::take(&notes, 101);
+    let f100_s1 = FrameNote::take(&notes, 100);
+    let f101_s1 = FrameNote::take(&notes, 101);
+
+    assert_eq!(f100_s0.wire_frame, Some(10));
+    assert_eq!(f100_s1.wire_frame, Some(10));
+    assert_eq!(f101_s0.wire_frame, Some(11));
+    assert_eq!(f101_s1.wire_frame, Some(11));
+    assert_eq!(f100_s1.rects, rects);
+    assert_eq!(f101_s1.rects, rects);
+    assert!(notes.lock().unwrap().is_empty());
 }

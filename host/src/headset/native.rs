@@ -21,7 +21,12 @@ pub mod desktop;
 mod displays;
 pub(crate) mod microphone;
 
-use super::{display_lock::{DisplayLock, Report}, Button, Device, Event, EventSource, FramePlan, Headset, LinkWindow, OutFrame};
+use super::{
+    display_lock::{DisplayLock, Report},
+    Button, Device, Event, EventSource, FramePlan, Headset, LinkWindow, OutFrame,
+};
+use crate::hand_mask::HandMask;
+use crate::pose::{DeviceMotion, Fov as ViewFov, Pose as RoomPose, Quat, Vec3, ViewsConfig};
 use crate::{
     missed_edges,
     pairing::{display_name, Pairings},
@@ -29,10 +34,8 @@ use crate::{
     session::Negotiated,
     status,
 };
-use crate::pose::{DeviceMotion, Fov as ViewFov, Pose as RoomPose, Quat, Vec3, ViewsConfig};
-use cranvr_common::inputs::*;
-use log::{debug, error, info, warn};
 use cranvr_common::foveation::FoveationConfig;
+use cranvr_common::inputs::*;
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
     discovery::{self, clean_name},
@@ -41,15 +44,17 @@ use cranvr_proto::{
     link::{HostLink, HostListener, HostSide, Incoming, MediaMode, Pending},
     media::{FrameMeta, DEFAULT_SHARD_LEN},
     message::{
-        buttons, is_panel_stream, negotiate, ClientCaptureCommand, ClientDatagram, ClientMsg, FrameTiming, Focus, GameScreen, HostDatagram, HostMsg, HostWishes, Input,
-        InputHold, LossReport, Ping, Pong, Recording, RejectReason, Screenshot, Tracking, Views as ProtoViews, UPDATE_HEADSET, UPDATE_MAC,
+        buttons, is_panel_stream, negotiate, ClientCaptureCommand, ClientDatagram, ClientMsg,
+        Focus, FrameTiming, GameScreen, HostDatagram, HostMsg, HostWishes, Input, InputHold,
+        LossReport, Ping, Pong, Recording, RejectReason, Screenshot, Tracking, Views as ProtoViews,
+        UPDATE_HEADSET, UPDATE_MAC,
     },
     motion::extrapolate,
     tracking::{Features, Tracked},
     wire::{Codec, Error as ProtoError, Motion, Nanos, Pose as ProtoPose, Rect},
     PROTOCOL_VERSION,
 };
-use crate::hand_mask::HandMask;
+use log::{debug, error, info, warn};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -807,7 +812,11 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
         full_range: stream.full_range,
         codec: stream.codec,
         foveated: stream.foveation.is_some(),
-        foveation: stream.foveation.map(FoveationConfig::from).unwrap_or_default(),
+        foveation: stream
+            .foveation
+            .map(FoveationConfig::from)
+            .unwrap_or_default(),
+        slices: stream.slices.max(1),
     };
     shared.emit(Event::Connected {
         stream: negotiated,
@@ -1002,7 +1011,9 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
         Incoming::Control(ClientMsg::ClientCapture(event)) => {
             session.client_capture.on_event(event);
         }
-        Incoming::Datagram(ClientDatagram::Microphone(sound)) => microphone::on_datagram(session, sound),
+        Incoming::Datagram(ClientDatagram::Microphone(sound)) => {
+            microphone::on_datagram(session, sound)
+        }
         Incoming::Datagram(ClientDatagram::DisplayMouse { stream, mouse }) => {
             if let Some(displays) = session.displays.get() {
                 displays.on_mouse(stream, mouse);
@@ -1024,8 +1035,12 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
                 warn!("Native protocol: the headset sent a page that is no JSON object");
             }
         }
-        Incoming::Control(ClientMsg::KeyText(text)) if !session.paused() => crate::keyboard::type_text(&text),
-        Incoming::Control(ClientMsg::Key { code, modifiers }) if !session.paused() => crate::keyboard::press_key(code, modifiers),
+        Incoming::Control(ClientMsg::KeyText(text)) if !session.paused() => {
+            crate::keyboard::type_text(&text)
+        }
+        Incoming::Control(ClientMsg::Key { code, modifiers }) if !session.paused() => {
+            crate::keyboard::press_key(code, modifiers)
+        }
         Incoming::Control(ClientMsg::KeyText(_) | ClientMsg::Key { .. }) => {}
         Incoming::Control(ClientMsg::Recenter(recenter)) => {
             let ahead_ms = session.clock.lock().unwrap().to_local(recenter.change_time).map(|at| (at as i64 - now as i64) as f64 / 1e6);
@@ -1485,8 +1500,12 @@ struct Session {
     lock_on: bool,
     /// Measured game render-to-display horizon on the headset's clock (`game_pose.rs`)
     game_horizon: Mutex<crate::game_pose::GameHorizon>,
-    /// Tracks VideoToolbox LTR tokens confirmed by `FrameTiming` (`ltr.rs`)
-    ltr: Mutex<crate::ltr::LtrTracker>,
+    /// Number of video slices per frame negotiated for this session (1 or 2)
+    slices: u8,
+    /// Tracks VideoToolbox LTR tokens per slice confirmed by `FrameTiming` (`ltr.rs`)
+    ltr: Mutex<[crate::ltr::LtrTracker; 2]>,
+    /// Accumulated sent bytes across slices of the current frame `(frame_index, bytes)` for peak reporting
+    frame_bytes: Mutex<(u32, usize)>,
     /// The height of the headset's floor in its room, once the client says it
     floor: Mutex<Option<f32>>,
     /// How much of the headset the app has. A client that never says is focused.
@@ -1534,7 +1553,12 @@ impl Session {
             lock: Mutex::new(DisplayLock::new(period)),
             lock_on,
             game_horizon: Mutex::new(crate::game_pose::GameHorizon::default()),
-            ltr: Mutex::new(crate::ltr::LtrTracker::default()),
+            slices: stream.slices.clamp(1, 2),
+            ltr: Mutex::new([
+                crate::ltr::LtrTracker::default(),
+                crate::ltr::LtrTracker::default(),
+            ]),
+            frame_bytes: Mutex::new((u32::MAX, 0)),
             floor: Mutex::new(None),
             focus: Mutex::new(FocusState { focus: Focus::Focused, since: Instant::now(), frames_at: 0 }),
             frames_sent: AtomicU64::new(0),
@@ -1773,8 +1797,14 @@ impl Session {
             picked: t.picked,
             display_time: t.display_time,
         });
-        self.game_horizon.lock().unwrap().on_shown(t.tracking_sample, t.display_time);
-        self.ltr.lock().unwrap().on_frame_confirmed(t.frame);
+        self.game_horizon
+            .lock()
+            .unwrap()
+            .on_shown(t.tracking_sample, t.display_time);
+        let mut ltr = self.ltr.lock().unwrap();
+        for tracker in ltr.iter_mut().take(self.slices as usize) {
+            tracker.on_frame_confirmed(t.frame);
+        }
     }
 
     fn on_loss(&self, report: &LossReport) {
@@ -1905,16 +1935,54 @@ impl Headset for Native {
         }
     }
 
+    fn next_frame_index(&self) -> u32 {
+        self.shared
+            .session()
+            .map_or(0, |s| s.next_frame.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn send_frame(&self, frame: OutFrame) {
-        let Some(session) = self.shared.session() else { return };
-        let index = session.next_frame.fetch_add(1, Ordering::Relaxed);
+        let Some(session) = self.shared.session() else {
+            return;
+        };
+        let (index, base_slice, rects, is_first_slice): (u32, u8, Vec<Rect>, bool) =
+            match &frame.wire_slice {
+                Some(ws) => (
+                    ws.frame,
+                    ws.slice,
+                    ws.rects
+                        .iter()
+                        .map(|r| Rect {
+                            x: r[0],
+                            y: r[1],
+                            w: r[2],
+                            h: r[3],
+                        })
+                        .collect(),
+                    ws.slice == 0,
+                ),
+                None => (
+                    session.next_frame.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    frame
+                        .slices
+                        .iter()
+                        .map(|s| Rect {
+                            x: s.rect[0],
+                            y: s.rect[1],
+                            w: s.rect[2],
+                            h: s.rect[3],
+                        })
+                        .collect(),
+                    true,
+                ),
+            };
         let now = now_ns();
         // A frame that followed a plan has its target. Another frame aims for the first display
         // time that it can make.
         let target_display = frame.plan.map_or_else(|| session.target_display(now), |plan| plan.target);
         let parity = session.parity.lock().unwrap().clone();
         let floor = session.floor.lock().unwrap().unwrap_or(0.0);
-        let rects: Vec<Rect> = frame.slices.iter().map(|s| Rect { x: s.rect[0], y: s.rect[1], w: s.rect[2], h: s.rect[3] }).collect();
         // A test of the bitrate's control drops the frames that a slower link would drop. Such a frame
         // counts as sent and never reaches the headset, as a lost one.
         let lost = !crate::test_bitrate::passes_cap(frame.slices.iter().map(|s| s.data.len()).sum());
@@ -1930,7 +1998,7 @@ impl Headset for Native {
             let meta = FrameMeta {
                 stream: 0,
                 frame: index,
-                slice: i as u8,
+                slice: base_slice + i as u8,
                 key: recovery_key,
                 tracking_sample: frame.sample_ns,
                 target_display,
@@ -1953,46 +2021,90 @@ impl Headset for Native {
         }
         if !lost {
             if let Some(token) = frame.ltr_token {
-                session.ltr.lock().unwrap().note_sent(index, token, send_started);
+                let slot = usize::from(base_slice).min(1);
+                session.ltr.lock().unwrap()[slot].note_sent(index, token, send_started);
             }
         }
+        // Track the send time of the latest slice of each frame so `network_ms = received - sent`
+        // matches the client's `received` timestamp (the arrival of the final slice) without
+        // folding slice 1's encode wait into network transit time.
         {
             let mut sent = session.sent.lock().unwrap();
-            if sent.len() >= 64 {
-                sent.pop_front();
-            }
-            sent.push_back(SentFrame { frame: index, sent: now });
-        }
-        // The planner counts the frame. A frame without a plan teaches it the lead only: the
-        // frame's measured need would start at its send and read shorter than a planned frame's.
-        let sample_display = session.history.lock().unwrap().find(frame.sample_ns).map(|t| t.display_time).unwrap_or(0);
-        if frame.plan.is_none() && sample_display != 0 {
-            session.game_horizon.lock().unwrap().note_sent(frame.sample_ns, sample_display);
-        }
-        if target_display != 0 {
-            match frame.plan {
-                Some(plan) => session.lock.lock().unwrap().sent(frame.sample_ns, target_display, plan.start),
-                None => session.lock.lock().unwrap().sent_unplanned(frame.sample_ns, target_display),
-            }
-            if let Some(seconds) = horizon_seconds(sample_display, target_display) {
-                let mut stats = session.stats.lock().unwrap();
-                stats.horizon += f64::from(seconds) * 1e3;
-                stats.horizon_frames += 1;
+            if let Some(existing) = sent.iter_mut().rev().find(|s| s.frame == index) {
+                existing.sent = existing.sent.max(now);
+            } else {
+                if sent.len() >= 64 {
+                    sent.pop_front();
+                }
+                sent.push_back(SentFrame {
+                    frame: index,
+                    sent: now,
+                });
             }
         }
-        session.frames_sent.fetch_add(1, Ordering::Relaxed);
+        if is_first_slice {
+            // The planner counts the frame. A frame without a plan teaches it the lead only: the
+            // frame's measured need would start at its send and read shorter than a planned frame's.
+            let sample_display = session
+                .history
+                .lock()
+                .unwrap()
+                .find(frame.sample_ns)
+                .map(|t| t.display_time)
+                .unwrap_or(0);
+            if frame.plan.is_none() && sample_display != 0 {
+                session
+                    .game_horizon
+                    .lock()
+                    .unwrap()
+                    .note_sent(frame.sample_ns, sample_display);
+            }
+            if target_display != 0 {
+                match frame.plan {
+                    Some(plan) => session.lock.lock().unwrap().sent(
+                        frame.sample_ns,
+                        target_display,
+                        plan.start,
+                    ),
+                    None => session
+                        .lock
+                        .lock()
+                        .unwrap()
+                        .sent_unplanned(frame.sample_ns, target_display),
+                }
+                if let Some(seconds) = horizon_seconds(sample_display, target_display) {
+                    let mut stats = session.stats.lock().unwrap();
+                    stats.horizon += f64::from(seconds) * 1e3;
+                    stats.horizon_frames += 1;
+                }
+            }
+            session.frames_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        let combined_frame_bytes = {
+            let mut acc = session.frame_bytes.lock().unwrap();
+            if acc.0 == index {
+                acc.1 += sent_bytes;
+            } else {
+                *acc = (index, sent_bytes);
+            }
+            acc.1
+        };
         {
             let send_ms = send_started.elapsed().as_secs_f64() * 1e3;
             let mut window = session.window.lock().unwrap();
-            window.sent_frames += 1;
+            if is_first_slice {
+                window.sent_frames += 1;
+            }
             window.sent_bytes += sent_bytes as u64;
             window.send_ms += send_ms;
             window.send_max_ms = window.send_max_ms.max(send_ms);
         }
         let mut stats = session.stats.lock().unwrap();
-        stats.sent_frames += 1;
+        if is_first_slice {
+            stats.sent_frames += 1;
+        }
         stats.sent_bytes += sent_bytes as u64;
-        stats.peak_frame_bytes = stats.peak_frame_bytes.max(sent_bytes);
+        stats.peak_frame_bytes = stats.peak_frame_bytes.max(combined_frame_bytes);
         stats.data_packets += data_packets;
         stats.parity_packets += parity_packets;
     }
@@ -2018,21 +2130,40 @@ impl Headset for Native {
         Some(self.shared.session()?.link.duplex.has_udp())
     }
 
-    fn take_ltr_acks(&self) -> Vec<i64> {
-        let Some(session) = self.shared.session() else { return Vec::new() };
-        let acks = session.ltr.lock().unwrap().take_acknowledged();
+    fn take_ltr_acks_for(&self, slice: usize) -> Vec<i64> {
+        let Some(session) = self.shared.session() else {
+            return Vec::new();
+        };
+        let acks = session.ltr.lock().unwrap()[slice.min(1)].take_acknowledged();
         acks
     }
 
     fn request_ltr_recovery(&self) -> bool {
-        let Some(session) = self.shared.session() else { return false };
-        let use_ltr = session.ltr.lock().unwrap().request_recovery(Instant::now()) == crate::ltr::Recovery::LtrRefresh;
-        use_ltr
+        let Some(session) = self.shared.session() else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut ltr = session.ltr.lock().unwrap();
+        if session.slices <= 1 {
+            return ltr[0].request_recovery(now) == crate::ltr::Recovery::LtrRefresh;
+        }
+        // Both eye encoders must recover via LTR together, or both fall back to full IDR.
+        let left_ok = ltr[0].request_recovery(now) == crate::ltr::Recovery::LtrRefresh;
+        let right_ok = ltr[1].request_recovery(now) == crate::ltr::Recovery::LtrRefresh;
+        if left_ok && right_ok {
+            true
+        } else {
+            ltr[0].reset();
+            ltr[1].reset();
+            false
+        }
     }
 
     fn reset_ltr(&self) {
         if let Some(session) = self.shared.session() {
-            session.ltr.lock().unwrap().reset();
+            let mut ltr = session.ltr.lock().unwrap();
+            ltr[0].reset();
+            ltr[1].reset();
         }
     }
 
@@ -2188,8 +2319,14 @@ impl Headset for Native {
         let loss_pct = if stats.loss.packets_expected > 0 { 100.0 * lost as f64 / stats.loss.packets_expected as f64 } else { 0.0 };
         let sent_frames = stats.sent_frames.max(1) as f64;
         let slots = session.lock.lock().unwrap().take_stats();
-        let game_horizon_ms = session.game_horizon.lock().unwrap().median_seconds().map(|s| f64::from(s) * 1e3);
-        let (ltr_refreshes, idr_recoveries) = session.ltr.lock().unwrap().take_counts();
+        let game_horizon_ms = session
+            .game_horizon
+            .lock()
+            .unwrap()
+            .median_seconds()
+            .map(|s| f64::from(s) * 1e3);
+        let (ltr_refreshes, idr_recoveries) = session.ltr.lock().unwrap()[0].take_counts();
+        let _ = session.ltr.lock().unwrap()[1].take_counts();
         let share = |n: u32| 100.0 * f64::from(n) / f64::from(slots.frames().max(1));
         Some(json!({
             "lock": session.lock_on,

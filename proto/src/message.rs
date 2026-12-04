@@ -1133,7 +1133,7 @@ pub fn negotiate(wishes: &HostWishes, caps: &ClientCaps) -> Result<StreamParams,
         bitrate_bps: wishes.bitrate_bps,
         foveation,
         full_range: wishes.full_range,
-        slices: wishes.slices.max(1),
+        slices: wishes.slices.max(1).min(caps.decoders.max(1)).min(2),
         audio: None,
     })
 }

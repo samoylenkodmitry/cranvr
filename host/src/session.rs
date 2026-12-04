@@ -45,6 +45,8 @@ pub struct Options {
     /// A tracked hand makes the controller of a game that has no hand code, while the headset
     /// tracks no controller (see hand_controller.rs)
     pub hand_controllers: bool,
+    /// Slices per frame to request when the client has enough decoders (1 or 2: left + right eye)
+    pub slices: u8,
 }
 
 /// What the host agreed on with the headset for the current connection.
@@ -58,4 +60,6 @@ pub struct Negotiated {
     pub foveated: bool,
     /// The foveation parameters, which count when `foveated` is set
     pub foveation: FoveationConfig,
+    /// Slices per frame agreed with the client (1 = combined stereo, 2 = one slice per eye)
+    pub slices: u8,
 }

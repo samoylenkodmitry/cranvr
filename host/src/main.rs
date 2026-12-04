@@ -38,9 +38,9 @@ mod recording_sound;
 mod render;
 mod runtime_link;
 mod screen_capture;
+mod send_queue;
 mod session;
 mod status;
-mod send_queue;
 mod test_bitrate;
 mod test_input;
 mod test_sound;
@@ -55,7 +55,7 @@ use cranvr_common::{
 };
 use cranvr_proto::{message::HostWishes, wire::Codec};
 use cranvr_vt::{EncodeOptions, EncodedFrame, Encoder, EncoderConfig, PixelBuffer};
-use headset::{Device, Event, FrameSlice, Headset, OutFrame};
+use headset::{Device, Event, FrameSlice, Headset, OutFrame, WireSlice};
 use log::{error, info, warn};
 use pose::Pose;
 use render::{ComposeParams, Params, RenderError, Renderer};
@@ -225,6 +225,7 @@ fn default_options() -> Options {
         microphone: true,
         unscale_displays: true,
         hand_controllers: true,
+        slices: 2,
     }
 }
 
@@ -273,21 +274,34 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
             }
             "--no-display-lock" => options.display_lock = false,
             "--tcp" => options.tcp = true,
-            "--foveation" => options.foveation = FoveationLevel::parse(&value()).unwrap_or_else(|| usage()),
+            "--foveation" => {
+                options.foveation = FoveationLevel::parse(&value()).unwrap_or_else(|| usage())
+            }
             "--game-scale" => {
                 options.game_scale = value().parse::<f32>().ok().filter(|s| (0.3..=1.0).contains(s)).unwrap_or_else(|| usage())
             }
             "--strict-rate-control" => options.strict_rate = true,
+            "--slices" => {
+                options.slices = value()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|s| (1..=2).contains(s))
+                    .unwrap_or_else(|| usage())
+            }
             "--no-game-audio" => options.game_audio = false,
             "--no-microphone" => options.microphone = false,
             "--keep-display-modes" => options.unscale_displays = false,
             "--no-hand-controllers" => options.hand_controllers = false,
             "--desktop" => desktop.enabled = true,
-            "--pointer-pitch" => desktop.pointer_pitch = value().parse().unwrap_or_else(|_| usage()),
+            "--pointer-pitch" => {
+                desktop.pointer_pitch = value().parse().unwrap_or_else(|_| usage())
+            }
             "--screen-in-view" => desktop.screen_in_view = true,
             "--no-desktop-layer" => desktop.layer = false,
             "--desktop-fps" => desktop.fps = value().parse().unwrap_or_else(|_| usage()),
-            "--virtual-display" => desktop.virtual_size = Some(parse_size(&value()).unwrap_or_else(|| usage())),
+            "--virtual-display" => {
+                desktop.virtual_size = Some(parse_size(&value()).unwrap_or_else(|| usage()))
+            }
             "--vr-main-display" => desktop.vr_main = true,
             "--config-dir" => config_dir = PathBuf::from(value()),
             "--status" => status::enable(),
@@ -438,7 +452,7 @@ fn wishes(options: &Options) -> HostWishes {
         codecs: vec![Codec::Hevc],
         foveation: options.foveation.config().map(Into::into),
         full_range: true,
-        slices: 1,
+        slices: options.slices,
     }
 }
 
@@ -911,7 +925,11 @@ impl TimeLine {
     fn at(&mut self, now: Instant) -> Duration {
         let at = match self.last {
             None => Duration::ZERO,
-            Some((then, at)) => at + now.saturating_duration_since(then).clamp(Duration::from_micros(1), self.longest),
+            Some((then, at)) => {
+                at + now
+                    .saturating_duration_since(then)
+                    .clamp(Duration::from_micros(1), self.longest)
+            }
         };
         self.last = Some((now, at));
         at
@@ -919,13 +937,24 @@ impl TimeLine {
 }
 
 /// What the headset needs to show a frame, besides the encoder's output.
+#[derive(Clone)]
 struct FrameNote {
     sample: u64,
     eye_poses: [Pose; 2],
-    /// The encoded frame's size
-    rect: [u32; 4],
+    /// The encoded slices' rectangles in the full stereo frame
+    rects: Vec<[u32; 4]>,
     /// The plan that the frame followed
     plan: Option<headset::FramePlan>,
+    /// Shared wire frame index when a frame is sent as multiple pipelined slices
+    wire_frame: Option<u32>,
+    /// Slices still waiting to be sent before this note is removed
+    remaining: u8,
+}
+
+/// One encoded slice waiting to be sent to the headset.
+struct EncodedSlice {
+    slice: u8,
+    frame: EncodedFrame,
 }
 
 /// Notes of frames that the encoder has not returned yet. The encoder holds at most
@@ -946,32 +975,59 @@ impl FrameNote {
         notes.lock().unwrap().retain(|n| n.sample != sample);
     }
 
-    /// The note of the frame with this sample. Older notes belong to frames that never came back.
+    /// Returns a copy of the note for `sample`, decrementing its remaining slice count and removing
+    /// it once all slices have been claimed. Searching in place handles interleaved slice
+    /// completions across consecutive frames (e.g. frame N+1 slice 0 finishing before frame N
+    /// slice 1) without discarding in-flight notes; `MAX_NOTES` bounds stale entries.
     fn take(notes: &Mutex<VecDeque<FrameNote>>, sample: u64) -> FrameNote {
         let mut notes = notes.lock().unwrap();
-        while let Some(note) = notes.pop_front() {
-            if note.sample == sample {
-                return note;
+        if let Some(pos) = notes.iter().position(|n| n.sample == sample) {
+            let note = notes[pos].clone();
+            notes[pos].remaining = notes[pos].remaining.saturating_sub(1);
+            if notes[pos].remaining == 0 {
+                notes.remove(pos);
             }
+            return note;
         }
-        FrameNote { sample, eye_poses: Default::default(), rect: [0; 4], plan: None }
+        FrameNote {
+            sample,
+            eye_poses: Default::default(),
+            rects: vec![[0; 4]],
+            plan: None,
+            wire_frame: None,
+            remaining: 0,
+        }
     }
 }
 
-/// Hands an encoded frame of the eye stream to the queue of the send. A drop that leaves the frames
+/// Hands an encoded slice of the eye stream to the queue of the send. A drop that leaves the frames
 /// after it without their reference asks the encoder for a key frame.
-fn queue_frame(queue: &SendQueue<EncodedFrame>, force_idr: &AtomicBool, frame: EncodedFrame) {
+fn queue_slice(
+    queue: &SendQueue<EncodedSlice>,
+    force_idr: &AtomicBool,
+    slice: u8,
+    frame: EncodedFrame,
+) {
     let key = frame.is_idr || frame.is_ltr_refresh;
-    if queue.push(frame, key) == (Push::Dropped { wants_key: true }) {
+    if queue.push(EncodedSlice { slice, frame }, key) == (Push::Dropped { wants_key: true }) {
         force_idr.store(true, Ordering::Relaxed);
     }
 }
 
-/// The thread `video-send`: sends the frames of the queue to the headset with their notes, until the
-/// queue closes.
-fn send_frames(queue: &SendQueue<EncodedFrame>, headset: &dyn Headset, notes: &Mutex<VecDeque<FrameNote>>) {
+#[cfg(test)]
+fn queue_frame(queue: &SendQueue<EncodedSlice>, force_idr: &AtomicBool, frame: EncodedFrame) {
+    queue_slice(queue, force_idr, 0, frame);
+}
+
+/// The thread `video-send`: sends the slices of the queue to the headset with their notes, until
+/// the queue closes.
+fn send_frames(
+    queue: &SendQueue<EncodedSlice>,
+    headset: &dyn Headset,
+    notes: &Mutex<VecDeque<FrameNote>>,
+) {
     let mut last_config: Option<Vec<u8>> = None;
-    while let Some(frame) = queue.pop() {
+    while let Some(EncodedSlice { slice, frame }) = queue.pop() {
         if let Some(config) = frame.config_nals {
             if last_config.as_ref() != Some(&config) {
                 headset.set_decoder_config(config.clone());
@@ -979,6 +1035,16 @@ fn send_frames(queue: &SendQueue<EncodedFrame>, headset: &dyn Headset, notes: &M
             }
         }
         let note = FrameNote::take(notes, frame.timestamp_ns);
+        let rect = note
+            .rects
+            .get(usize::from(slice))
+            .copied()
+            .unwrap_or([0; 4]);
+        let wire_slice = note.wire_frame.map(|wire_frame| WireSlice {
+            frame: wire_frame,
+            slice,
+            rects: note.rects,
+        });
         headset.send_frame(OutFrame {
             plan: note.plan,
             sample_ns: frame.timestamp_ns,
@@ -986,7 +1052,11 @@ fn send_frames(queue: &SendQueue<EncodedFrame>, headset: &dyn Headset, notes: &M
             ltr_refresh: frame.is_ltr_refresh,
             ltr_token: frame.ltr_token,
             eye_poses: note.eye_poses,
-            slices: vec![FrameSlice { rect: note.rect, data: frame.data }],
+            slices: vec![FrameSlice {
+                rect,
+                data: frame.data,
+            }],
+            wire_slice,
         });
     }
 }
@@ -1300,8 +1370,12 @@ fn watch_eyes(watch: &mut eye_check::Watch, program: Option<&str>, name: &str, f
     }
     if let Some(symptom) = watch.check([left, right], [frame.views[0].rect, frame.views[1].rect]) {
         match symptom {
-            eye_check::Symptom::RightEye => warn!("The right eye of the game stays black while the left eye shows a picture"),
-            eye_check::Symptom::BothEyes => warn!("Both eyes of the game stay black while the game delivers frames"),
+            eye_check::Symptom::RightEye => {
+                warn!("The right eye of the game stays black while the left eye shows a picture")
+            }
+            eye_check::Symptom::BothEyes => {
+                warn!("Both eyes of the game stay black while the game delivers frames")
+            }
         }
         status::emit(json!({"type": "black_eye", "eye": symptom.eye(), "program": program, "name": name}));
     }
@@ -1369,8 +1443,8 @@ fn frame_loop(
     let mut screen: Option<desktop::Screen> = None;
     let mut desktop_seq = 0u64;
 
-    // The frames between the encoder and the send (#157)
-    let queue = Arc::new(SendQueue::new(SEND_QUEUE_DEPTH));
+    // The slices between the encoder and the send (#157): holds up to SEND_QUEUE_DEPTH two-slice frames
+    let queue = Arc::new(SendQueue::new(SEND_QUEUE_DEPTH * 2));
     // Encoder time of the frames encoded since the last stats line, and their count
     let encoder_time_us = Arc::new(AtomicU64::new(0));
     let encoded_frames = Arc::new(AtomicU64::new(0));
@@ -1393,25 +1467,31 @@ fn frame_loop(
             })
             .unwrap();
     }
-    // Where the encoder's frames go, on its own thread: the counts of the stats line, then the queue
-    let output: Arc<dyn Fn(EncodedFrame) + Send + Sync> = {
+    // Where each slice encoder's frames go, on its own thread: the counts of the stats line, then the queue
+    let output: Arc<dyn Fn(u8, EncodedFrame) + Send + Sync> = {
         let (queue, shared) = (Arc::clone(&queue), Arc::clone(&shared));
         let (encoder_time_us, encoded_frames, encoded_bytes) = (Arc::clone(&encoder_time_us), Arc::clone(&encoded_frames), Arc::clone(&encoded_bytes));
         let encode_times = Arc::clone(&encode_times);
-        Arc::new(move |frame: EncodedFrame| {
+        Arc::new(move |slice: u8, frame: EncodedFrame| {
             encoder_time_us.fetch_add(frame.encode_time.as_micros() as u64, Ordering::Relaxed);
             encoded_frames.fetch_add(1, Ordering::Relaxed);
             encode_times.lock().unwrap().push(frame.encode_time.as_micros().min(u128::from(u32::MAX)) as u32);
             encoded_bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
-            queue_frame(&queue, &shared.force_idr, frame);
+            queue_slice(&queue, &shared.force_idr, slice, frame);
         })
     };
 
-    // One frame may wait while another encodes
-    let (jobs, job_receiver) = mpsc::sync_channel::<EncodeJob>(1);
-    thread::Builder::new().name("encode".into()).spawn(move || encode_loop(job_receiver)).unwrap();
+    // One encode worker per slice so slice 0 and slice 1 never block each other's submit call
+    let jobs: [mpsc::SyncSender<EncodeJob>; 2] = std::array::from_fn(|slice| {
+        let (tx, rx) = mpsc::sync_channel::<EncodeJob>(1);
+        thread::Builder::new()
+            .name(format!("encode-{slice}"))
+            .spawn(move || encode_loop(rx))
+            .unwrap();
+        tx
+    });
 
-    let mut encoder: Option<(Arc<Encoder>, Negotiated, Option<Foveation>)> = None;
+    let mut encoder: Option<(Vec<Arc<Encoder>>, Negotiated, Option<Foveation>)> = None;
     let mut time_line = TimeLine::new(120.0);
     let mut game = Game { unscale: unscale_displays, ..Game::default() };
     let mut last_sample = 0;
@@ -1455,9 +1535,10 @@ fn frame_loop(
             None
         } else {
             match pending_plan {
-                Some((plan, start_at)) if Instant::now() < start_at => {
-                    Some(headset::FramePlan { start_in: start_at - Instant::now(), ..plan })
-                }
+                Some((plan, start_at)) if Instant::now() < start_at => Some(headset::FramePlan {
+                    start_in: start_at - Instant::now(),
+                    ..plan
+                }),
                 _ => {
                     let plan = headset.frame_plan();
                     pending_plan = plan.map(|plan| (plan, Instant::now() + plan.start_in));
@@ -1580,31 +1661,70 @@ fn frame_loop(
             info!("Eye stream: {} Mbps of the {mbps} Mbps set", bitrate / 1_000_000);
             new_bitrate = None;
             tick_at = Instant::now();
-            let (effective_strict, want_ltr) =
-                ltr::eye_stream_ltr_mode(strict_rate, headset.media_is_udp().unwrap_or(false), eye_w, eye_h);
-            let config = eye_encoder_config([eye_w * 2, eye_h], stream.fps, stream.full_range, bitrate, effective_strict);
-            time_line = TimeLine::new(stream.fps);
-            let deliver = Arc::clone(&output);
-            let created = if want_ltr {
-                Encoder::with_ltr_output(&config, move |frame| deliver(frame))
+            let (effective_strict, want_ltr) = ltr::eye_stream_ltr_mode(
+                strict_rate,
+                headset.media_is_udp().unwrap_or(false),
+                eye_w,
+                eye_h,
+            );
+            let slice_count = usize::from(stream.slices.clamp(1, 2));
+            let slice_size = if slice_count == 2 {
+                [eye_w, eye_h]
             } else {
-                Encoder::with_output(&config, move |frame| deliver(frame))
+                [eye_w * 2, eye_h]
             };
-            encoder = match created {
-                Ok(e) => {
+            let slice_bitrate = bitrate / slice_count as u64;
+            let config = eye_encoder_config(
+                slice_size,
+                stream.fps,
+                stream.full_range,
+                slice_bitrate,
+                effective_strict,
+            );
+            time_line = TimeLine::new(stream.fps);
+            let mut created = Vec::with_capacity(slice_count);
+            let mut err = None;
+            for slice in 0..slice_count {
+                let deliver = Arc::clone(&output);
+                let slice_u8 = slice as u8;
+                let res = if want_ltr {
+                    Encoder::with_ltr_output(&config, move |frame| deliver(slice_u8, frame))
+                } else {
+                    Encoder::with_output(&config, move |frame| deliver(slice_u8, frame))
+                };
+                match res {
+                    Ok(e) => created.push(Arc::new(e)),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            encoder = match err {
+                None => {
                     let mut flags = Vec::new();
                     if foveation.is_some() {
                         flags.push("foveated");
                     }
-                    if e.ltr_enabled() {
+                    if slice_count > 1 {
+                        flags.push("2 slices");
+                    }
+                    if created.iter().all(|e| e.ltr_enabled()) {
                         flags.push("LTR");
                     }
-                    let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
-                    info!("Encoder: HEVC {}x{} at {} Hz{suffix}", config.width, config.height, config.fps);
+                    let suffix = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", flags.join(", "))
+                    };
+                    info!(
+                        "Encoder: HEVC {}x{}x{slice_count} at {} Hz{suffix}",
+                        config.width, config.height, config.fps
+                    );
                     pacer.set_fps(stream.fps);
-                    Some((Arc::new(e), stream.clone(), foveation))
+                    Some((created, stream.clone(), foveation))
                 }
-                Err(e) => {
+                Some(e) => {
                     error!("Encoder: {e}");
                     thread::sleep(Duration::from_secs(1));
                     None
@@ -1612,7 +1732,7 @@ fn frame_loop(
             };
             shared.force_idr.store(true, Ordering::Relaxed);
         }
-        let Some((enc, _, foveation)) = &encoder else {
+        let Some((encs, _, foveation)) = &encoder else {
             give_back(&game_frame);
             continue;
         };
@@ -1698,13 +1818,21 @@ fn frame_loop(
             continue;
         }
         let sample_id = if repeat { sample + repeats + 1 } else { sample };
-        if enc.in_flight() >= MAX_IN_FLIGHT {
+        let slice_count = encs.len();
+        if encs.iter().any(|enc| enc.in_flight() >= MAX_IN_FLIGHT) {
             give_back(&game_frame);
             busy += 1;
             retry_later();
             continue;
         }
-        let Some(buffer) = enc.pixel_buffer() else {
+        let mut buffers = Vec::with_capacity(slice_count);
+        for enc in encs {
+            let Some(buffer) = enc.pixel_buffer() else {
+                break;
+            };
+            buffers.push(buffer);
+        }
+        if buffers.len() != slice_count {
             give_back(&game_frame);
             no_buffer += 1;
             retry_later();
@@ -1736,11 +1864,27 @@ fn frame_loop(
             c.set_running(!game.connected && game_frame.is_none() && !shared.layer.active.load(Ordering::Relaxed));
         }
         game.skybox.sync(&game.swapchains, &mut renderer);
-        let drawn = match &game_frame {
+
+        // Prepare shared render inputs before slicing so slice 0 can enter VideoToolbox while
+        // the Metal GPU draws slice 1.
+        enum RenderPlan<'a> {
+            Game {
+                left: &'a PixelBuffer,
+                right: &'a PixelBuffer,
+                params: ComposeParams,
+                number: u64,
+            },
+            Skybox(Params),
+            Scene(Params),
+        }
+        let render_plan = match &game_frame {
             Some(frame) => {
                 game.skybox.on_game_frame();
-                let images = (game.swapchains.image(&frame.views[0]), game.swapchains.image(&frame.views[1]));
-                let result = match images {
+                let images = (
+                    game.swapchains.image(&frame.views[0]),
+                    game.swapchains.image(&frame.views[1]),
+                );
+                match images {
                     (Some(left), Some(right)) => {
                         watch_eyes(&mut game.eye_watch, game.program.as_deref(), &game.name, frame, left, right);
                         mac_capture.on_game_eye(left, frame.views[0].rect);
@@ -1758,16 +1902,19 @@ fn frame_loop(
                             params.src_rect[e] = [r[0] as f32 / w, r[1] as f32 / h, r[2] as f32 / w, r[3] as f32 / h];
                         }
                         params.set_foveation(foveation.as_ref());
-                        renderer.compose(&buffer, left, right, &params).map(|()| true)
+                        Some(RenderPlan::Game {
+                            left,
+                            right,
+                            params,
+                            number: frame.number,
+                        })
                     }
                     _ => {
+                        link.frame_consumed(frame.number);
                         missing += 1;
-                        Ok(false)
+                        None
                     }
-                };
-                // compose() waited for the GPU, so the game may draw into these images again
-                link.frame_consumed(frame.number);
-                result
+                }
             }
             None => {
                 let mut params = Params {
@@ -1789,7 +1936,7 @@ fn frame_loop(
                     params.head_p = [p.x, p.y, p.z, 0.0];
                 }
                 if game.connected && renderer.has_skybox() {
-                    game.skybox.draw(&mut renderer, &buffer, &params, stream.full_range)
+                    Some(RenderPlan::Skybox(params))
                 } else {
                 let mut right_ray = None;
                 // cranvr's Quest app draws the controllers itself while it shows the layer
@@ -1840,52 +1987,13 @@ fn frame_loop(
                         }
                     }
                 }
-                renderer.render(&buffer, &params).map(|()| true)
+                Some(RenderPlan::Scene(params))
                 }
             }
         };
-        match drawn {
-            Ok(true) => {
-                if game_frame.is_none() {
-                    mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range);
-                }
-                if let Some(line) = gpu_health.drew(renderer.last_wall_s * 1000.0, renderer.last_gpu_s * 1000.0, Instant::now()) {
-                    warn!("{line}");
-                }
-            }
-            Ok(false) => continue,
-            Err(RenderError::Setup(e)) => {
-                error!("Render: {e}");
-                continue;
-            }
-            Err(RenderError::Gpu(e)) => {
-                let (verdict, line) = gpu_health.failed(&e, Instant::now());
-                if let Some(line) = line {
-                    error!("{line}");
-                }
-                match verdict {
-                    gpu_health::Verdict::Continue => {}
-                    gpu_health::Verdict::NewQueues => {
-                        warn!("Render: macOS ignores the GPU work of this host; the host tries new command queues");
-                        if let Err(e) = renderer.renew_queues() {
-                            end_for_gpu(&format!("no new command queue: {e}"));
-                        }
-                        // A desktop copy may have failed while macOS ignored the host: the next
-                        // frame copies the newest capture again
-                        desktop_seq = 0;
-                    }
-                    gpu_health::Verdict::Exit(reason) => end_for_gpu(&reason),
-                }
-                continue;
-            }
-        }
-        gpu_ms += gpu_start.elapsed().as_secs_f64() * 1000.0;
-        gpu_exec_ms += renderer.last_gpu_s * 1000.0;
-        repeats = if repeat { repeats + 1 } else { 0 };
-        last_sample = sample;
-        if game_frame.is_none() {
-            pacer.spend();
-        }
+        let Some(render_plan) = render_plan else {
+            continue;
+        };
 
         // Once a second the bitrate's control reads what the headset reported. A new session with the
         // same stream keeps the encoder and starts the control again.
@@ -1915,18 +2023,9 @@ fn frame_loop(
             }
         }
         let idr = shared.force_idr.swap(false, Ordering::Relaxed);
-        let ltr_refresh = !idr && enc.ltr_enabled() && shared.force_ltr_refresh.swap(false, Ordering::Relaxed);
-        let acknowledged_ltr_tokens = if enc.ltr_enabled() { headset.take_ltr_acks() } else { Vec::new() };
-        let job = EncodeJob {
-            encoder: Arc::clone(enc),
-            buffer,
-            presentation: time_line.at(Instant::now()),
-            sample: sample_id,
-            idr,
-            ltr_refresh,
-            acknowledged_ltr_tokens,
-            bitrate: new_bitrate.take(),
-        };
+        let ltr_enabled = encs.iter().all(|e| e.ltr_enabled());
+        let ltr_refresh =
+            !idr && ltr_enabled && shared.force_ltr_refresh.swap(false, Ordering::Relaxed);
         let eye_poses = if headset.wants_eye_poses() {
             match game_frame.as_ref().and_then(|frame| Some([frame.views[0].pose?, frame.views[1].pose?])) {
                 Some(poses) => poses,
@@ -1938,26 +2037,155 @@ fn frame_loop(
         } else {
             Default::default()
         };
-        FrameNote::push(&notes, FrameNote { sample: sample_id, eye_poses, rect: [0, 0, eye_w * 2, eye_h], plan: planned });
-        match jobs.try_send(job) {
-            Ok(()) => {
-                headset.frame_submitted(sample_id);
-                count += 1;
-                tick_sent += 1;
-                game_count += game_frame.is_some() as u32;
-            }
-            Err(mpsc::TrySendError::Full(job)) => {
-                FrameNote::cancel(&notes, sample_id);
-                busy += 1;
-                if job.idr {
-                    shared.force_idr.store(true, Ordering::Relaxed);
-                } else if job.ltr_refresh {
-                    shared.force_ltr_refresh.store(true, Ordering::Relaxed);
+        let rects = if slice_count == 2 {
+            vec![[0, 0, eye_w, eye_h], [eye_w, 0, eye_w, eye_h]]
+        } else {
+            vec![[0, 0, eye_w * 2, eye_h]]
+        };
+        let wire_frame = (slice_count > 1).then(|| headset.next_frame_index());
+        let presentation = time_line.at(Instant::now());
+        let slice_bitrate = new_bitrate.take().map(|b| b / slice_count as u64);
+        FrameNote::push(
+            &notes,
+            FrameNote {
+                sample: sample_id,
+                eye_poses,
+                rects,
+                plan: planned,
+                wire_frame,
+                remaining: slice_count as u8,
+            },
+        );
+
+        let mut submitted_slices = 0usize;
+        let mut frame_gpu_s = 0.0f64;
+        let mut render_ok = true;
+        for (slice_idx, (enc, buffer)) in encs.iter().zip(buffers).enumerate() {
+            let drawn = match &render_plan {
+                RenderPlan::Game {
+                    left,
+                    right,
+                    params,
+                    ..
+                } => {
+                    let mut p = *params;
+                    p.eye_offset = slice_idx as u32;
+                    renderer.compose(&buffer, left, right, &p).map(|()| true)
                 }
-                new_bitrate = job.bitrate.or(new_bitrate);
+                RenderPlan::Skybox(params) => {
+                    let mut p = *params;
+                    p.eye_offset = slice_idx as u32;
+                    game.skybox
+                        .draw(&mut renderer, &buffer, &p, stream.full_range)
+                }
+                RenderPlan::Scene(params) => {
+                    let mut p = *params;
+                    p.eye_offset = slice_idx as u32;
+                    renderer.render(&buffer, &p).map(|()| true)
+                }
+            };
+            match drawn {
+                Ok(true) => {
+                    if slice_idx == 0 && game_frame.is_none() {
+                        mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range);
+                    }
+                    if let Some(line) = gpu_health.drew(
+                        renderer.last_wall_s * 1000.0,
+                        renderer.last_gpu_s * 1000.0,
+                        Instant::now(),
+                    ) {
+                        warn!("{line}");
+                    }
+                    frame_gpu_s += renderer.last_gpu_s;
+                }
+                Ok(false) => {
+                    render_ok = false;
+                    break;
+                }
+                Err(RenderError::Setup(e)) => {
+                    error!("Render: {e}");
+                    render_ok = false;
+                    break;
+                }
+                Err(RenderError::Gpu(e)) => {
+                    let (verdict, line) = gpu_health.failed(&e, Instant::now());
+                    if let Some(line) = line {
+                        error!("{line}");
+                    }
+                    match verdict {
+                        gpu_health::Verdict::Continue => {}
+                        gpu_health::Verdict::NewQueues => {
+                            warn!("Render: macOS ignores the GPU work of this host; the host tries new command queues");
+                            if let Err(e) = renderer.renew_queues() {
+                                end_for_gpu(&format!("no new command queue: {e}"));
+                            }
+                            // A desktop copy may have failed while macOS ignored the host: the next
+                            // frame copies the newest capture again
+                            desktop_seq = 0;
+                        }
+                        gpu_health::Verdict::Exit(reason) => end_for_gpu(&reason),
+                    }
+                    render_ok = false;
+                    break;
+                }
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => return,
+            let acknowledged_ltr_tokens = if ltr_enabled {
+                headset.take_ltr_acks_for(slice_idx)
+            } else {
+                Vec::new()
+            };
+            let job = EncodeJob {
+                encoder: Arc::clone(enc),
+                buffer,
+                presentation,
+                sample: sample_id,
+                idr,
+                ltr_refresh,
+                acknowledged_ltr_tokens,
+                bitrate: slice_bitrate,
+            };
+            match jobs[slice_idx].try_send(job) {
+                Ok(()) => submitted_slices += 1,
+                Err(mpsc::TrySendError::Full(job)) => {
+                    busy += 1;
+                    if job.idr {
+                        shared.force_idr.store(true, Ordering::Relaxed);
+                    } else if job.ltr_refresh {
+                        shared.force_ltr_refresh.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(b) = job.bitrate {
+                        new_bitrate = Some(b * slice_count as u64);
+                    }
+                    render_ok = false;
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+            }
         }
+        if let RenderPlan::Game { number, .. } = render_plan {
+            // compose() waited for the GPU on all slices, so the game may draw into these images again
+            link.frame_consumed(number);
+        }
+        if !render_ok || submitted_slices != slice_count {
+            if submitted_slices == 0 {
+                FrameNote::cancel(&notes, sample_id);
+            } else {
+                // Partial slice submission: request IDR on the next frame so both eye decoders resync
+                shared.force_idr.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
+        gpu_ms += gpu_start.elapsed().as_secs_f64() * 1000.0;
+        gpu_exec_ms += frame_gpu_s * 1000.0;
+        repeats = if repeat { repeats + 1 } else { 0 };
+        last_sample = sample;
+        if game_frame.is_none() {
+            pacer.spend();
+        }
+        headset.frame_submitted(sample_id);
+        count += 1;
+        tick_sent += 1;
+        game_count += game_frame.is_some() as u32;
 
         if since.elapsed() >= Duration::from_secs(5) {
             if capture.is_some() {

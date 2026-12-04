@@ -26,7 +26,7 @@ use crate::{
     hover,
     menu_place::{self, PlaceFrame, Placer},
     palm::{PalmFrame, PalmWatch},
-    hub::{hub, LinkState, Snapshot},
+    hub::{hub, LinkState, Snapshot, StreamFrames},
     panel_layout::{layers, Layout, PanelId},
     phone::{self, PhoneFrames},
     place, settings,
@@ -36,10 +36,9 @@ use crate::{
 use crate::tracking::FrameReader;
 use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
-use cranpose::DecodedFrames;
 use cranpose_xr::{
     local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, ButtonShape, FollowMode, FollowTarget,
-    FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel, SpatialRibbon, StreamedScene, SubspaceModifier,
+    FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel, SpatialRibbon, StereoStreamedScene, StreamedScene, SubspaceModifier,
     TrackedDimensions,
 };
 use cranvr_common::controls::Action as ControlAction;
@@ -493,7 +492,7 @@ fn run_fire(
 /// no passthrough. A headset that cannot show the room keeps the scene, because the app's own
 /// background is black.
 #[composable]
-fn Behind(backdrop: MutableState<Backdrop>, frames: MutableState<Option<DecodedFrames>>) {
+fn Behind(backdrop: MutableState<Backdrop>, frames: MutableState<Option<StreamFrames>>) {
     let environment = local_spatial_environment().current();
     let available = environment.is_some() && local_spatial_capabilities().current().is_passthrough_control_enabled();
     let room = backdrop.get().shows_room(available);
@@ -551,7 +550,7 @@ fn Phone() {
 
 /// The picture of the host: the left eye of each frame, fitted to the screen.
 #[composable]
-fn PhonePicture(frames: MutableState<Option<DecodedFrames>>) {
+fn PhonePicture(frames: MutableState<Option<StreamFrames>>) {
     Stream(frames);
 }
 
@@ -618,7 +617,7 @@ fn PhoneButtons(panels: MutableState<bool>) {
 #[derive(Clone, Copy)]
 struct Link {
     snapshot: MutableState<Snapshot>,
-    frames: MutableState<Option<DecodedFrames>>,
+    frames: MutableState<Option<StreamFrames>>,
     /// The game's loading screen and its message (see `game_screen.rs`)
     game_screen: MutableState<Option<GameScreen>>,
 }
@@ -651,7 +650,7 @@ fn link() -> Link {
         hub().reconnect_if_due();
         delay(POLL).await;
     });
-    let frames = rememberMutableStateOf(|| None::<DecodedFrames>);
+    let frames = rememberMutableStateOf(|| None::<StreamFrames>);
     LaunchedEffect((), async move |_| {
         let mut seen = None;
         loop {
@@ -839,10 +838,17 @@ fn held_hands(hold: &mut PanelHold, frame: &cranpose_xr::XrFrame, now: u64, menu
 /// The game's picture. The decoder outputs frames. The headset's compositor shows each one from
 /// the pose that the host rendered it for. It corrects the picture for the head's newer pose.
 #[composable]
-fn Stream(frames: MutableState<Option<DecodedFrames>>) {
-    if let Some(frames) = frames.get() {
-        let source = frames.clone();
-        StreamedScene(frames, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
+fn Stream(frames: MutableState<Option<StreamFrames>>) {
+    match frames.get() {
+        Some(StreamFrames::Combined(frames)) => {
+            let source = StreamFrames::Combined(frames.clone());
+            StreamedScene(frames, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
+        }
+        Some(StreamFrames::Stereo([left, right])) => {
+            let source = StreamFrames::Stereo([left.clone(), right.clone()]);
+            StereoStreamedScene(left, right, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
+        }
+        None => {}
     }
 }
 
