@@ -138,7 +138,7 @@ fn shape_of(id: &str) -> ChoiceShape {
     match id {
         "fps" => ChoiceShape::Arc,
         "mbps" => ChoiceShape::Gems,
-        "foveation_level" => ChoiceShape::Petals,
+        "foveation_level" | "headset_super_resolution" => ChoiceShape::Petals,
         "game_scale" => ChoiceShape::Cubes,
         "game_msaa_limit" => ChoiceShape::Stepper,
         _ => ChoiceShape::Keys,
@@ -515,6 +515,17 @@ const HEADSET_SETTINGS: &[Setting] = &[
             options: |_, _| vec![Opt::new("cyan", "Cyan"), Opt::new("amber", "Amber")],
             get: |s| s.headset_theme.clone().unwrap_or_default(),
             set: |s, _, v| s.headset_theme = Some(v.into()),
+        },
+    },
+    Setting {
+        id: "headset_super_resolution",
+        label: "Super resolution",
+        restarts: false,
+        hint: |_| "Upscales and sharpens the stream on the headset with Snapdragon Game Super Resolution in one GPU pass. Takes effect at once.",
+        kind: Kind::Choice {
+            options: |_, _| vec![Opt::new("off", "Off"), Opt::new("low", "Low"), Opt::new("medium", "Medium"), Opt::new("high", "High")],
+            get: |s| s.headset_super_resolution.clone().unwrap_or_default(),
+            set: |s, _, v| s.headset_super_resolution = Some(v.into()),
         },
     },
 ];
@@ -1073,7 +1084,12 @@ fn steamvr_install_item() -> Item {
 fn headset_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Headset".into() }];
     items.extend(HEADSET_SETTINGS.iter().map(|setting| setting.item(settings, model)));
-    if settings.headset_room.is_none() || settings.headset_volume.is_none() || settings.headset_interface.is_none() || settings.headset_theme.is_none() {
+    if settings.headset_room.is_none()
+        || settings.headset_volume.is_none()
+        || settings.headset_interface.is_none()
+        || settings.headset_theme.is_none()
+        || settings.headset_super_resolution.is_none()
+    {
         items.push(Item::Text { text: "The headset tells its own choice when it connects.".into(), tone: Tone::Muted });
     }
     Page { id: HEADSET.into(), title: "Headset".into(), short: "Headset".into(), listed: true, items }

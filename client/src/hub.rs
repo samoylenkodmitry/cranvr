@@ -8,7 +8,7 @@
 use crate::{
     audio,
     connection::Connection,
-    console::{Backdrop, Console, Interface, Menu, Room, View as ConsoleView, Volume},
+    console::{Backdrop, Console, Interface, Menu, Room, SuperResolutionLevel, View as ConsoleView, Volume},
     controls::{Fire, Runner},
     displays::displays,
     discovery::FoundHost,
@@ -18,7 +18,7 @@ use crate::{
 };
 use cranpose::{CropRect, DecodedFrames};
 use cranpose_xr::{
-    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, StreamStats, StreamedView, StreamedViews,
+    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, StreamStats, StreamedView, StreamedViews, SuperResolution,
 };
 use cranvr_common::controls::{Action as ControlAction, Control, Controls, Hand, MenuHand, ModelsInGame};
 use cranvr_common::foveation::{Foveation, FoveationConfig};
@@ -30,7 +30,7 @@ use cranvr_proto::{
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -453,6 +453,10 @@ pub struct Hub {
     /// True once this launch has connected (automatically or manually) or explicitly disconnected,
     /// preventing repeated automatic cable connects after user disconnect or a failed first attempt.
     auto_connected: AtomicBool,
+    /// Live on-headset SGSR super-resolution level (`SuperResolutionLevel as u8`), read lock-free in `views_of`.
+    super_resolution: AtomicU8,
+    /// Recommended native eye resolution `(w << 32) | h` reported by OpenXR, read lock-free in `views_of`.
+    native_eye: AtomicU64,
 }
 
 /// The game's screen, the connection that sent it and a count of its changes
@@ -532,6 +536,8 @@ impl Hub {
             game_screen: Mutex::new(GameScreenSlot::default()),
             show_desktop_pending: AtomicBool::new(false),
             auto_connected: AtomicBool::new(false),
+            super_resolution: AtomicU8::new(SuperResolutionLevel::default() as u8),
+            native_eye: AtomicU64::new(0),
         }
     }
 
@@ -707,6 +713,11 @@ impl Hub {
     /// Tells the hub what the headset is. Both are `None` outside a headset. Called on the UI
     /// thread when the app composes.
     pub fn attach(&self, properties: Option<HeadsetProperties>, haptics: Option<Haptics>) {
+        let packed_eye = properties.as_ref().map_or(0, |props| {
+            let [w, h] = props.eye_image_sizes[0].recommended;
+            (u64::from(w) << 32) | u64::from(h)
+        });
+        self.native_eye.store(packed_eye, Ordering::Relaxed);
         *self.headset.lock().unwrap() = properties.map(|properties| HeadsetInfo { properties, haptics });
     }
 
@@ -809,6 +820,10 @@ impl Hub {
             return StreamedViews { left: NO_VIEW, right: NO_VIEW, target_display_time: None };
         };
         let mut views = sent.views;
+        let level = SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed));
+        let packed = self.native_eye.load(Ordering::Relaxed);
+        let native_eye = (packed != 0).then_some([(packed >> 32) as u32, packed as u32]);
+        apply_super_resolution(&mut views, native_eye, level);
         // A phone's scene shows the newest frame, so it has no target. The connection reports the
         // phone's timing when the frame arrives (see `connection.rs`).
         if self.device() == Device::Phone {
@@ -878,12 +893,16 @@ impl Hub {
     /// headset's own: it goes to the Mac once for each connection. A choice of the Mac applies here
     /// and stays for the time without a link.
     fn take_choices(&self, id: u64, choices: crate::console::HeadsetChoices) {
-        let (room, volume, interface, theme) = {
+        let (room, volume, interface, theme, super_resolution) = {
             let console = self.console.lock().unwrap();
             let view = console.view();
-            (view.room, view.volume, view.interface, view.theme)
+            (view.room, view.volume, view.interface, view.theme, view.super_resolution)
         };
-        let untold = choices.room.is_none() || choices.volume.is_none() || choices.interface.is_none() || choices.theme.is_none();
+        let untold = choices.room.is_none()
+            || choices.volume.is_none()
+            || choices.interface.is_none()
+            || choices.theme.is_none()
+            || choices.super_resolution.is_none();
         if untold && self.told_choices.swap(id, Ordering::AcqRel) != id {
             use cranvr_common::menu::Request;
             if choices.room.is_none() {
@@ -898,6 +917,16 @@ impl Hub {
             if choices.theme.is_none() {
                 self.send_request(&Request::set("headset_theme", theme.key()));
             }
+            if choices.super_resolution.is_none() {
+                self.send_request(&Request::set("headset_super_resolution", super_resolution.key()));
+            }
+        }
+        // A launch that fixes the super-resolution level keeps it for A/B tests
+        if let Some(chosen) = choices.super_resolution.filter(|chosen| *chosen != super_resolution && !settings::super_resolution_fixed()) {
+            log::info!("the Mac sets super resolution to {}", chosen.key());
+            self.super_resolution.store(chosen as u8, Ordering::Relaxed);
+            self.console.lock().unwrap().set_super_resolution(chosen);
+            settings::remember_super_resolution(chosen);
         }
         // A launch that fixes the theme keeps it for the test
         if let Some(chosen) = choices.theme.filter(|chosen| *chosen != theme && !settings::theme_fixed()) {
@@ -1300,13 +1329,15 @@ impl Hub {
         if self.settings_loaded.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (room, volume) = (settings::room(), settings::volume());
+        let (room, volume, super_resolution) = (settings::room(), settings::volume(), settings::super_resolution());
+        self.super_resolution.store(super_resolution as u8, Ordering::Relaxed);
         {
             let mut console = self.console.lock().unwrap();
             console.set_room(room);
             console.set_volume(volume);
             console.set_interface(settings::interface());
             console.set_theme(settings::theme());
+            console.set_super_resolution(super_resolution);
             if let Some(controls) = settings::controls() {
                 console.set_controls(controls);
             }
@@ -1410,6 +1441,7 @@ const NO_VIEW: StreamedView = StreamedView {
     fov: FieldOfView { angle_left: 0.0, angle_right: 0.0, angle_up: 0.0, angle_down: 0.0 },
     rect: CropRect { x: 0, y: 0, width: 0, height: 0 },
     foveation: None,
+    super_resolution: None,
 };
 
 /// How the host's pictures lie in the decoded frame: the size of one eye's full view and, when the
@@ -1462,8 +1494,30 @@ pub fn streamed_views_for_slices(eye_poses: &[Pose; 2], fov: &[Fov; 2], layout: 
             eye_size_ratio: f.eye_size_ratio,
             mirrored: i == 1,
         }),
+        super_resolution: None,
     };
     StreamedViews { left: view(0), right: view(1), target_display_time: None }
+}
+
+/// Applies the live on-headset SGSR super-resolution setting to both eyes of a streamed frame.
+/// Targets at least the headset's recommended eye resolution when known so lower-resolution
+/// streams upscale directly into the native OpenXR swapchain in one GPU pass.
+pub fn apply_super_resolution(views: &mut StreamedViews, native_eye: Option<[u32; 2]>, level: SuperResolutionLevel) {
+    let Some(sharpness) = level.sharpness() else {
+        views.left.super_resolution = None;
+        views.right.super_resolution = None;
+        return;
+    };
+    for view in [&mut views.left, &mut views.right] {
+        let base = view.foveation.map_or((view.rect.width, view.rect.height), |f| f.full_size);
+        let output_size = match native_eye {
+            Some([nw, nh]) if nw > 0 && nh > 0 => (nw.max(base.0), nh.max(base.1)),
+            _ => base,
+        };
+        if output_size.0 > 0 && output_size.1 > 0 {
+            view.super_resolution = Some(SuperResolution::new(output_size).with_sharpness(sharpness));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1618,5 +1672,22 @@ mod tests {
         // A link that has the page gets it again only after a change
         assert!(!headset_page_due(3, true, false, Some(3)));
         assert!(headset_page_due(3, true, true, Some(3)));
+    }
+
+    #[test]
+    fn super_resolution_targets_native_eye_and_clears_when_off() {
+        let layout = StreamLayout::new([1344, 1408], None);
+        let mut views = streamed_views_for_slices(&poses(), &fov(), &layout, 2);
+
+        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Medium);
+        assert_eq!(views.left.super_resolution, Some(SuperResolution::new((2064, 2208)).with_sharpness(0.75)));
+        assert_eq!(views.right.super_resolution, Some(SuperResolution::new((2064, 2208)).with_sharpness(0.75)));
+
+        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::High);
+        assert_eq!(views.left.super_resolution, Some(SuperResolution::new((2064, 2208)).with_sharpness(1.0)));
+
+        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Off);
+        assert!(views.left.super_resolution.is_none());
+        assert!(views.right.super_resolution.is_none());
     }
 }

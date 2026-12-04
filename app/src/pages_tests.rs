@@ -545,7 +545,7 @@ fn the_headsets_room_volume_interface_and_theme_wait_for_the_headsets_own_choice
     let model = Model::default();
     let read = |settings: &Settings| serde_json::from_str::<Value>(&vr_menu(settings, &Model::default())).unwrap();
     // A Mac that never heard the headset's choice has none: the menu says null, and the page selects nothing
-    assert_eq!(read(&settings)["headset"], serde_json::json!({"room": null, "volume": null, "interface": null, "theme": null}));
+    assert_eq!(read(&settings)["headset"], serde_json::json!({"room": null, "volume": null, "interface": null, "theme": null, "super_resolution": null}));
     assert_eq!(page(&pages(&settings, &model), HEADSET).find("headset_room", None).and_then(Item::value), Some(""));
     assert_eq!(page(&pages(&settings, &model), HEADSET).find("headset_interface", None).and_then(Item::value), Some(""));
     // The headset tells its choice, and later the user changes it in either app
@@ -554,16 +554,24 @@ fn the_headsets_room_volume_interface_and_theme_wait_for_the_headsets_own_choice
     assert!(apply(&mut settings, &model, &Request::set("headset_interface", "3d")).changed);
     assert!(apply(&mut settings, &model, &Request::set("headset_interface", "flat")).changed);
     assert!(apply(&mut settings, &model, &Request::set("headset_theme", "amber")).changed);
-    assert_eq!(read(&settings)["headset"], serde_json::json!({"room": "scene", "volume": 200, "interface": "flat", "theme": "amber"}));
+    assert!(apply(&mut settings, &model, &Request::set("headset_super_resolution", "high")).changed);
+    assert_eq!(read(&settings)["headset"], serde_json::json!({"room": "scene", "volume": 200, "interface": "flat", "theme": "amber", "super_resolution": "high"}));
     assert!(apply(&mut settings, &model, &Request::set("headset_theme", "green")).refused.is_some());
+    assert!(apply(&mut settings, &model, &Request::set("headset_super_resolution", "ultra")).refused.is_some());
     assert!(apply(&mut settings, &model, &Request::set("headset_volume", "175")).refused.is_some());
     assert!(apply(&mut settings, &model, &Request::set("headset_interface", "round")).refused.is_some());
     // The values read back from the file
     let text = settings.file_text(None).unwrap();
     let back = Settings::read(&text).settings;
     assert_eq!(
-        (back.headset_room.as_deref(), back.headset_volume, back.headset_interface.as_deref(), back.headset_theme.as_deref()),
-        (Some("scene"), Some(200), Some("flat"), Some("amber"))
+        (
+            back.headset_room.as_deref(),
+            back.headset_volume,
+            back.headset_interface.as_deref(),
+            back.headset_theme.as_deref(),
+            back.headset_super_resolution.as_deref()
+        ),
+        (Some("scene"), Some(200), Some("flat"), Some("amber"), Some("high"))
     );
 }
 

@@ -70,6 +70,7 @@ pub struct HeadsetChoices {
     pub volume: Option<Volume>,
     pub interface: Option<Interface>,
     pub theme: Option<Theme>,
+    pub super_resolution: Option<SuperResolutionLevel>,
 }
 
 /// What the console shows: the app's pages and the host's state. The UI takes a copy of it many
@@ -133,6 +134,7 @@ impl Menu {
                 volume: v["headset"]["volume"].as_u64().and_then(|percent| Volume::from_key(&percent.to_string())),
                 interface: v["headset"]["interface"].as_str().and_then(Interface::from_key),
                 theme: v["headset"]["theme"].as_str().and_then(Theme::from_key),
+                super_resolution: v["headset"]["super_resolution"].as_str().and_then(SuperResolutionLevel::from_key),
             },
         })
     }
@@ -315,6 +317,52 @@ impl Theme {
     }
 }
 
+/// On-headset Snapdragon Game Super Resolution level applied in the streamed XR pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SuperResolutionLevel {
+    Off = 0,
+    Low = 1,
+    #[default]
+    Medium = 2,
+    High = 3,
+}
+
+impl SuperResolutionLevel {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.key() == key.trim())
+    }
+
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Off,
+            1 => Self::Low,
+            3 => Self::High,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn sharpness(self) -> Option<f32> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(0.5),
+            Self::Medium => Some(0.75),
+            Self::High => Some(1.0),
+        }
+    }
+}
+
 /// How loud the host's sound plays, as a multiple of the level that the host sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Volume {
@@ -487,6 +535,7 @@ pub struct View {
     pub volume: Volume,
     pub interface: Interface,
     pub theme: Theme,
+    pub super_resolution: SuperResolutionLevel,
     /// What the buttons do. The mapping that the Mac last sent, or the headset's copy of it while
     /// no link runs.
     pub controls: Controls,
@@ -517,6 +566,7 @@ pub struct Console {
     volume: Volume,
     interface: Interface,
     theme: Theme,
+    super_resolution: SuperResolutionLevel,
 }
 
 impl Console {
@@ -528,6 +578,7 @@ impl Console {
             volume: self.volume,
             interface: self.interface,
             theme: self.theme,
+            super_resolution: self.super_resolution,
             controls: self.controls,
             controls_editable: self.menu.is_some(),
         }
@@ -620,6 +671,10 @@ impl Console {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    pub fn set_super_resolution(&mut self, super_resolution: SuperResolutionLevel) {
+        self.super_resolution = super_resolution;
     }
 
     /// What decides the room behind the panels. `desktop_hides` is the host's hiding of the desktop
