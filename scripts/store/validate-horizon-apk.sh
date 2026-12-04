@@ -37,7 +37,11 @@ if [[ ! -x ${aapt2} ]]; then
 fi
 
 expected_pkg="dev.cranvr.client"
-(( phone )) && expected_pkg="dev.cranvr.client.phone"
+expected_label="cranvr"
+if (( phone )); then
+    expected_pkg="dev.cranvr.client.phone"
+    expected_label="cranvr phone"
+fi
 
 size_bytes=$(stat -f%z "${target}" 2>/dev/null || stat -c%s "${target}")
 max_bytes=$(( 1024 * 1024 * 1024 ))
@@ -49,6 +53,10 @@ fi
 badging=$("${aapt2}" dump badging "${target}")
 if ! grep -Fq "package: name='${expected_pkg}'" <<< "${badging}"; then
     print -u2 "FAIL: package name is not ${expected_pkg}"
+    exit 1
+fi
+if ! grep -Fq "application: label='${expected_label}'" <<< "${badging}"; then
+    print -u2 "FAIL: application label is not '${expected_label}' in aapt2 badging"
     exit 1
 fi
 vcode=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "${badging}" | head -1)

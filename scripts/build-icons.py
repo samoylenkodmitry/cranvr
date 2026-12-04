@@ -200,6 +200,18 @@ def render_transparent_padded(src: bytearray, sw: int, sh: int, size: int, art_f
     return out
 
 
+def render_background(size: int) -> bytearray:
+    out = bytearray(size * size * 4)
+    for y in range(size):
+        t = y / max(1, size - 1)
+        br = int(round(BG_TOP[0] * (1.0 - t) + BG_BOT[0] * t))
+        bg = int(round(BG_TOP[1] * (1.0 - t) + BG_BOT[1] * t))
+        bb = int(round(BG_TOP[2] * (1.0 - t) + BG_BOT[2] * t))
+        row_bytes = bytes((br, bg, bb, 255)) * size
+        out[y * size * 4 : (y + 1) * size * 4] = row_bytes
+    return out
+
+
 def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
     src_path = root / "assets" / "icon-1024.png"
@@ -209,10 +221,13 @@ def main() -> int:
     mac_1024 = render_framed(src, sw, sh, 1024, margin_frac=100.0 / 1024.0, art_frac=0.68, rounded=True)
     write_png_rgba(root / "assets" / "icon-macos-1024.png", 1024, 1024, mac_1024)
 
-    # 2. Android adaptive foreground (432x432, cat centered inside 64% safe zone)
+    # 2. Android adaptive background (full-bleed navy gradient drawable) and density-bucketed foregrounds
+    #    (108dp per bucket, cat centered inside the 60% safe zone)
     res = root / "client" / "android" / "app" / "src" / "main" / "res"
-    fg_432 = render_transparent_padded(src, sw, sh, 432, art_frac=0.60)
-    write_png_rgba(res / "drawable-nodpi" / "ic_launcher_foreground.png", 432, 432, fg_432)
+    write_png_rgba(res / "drawable-nodpi" / "ic_launcher_background.png", 432, 432, render_background(432))
+    for bucket, px in [("mdpi", 108), ("hdpi", 162), ("xhdpi", 216), ("xxhdpi", 324), ("xxxhdpi", 432)]:
+        fg = render_transparent_padded(src, sw, sh, px, art_frac=0.60)
+        write_png_rgba(res / f"mipmap-{bucket}" / "ic_launcher_foreground.png", px, px, fg)
 
     # 3. Android legacy mipmap launcher icons (full bleed dark backdrop for Quest & older launchers)
     for bucket, px in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]:
