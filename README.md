@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/8c58fbfc-4ba8-43ad-a4a8-9bc6d51156b0
 
 cranvr plays Windows VR games from Steam on a Meta Quest 3. The games run on an Apple Silicon Mac. The headset shows them as a stream over Wi-Fi or a USB cable. The headset can also show the Mac's displays as panels.
 
-Get the headset app on [SideQuest](https://sidequestvr.com/app/64888/cranvr) or the [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review). Get the Mac app from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases).
+Get the headset app on [SideQuest](https://sidequestvr.com/app/64888/cranvr) or the [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review). Install the Mac app with Homebrew (`brew install --cask samoylenkodmitry/cranvr/cranvr`) or from [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases).
 
 <p>
   <img src="docs/images/hand-menu.png" width="49%" alt="The hand menu in the headset">
@@ -24,7 +24,7 @@ Get the headset app on [SideQuest](https://sidequestvr.com/app/64888/cranvr) or 
 
 ## Install
 
-1. Download the newest `cranvr-*.dmg` from [Releases](https://github.com/samoylenkodmitry/cranvr/releases). Open it. Drag cranvr to Applications.
+1. Install the Mac app with Homebrew (`brew install --cask samoylenkodmitry/cranvr/cranvr`), or download the newest `cranvr-*.dmg` from [Releases](https://github.com/samoylenkodmitry/cranvr/releases), open it and drag cranvr to Applications.
 2. Install the headset app from [SideQuest](https://sidequestvr.com/app/64888/cranvr) or the [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (pending review). You can also download `cranvr-client-*.apk` from the same GitHub release and install it with `adb install`. Sideloading needs Developer Mode on the headset.
 3. Open cranvr on the Mac. macOS asks for Screen Recording, System Audio Recording and Accessibility. Allow all three. The game sound needs System Audio Recording. Accessibility lets a controller work as the Mac's mouse.
 

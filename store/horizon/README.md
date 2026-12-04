@@ -6,7 +6,7 @@ cranvr is free and open source (Apache-2.0 / MIT). Each platform ships through i
 |---|---|---|---|
 | **Meta Quest 3 / 3S / Pro** | [Meta Horizon Store](https://www.meta.com/experiences/quest/1152954940439977/) (Free) | `dev.cranvr.client` | `cranvr-client-horizon-VERSION.apk` (with `meta-entitlement`) |
 | **Meta Quest (Sideload / SideQuest)** | [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases) + [SideQuest](https://sidequestvr.com/app/64888/cranvr) (Free) | `dev.cranvr.client` | `cranvr-client-VERSION.apk` (no Meta SDK) |
-| **macOS (Apple Silicon)** | GitHub Releases notarized DMG (Free) | `dev.cranvr.cranvr` | `cranvr-VERSION.dmg` |
+| **macOS (Apple Silicon)** | [Homebrew Cask](https://github.com/samoylenkodmitry/homebrew-cranvr) + [GitHub Releases](https://github.com/samoylenkodmitry/cranvr/releases) notarized DMG (Free) | `dev.cranvr.cranvr` | `cranvr-VERSION.dmg` |
 | **Android phone / tablet** | Google Play (Free) | `dev.cranvr.client.phone` | `cranvr-phone-VERSION.aab` |
 
 > **Why not Mac App Store?** The Mac app requires private `CGVirtualDisplay` APIs, Accessibility (`CGEventPost`), Core Audio taps, and downloading the external Wine/DXMT/OpenComposite game support archive—none of which macOS App Sandbox allows. Every Mac release is signed with Developer ID and notarized by Apple automatically via `.github/workflows/release.yml`.

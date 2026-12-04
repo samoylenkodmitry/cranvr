@@ -21,6 +21,8 @@ The signatures come from the repository's secrets (Settings, Secrets and variabl
 | `CRANVR_KEYSTORE_BASE64` | The headset app's upload keystore (see below), in base64 |
 | `CRANVR_KEYSTORE_PASSWORD` | Its password, which is also the key's password |
 | `CRANVR_KEY_ALIAS` | The key's alias |
+| `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` | SSH deploy key with write access to `samoylenkodmitry/homebrew-cranvr` |
+| `CRANVR_META_APP_SECRET` | Meta Horizon App Secret for automatic `ovr-platform-util` uploads |
 
 Without the Apple secrets the Mac app gets an ad-hoc signature and no notarization. The release notes then tell the user to clear the quarantine flag. Without the keystore secrets the APK carries the runner's debug key, which differs on each run. The release notes then tell the user to uninstall the old app first.
 
@@ -55,9 +57,11 @@ The store needs the owner's Meta developer account. See [`store/horizon/README.m
 2. Make an upload key once and keep it safe. A lost key blocks every later update:
    `keytool -genkeypair -v -keystore cranvr-upload.jks -alias cranvr -keyalg RSA -keysize 4096 -validity 10000`
 3. Create the app in the Meta Horizon developer dashboard and save its numeric App ID as the repository variable `CRANVR_META_APP_ID`. Every `v*` tag release then builds both the sideload APK and the entitlement-checked Horizon Store APK (`cranvr-client-horizon-VERSION.apk` in the `cranvr-store-packages` artifact).
-4. To build and validate locally:
+4. To automate Meta Horizon Store uploads on every `v*` tag, add `CRANVR_META_APP_SECRET` in GitHub Actions secrets and set repository variable `CRANVR_META_RELEASE_CHANNEL` (`ALPHA` during testing, `LIVE` once the store approves the app). The `horizon` job runs `scripts/release/upload-horizon-store.sh` on `samarch1` after the GitHub Release publishes.
+5. SideQuest updates automatically on every GitHub Release through the repository `release` webhook (`https://sidequestvr.com/app/64888/cranvr`). The Homebrew tap (`samoylenkodmitry/homebrew-cranvr`) updates automatically in `publish` via `scripts/release/update-homebrew-cask.sh` when `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` is set.
+6. To build and validate locally:
    `CRANVR_KEYSTORE=/path/cranvr-upload.jks CRANVR_KEYSTORE_PASSWORD=... CRANVR_KEY_ALIAS=cranvr scripts/build-client.sh --horizon-store <META_APP_ID>`
    `scripts/store/validate-horizon-apk.sh --require-entitlement target/client/cranvr-client-horizon.apk`
-5. Upload `cranvr-client-horizon.apk` in the Meta Horizon developer dashboard (or via `ovr-platform-util`). Set the store privacy policy URL to [docs/privacy.md](privacy.md) on GitHub.
+7. Upload `cranvr-client-horizon.apk` in the Meta Horizon developer dashboard (or via `scripts/release/upload-horizon-store.sh`). Set the store privacy policy URL to [docs/privacy.md](privacy.md) on GitHub.
 
 The Mac app and the headset app of one release come from one commit. cranvr supports one protocol version. Both sides name the side to update when their protocol versions differ.

@@ -177,7 +177,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      HAS_TAP_KEY: ${{ secrets.CRANVR_HOMEBREW_TAP_DEPLOY_KEY != '' }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: cranvr-mac
@@ -194,7 +199,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           {
-            echo "- \`cranvr-$version.dmg\`: the Mac app. Open the disk image and drag cranvr to Applications."
+            echo "- \`cranvr-$version.dmg\`: the Mac app. Open the disk image and drag cranvr to Applications (or install with \`brew install --cask samoylenkodmitry/cranvr/cranvr\`)."
             echo "- \`cranvr-client-$version.apk\`: the headset app. Install it with \`adb install\` or from [SideQuest](https://sidequestvr.com/app/64888/cranvr)."
             echo
             echo "Stores:"
@@ -202,6 +207,7 @@ jobs:
             if [ -n "${CRANVR_META_APP_ID:-}" ]; then
               echo "- [Meta Horizon Store](https://www.meta.com/experiences/quest/$CRANVR_META_APP_ID/)"
             fi
+            echo "- Homebrew (macOS): \`brew install --cask samoylenkodmitry/cranvr/cranvr\`"
             echo
             echo "Both apps of a release come from one commit. Use them together."
             if [ "$MAC_SIGNED" != true ]; then
@@ -223,3 +229,46 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" artifacts/mac/* artifacts/headset/* --repo "$GITHUB_REPOSITORY" \
             --title "cranvr ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
+      - name: Update Homebrew tap
+        if: env.HAS_TAP_KEY == 'true'
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.CRANVR_HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$RUNNER_TEMP/homebrew-tap.key"
+          version="${GITHUB_REF_NAME#v}"
+          CRANVR_HOMEBREW_TAP_SSH_KEY="$RUNNER_TEMP/homebrew-tap.key" \
+            bash scripts/release/update-homebrew-cask.sh "$version" "artifacts/mac/cranvr-$version.dmg"
+      - name: Remove the Homebrew deploy key
+        if: always() && env.HAS_TAP_KEY == 'true'
+        run: rm -f "$RUNNER_TEMP/homebrew-tap.key"
+
+  horizon:
+    name: Meta Horizon Store
+    if: github.event_name == 'push'
+    needs: [publish]
+    runs-on: ["self-hosted", "Linux", "X64", "samarch1"]
+    timeout-minutes: 45
+    env:
+      HAS_HORIZON_CONFIG: ${{ vars.CRANVR_META_APP_ID != '' && secrets.CRANVR_META_APP_SECRET != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.HAS_HORIZON_CONFIG == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: env.HAS_HORIZON_CONFIG == 'true'
+        with:
+          name: cranvr-store-packages
+          path: store-dist
+      - name: Upload to Meta Horizon Store
+        if: env.HAS_HORIZON_CONFIG == 'true'
+        env:
+          CRANVR_META_APP_ID: ${{ vars.CRANVR_META_APP_ID }}
+          CRANVR_META_APP_SECRET: ${{ secrets.CRANVR_META_APP_SECRET }}
+          CRANVR_META_RELEASE_CHANNEL: ${{ vars.CRANVR_META_RELEASE_CHANNEL || 'ALPHA' }}
+          CRANVR_META_DRAFT: ${{ vars.CRANVR_META_DRAFT || 'false' }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/release/upload-horizon-store.sh \
+            "store-dist/cranvr-client-horizon-$version.apk" "$version"
