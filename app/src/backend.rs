@@ -168,6 +168,9 @@ pub struct Settings {
     /// On-headset Snapdragon Game Super Resolution level: "off", "low", "medium", or "high". None
     /// until the headset tells its own choice once.
     pub headset_super_resolution: Option<String>,
+    /// On-headset Application SpaceWarp (`XR_FB_space_warp`): "off" or "on". None until the
+    /// headset tells its own choice once.
+    pub headset_space_warp: Option<String>,
     /// A recording of what the headset shows takes the headset's microphone too. Off by default.
     pub recording_microphone: bool,
     /// Where recordings and screenshots capture from (Auto, Headset USB debugging, Headset Screen share, or Mac).
@@ -205,6 +208,7 @@ impl Default for Settings {
             headset_interface: None,
             headset_theme: None,
             headset_super_resolution: None,
+            headset_space_warp: None,
             recording_microphone: false,
             capture_source: CaptureSource::Auto,
             sync_headset_captures: false,
@@ -1327,7 +1331,7 @@ pub fn vr_menu(settings: &Settings, model: &Model) -> String {
     }
     let mut menu = serde_json::json!({
         // The headset applies these two itself, and it tells its own choice while they are null
-        "headset": {"room": settings.headset_room, "volume": settings.headset_volume, "interface": settings.headset_interface, "theme": settings.headset_theme, "super_resolution": settings.headset_super_resolution},
+        "headset": {"room": settings.headset_room, "volume": settings.headset_volume, "interface": settings.headset_interface, "theme": settings.headset_theme, "super_resolution": settings.headset_super_resolution, "space_warp": settings.headset_space_warp},
         "pages": pages,
         "controls": settings.controls,
     });

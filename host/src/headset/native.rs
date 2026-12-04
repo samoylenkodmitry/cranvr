@@ -1378,7 +1378,9 @@ impl InputState {
 struct Display {
     /// A display time that the client predicted, or 0 before the first report
     next: Nanos,
-    /// The time between two display times
+    /// The negotiated full-rate period from `StreamParams::refresh_hz`
+    nominal_period: Nanos,
+    /// The current time between two display frames (1x full rate or 2x under SpaceWarp)
     period: Nanos,
     /// The average time from the last packet of a frame to the end of its decode, in ns
     decode: f64,
@@ -1393,7 +1395,7 @@ const NETWORK_PERCENTILE: f64 = 0.9;
 
 impl Display {
     fn new(period: Nanos) -> Self {
-        Self { next: 0, period, decode: 0.0, network: VecDeque::with_capacity(NETWORK_WINDOW) }
+        Self { next: 0, nominal_period: period, period, decode: 0.0, network: VecDeque::with_capacity(NETWORK_WINDOW) }
     }
 
     fn note_network(&mut self, network: Nanos) {
@@ -1751,14 +1753,15 @@ impl Session {
             sent.iter().rev().find(|s| s.frame == t.frame).map(|s| s.sent)
         };
         let sent_on_client = sent.and_then(|s| self.client_time(s));
-        let nominal;
+        let gap = t.next_display_time.saturating_sub(t.display_time);
         {
             let mut display = self.display.lock().unwrap();
-            nominal = display.period;
+            let nominal = display.nominal_period;
             display.next = t.next_display_time;
-            // The client's own gap between display times replaces the nominal one when it is close
-            let gap = t.next_display_time.saturating_sub(t.display_time);
-            if gap > nominal * 4 / 5 && gap < nominal * 6 / 5 {
+            // Accept either full refresh cadence (1x) or Application SpaceWarp half cadence (2x)
+            let is_full = gap > nominal * 4 / 5 && gap < nominal * 6 / 5;
+            let is_half = gap > nominal * 8 / 5 && gap < nominal * 12 / 5;
+            if is_full || is_half {
                 display.period = gap;
             }
             let decode = t.decode_end.saturating_sub(t.received) as f64;
@@ -1791,12 +1794,18 @@ impl Session {
             window.network_max_ms = window.network_max_ms.max(network);
         }
         drop(stats);
-        self.lock.lock().unwrap().on_report(&Report {
-            sample: t.tracking_sample,
-            decode_end: t.decode_end,
-            picked: t.picked,
-            display_time: t.display_time,
-        });
+        {
+            let mut lock = self.lock.lock().unwrap();
+            if lock.on_pace_period(gap) {
+                info!("Native protocol: headset frame cadence switched to {:.1} Hz (period {:.2} ms)", 1e9 / gap as f64, gap as f64 / 1e6);
+            }
+            lock.on_report(&Report {
+                sample: t.tracking_sample,
+                decode_end: t.decode_end,
+                picked: t.picked,
+                display_time: t.display_time,
+            });
+        }
         self.game_horizon
             .lock()
             .unwrap()

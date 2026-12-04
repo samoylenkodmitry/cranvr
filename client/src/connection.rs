@@ -13,8 +13,8 @@
 
 use crate::{
     hub::{
-        streamed_views_for_slices, DecoderView, Device, HeadsetInfo, Hub, LinkState, MediaChoice, PhoneInfo, Sent, Snapshot, Stats,
-        StreamFrames, StreamInfo, StreamLayout,
+        streamed_views_for_slices, DecoderView, Device, DirectSurfaces, HeadsetInfo, Hub, LinkState, MediaChoice, PhoneInfo, Sent, Snapshot, Stats,
+        StreamFrames, StreamInfo, StreamLayout, StreamTarget,
     },
     phone, sizing, tracking,
     usb::{self, Aim, Path, UsbMac},
@@ -78,9 +78,10 @@ fn pulse_vibration(pulse: &cranvr_proto::message::Haptics) -> (Hand, Vibration) 
 /// The shortest vibration that the client plays. A host that asks for none means a click.
 const MIN_PULSE: Duration = Duration::from_millis(10);
 /// The pictures that the decoder keeps for the headset. The streamed scene queues three decoded
-/// frames. The frame shown last holds an image too. The decoder needs one to write. The
-/// scene's doc says at least 5. Cranpose's demo uses 6.
-const DECODER_DEPTH: usize = 6;
+/// frames, holds the last shown frame (also used as the previous frame for SpaceWarp), may hold
+/// one unpaired stereo eye while its sibling finishes, and the decoder needs headroom to write the
+/// next picture without stalling `AImageReader`.
+const DECODER_DEPTH: usize = 8;
 /// The highest refresh rate that the client sizes the eyes for. The host's default wish is 120 Hz.
 const SIZING_RATE: f32 = 120.0;
 
@@ -636,7 +637,9 @@ impl Shared<'_> {
 
     fn set_stream(&self, stream: &StreamParams) {
         *self.stream.lock().unwrap() = stream.clone();
-        self.period_ns.store((1e9 / f64::from(stream.refresh_hz.max(1.0))) as u64, Ordering::Relaxed);
+        let period_ns = (1e9 / f64::from(stream.refresh_hz.max(1.0))) as u64;
+        self.period_ns.store(period_ns, Ordering::Relaxed);
+        self.hub.set_stream_period_ns(period_ns);
     }
 }
 
@@ -997,8 +1000,12 @@ struct Decode<'s, 'a> {
     decoders: Vec<VideoDecoder>,
     /// Number of slices per frame the current decoder set was created for (1 or 2)
     slice_count: u8,
-    /// The frames of the decoder(s), as the hub holds them for the UI
-    frames: Option<StreamFrames>,
+    /// The stream target published on the hub for the UI
+    target: Option<StreamTarget>,
+    /// OpenXR direct surface(s) that the active decoders write into, or `None` in buffered mode
+    direct_surfaces: Option<DirectSurfaces>,
+    /// Whether the active decoders (or pending direct request) use zero-copy direct surface mode
+    direct_mode: bool,
     /// The epoch that the decoder was made for
     built_for: Option<u64>,
     /// How the pictures lie in the decoder's frames, for the stream that the decoder was made for
@@ -1026,7 +1033,9 @@ fn decode_loop(s: &Shared<'_>, units: &mpsc::Receiver<Received>) {
         s,
         decoders: Vec::new(),
         slice_count,
-        frames: None,
+        target: None,
+        direct_surfaces: None,
+        direct_mode: false,
         built_for: None,
         layout,
         last_pts_us: [0; 2],
@@ -1048,13 +1057,15 @@ fn decode_loop(s: &Shared<'_>, units: &mpsc::Receiver<Received>) {
 }
 
 impl Decode<'_, '_> {
-    /// Lets go of the decoder(s) and takes their frames from the headset's streamed scene.
+    /// Lets go of the decoder(s) and takes their target from the headset's streamed scene.
     fn release(&mut self) {
         self.decoders.clear();
         self.frame_meta.clear();
+        self.direct_surfaces = None;
+        self.direct_mode = false;
         *self.s.decoder_frames.lock().unwrap() = None;
-        if let Some(frames) = self.frames.take() {
-            self.s.hub.clear_stream(&frames);
+        if let Some(target) = self.target.take() {
+            self.s.hub.clear_stream(&target);
         }
     }
 
@@ -1062,32 +1073,130 @@ impl Decode<'_, '_> {
         *self.s.view.lock().unwrap() = view;
     }
 
-    /// Makes decoder(s) when the parameter sets are there. Makes new ones when they change. Only a
-    /// headset or a phone decodes: its streamed scene draws the decoder's frames.
+    /// Makes decoder(s) when the parameter sets are there. Makes new ones when they change or
+    /// when direct surface mode switches on or off (for example when SGSR or SpaceWarp toggles).
     fn sync_decoder(&mut self) {
         let s = self.s;
         let wanted = s.epoch.load(Ordering::Relaxed);
-        if self.built_for == Some(wanted) || self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return;
-        }
-        self.retry_at = None;
-        let stream = s.stream.lock().unwrap().clone();
-        self.slice_count = stream.slices.clamp(1, 2);
         if !s.device.is_live() {
-            self.built_for = Some(wanted);
-            self.set_view(DecoderView::NoHeadset);
+            if self.built_for != Some(wanted) {
+                self.built_for = Some(wanted);
+                self.set_view(DecoderView::NoHeadset);
+            }
             return;
         }
         if s.config.lock().unwrap().is_empty() {
             // The host sends the parameter sets before the first frame
             return;
         }
-        // The first decoder replaces none. The next one replaces the one that ran
-        self.release();
-        self.built_for = Some(wanted);
+        let stream = s.stream.lock().unwrap().clone();
+        let slice_count = stream.slices.clamp(1, 2);
         let layout = StreamLayout::new(stream.eye_size, stream.foveation);
-        let count = usize::from(self.slice_count);
+        let count = usize::from(slice_count);
         let [width, height] = if count == 2 { layout.eye_picture() } else { layout.frame() };
+        let want_direct = s.hub.wants_direct_surface(stream.foveation.is_some());
+
+        if want_direct {
+            let live_surfaces = s.hub.direct_surfaces((width, height), slice_count);
+            if self.built_for == Some(wanted)
+                && self.direct_mode
+                && self.slice_count == slice_count
+                && self.direct_surfaces.is_some()
+                && self.direct_surfaces == live_surfaces
+                && !self.decoders.is_empty()
+            {
+                return;
+            }
+            if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                return;
+            }
+            self.retry_at = None;
+            let Some(surfaces) = live_surfaces else {
+                // Stop writing into any previous surface immediately and ask the UI to create
+                // OpenXR surface swapchain(s) for `(width, height)` x `slice_count`.
+                if !self.decoders.is_empty() || !self.direct_mode {
+                    self.decoders.clear();
+                    self.frame_meta.clear();
+                    self.direct_surfaces = None;
+                    *s.decoder_frames.lock().unwrap() = None;
+                }
+                let pending = StreamTarget::Direct { size: (width, height), slices: slice_count, frames: None };
+                if self.target.as_ref() != Some(&pending) {
+                    s.hub.set_stream(pending.clone());
+                    self.target = Some(pending);
+                }
+                self.direct_mode = true;
+                self.slice_count = slice_count;
+                self.layout = layout;
+                self.built_for = None;
+                return;
+            };
+            self.decoders.clear();
+            self.frame_meta.clear();
+            *s.decoder_frames.lock().unwrap() = None;
+            let outputs: Vec<DecoderOutput> = match &surfaces {
+                DirectSurfaces::Combined(surface) => vec![DecoderOutput::Surface(surface.clone())],
+                DirectSurfaces::Stereo([left, right]) => {
+                    vec![DecoderOutput::Surface(left.clone()), DecoderOutput::Surface(right.clone())]
+                }
+            };
+            let mut decoders = Vec::with_capacity(outputs.len());
+            let mut failed = None;
+            for output in outputs {
+                let config = DecoderConfig::new(video_codec(stream.codec), width, height, output);
+                match VideoDecoder::new(config) {
+                    Ok(decoder) => decoders.push(decoder),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            match failed {
+                None => {
+                    self.slice_count = slice_count;
+                    self.layout = layout;
+                    self.built_for = Some(wanted);
+                    self.direct_mode = true;
+                    self.direct_surfaces = Some(surfaces);
+                    log::info!("decoder started in direct surface mode for {width}x{height}x{count}");
+                    let frames = if count == 2 {
+                        StreamFrames::Stereo([decoders[0].frames(), decoders[1].frames()])
+                    } else {
+                        StreamFrames::Combined(decoders[0].frames())
+                    };
+                    *s.decoder_frames.lock().unwrap() = Some(frames.clone());
+                    self.decoders = decoders;
+                    s.set_all_waiting_key();
+                    s.request_key_frame(self.last_frame[0].unwrap_or(0));
+                    self.last_pts_us = [0; 2];
+                    self.last_frame = [None; 2];
+                    self.set_view(DecoderView::Running);
+                    let target = StreamTarget::Direct { size: (width, height), slices: slice_count, frames: Some(frames) };
+                    s.hub.set_stream(target.clone());
+                    self.target = Some(target);
+                }
+                Some(e) => {
+                    log::warn!("no direct decoder: {e}");
+                    self.set_view(DecoderView::Failed(e.to_string()));
+                    self.built_for = None;
+                    self.direct_surfaces = None;
+                    self.retry_at = Some(Instant::now() + RETRY_AFTER);
+                }
+            }
+            return;
+        }
+
+        if self.built_for == Some(wanted) && !self.direct_mode && !self.decoders.is_empty() {
+            return;
+        }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.retry_at = None;
+        self.release();
+        self.slice_count = slice_count;
+        self.built_for = Some(wanted);
         let mut decoders = Vec::with_capacity(count);
         let mut failed = None;
         for _ in 0..count {
@@ -1120,8 +1229,9 @@ impl Decode<'_, '_> {
                 self.last_pts_us = [0; 2];
                 self.last_frame = [None; 2];
                 self.set_view(DecoderView::Running);
-                s.hub.set_stream(frames.clone());
-                self.frames = Some(frames);
+                let target = StreamTarget::Buffered(frames);
+                s.hub.set_stream(target.clone());
+                self.target = Some(target);
             }
             Some(e) => {
                 log::warn!("no decoder: {e}");

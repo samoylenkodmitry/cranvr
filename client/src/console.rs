@@ -71,6 +71,7 @@ pub struct HeadsetChoices {
     pub interface: Option<Interface>,
     pub theme: Option<Theme>,
     pub super_resolution: Option<SuperResolutionLevel>,
+    pub space_warp: Option<SpaceWarpMode>,
 }
 
 /// What the console shows: the app's pages and the host's state. The UI takes a copy of it many
@@ -135,6 +136,7 @@ impl Menu {
                 interface: v["headset"]["interface"].as_str().and_then(Interface::from_key),
                 theme: v["headset"]["theme"].as_str().and_then(Theme::from_key),
                 super_resolution: v["headset"]["super_resolution"].as_str().and_then(SuperResolutionLevel::from_key),
+                space_warp: v["headset"]["space_warp"].as_str().and_then(SpaceWarpMode::from_key),
             },
         })
     }
@@ -363,6 +365,33 @@ impl SuperResolutionLevel {
     }
 }
 
+/// On-headset Application SpaceWarp (`XR_FB_space_warp`) mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpaceWarpMode {
+    #[default]
+    Off,
+    On,
+}
+
+impl SpaceWarpMode {
+    pub const ALL: [Self; 2] = [Self::Off, Self::On];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key.trim())
+    }
+
+    pub fn is_on(self) -> bool {
+        self == Self::On
+    }
+}
+
 /// How loud the host's sound plays, as a multiple of the level that the host sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Volume {
@@ -536,6 +565,7 @@ pub struct View {
     pub interface: Interface,
     pub theme: Theme,
     pub super_resolution: SuperResolutionLevel,
+    pub space_warp: SpaceWarpMode,
     /// What the buttons do. The mapping that the Mac last sent, or the headset's copy of it while
     /// no link runs.
     pub controls: Controls,
@@ -567,6 +597,7 @@ pub struct Console {
     interface: Interface,
     theme: Theme,
     super_resolution: SuperResolutionLevel,
+    space_warp: SpaceWarpMode,
 }
 
 impl Console {
@@ -579,6 +610,7 @@ impl Console {
             interface: self.interface,
             theme: self.theme,
             super_resolution: self.super_resolution,
+            space_warp: self.space_warp,
             controls: self.controls,
             controls_editable: self.menu.is_some(),
         }
@@ -675,6 +707,10 @@ impl Console {
 
     pub fn set_super_resolution(&mut self, super_resolution: SuperResolutionLevel) {
         self.super_resolution = super_resolution;
+    }
+
+    pub fn set_space_warp(&mut self, space_warp: SpaceWarpMode) {
+        self.space_warp = space_warp;
     }
 
     /// What decides the room behind the panels. `desktop_hides` is the host's hiding of the desktop
