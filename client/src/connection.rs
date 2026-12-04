@@ -55,6 +55,8 @@ const UNIT_TIMEOUT: Duration = Duration::from_millis(100);
 /// The client ends the session after five seconds without a packet from the host. The host sends
 /// a ping every 200 ms.
 const HOST_SILENCE: Duration = Duration::from_secs(5);
+/// An upkeep sleep that lasts longer than this means the OS paused our threads during sleep.
+const FREEZE_GAP: Duration = Duration::from_secs(1);
 /// Pings at the start of a session, until the clock estimate has a few exchanges, and after that.
 /// The host ends a session after five seconds without a packet.
 const FAST_PING: Duration = Duration::from_millis(50);
@@ -631,11 +633,19 @@ impl Shared<'_> {
     }
 }
 
-/// Runs a session until the link ends and returns the reason.
-fn session(hub: &'static Hub, id: u64, link: &Arc<ClientLink>, device: Device, hello_views: Views, stop: &AtomicBool) -> Error {
-    session_with_silence(hub, id, link, device, hello_views, stop, HOST_SILENCE)
+/// Timing and focus hooks for a running session.
+struct SessionConfig<'a> {
+    silence: Duration,
+    focus_now: &'a (dyn Fn() -> cranvr_proto::message::Focus + Sync),
 }
 
+/// Runs a session until the link ends and returns the reason.
+fn session(hub: &'static Hub, id: u64, link: &Arc<ClientLink>, device: Device, hello_views: Views, stop: &AtomicBool) -> Error {
+    let focus_now = move || if device.is_live() { crate::focus::current() } else { cranvr_proto::message::Focus::Focused };
+    session_with(hub, id, link, device, hello_views, stop, SessionConfig { silence: HOST_SILENCE, focus_now: &focus_now })
+}
+
+#[cfg(test)]
 fn session_with_silence(
     hub: &'static Hub,
     id: u64,
@@ -645,6 +655,19 @@ fn session_with_silence(
     stop: &AtomicBool,
     silence: Duration,
 ) -> Error {
+    session_with(hub, id, link, device, hello_views, stop, SessionConfig { silence, focus_now: &|| cranvr_proto::message::Focus::Focused })
+}
+
+fn session_with(
+    hub: &'static Hub,
+    id: u64,
+    link: &Arc<ClientLink>,
+    device: Device,
+    hello_views: Views,
+    stop: &AtomicBool,
+    config: SessionConfig<'_>,
+) -> Error {
+    let SessionConfig { silence, focus_now } = config;
     let stream = link.welcome.stream.clone();
     let layout = StreamLayout::new(stream.eye_size, stream.foveation);
     let picture = layout.frame();
@@ -732,9 +755,9 @@ fn session_with_silence(
             let tx = units_tx.clone();
             named("cranvr-udp").spawn_scoped(scope, move || drop(read_loop(shared, tx, true))).expect("the UDP thread");
         }
-        named("cranvr-upkeep").spawn_scoped(scope, move || upkeep(shared)).expect("the upkeep thread");
+        named("cranvr-upkeep").spawn_scoped(scope, move || upkeep(shared, focus_now)).expect("the upkeep thread");
         named("cranvr-tracking")
-            .spawn_scoped(scope, move || tracking::send_loop(link, &hub.feed, device.is_live(), refresh_hz, hello_views, &crate::focus::current, stop))
+            .spawn_scoped(scope, move || tracking::send_loop(link, &hub.feed, device.is_live(), refresh_hz, hello_views, focus_now, stop))
             .expect("the tracking thread");
         named("cranvr-decode").spawn_scoped(scope, move || decode_loop(shared, &units_rx)).expect("the decoder thread");
         named("cranvr-stats").spawn_scoped(scope, move || stats_loop(shared)).expect("the stats thread");
@@ -879,22 +902,41 @@ fn on_lost(s: &Shared<'_>, lost: &[LostUnit]) {
 }
 
 /// Pings the host and reports what the receiver lost, until the session ends.
-fn upkeep(s: &Shared<'_>) {
+fn upkeep(s: &Shared<'_>, focus_now: &dyn Fn() -> cranvr_proto::message::Focus) {
     let mut next_ping = Instant::now();
     let mut ping_id = 0u32;
     let mut last_report = Instant::now();
+    let mut last_tick = now_ns();
+    let mut was_hidden = false;
     let silence_ns = s.silence.as_nanos() as u64;
+    let freeze_gap_ns = FREEZE_GAP.as_nanos() as u64;
     while !s.stopped() {
-        if now_ns().saturating_sub(s.last_heard.load(Ordering::Relaxed)) > silence_ns {
-            log::warn!("no packet from the host for {:.1} s: the client closes the link", s.silence.as_secs_f32());
-            s.timed_out.store(true, Ordering::Relaxed);
-            s.stop.store(true, Ordering::Relaxed);
-            s.link.duplex.close();
-            return;
+        let now = now_ns();
+        let focus = focus_now();
+        let resumed_after_freeze = now.saturating_sub(last_tick) > freeze_gap_ns;
+        last_tick = now;
+        if focus == cranvr_proto::message::Focus::Hidden {
+            was_hidden = true;
+        } else {
+            if was_hidden || resumed_after_freeze {
+                was_hidden = false;
+                // Give the live link a fresh silence window and fast pings after wake from sleep or Hidden
+                s.last_heard.store(now, Ordering::Relaxed);
+                ping_id = 0;
+                next_ping = Instant::now();
+            }
+            if now.saturating_sub(s.last_heard.load(Ordering::Relaxed)) > silence_ns {
+                log::warn!("no packet from the host for {:.1} s: the client closes the link", s.silence.as_secs_f32());
+                s.timed_out.store(true, Ordering::Relaxed);
+                s.stop.store(true, Ordering::Relaxed);
+                s.link.duplex.close();
+                return;
+            }
         }
         if Instant::now() >= next_ping {
             s.link.duplex.send_datagram(&ClientDatagram::Ping(Ping { id: ping_id, sent: now_ns() })).ok();
-            next_ping += if ping_id < FAST_PINGS { FAST_PING } else { SLOW_PING };
+            let interval = if ping_id < FAST_PINGS { FAST_PING } else { SLOW_PING };
+            next_ping = Instant::now() + interval;
             ping_id += 1;
         }
         if last_report.elapsed() >= REPORT_EVERY {

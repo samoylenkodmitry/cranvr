@@ -615,6 +615,33 @@ fn a_second_headset_gets_busy_and_the_host_takes_the_next_one() {
 }
 
 #[test]
+fn a_hidden_headset_reconnecting_with_the_same_key_replaces_its_hidden_session() {
+    let port = free_port();
+    let (_headset, mut events) = start(config(port)).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let quest = identity();
+    let other = cranvr_proto::identity::Identity::from_seed([77; 32]);
+
+    let first = ClientLink::connect(addr, &caps("Quest"), &quest, None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    first.duplex.send_control(&ClientMsg::Focus(Focus::Hidden)).unwrap();
+    let Event::Focus(focus) = wait_for(&mut *events, |e| matches!(e, Event::Focus(_))) else { unreachable!() };
+    assert_eq!(focus, Focus::Hidden);
+
+    // A different headset still gets Busy while the hidden headset was heard recently
+    let stranger = ClientLink::connect(addr, &caps("Other"), &other, None, Duration::from_secs(10));
+    assert!(matches!(stranger, Err(cranvr_proto::Error::Rejected(RejectReason::Busy))), "{:?}", stranger.err());
+
+    // The same headset waking from sleep with a new socket replaces its hidden session cleanly
+    let resumed = ClientLink::connect(addr, &caps("Quest"), &quest, None, Duration::from_secs(10))
+        .expect("same headset reconnecting over a hidden session must not get Busy");
+    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    resumed.duplex.close();
+    first.duplex.close();
+}
+
+#[test]
 fn the_status_line_tells_the_app_who_is_paired_and_who_waits() {
     let dir = config_dir(1);
     // Nobody is paired and nobody waits

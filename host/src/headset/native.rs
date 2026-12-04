@@ -108,8 +108,11 @@ const PARITY_MIN: f32 = 0.05;
 const PARITY_MAX: f32 = 0.5;
 /// Tracking samples kept for `motion`. At 120 samples per second this is a second.
 const HISTORY: usize = 128;
-/// Without any packet from the client for this long the session ends.
+/// Without any packet from the client for this long the session ends while visible or focused.
 const SILENCE: Duration = Duration::from_secs(5);
+/// While the headset app is hidden (headset asleep or another app open), Horizon OS may pause its
+/// threads. Keep the paused zero-traffic session alive this long so waking resumes without a drop.
+const HIDDEN_SILENCE: Duration = Duration::from_secs(60);
 /// Pings per second at the start of a session, until the clock estimate has a few exchanges, and
 /// after that.
 const FAST_PING: Duration = Duration::from_millis(50);
@@ -122,6 +125,8 @@ const DISPLAY_MARGIN: Duration = Duration::from_millis(1);
 struct Shared {
     events: mpsc::Sender<Event>,
     session: Mutex<Option<Arc<Session>>>,
+    /// Notified when the active session clears its slot in `session`
+    session_ended: Condvar,
     /// The last decoder config. A new session gets it at once, because the encoder sends it only
     /// when it changes.
     decoder_config: Mutex<Option<Vec<u8>>>,
@@ -220,6 +225,27 @@ impl Shared {
     fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().clone()
     }
+
+    fn can_take_session(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
+        match self.session() {
+            None => true,
+            Some(existing) => existing.replaceable_by(incoming_key),
+        }
+    }
+
+    fn clear_replaceable_hidden(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
+        let Some(existing) = self.session() else {
+            return true;
+        };
+        if !existing.replaceable_by(incoming_key) {
+            return false;
+        }
+        info!("Native protocol: replacing a hidden headset session for the incoming connection");
+        existing.stop();
+        let guard = self.session.lock().unwrap();
+        let (guard, _) = self.session_ended.wait_timeout_while(guard, Duration::from_secs(2), |s| s.is_some()).unwrap();
+        guard.is_none()
+    }
 }
 
 struct Native {
@@ -293,7 +319,7 @@ pub fn start(config: Config) -> std::io::Result<(Arc<dyn Headset>, Box<dyn Event
     announce(&config);
     let (events, receiver) = mpsc::channel();
     let mac_capture = config.desktop.mac_capture.clone();
-    let shared = Arc::new(Shared { events, session: Mutex::new(None), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), screenshot: Mutex::new(Screenshot::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false), auto_sync: AtomicBool::new(false), mac_capture });
+    let shared = Arc::new(Shared { events, session: Mutex::new(None), session_ended: Condvar::new(), decoder_config: Mutex::new(None), starting: Mutex::new(()), asking: Asking::default(), handshakes: Handshakes::default(), wish: Mutex::new(Features::NONE), recording: Mutex::new(Recording::default()), screenshot: Mutex::new(Screenshot::default()), game_screen: Mutex::new(None), counters: AtomicBool::new(false), auto_sync: AtomicBool::new(false), mac_capture });
     {
         let shared = Arc::clone(&shared);
         let config = Arc::new(config);
@@ -605,7 +631,7 @@ fn serve(pending: Result<Pending, ProtoError>, config: &Config, shared: &Arc<Sha
         pending.reject(RejectReason::WiFiOnly);
         return;
     }
-    if shared.session().is_some() {
+    if !shared.can_take_session(&pending.client_key) {
         warn!("Native protocol: {name} at {} was refused: another headset is connected", pending.peer);
         pending.reject(RejectReason::Busy);
         return;
@@ -715,7 +741,7 @@ const APPROVAL_POLL: Duration = Duration::from_millis(100);
 fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: &str) {
     let _starting = shared.starting.lock().unwrap();
     // Another headset may have connected while this one waited for the user
-    if shared.session().is_some() {
+    if !shared.clear_replaceable_hidden(&pending.client_key) {
         warn!("Native protocol: {name} at {} was refused: another headset is connected", pending.peer);
         pending.reject(RejectReason::Busy);
         return;
@@ -734,8 +760,9 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
     } else {
         (MediaMode::Udp, DEFAULT_SHARD_LEN)
     };
-    let (peer, caps_views, cable, can_record, can_screen_capture, can_media_sync) = (
+    let (peer, client_key, caps_views, cable, can_record, can_screen_capture, can_media_sync) = (
         pending.peer,
+        pending.client_key,
         pending.caps.views,
         pending.caps.cable,
         pending.caps.microphone,
@@ -750,7 +777,7 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
         }
     };
     info!("Native protocol: {name} at {peer} connected, {} media, sealed", if link.duplex.has_udp() { "UDP" } else { "TCP" });
-    let mut session = Session::new(link, &stream, config.display_lock, cable);
+    let mut session = Session::new(link, client_key, &stream, config.display_lock, cable);
     session.microphone = can_record && config.microphone.is_some();
     session.screen_capture = can_screen_capture;
     session.media_sync = can_media_sync;
@@ -838,6 +865,7 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
     audio::detach(session);
     microphone::detach(session);
     *shared.session.lock().unwrap() = None;
+    shared.session_ended.notify_all();
     // No panel of a gone headset holds a hand back
     shared.emit(Event::Held([false; 2]));
     shared.emit(Event::TrackingOffer(Features::NONE));
@@ -851,10 +879,14 @@ fn ping_loop(session: &Session) {
         if *session.stopped.lock().unwrap() {
             return;
         }
-        if session.heard.lock().unwrap().elapsed() > SILENCE {
-            warn!("Native protocol: no packet from the headset for {} s, closing the link", SILENCE.as_secs());
+        let limit = session.silence_limit();
+        if session.silent_for() > limit {
+            warn!("Native protocol: no packet from the headset for {} s, closing the link", limit.as_secs());
             session.stop();
             return;
+        }
+        if session.fast_pings.swap(false, Ordering::Relaxed) {
+            id = 0;
         }
         let ping = Ping { id, sent: now_ns() };
         session.link.duplex.send_datagram(&HostDatagram::Ping(ping)).ok();
@@ -1430,6 +1462,8 @@ struct FocusState {
 /// The host's end of a connected client.
 struct Session {
     link: HostLink,
+    /// The authenticated public key of the connected headset
+    client_key: [u8; KEY_LEN],
     /// The client reaches the host over a USB cable: `adb reverse` or the headset's USB network
     cable: bool,
     clock: Mutex<ClockSync>,
@@ -1469,16 +1503,19 @@ struct Session {
     client_capture: crate::client_capture::ClientCaptureReceiver,
     next_frame: AtomicU32,
     heard: Mutex<Instant>,
+    /// Set when returning from `Focus::Hidden` so `ping_loop` runs fast pings to re-sync clocks
+    fast_pings: AtomicBool,
     stopped: Mutex<bool>,
     wake: Condvar,
 }
 
 impl Session {
-    fn new(link: HostLink, stream: &cranvr_proto::message::StreamParams, lock_on: bool, cable: bool) -> Self {
+    fn new(link: HostLink, client_key: [u8; KEY_LEN], stream: &cranvr_proto::message::StreamParams, lock_on: bool, cable: bool) -> Self {
         let period = (1e9 / stream.refresh_hz.max(1.0) as f64) as Nanos;
         let udp = link.duplex.has_udp();
         Self {
             link,
+            client_key,
             cable,
             clock: Mutex::new(ClockSync::new()),
             history: Mutex::new(History::default()),
@@ -1503,9 +1540,26 @@ impl Session {
             client_capture: crate::client_capture::ClientCaptureReceiver::default(),
             next_frame: AtomicU32::new(0),
             heard: Mutex::new(Instant::now()),
+            fast_pings: AtomicBool::new(false),
             stopped: Mutex::new(false),
             wake: Condvar::new(),
         }
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.focus.lock().unwrap().focus == Focus::Hidden
+    }
+
+    fn silent_for(&self) -> Duration {
+        self.heard.lock().unwrap().elapsed()
+    }
+
+    fn silence_limit(&self) -> Duration {
+        if self.is_hidden() { HIDDEN_SILENCE } else { SILENCE }
+    }
+
+    fn replaceable_by(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
+        self.is_hidden() && (self.client_key == *incoming_key || self.silent_for() > SILENCE)
     }
 
     /// The controllers' input came, with the hands that the app holds back from the game. The
@@ -1599,6 +1653,10 @@ impl Session {
             if let Some(displays) = self.displays.get() {
                 displays.request_key_frames();
             }
+        }
+        if before == Focus::Hidden && focus != Focus::Hidden {
+            self.fast_pings.store(true, Ordering::Relaxed);
+            self.wake.notify_all();
         }
         shared.emit(Event::Focus(focus));
     }

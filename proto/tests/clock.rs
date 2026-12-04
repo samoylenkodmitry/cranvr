@@ -117,6 +117,23 @@ fn impossible_exchanges_are_refused() {
 }
 
 #[test]
+fn a_clock_step_after_sleep_resets_the_estimate_immediately() {
+    let mut rng = Rng(42);
+    let mut sync = ClockSync::new();
+    let mut t = 10_000_000_000u64;
+    for _ in 0..32 {
+        Path { offset: 1_000_000_000, drift_ppm: 0.0, base: 2_000_000, jitter: 1_000_000 }.exchange(&mut sync, &mut rng, t, 0);
+        t += 100_000_000;
+    }
+    assert!((sync.estimate().unwrap().offset_ns - 1_000_000_000).abs() < 600_000);
+    // One device slept for 20 seconds while its monotonic clock paused, stepping the offset by 20 s
+    let stepped_offset = 21_000_000_000i64;
+    Path { offset: stepped_offset, drift_ppm: 0.0, base: 2_000_000, jitter: 1_000_000 }.exchange(&mut sync, &mut rng, t, 0);
+    let error = (sync.estimate().unwrap().offset_ns - stepped_offset).abs();
+    assert!(error < 1_500_000, "offset did not snap after clock step: error {error} ns");
+}
+
+#[test]
 fn the_local_clock_counts_up_from_one_second() {
     let a = now_ns();
     let b = now_ns();

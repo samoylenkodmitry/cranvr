@@ -727,7 +727,10 @@ pub fn send_loop(link: &ClientLink, feed: &Feed, tracked: bool, refresh_hz: f32,
                     crate::focus::describe(focus)
                 );
             }
-            link.duplex.send_control(&ClientMsg::Focus(focus)).ok();
+            if link.duplex.send_control(&ClientMsg::Focus(focus)).is_err() {
+                link.duplex.close();
+                return;
+            }
             sent_focus = focus;
         }
         for recenter in wake.recenters {

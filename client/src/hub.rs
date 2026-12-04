@@ -327,6 +327,8 @@ struct Wanted {
     media: MediaChoice,
     streamed: bool,
     failed_at: Option<Instant>,
+    /// The link dropped while the headset app was hidden, so reconnect runs immediately on return
+    paused_while_hidden: bool,
 }
 
 impl Wanted {
@@ -334,17 +336,32 @@ impl Wanted {
     fn give_up(&mut self) {
         self.streamed = false;
         self.failed_at = None;
+        self.paused_while_hidden = false;
     }
 
     /// Notes the link's state and says whether the client should connect again at `now`.
-    fn due(&mut self, state: &LinkState, now: Instant) -> bool {
+    /// While `Hidden`, reconnects wait until the headset returns to the app, then fire immediately.
+    fn due(&mut self, state: &LinkState, focus: Focus, now: Instant) -> bool {
         match state {
             LinkState::Streaming => {
                 self.streamed = true;
                 self.failed_at = None;
+                self.paused_while_hidden = false;
                 false
             }
-            LinkState::Failed(_) if self.streamed => now.duration_since(*self.failed_at.get_or_insert(now)) >= RECONNECT_AFTER,
+            LinkState::Failed(_) if self.streamed && focus == Focus::Hidden => {
+                self.paused_while_hidden = true;
+                self.failed_at = None;
+                false
+            }
+            LinkState::Failed(_) if self.streamed => {
+                if self.paused_while_hidden {
+                    self.paused_while_hidden = false;
+                    self.failed_at = None;
+                    return true;
+                }
+                now.duration_since(*self.failed_at.get_or_insert(now)) >= RECONNECT_AFTER
+            }
             LinkState::Failed(_) | LinkState::Idle | LinkState::Connecting | LinkState::Waiting { .. } => false,
         }
     }
@@ -557,7 +574,7 @@ impl Hub {
         let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.current.store(id, Ordering::Release);
         *self.snapshot.lock().unwrap() = Snapshot { state: LinkState::Connecting, ..Snapshot::idle() };
-        *self.wanted.lock().unwrap() = Some(Wanted { host: host.clone(), fingerprint, media, streamed, failed_at: None });
+        *self.wanted.lock().unwrap() = Some(Wanted { host: host.clone(), fingerprint, media, streamed, failed_at: None, paused_while_hidden: false });
         *self.connection.lock().unwrap() = Some(Connection::start(self, id, host, fingerprint, media));
     }
 
@@ -605,11 +622,12 @@ impl Hub {
     /// ended the connection. The UI calls it a few times a second.
     pub fn reconnect_if_due(&'static self) {
         let state = self.snapshot.lock().unwrap().state.clone();
+        let focus = if self.device().is_live() { crate::focus::current() } else { Focus::Focused };
         let again = {
             let mut wanted = self.wanted.lock().unwrap();
             wanted
                 .as_mut()
-                .and_then(|wanted| wanted.due(&state, Instant::now()).then(|| (wanted.host.clone(), wanted.fingerprint, wanted.media)))
+                .and_then(|wanted| wanted.due(&state, focus, Instant::now()).then(|| (wanted.host.clone(), wanted.fingerprint, wanted.media)))
         };
         if let Some((host, fingerprint, media)) = again {
             log::info!("the link ended: connecting to {host} again");
@@ -1468,18 +1486,31 @@ mod tests {
     fn a_link_that_streamed_connects_again_after_a_pause_and_one_that_never_did_does_not() {
         let start = Instant::now();
         let failed = LinkState::Failed("the link ended".into());
-        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None };
+        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None, paused_while_hidden: false };
         // Never streamed: the failure stays, as the panel shows why
-        assert!(!wanted.due(&LinkState::Connecting, start));
-        assert!(!wanted.due(&failed, start) && !wanted.due(&failed, start + Duration::from_secs(60)));
+        assert!(!wanted.due(&LinkState::Connecting, Focus::Focused, start));
+        assert!(!wanted.due(&failed, Focus::Focused, start) && !wanted.due(&failed, Focus::Focused, start + Duration::from_secs(60)));
         // Streaming, then the host restarts: wait for the pause, then connect again
-        assert!(!wanted.due(&LinkState::Streaming, start));
-        assert!(!wanted.due(&failed, start + Duration::from_secs(1)));
-        assert!(!wanted.due(&failed, start + Duration::from_secs(2) + Duration::from_millis(900)));
-        assert!(wanted.due(&failed, start + Duration::from_secs(3) + Duration::from_millis(100)));
+        assert!(!wanted.due(&LinkState::Streaming, Focus::Focused, start));
+        assert!(!wanted.due(&failed, Focus::Focused, start + Duration::from_secs(1)));
+        assert!(!wanted.due(&failed, Focus::Focused, start + Duration::from_secs(2) + Duration::from_millis(900)));
+        assert!(wanted.due(&failed, Focus::Focused, start + Duration::from_secs(3) + Duration::from_millis(100)));
         // The attempt fails again (the host is still down): the next try follows after a new pause.
         // The caller starts it with `streamed` kept, so the failed state does not end the retries.
         assert!(wanted.streamed);
+    }
+
+    #[test]
+    fn a_link_that_drops_while_hidden_waits_and_reconnects_immediately_on_return() {
+        let start = Instant::now();
+        let failed = LinkState::Failed("the link ended".into());
+        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None, paused_while_hidden: false };
+        assert!(!wanted.due(&LinkState::Streaming, Focus::Focused, start));
+        // While hidden (headset asleep or another app open), do not retry in the background
+        assert!(!wanted.due(&failed, Focus::Hidden, start + Duration::from_secs(1)));
+        assert!(!wanted.due(&failed, Focus::Hidden, start + Duration::from_secs(30)));
+        // As soon as focus returns, reconnect without waiting RECONNECT_AFTER
+        assert!(wanted.due(&failed, Focus::Focused, start + Duration::from_secs(30)));
     }
 
     // A cable that fell back to Wi-Fi meets the Mac's card for a new headset. A no from the Mac's
@@ -1488,22 +1519,22 @@ mod tests {
     fn a_refusal_ends_the_tries_of_a_link_that_streamed() {
         let start = Instant::now();
         let failed = LinkState::Failed("The Mac denied this headset. Press the Mac to ask again.".into());
-        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None };
-        assert!(!wanted.due(&LinkState::Streaming, start));
+        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None, paused_while_hidden: false };
+        assert!(!wanted.due(&LinkState::Streaming, Focus::Focused, start));
         wanted.give_up();
-        assert!(!wanted.due(&failed, start) && !wanted.due(&failed, start + Duration::from_secs(60)));
+        assert!(!wanted.due(&failed, Focus::Focused, start) && !wanted.due(&failed, Focus::Focused, start + Duration::from_secs(60)));
         // A new press starts a new connection, whose streaming makes retries count again
-        assert!(!wanted.due(&LinkState::Streaming, start));
-        assert!(!wanted.due(&failed, start));
-        assert!(wanted.due(&failed, start + Duration::from_secs(3)));
+        assert!(!wanted.due(&LinkState::Streaming, Focus::Focused, start));
+        assert!(!wanted.due(&failed, Focus::Focused, start));
+        assert!(wanted.due(&failed, Focus::Focused, start + Duration::from_secs(3)));
     }
 
     #[test]
     fn a_link_that_waits_for_the_mac_is_neither_streaming_nor_due_for_a_new_try() {
         let start = Instant::now();
-        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None };
+        let mut wanted = Wanted { host: "mac".into(), fingerprint: None, media: MediaChoice::Auto, streamed: false, failed_at: None, paused_while_hidden: false };
         let waiting = LinkState::Waiting { code: "123 456".into(), host: "Mac".into() };
-        assert!(!wanted.due(&waiting, start) && !wanted.due(&waiting, start + Duration::from_secs(60)));
+        assert!(!wanted.due(&waiting, Focus::Focused, start) && !wanted.due(&waiting, Focus::Focused, start + Duration::from_secs(60)));
         assert!(!wanted.streamed);
     }
 
