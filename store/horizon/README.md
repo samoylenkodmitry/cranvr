@@ -73,6 +73,14 @@ Generated assets in `store/horizon/assets/`:
 
 Store screenshots (5 images at `2560×1440`, 24-bit PNG) live in `store/horizon/assets/screenshots/`.
 
+Store trailer (`store/horizon/assets/trailer-1080p.mp4`, 1920×1080 60 fps H.264 High + 48 kHz stereo AAC, `faststart`) is assembled from live Quest 3 captures by:
+
+```zsh
+uv run --with pillow scripts/store/build-trailer.py \
+  --clips-dir /path/to/quest-clips \
+  --out store/horizon/assets/trailer-1080p.mp4
+```
+
 Copy listing metadata from [`listing-en-US.json`](listing-en-US.json) and complete the Data Use Checkup and IARC age rating using [`data-use-checkup.md`](data-use-checkup.md).
 
 ## 5. SideQuest listing (optional, 10 minutes)
