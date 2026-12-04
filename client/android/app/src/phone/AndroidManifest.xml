@@ -11,6 +11,7 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
+        android:label="${cranposeLabel}"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true">
         <!-- The Cranpose library declares this activity in full. The phone's picture has the
