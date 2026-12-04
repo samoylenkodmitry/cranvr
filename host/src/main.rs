@@ -22,6 +22,7 @@ mod hand_mask;
 mod headset;
 mod keyboard;
 mod logger;
+mod ltr;
 mod mac_capture;
 mod missed_edges;
 mod mp4_writer;
@@ -53,7 +54,7 @@ use cranvr_common::{
     inputs::{RIGHT_THUMBSTICK_CLICK_ID, RIGHT_THUMBSTICK_Y_ID, RIGHT_TRIGGER_VALUE_ID},
 };
 use cranvr_proto::{message::HostWishes, wire::Codec};
-use cranvr_vt::{EncodedFrame, Encoder, EncoderConfig, PixelBuffer};
+use cranvr_vt::{EncodeOptions, EncodedFrame, Encoder, EncoderConfig, PixelBuffer};
 use headset::{Device, Event, FrameSlice, Headset, OutFrame};
 use log::{error, info, warn};
 use pose::Pose;
@@ -82,6 +83,7 @@ struct Shared {
     latest_sample_ns: AtomicU64,
     views: Mutex<Views>,
     force_idr: AtomicBool,
+    force_ltr_refresh: AtomicBool,
     /// The app on the headset has no input focus (`Event::Focus`): the frame loop sends no pictures
     paused: AtomicBool,
     inputs: Mutex<Inputs>,
@@ -553,6 +555,7 @@ fn main() {
         latest_sample_ns: AtomicU64::new(0),
         views: Mutex::new(Views::default()),
         force_idr: AtomicBool::new(true),
+        force_ltr_refresh: AtomicBool::new(false),
         paused: AtomicBool::new(false),
         inputs: Mutex::new(Inputs::default()),
         layer,
@@ -634,6 +637,8 @@ fn main() {
                 }
                 status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable, "screen_capture": screen_capture, "media_sync": media_sync}));
                 *shared.stream.lock().unwrap() = Some(negotiated).filter(|n| n.codec == Codec::Hevc);
+                headset.reset_ltr();
+                shared.force_ltr_refresh.store(false, Ordering::Relaxed);
                 shared.force_idr.store(true, Ordering::Relaxed);
             }
             Event::Disconnected => {
@@ -773,13 +778,21 @@ fn main() {
                     game_predictor.reset();
                 } else {
                     // The headset's decoder may have dropped what came while the app was away
+                    headset.reset_ltr();
+                    shared.force_ltr_refresh.store(false, Ordering::Relaxed);
                     shared.force_idr.store(true, Ordering::Relaxed);
                 }
             }
             Event::Held(held) => tracking.set_held(held),
             Event::TrackingOffer(offered) => tracking.on_offer(offered),
             Event::Tracked(data) => tracking.on_tracked(data),
-            Event::RequestIdr => shared.force_idr.store(true, Ordering::Relaxed),
+            Event::RequestIdr => {
+                if headset.request_ltr_recovery() {
+                    shared.force_ltr_refresh.store(true, Ordering::Relaxed);
+                } else {
+                    shared.force_idr.store(true, Ordering::Relaxed);
+                }
+            }
             // The headset's new origin makes the old screen place wrong: put the screen in front
             // of the user again, as a click of the right thumbstick does
             Event::Recenter => {
@@ -844,6 +857,8 @@ struct EncodeJob {
     presentation: Duration,
     sample: u64,
     idr: bool,
+    ltr_refresh: bool,
+    acknowledged_ltr_tokens: Vec<i64>,
     bitrate: Option<u64>,
 }
 
@@ -856,7 +871,12 @@ fn encode_loop(jobs: mpsc::Receiver<EncodeJob>) {
         if let Some(b) = job.bitrate {
             job.encoder.set_bitrate(b);
         }
-        if let Err(e) = job.encoder.encode(&job.buffer, job.presentation, job.sample, job.idr) {
+        let options = EncodeOptions {
+            force_idr: job.idr,
+            force_ltr_refresh: job.ltr_refresh,
+            acknowledged_ltr_tokens: &job.acknowledged_ltr_tokens,
+        };
+        if let Err(e) = job.encoder.encode_with(&job.buffer, job.presentation, job.sample, options) {
             error!("Encode: {e}");
         }
     }
@@ -941,7 +961,7 @@ impl FrameNote {
 /// Hands an encoded frame of the eye stream to the queue of the send. A drop that leaves the frames
 /// after it without their reference asks the encoder for a key frame.
 fn queue_frame(queue: &SendQueue<EncodedFrame>, force_idr: &AtomicBool, frame: EncodedFrame) {
-    let key = frame.is_idr;
+    let key = frame.is_idr || frame.is_ltr_refresh;
     if queue.push(frame, key) == (Push::Dropped { wants_key: true }) {
         force_idr.store(true, Ordering::Relaxed);
     }
@@ -963,6 +983,8 @@ fn send_frames(queue: &SendQueue<EncodedFrame>, headset: &dyn Headset, notes: &M
             plan: note.plan,
             sample_ns: frame.timestamp_ns,
             idr: frame.is_idr,
+            ltr_refresh: frame.is_ltr_refresh,
+            ltr_token: frame.ltr_token,
             eye_poses: note.eye_poses,
             slices: vec![FrameSlice { rect: note.rect, data: frame.data }],
         });
@@ -1558,18 +1580,27 @@ fn frame_loop(
             info!("Eye stream: {} Mbps of the {mbps} Mbps set", bitrate / 1_000_000);
             new_bitrate = None;
             tick_at = Instant::now();
-            let config = eye_encoder_config([eye_w * 2, eye_h], stream.fps, stream.full_range, bitrate, strict_rate);
+            let (effective_strict, want_ltr) =
+                ltr::eye_stream_ltr_mode(strict_rate, headset.media_is_udp().unwrap_or(false), eye_w, eye_h);
+            let config = eye_encoder_config([eye_w * 2, eye_h], stream.fps, stream.full_range, bitrate, effective_strict);
             time_line = TimeLine::new(stream.fps);
             let deliver = Arc::clone(&output);
-            encoder = match Encoder::with_output(&config, move |frame| deliver(frame)) {
+            let created = if want_ltr {
+                Encoder::with_ltr_output(&config, move |frame| deliver(frame))
+            } else {
+                Encoder::with_output(&config, move |frame| deliver(frame))
+            };
+            encoder = match created {
                 Ok(e) => {
-                    info!(
-                        "Encoder: HEVC {}x{} at {} Hz{}",
-                        config.width,
-                        config.height,
-                        config.fps,
-                        if foveation.is_some() { " (foveated)" } else { "" }
-                    );
+                    let mut flags = Vec::new();
+                    if foveation.is_some() {
+                        flags.push("foveated");
+                    }
+                    if e.ltr_enabled() {
+                        flags.push("LTR");
+                    }
+                    let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
+                    info!("Encoder: HEVC {}x{} at {} Hz{suffix}", config.width, config.height, config.fps);
                     pacer.set_fps(stream.fps);
                     Some((Arc::new(e), stream.clone(), foveation))
                 }
@@ -1883,12 +1914,17 @@ fn frame_loop(
                 new_bitrate = Some(wanted);
             }
         }
+        let idr = shared.force_idr.swap(false, Ordering::Relaxed);
+        let ltr_refresh = !idr && enc.ltr_enabled() && shared.force_ltr_refresh.swap(false, Ordering::Relaxed);
+        let acknowledged_ltr_tokens = if enc.ltr_enabled() { headset.take_ltr_acks() } else { Vec::new() };
         let job = EncodeJob {
             encoder: Arc::clone(enc),
             buffer,
             presentation: time_line.at(Instant::now()),
             sample: sample_id,
-            idr: shared.force_idr.swap(false, Ordering::Relaxed),
+            idr,
+            ltr_refresh,
+            acknowledged_ltr_tokens,
             bitrate: new_bitrate.take(),
         };
         let eye_poses = if headset.wants_eye_poses() {
@@ -1915,6 +1951,8 @@ fn frame_loop(
                 busy += 1;
                 if job.idr {
                     shared.force_idr.store(true, Ordering::Relaxed);
+                } else if job.ltr_refresh {
+                    shared.force_ltr_refresh.store(true, Ordering::Relaxed);
                 }
                 new_bitrate = job.bitrate.or(new_bitrate);
             }

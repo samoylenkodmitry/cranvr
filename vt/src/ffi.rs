@@ -91,6 +91,7 @@ extern "C" {
     ) -> CFDictionaryRef;
     pub fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
     pub fn CFNumberCreate(allocator: CFAllocatorRef, kind: CFIndex, value: *const c_void) -> CFNumberRef;
+    pub fn CFNumberGetValue(number: CFNumberRef, kind: CFIndex, value_out: *mut c_void) -> u8;
     pub fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(array: CFArrayRef, index: CFIndex) -> *const c_void;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
@@ -185,6 +186,7 @@ extern "C" {
     pub fn CMSampleBufferGetDataBuffer(sample: CMSampleBufferRef) -> CMBlockBufferRef;
     pub fn CMSampleBufferGetFormatDescription(sample: CMSampleBufferRef) -> CMFormatDescriptionRef;
     pub fn CMSampleBufferGetSampleAttachmentsArray(sample: CMSampleBufferRef, create: u8) -> CFArrayRef;
+    pub fn CMGetAttachment(target: CFTypeRef, key: CFStringRef, attachment_mode_out: *mut u32) -> CFTypeRef;
     pub fn CMBlockBufferGetDataLength(block: CMBlockBufferRef) -> usize;
     pub fn CMBlockBufferCopyDataBytes(
         block: CMBlockBufferRef,
@@ -278,6 +280,10 @@ extern "C" {
     pub static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
     pub static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
     pub static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+    pub static kVTCompressionPropertyKey_EnableLTR: CFStringRef;
+    pub static kVTEncodeFrameOptionKey_AcknowledgedLTRTokens: CFStringRef;
+    pub static kVTEncodeFrameOptionKey_ForceLTRRefresh: CFStringRef;
+    pub static kVTSampleAttachmentKey_RequireLTRAcknowledgementToken: CFStringRef;
 
     pub fn VTCompressionSessionCreate(
         allocator: CFAllocatorRef,

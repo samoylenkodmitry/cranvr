@@ -105,6 +105,10 @@ pub struct OutFrame {
     /// The tracking sample that the frame was rendered for
     pub sample_ns: u64,
     pub idr: bool,
+    /// True when the frame is a VideoToolbox LTR refresh P-frame recovering from packet loss
+    pub ltr_refresh: bool,
+    /// VideoToolbox LTR acknowledgement token attached to this frame, if any
+    pub ltr_token: Option<i64>,
     /// The pose that each eye was rendered from. Only links that `wants_eye_poses` read them.
     pub eye_poses: [Pose; 2],
     pub slices: Vec<FrameSlice>,
@@ -239,6 +243,25 @@ pub trait Headset: Send + Sync {
     /// Whether the session runs over a USB cable, while a headset is connected. The bitrate's
     /// control starts lower over a network (`bitrate::start_for`).
     fn link_is_cable(&self) -> Option<bool>;
+
+    /// Whether the active session carries video over UDP (where packet loss can happen).
+    fn media_is_udp(&self) -> Option<bool> {
+        None
+    }
+
+    /// Drains newly confirmed VideoToolbox LTR tokens reported by the headset.
+    fn take_ltr_acks(&self) -> Vec<i64> {
+        Vec::new()
+    }
+
+    /// Decides whether a client keyframe request can recover via LTR refresh (`true`) or needs a
+    /// full IDR (`false`).
+    fn request_ltr_recovery(&self) -> bool {
+        false
+    }
+
+    /// Clears tracked LTR tokens when the decoder state resets (connect, resume, full IDR).
+    fn reset_ltr(&self) {}
 
     fn send_haptics(&self, haptic: Haptic);
 

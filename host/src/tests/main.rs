@@ -75,7 +75,15 @@ struct FakeEncoder {
 impl FakeEncoder {
     fn encode(&mut self, queue: &SendQueue<EncodedFrame>) {
         let is_idr = self.force_idr.swap(false, Ordering::Relaxed);
-        let frame = EncodedFrame { timestamp_ns: self.next, is_idr, config_nals: None, data: vec![0; 1000], encode_time: Duration::ZERO };
+        let frame = EncodedFrame {
+            timestamp_ns: self.next,
+            is_idr,
+            is_ltr_refresh: false,
+            ltr_token: None,
+            config_nals: None,
+            data: vec![0; 1000],
+            encode_time: Duration::ZERO,
+        };
         self.next += 1;
         queue_frame(queue, &self.force_idr, frame);
     }
