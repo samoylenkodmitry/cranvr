@@ -190,11 +190,18 @@ jobs:
         env:
           MAC_SIGNED: ${{ needs.mac.outputs.signed }}
           HEADSET_SIGNED: ${{ needs.headset.outputs.signed }}
+          CRANVR_META_APP_ID: ${{ vars.CRANVR_META_APP_ID }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           {
             echo "- \`cranvr-$version.dmg\`: the Mac app. Open the disk image and drag cranvr to Applications."
-            echo "- \`cranvr-client-$version.apk\`: the headset app. Install it with \`adb install\` or SideQuest."
+            echo "- \`cranvr-client-$version.apk\`: the headset app. Install it with \`adb install\` or from [SideQuest](https://sidequestvr.com/app/64888/cranvr)."
+            echo
+            echo "Stores:"
+            echo "- [SideQuest](https://sidequestvr.com/app/64888/cranvr)"
+            if [ -n "${CRANVR_META_APP_ID:-}" ]; then
+              echo "- [Meta Horizon Store](https://www.meta.com/experiences/quest/$CRANVR_META_APP_ID/)"
+            fi
             echo
             echo "Both apps of a release come from one commit. Use them together."
             if [ "$MAC_SIGNED" != true ]; then
