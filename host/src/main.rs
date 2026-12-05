@@ -706,8 +706,13 @@ fn main() {
                 game_was_connected = connected;
                 let horizon_s = if connected { headset.game_horizon_s(ns).unwrap_or(0.0) } else { 0.0 };
                 let display_time = if connected { headset.sample_display_time(ns).unwrap_or(ns) } else { ns };
+                // Under half-rate SpaceWarp, keep the head at the headset runtime's own smooth
+                // predicted_display_time: undamped +33 ms host extrapolation overshoots turns and
+                // reverses on stops, making SpaceWarp's frame-to-frame pose delta jump and snap
+                // backwards, while ATW/SpaceWarp already reprojects head rotation at scanout.
+                let head_horizon_s = if headset.is_half_rate() { 0.0 } else { horizon_s };
                 let head = connected
-                    .then(|| headset.motion(Device::Head, ns).map(|m| game_pose::GamePredictor::predict_head(&m, horizon_s)))
+                    .then(|| headset.motion(Device::Head, ns).map(|m| game_pose::GamePredictor::predict_head(&m, head_horizon_s)))
                     .flatten();
                 let mut mask = 0;
                 let mut predicted_controllers: [Option<(pose::DeviceMotion, Option<pose::DeviceMotion>)>; 2] = [None, None];
