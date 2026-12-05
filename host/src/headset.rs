@@ -168,6 +168,12 @@ pub trait Headset: Send + Sync {
     /// The time until the headset's display shows its next frame, when the link knows it.
     fn until_next_vsync(&self) -> Option<Duration>;
 
+    /// The headset's live measured display cadence period (`1x` at full rate or `2x` at half
+    /// cadence), when the link tracks the display clock.
+    fn display_period(&self) -> Option<Duration> {
+        None
+    }
+
     /// The pose of a device at a tracking sample.
     fn motion(&self, device: Device, sample_ns: u64) -> Option<DeviceMotion>;
 

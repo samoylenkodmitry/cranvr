@@ -75,15 +75,22 @@ const NEED_CAP_PERIODS: f64 = 2.5;
 /// `NEED_CAP_PERIODS`, plus one period of rounding to the grid. A next point further out means
 /// that the clock estimate jumped.
 const MAX_AHEAD_PERIODS: f64 = NEED_CAP_PERIODS + 2.0;
-/// The percentile of the lead and of the need
+/// The percentile of the lead and of the need for planned frames
 const PERCENTILE: f64 = 0.9;
+/// The percentile of compositor lead for unplanned (game) frames. Ignores isolated 10-20%
+/// compositor spikes while adapting cleanly when sustained load raises lead across >= 25% of frames.
+const UNPLANNED_LEAD_PERCENTILE: f64 = 0.75;
 /// Frames that wait for their report. An older one is forgotten.
 const IN_FLIGHT: usize = 32;
 /// Consecutive unplanned frames delayed past an achievable earlier slot (with at least
 /// `UNWEDGE_HEADROOM_MS` before that slot's pick) before `point_for` drops one queued slot
 /// instead of staying permanently wedged one full period behind.
-const UNWEDGE_STREAK: u32 = 30;
-const UNWEDGE_HEADROOM_MS: f64 = 2.0;
+const UNWEDGE_STREAK: u32 = 12;
+const UNWEDGE_HEADROOM_MS: f64 = 1.5;
+/// Thresholds separating genuine link/decoder slowness from compositor lead or Mac slice jitter
+/// when blaming unplanned game frames in `counts.late` (the input to `bitrate::Control`).
+const HEALTHY_LINK_NETWORK_SHARE: f64 = 0.25;
+const HEALTHY_LINK_DECODE_SHARE: f64 = 0.75;
 
 /// What the planner decides for the next frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +109,10 @@ pub struct Report {
     pub decode_end: Nanos,
     pub picked: Nanos,
     pub display_time: Nanos,
+    /// Per-frame network transit (`received - last_sent`) on the headset's clock, when known.
+    pub network_ns: Option<Nanos>,
+    /// Per-frame decode duration (`decode_end - received`), when known.
+    pub decode_ns: Option<Nanos>,
 }
 
 /// How the frames fared since the last call of `take_stats`.
@@ -141,6 +152,8 @@ struct InFlight {
     sample: Nanos,
     target: Nanos,
     start: Nanos,
+    /// Predicted `decode_end` on the headset's clock when `target` was chosen (0 for planned frames).
+    expected_ready: Nanos,
     /// A plan started the frame. A frame without one (a game's frame) says nothing about the
     /// need of a planned frame or about the margin: it starts when the game finishes it.
     planned: bool,
@@ -184,12 +197,16 @@ fn push(window: &mut VecDeque<f64>, value: f64) {
 
 /// The value at `share` of the sorted samples, or `None` for no samples.
 fn percentile(window: &VecDeque<f64>, share: f64) -> Option<f64> {
-    if window.is_empty() {
+    let n = window.len().min(WINDOW);
+    if n == 0 {
         return None;
     }
-    let mut sorted: Vec<f64> = window.iter().copied().collect();
-    sorted.sort_by(f64::total_cmp);
-    let index = ((sorted.len() as f64 * share).ceil() as usize).clamp(1, sorted.len()) - 1;
+    let mut sorted = [0.0f64; WINDOW];
+    for (dst, &src) in sorted[..n].iter_mut().zip(window.iter()) {
+        *dst = src;
+    }
+    sorted[..n].sort_by(f64::total_cmp);
+    let index = ((n as f64 * share).ceil() as usize).clamp(1, n) - 1;
     Some(sorted[index])
 }
 
@@ -202,6 +219,27 @@ fn grid_at_or_after(origin: Nanos, period: f64, t: Nanos) -> Nanos {
     }
     let steps = ((t as f64 - origin as f64) / period).ceil();
     (origin as f64 + steps * period).max(0.0) as Nanos
+}
+
+/// Whether a late unplanned (game) frame should blame the link in `counts.late` (`bitrate::Control`).
+/// Frames that finished decoding by their predicted `expected_ready` missed only because the
+/// headset's compositor lead jumped; frames whose network and decode times were both well below
+/// one display period missed due to Mac-side slice stagger or pick jitter rather than link
+/// congestion. Genuine slow network or slow decode always blames the link.
+fn unplanned_link_late(report: &Report, expected_ready: Nanos, cap_period: f64) -> bool {
+    if expected_ready != 0 && report.decode_end <= expected_ready {
+        return false;
+    }
+    if cap_period >= 1.0 {
+        if let (Some(network_ns), Some(decode_ns)) = (report.network_ns, report.decode_ns) {
+            if (network_ns as f64) < cap_period * HEALTHY_LINK_NETWORK_SHARE
+                && (decode_ns as f64) < cap_period * HEALTHY_LINK_DECODE_SHARE
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl DisplayLock {
@@ -288,6 +326,12 @@ impl DisplayLock {
         self.origin.is_some()
     }
 
+    /// The headset's live measured display cadence period, in ns (`1x` at full rate or `2x` at
+    /// half cadence).
+    pub fn pace_period(&self) -> Nanos {
+        self.period.round().max(1.0) as Nanos
+    }
+
     #[cfg(test)]
     pub fn period(&self) -> Nanos {
         self.period as Nanos
@@ -303,14 +347,23 @@ impl DisplayLock {
         }
     }
 
-    /// The time from the pick to the display that the planner counts on, in ns
+    /// The time from the pick to the display that the planner counts on, in ns. Planned frames use
+    /// the 90th percentile so they start early enough for early picks.
     fn lead(&self) -> f64 {
         percentile(&self.lead, PERCENTILE).unwrap_or(2.0 * self.period)
     }
 
-    /// The planner's current estimate of compositor pick-to-display lead, in ns.
+    /// Pick-to-display lead for unplanned game frames, in ns. Uses the 75th percentile so
+    /// isolated 10-20% compositor spikes do not stamp steady game frames one full display period
+    /// late while still adapting when sustained load raises lead across a quarter of frames.
+    fn unplanned_lead(&self) -> f64 {
+        percentile(&self.lead, UNPLANNED_LEAD_PERCENTILE).unwrap_or(2.0 * self.period)
+    }
+
+    /// The planner's current estimate of compositor pick-to-display lead for unplanned game frames,
+    /// in ns.
     pub fn lead_ns(&self) -> Nanos {
-        self.lead() as Nanos
+        self.unplanned_lead() as Nanos
     }
 
     /// The next frame's start and target, given the time `now` on the headset's clock. `None`
@@ -374,7 +427,7 @@ impl DisplayLock {
     pub fn point_for(&mut self, ready: Nanos) -> Option<Nanos> {
         let origin = self.origin?;
         let period = self.period;
-        let lead = self.lead();
+        let lead = self.unplanned_lead();
         let earliest = grid_at_or_after(origin, period, ready + lead as Nanos);
         let next = self.last_target + period as Nanos;
         let target = if self.last_target != 0 && next > earliest {
@@ -420,16 +473,17 @@ impl DisplayLock {
         if self.in_flight.len() >= IN_FLIGHT {
             self.in_flight.pop_front();
         }
-        self.in_flight.push_back(InFlight { sample, target, start, planned: true });
+        self.in_flight.push_back(InFlight { sample, target, start, expected_ready: 0, planned: true });
     }
 
-    /// Notes a frame that no plan started, with the target that the host gave it. The headset's
-    /// report of it still teaches the lead and counts in the stats.
-    pub fn sent_unplanned(&mut self, sample: Nanos, target: Nanos) {
+    /// Notes a frame that no plan started, with the target and predicted `decode_end` (`expected_ready`)
+    /// that the host computed when sending it. The headset's report of it teaches the lead and
+    /// counts in the stats.
+    pub fn sent_unplanned(&mut self, sample: Nanos, target: Nanos, expected_ready: Nanos) {
         if self.in_flight.len() >= IN_FLIGHT {
             self.in_flight.pop_front();
         }
-        self.in_flight.push_back(InFlight { sample, target, start: 0, planned: false });
+        self.in_flight.push_back(InFlight { sample, target, start: 0, expected_ready, planned: false });
     }
 
     /// Notes what the headset did with a frame.
@@ -464,7 +518,9 @@ impl DisplayLock {
             }
         } else if points > 0.0 {
             self.stats.late += 1;
-            self.counts.late += 1;
+            if adapt || unplanned_link_late(report, frame.expected_ready, self.cap_period()) {
+                self.counts.late += 1;
+            }
             if adapt {
                 self.miss();
             }

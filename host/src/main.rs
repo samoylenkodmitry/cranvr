@@ -12,6 +12,7 @@ mod display_modes;
 mod eye_check;
 mod game_audio;
 mod game_eye;
+mod game_pace;
 mod game_pose;
 mod game_screen;
 mod gpu_health;
@@ -1312,6 +1313,7 @@ impl Game {
             GameEvent::Skybox(skybox) => self.skybox.set(skybox),
             GameEvent::Frame(frame) => {
                 self.delivered += 1;
+                self.last_frame = Some(Instant::now());
                 if let Some(old) = newest.replace(frame) {
                     link.frame_consumed(old.number);
                     *dropped += 1;
@@ -1522,6 +1524,8 @@ fn frame_loop(
     let mut repeats = 0u64;
     // The stream's rate replaces this when the encoder starts
     let mut pacer = pacer::Pacer::new(120.0).with_ready(headset.pacer_ready());
+    // Zero-hold burst gate locking game output to the headset's live display cadence
+    let mut game_pacer = game_pace::GamePacer::new(Duration::from_secs_f64(1.0 / 120.0));
     // The display lock's plan that the loop waits for, with the instant at which its start is due
     let mut pending_plan: Option<(headset::FramePlan, Instant)> = None;
     // The eye stream's bitrate follows the link, at most the user's setting (bitrate.rs). A new
@@ -1547,6 +1551,11 @@ fn frame_loop(
 
     loop {
         game.skybox.sync(&game.swapchains, &mut renderer);
+        if let Some(period) = headset.display_period() {
+            game_pacer.set_period(period);
+        } else if let Some((_, negotiated, _)) = &encoder {
+            game_pacer.set_period(Duration::from_secs_f64(1.0 / f64::from(negotiated.fps.max(1.0))));
+        }
         // While a game runs its frames set the pace. Otherwise the display lock plans the frame,
         // when the link has one: the frame starts at a time that makes it reach the headset's
         // display on its grid. Without a plan the headset's vsync sets the pace.
@@ -1587,7 +1596,12 @@ fn frame_loop(
                 while let Some(event) = next {
                     match event {
                         GameEvent::HeadPose => pose = true,
-                        event => game.apply(event, &mut game_frame, &link, &sizes, &mut dropped),
+                        event => {
+                            if matches!(event, GameEvent::Connected { .. } | GameEvent::Disconnected) {
+                                game_pacer.reset();
+                            }
+                            game.apply(event, &mut game_frame, &link, &sizes, &mut dropped);
+                        }
                     }
                     next = game_events.try_recv().ok();
                 }
@@ -1630,8 +1644,15 @@ fn frame_loop(
             Err(RecvTimeoutError::Disconnected) => thread::sleep(wait),
         }
         // A frame that began at the arrival of a pose started before its plan: its need counts from
-        // there
-        let planned = planned.map(|plan| headset::FramePlan { start: plan.start.saturating_sub(early.as_nanos() as u64), ..plan });
+        // there. A game frame is never a planned host-scene frame.
+        let planned = if game_frame.is_some() {
+            None
+        } else {
+            planned.map(|plan| headset::FramePlan {
+                start: plan.start.saturating_sub(early.as_nanos() as u64),
+                ..plan
+            })
+        };
         let give_back = |frame: &Option<GameFrame>| {
             if let Some(f) = frame {
                 link.frame_consumed(f.number);
@@ -1640,6 +1661,7 @@ fn frame_loop(
 
         let Some(stream) = shared.stream.lock().unwrap().clone() else {
             give_back(&game_frame);
+            game_pacer.reset();
             encoder = None;
             // Without a headset nobody sees the desktop. A running capture would make WindowServer
             // work on every change of the screen (issue #118): it ran from the host's start until
@@ -1745,6 +1767,12 @@ fn frame_loop(
                         config.width, config.height, config.fps
                     );
                     pacer.set_fps(stream.fps);
+                    game_pacer.set_period(
+                        headset
+                            .display_period()
+                            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(stream.fps.max(1.0)))),
+                    );
+                    game_pacer.reset();
                     Some((created, stream.clone(), foveation))
                 }
                 Some(e) => {
@@ -1810,10 +1838,12 @@ fn frame_loop(
             // running when the focus returns, so the loop does not draw its own scene for the frames
             // that the game still owes.
             game.last_frame = Some(Instant::now());
+            game_pacer.reset();
         }
         was_paused = paused;
         if paused {
             give_back(&game_frame);
+            game_pacer.reset();
             paused_frames += 1;
             if let Some(c) = &capture {
                 c.set_running(false);
@@ -1843,6 +1873,13 @@ fn frame_loop(
             retry_later();
             continue;
         }
+        // Drop excess game burst frames immediately before encode without stalling `frame_consumed`,
+        // keeping sustained output locked to the headset's real display cadence with 0 ms added hold.
+        if game_frame.is_some() && !game_pacer.ready() {
+            give_back(&game_frame);
+            dropped += 1;
+            continue;
+        }
         let sample_id = if repeat { sample + repeats + 1 } else { sample };
         let slice_count = encs.len();
         if encs.iter().any(|enc| enc.in_flight() >= MAX_IN_FLIGHT) {
@@ -1864,6 +1901,11 @@ fn frame_loop(
             retry_later();
             continue;
         };
+        // Spend the game cadence slot at admission (before GPU compose) so compose time cannot be
+        // clipped against CAP and distort the inter-frame budget.
+        if game_frame.is_some() {
+            game_pacer.spend();
+        }
         if let Some(plan) = &planned {
             // The time that the wait took beyond the plan's start
             headset.frame_started(plan.target, planned_at.elapsed().saturating_sub(plan.start_in));
