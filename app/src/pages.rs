@@ -528,17 +528,6 @@ const HEADSET_SETTINGS: &[Setting] = &[
             set: |s, _, v| s.headset_super_resolution = Some(v.into()),
         },
     },
-    Setting {
-        id: "headset_space_warp",
-        label: "SpaceWarp",
-        restarts: false,
-        hint: |_| "Runs the Mac at half frame rate while the headset fills in the display rate with Application SpaceWarp. Cuts Mac GPU load in half. Takes effect at once.",
-        kind: Kind::Choice {
-            options: |_, _| vec![Opt::new("off", "Off"), Opt::new("on", "On")],
-            get: |s| s.headset_space_warp.clone().unwrap_or_default(),
-            set: |s, _, v| s.headset_space_warp = Some(v.into()),
-        },
-    },
 ];
 
 /// Every setting of the app, of every page.
@@ -1106,7 +1095,6 @@ fn headset_page(settings: &Settings, model: &Model) -> Page {
         || settings.headset_interface.is_none()
         || settings.headset_theme.is_none()
         || settings.headset_super_resolution.is_none()
-        || settings.headset_space_warp.is_none()
     {
         items.push(Item::Text { text: "The headset tells its own choice when it connects.".into(), tone: Tone::Muted });
     }

@@ -18,8 +18,9 @@
 //!
 //! A line to the left of the pair shows Mac notes for 3 s ("Saved: NAME", errors, or blocked
 //! reasons), or a hover label ("Record" / "Stop recording" / "Screenshot") while a pointer rests on
-//! either gem with no active status note. During a game both gems hide unless a recording or
-//! screenshot capture is active, keeping zero gem layers and zero GPU work.
+//! either gem with no active status note. Both gems show in games too, as the hand menu ball does,
+//! and hide only while neither the left controller nor the left hand is tracked (or when
+//! `record_gem=false` forces them off for benchmarks).
 
 use crate::{
     console::Theme,
@@ -136,26 +137,21 @@ pub fn gem_state() -> Option<Recording> {
     hub().recording().or_else(|| hub().recording_lost().then(|| Recording { running: true, blocked: Some(LINK_LOST.into()), ..Default::default() }))
 }
 
-/// Whether the hand gems compose their 3D holograms and note panel. During a game they show only
-/// while a recording or screenshot capture is active so an idle game keeps zero gem layers, unless
-/// the `record_gem` launch extra explicitly forces them on or off.
-pub fn should_show(in_game: bool, active: bool, forced: Option<bool>) -> bool {
-    match forced {
-        Some(show) => show,
-        None => !in_game || active,
-    }
+/// Whether the hand gems compose their 3D holograms and note panel. They show both outside and
+/// inside games unless the `record_gem` launch extra explicitly forces them off.
+pub fn should_show(forced: Option<bool>) -> bool {
+    forced.unwrap_or(true)
 }
 
 /// The recorder and screenshoter gems and their shared line, on the left controller or the left
 /// hand while one is tracked.
 #[composable]
-pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
+pub fn RecordGem(state: HandState, theme: Theme) {
     if !local_spatial_capabilities().current().is_spatial_ui_enabled() {
         return;
     }
-    // A launch may force the gems on or off, for a measure of what they cost
-    let forced = launch::args().boolean("record_gem");
-    if forced == Some(false) {
+    // A launch may force the gems off, for a measure of what they cost
+    if !should_show(launch::args().boolean("record_gem")) {
         return;
     }
     let anchor = if launch::args().string("hand_anchor") == Some("view") {
@@ -233,9 +229,6 @@ pub fn RecordGem(state: HandState, theme: Theme, in_game: bool) {
             }
         }
     });
-    if !should_show(in_game, running || capturing, forced) {
-        return;
-    }
     let glass = hologram_ui::colors(theme).glass;
     let shot_idle = screenshot_idle_color(theme);
     key(anchor, move || {

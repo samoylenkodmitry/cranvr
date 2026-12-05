@@ -706,13 +706,8 @@ fn main() {
                 game_was_connected = connected;
                 let horizon_s = if connected { headset.game_horizon_s(ns).unwrap_or(0.0) } else { 0.0 };
                 let display_time = if connected { headset.sample_display_time(ns).unwrap_or(ns) } else { ns };
-                // Under half-rate SpaceWarp, keep the head at the headset runtime's own smooth
-                // predicted_display_time: undamped +33 ms host extrapolation overshoots turns and
-                // reverses on stops, making SpaceWarp's frame-to-frame pose delta jump and snap
-                // backwards, while ATW/SpaceWarp already reprojects head rotation at scanout.
-                let head_horizon_s = if headset.is_half_rate() { 0.0 } else { horizon_s };
                 let head = connected
-                    .then(|| headset.motion(Device::Head, ns).map(|m| game_pose::GamePredictor::predict_head(&m, head_horizon_s)))
+                    .then(|| headset.motion(Device::Head, ns).map(|m| game_pose::GamePredictor::predict_head(&m, horizon_s)))
                     .flatten();
                 let mut mask = 0;
                 let mut predicted_controllers: [Option<(pose::DeviceMotion, Option<pose::DeviceMotion>)>; 2] = [None, None];
@@ -1511,7 +1506,6 @@ fn frame_loop(
     let ceiling = mbps * 1_000_000;
     let mut control = bitrate::Control::new(ceiling, ceiling, 120.0);
     let mut bitrate = control.target();
-    let mut applied_bitrate = bitrate;
     let mut new_bitrate = None;
     let mut tick_at = Instant::now();
     // The frames handed to the encoder since the last tick
@@ -1679,8 +1673,7 @@ fn frame_loop(
             } else {
                 [eye_w * 2, eye_h]
             };
-            applied_bitrate = if headset.is_half_rate() { (bitrate / 2).max(1_000_000) } else { bitrate };
-            let slice_bitrate = applied_bitrate / slice_count as u64;
+            let slice_bitrate = bitrate / slice_count as u64;
             let config = eye_encoder_config(
                 slice_size,
                 stream.fps,
@@ -1769,8 +1762,7 @@ fn frame_loop(
         // The frame needs a number of its own, because the notes, the encoder and the headset's
         // reports find a frame by it. The number is the sample's time plus the count of repeats.
         // The pose lookup takes the sample for the nearest one.
-        let half_rate = headset.is_half_rate();
-        let repeat = (planned.is_some() || (game_frame.is_some() && !half_rate && headset.repeats_samples()))
+        let repeat = (planned.is_some() || (game_frame.is_some() && headset.repeats_samples()))
             && sample != 0
             && sample == last_sample
             && repeats < MAX_REPEATS;
@@ -1820,13 +1812,6 @@ fn frame_loop(
             }
             // Nothing is due until the focus returns: the loop turns slowly
             thread::sleep(PAUSED_TURN);
-            continue;
-        }
-        // Under Application SpaceWarp (half-rate headset cadence), drop extra game frames rendered
-        // for an already-sent pose instead of overflowing the 60 Hz queue and feeding zero-delta
-        // pose pairs into SpaceWarp.
-        if game_frame.is_some() && half_rate && sample != 0 && sample == last_sample {
-            give_back(&game_frame);
             continue;
         }
         if sample == 0 || (sample == last_sample && !repeat) {
@@ -2037,14 +2022,8 @@ fn frame_loop(
             }
             if wanted != bitrate {
                 bitrate = wanted;
+                new_bitrate = Some(wanted);
             }
-        }
-        // Keep bits per frame constant when Application SpaceWarp halves the refresh rate so
-        // frames do not double in size and inflate Quest decode and network latency.
-        let effective_bitrate = if half_rate { (bitrate / 2).max(1_000_000) } else { bitrate };
-        if effective_bitrate != applied_bitrate {
-            applied_bitrate = effective_bitrate;
-            new_bitrate = Some(effective_bitrate);
         }
         let idr = shared.force_idr.swap(false, Ordering::Relaxed);
         let ltr_enabled = encs.iter().all(|e| e.ltr_enabled());
@@ -2297,7 +2276,7 @@ fn frame_loop(
             // The frames that the game delivered: a frame that comes without a new pose is not
             // encoded, and a smaller size would not change that
             let game_fps = std::mem::take(&mut game.delivered) as f64 / secs;
-            let rate = if headset.is_half_rate() { stream.fps as f64 * 0.5 } else { stream.fps as f64 };
+            let rate = stream.fps as f64;
             let loaded = game.since.is_some_and(|t| t.elapsed() > Duration::from_secs(20));
             slow_windows = if loaded && game.active() && game_fps < 0.95 * rate { slow_windows + 1 } else { 0 };
             if slow_windows % 12 == 2 {

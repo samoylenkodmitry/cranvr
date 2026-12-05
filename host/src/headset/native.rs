@@ -1380,7 +1380,7 @@ struct Display {
     next: Nanos,
     /// The negotiated full-rate period from `StreamParams::refresh_hz`
     nominal_period: Nanos,
-    /// The current time between two display frames (1x full rate or 2x under SpaceWarp)
+    /// The current time between two display frames (1x full rate or 2x if the runtime halves cadence)
     period: Nanos,
     /// The average time from the last packet of a frame to the end of its decode, in ns
     decode: f64,
@@ -1760,7 +1760,7 @@ impl Session {
             let mut display = self.display.lock().unwrap();
             let nominal = display.nominal_period;
             display.next = t.next_display_time;
-            // Accept either full refresh cadence (1x) or Application SpaceWarp half cadence (2x)
+            // Accept either full refresh cadence (1x) or half cadence (2x)
             let is_full = gap > nominal * 4 / 5 && gap < nominal * 6 / 5;
             let is_half = gap > nominal * 8 / 5 && gap < nominal * 12 / 5;
             if is_full || is_half {
@@ -1942,12 +1942,6 @@ impl Headset for Native {
 
     fn repeats_samples(&self) -> bool {
         true
-    }
-
-    fn is_half_rate(&self) -> bool {
-        self.shared
-            .session()
-            .is_some_and(|s| s.lock.lock().unwrap().is_half_rate())
     }
 
     fn set_decoder_config(&self, config: Vec<u8>) {

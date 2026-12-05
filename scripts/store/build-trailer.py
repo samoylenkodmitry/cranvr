@@ -47,8 +47,8 @@ SEGMENTS = [
     (
         "02-headset-cyan.mp4",
         8.0,
-        "SGSR Upscaling & Application SpaceWarp",
-        "On-headset super resolution  •  60 → 120 Hz frame synthesis cuts Mac load in half",
+        "On-Headset Sharpening & Low Latency",
+        "Optional super-resolution sharpening  •  Smooth 120 Hz display-locked pacing",
         MINT,
     ),
     (

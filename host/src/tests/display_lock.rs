@@ -408,7 +408,7 @@ fn the_first_report_after_a_silence_counts_the_frames_before_it_as_replaced() {
 }
 
 #[test]
-fn space_warp_half_rate_halves_host_plan_cadence_and_returns_to_full_rate() {
+fn half_rate_cadence_halves_host_plan_cadence_and_returns_to_full_rate() {
     let mut lock = lock_with_grid();
     let double = PERIOD * 2;
     assert!(lock.on_pace_period(double));
@@ -424,9 +424,8 @@ fn space_warp_half_rate_halves_host_plan_cadence_and_returns_to_full_rate() {
         t += double;
     }
     assert!(lock.period().abs_diff(double) < 20_000, "{}", lock.period());
-    // Turning SpaceWarp off returns immediately to 120 Hz spacing
+    // Returning to full rate restores 120 Hz spacing immediately
     assert!(lock.on_pace_period(PERIOD));
-    assert!(!lock.is_half_rate());
     let full1 = lock.plan(t + 10_000_000).unwrap();
     lock.commit(full1.target, 0);
     let full2 = lock.plan(full1.start + 2 * MS as u64).unwrap();
@@ -446,7 +445,6 @@ fn cadence_switch_clears_stale_state_and_bounds_caps_to_nominal_period() {
     assert!(lock.margin_ms > FIRST_MARGIN_MS);
 
     assert!(lock.on_pace_period(double));
-    assert!(lock.is_half_rate());
     assert_eq!(lock.margin_ms, FIRST_MARGIN_MS, "stale margin resets on cadence switch");
 
     // Stale 120 Hz frames must not count as replaced when the first 60 Hz frame reports back
@@ -455,7 +453,7 @@ fn cadence_switch_clears_stale_state_and_bounds_caps_to_nominal_period() {
     lock.on_report(&Report { sample: 100, decode_end: t0 - 28 * MS as u64, picked: t0 - 26 * MS as u64, display_time: t0 });
     let stats = lock.take_stats();
     assert_eq!(stats.replaced, 0, "stale 120 Hz frames must not cause false replacement misses");
-    assert!((stats.lead_ms - 26.0).abs() < 0.01, "lead must reflect 60 Hz SpaceWarp immediately, got {}", stats.lead_ms);
+    assert!((stats.lead_ms - 26.0).abs() < 0.01, "lead must reflect new cadence immediately, got {}", stats.lead_ms);
 
     // Repeated misses at 60 Hz must still cap margin at 1x nominal_period, not 2x doubled period
     for i in 0..200u64 {
@@ -480,7 +478,7 @@ fn unplanned_frames_unwedge_after_a_slow_spike_without_breaking_boundary_jitter(
     assert!(lock.on_pace_period(double));
     let lead = 26 * MS as u64;
     let origin = 1_000_000_000;
-    // Teach 26 ms SpaceWarp lead
+    // Teach 26 ms compositor lead
     lock.sent_unplanned(1, origin);
     lock.on_report(&Report { sample: 1, decode_end: origin - 30 * MS as u64, picked: origin - lead, display_time: origin });
     lock.on_tracking(origin);

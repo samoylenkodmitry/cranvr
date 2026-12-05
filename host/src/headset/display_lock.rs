@@ -148,8 +148,8 @@ struct InFlight {
 
 pub struct DisplayLock {
     nominal_period: Nanos,
-    /// Target cadence period: `nominal_period` at full refresh rate or `2 * nominal_period` while
-    /// Application SpaceWarp runs the headset at half rate.
+    /// Target cadence period: `nominal_period` at full refresh rate or `2 * nominal_period` if the
+    /// headset runtime drops to half cadence.
     pace_period: Nanos,
     /// A display time from a tracking sample. `period` is the time between two
     origin: Option<Nanos>,
@@ -224,8 +224,8 @@ impl DisplayLock {
     }
 
     /// Notes the effective app frame period reported by the headset (`next_display_time - display_time`).
-    /// Accepts either full refresh cadence (`1x`) or SpaceWarp half cadence (`2x`) so the host
-    /// halves its render and encode rate dynamically when SpaceWarp turns on.
+    /// Accepts either full refresh cadence (`1x`) or half cadence (`2x`) so the host adapts cleanly
+    /// if the headset runtime changes submission cadence.
     pub fn on_pace_period(&mut self, gap: Nanos) -> bool {
         let nominal = self.nominal_period as f64;
         if nominal < 1.0 || gap == 0 {
@@ -252,13 +252,8 @@ impl DisplayLock {
         false
     }
 
-    /// Whether the headset is currently running at half refresh rate (Application SpaceWarp).
-    pub fn is_half_rate(&self) -> bool {
-        self.pace_period > self.nominal_period
-    }
-
-    /// Reference period for pipeline jitter caps: pipeline variance does not double when
-    /// SpaceWarp halves the display submission cadence.
+    /// Reference period for pipeline jitter caps: pipeline variance does not double when the
+    /// headset halves its display submission cadence.
     fn cap_period(&self) -> f64 {
         if self.nominal_period > 0 { self.nominal_period as f64 } else { self.period }
     }

@@ -1512,12 +1512,11 @@ fn game_horizon_measures_actual_display_time_above_sample_display_time() {
 }
 
 #[test]
-fn space_warp_cadence_switch_sets_half_rate_and_relearns_game_horizon() {
+fn cadence_switch_relearns_game_horizon_immediately() {
     let port = free_port();
     let (headset, mut events) = start(config(port)).unwrap();
     let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &caps("Quest"), &identity(), None, Duration::from_secs(10)).unwrap();
     wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
-    assert!(!headset.is_half_rate());
 
     let send_step = |idx: u64, sample_ns: u64, extra_ms: u64, period_ns: u64, events: &mut dyn EventSource| {
         let sample = tracking(sample_ns, 0.0);
@@ -1562,31 +1561,30 @@ fn space_warp_cadence_switch_sets_half_rate_and_relearns_game_horizon() {
         thread::sleep(Duration::from_millis(25));
     }
     assert!(full_ok, "expected 28 ms full-rate horizon");
-    assert!(!headset.is_half_rate());
 
-    // Switch to 60 Hz SpaceWarp with a 42 ms horizon: is_half_rate turns on and stale 28 ms samples clear
+    // Switching to 60 Hz cadence clears stale 28 ms samples so the 42 ms horizon applies immediately
     send_step(3, 1_033_333_332, 42, 16_666_666, &mut *events);
     let mut half_ok = false;
     for _ in 0..40 {
-        if headset.is_half_rate() && headset.game_horizon_s(1_033_333_332).is_some_and(|h| (h - 0.042).abs() < 0.002) {
+        if headset.game_horizon_s(1_033_333_332).is_some_and(|h| (h - 0.042).abs() < 0.002) {
             half_ok = true;
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(half_ok, "expected half_rate=true and immediate 42 ms horizon after cadence switch");
+    assert!(half_ok, "expected immediate 42 ms horizon after cadence switch");
 
-    // Return to 120 Hz clears is_half_rate
+    // Returning to 120 Hz cadence clears stale 42 ms samples immediately as well
     send_step(4, 1_049_999_998, 28, 8_333_333, &mut *events);
     let mut back_ok = false;
     for _ in 0..40 {
-        if !headset.is_half_rate() {
+        if headset.game_horizon_s(1_049_999_998).is_some_and(|h| (h - 0.028).abs() < 0.002) {
             back_ok = true;
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(back_ok, "expected half_rate=false after returning to 120 Hz");
+    assert!(back_ok, "expected immediate 28 ms horizon after returning to 120 Hz");
     client.duplex.close();
 }
 
@@ -1852,12 +1850,12 @@ fn two_slices_share_one_target_display_without_double_advancing_display_lock() {
         });
     });
 
-    // Establish 60 Hz SpaceWarp display grid + lead
-    let period = 16_666_666u64;
+    // Establish 120 Hz display grid + lead
+    let period = 8_333_333u64;
     let base = now_ns();
     let sample0 = base;
     let mut t0 = tracking(sample0, 0.0);
-    t0.display_time = base + 28_000_000;
+    t0.display_time = base + 18_000_000;
     client.duplex.send_datagram(&ClientDatagram::Tracking(t0)).unwrap();
     wait_for(&mut *events, |e| matches!(e, Event::Tracking { sample_ns: s } if *s == sample0));
     client
@@ -1866,21 +1864,21 @@ fn two_slices_share_one_target_display_without_double_advancing_display_lock() {
             stream: 0,
             frame: 999,
             tracking_sample: sample0,
-            received: base + 10_000_000,
-            decode_end: base + 15_000_000,
-            picked: base + 16_000_000,
-            display_time: base + 44_000_000,
-            next_display_time: base + 44_000_000 + period,
+            received: base + 6_000_000,
+            decode_end: base + 11_000_000,
+            picked: base + 12_000_000,
+            display_time: base + 30_000_000,
+            next_display_time: base + 30_000_000 + period,
         }))
         .unwrap();
-    // Wait until clock sync and 60 Hz cadence are active
+    // Wait until clock sync and display grid are active
     for _ in 0..80 {
-        if headset.is_half_rate() && headset.until_next_vsync().is_some() {
+        if headset.until_next_vsync().is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(15));
     }
-    assert!(headset.is_half_rate(), "expected 60 Hz SpaceWarp cadence");
+    assert!(headset.until_next_vsync().is_some(), "expected synced 120 Hz display grid");
 
     let rects = vec![[0, 0, 992, 928], [992, 0, 992, 928]];
     let send_two_slice_frame = |sample_ns: u64| {

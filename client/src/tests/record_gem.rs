@@ -52,13 +52,10 @@ fn a_recording_whose_link_ended_stays_red_and_a_press_says_why() {
 }
 
 #[test]
-fn in_a_game_the_gem_shows_only_while_a_recording_runs() {
-    assert!(should_show(false, false, None), "outside a game, idle gem shows");
-    assert!(should_show(false, true, None), "outside a game, recording gem shows");
-    assert!(!should_show(true, false, None), "inside a game with no recording, gem hides");
-    assert!(should_show(true, true, None), "inside a game while recording runs, gem shows");
-    assert!(!should_show(false, true, Some(false)), "record_gem=false hides the gem");
-    assert!(should_show(true, false, Some(true)), "record_gem=true forces the gem on");
+fn hand_gems_show_by_default_and_respect_launch_override() {
+    assert!(should_show(None), "gems show by default in and out of games");
+    assert!(should_show(Some(true)), "record_gem=true keeps the gems on");
+    assert!(!should_show(Some(false)), "record_gem=false hides the gems");
 }
 
 #[test]
