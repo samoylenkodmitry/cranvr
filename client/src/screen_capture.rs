@@ -79,7 +79,7 @@ pub fn on_command(link: &Arc<ClientLink>, command: ClientCaptureCommand) {
             }
         }
         ClientCaptureCommand::StartVideo { width, height, fps, bitrate_bps } => {
-            let cfg = ScreenCaptureConfig { width, height, fps, bitrate_bps, capture_audio: true };
+            let cfg = ScreenCaptureConfig { width, height, fps, bitrate_bps, capture_audio: true, ..Default::default() };
             if let Err(e) = start_screen_capture_recording(cfg) {
                 send_event(
                     link,
