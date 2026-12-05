@@ -40,9 +40,9 @@ fn game_horizon_learns_median_on_headset_clock_and_resets_on_clear() {
 fn head_prediction_clamps_to_max_horizon_and_preserves_velocities() {
     let raw = motion([0.0, 1.6, 0.0], Quat::IDENTITY, [2.0, 0.0, 0.0], [0.0, 4.0, 0.0]);
     let pred = GamePredictor::predict_head(&raw, 0.120);
-    // Clamped to HEAD_MAX_HORIZON_S (50 ms): 2.0 * 0.05 = 0.10 m, 4.0 * 0.05 = 0.20 rad yaw
-    assert!((pred.pose.position.x - 0.10).abs() < 1e-5, "{:?}", pred.pose.position);
-    let expected_q = Quat::from_rotation_y(0.20);
+    // Clamped to HEAD_MAX_HORIZON_S
+    assert!((pred.pose.position.x - 2.0 * HEAD_MAX_HORIZON_S).abs() < 1e-5, "{:?}", pred.pose.position);
+    let expected_q = Quat::from_rotation_y(4.0 * HEAD_MAX_HORIZON_S);
     assert!(pred.pose.orientation.dot(expected_q).abs() > 0.9999);
     assert_eq!(pred.linear_velocity, raw.linear_velocity);
     assert_eq!(pred.angular_velocity, raw.angular_velocity);

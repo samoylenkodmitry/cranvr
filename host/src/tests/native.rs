@@ -1512,6 +1512,85 @@ fn game_horizon_measures_actual_display_time_above_sample_display_time() {
 }
 
 #[test]
+fn space_warp_cadence_switch_sets_half_rate_and_relearns_game_horizon() {
+    let port = free_port();
+    let (headset, mut events) = start(config(port)).unwrap();
+    let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &caps("Quest"), &identity(), None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    assert!(!headset.is_half_rate());
+
+    let send_step = |idx: u64, sample_ns: u64, extra_ms: u64, period_ns: u64, events: &mut dyn EventSource| {
+        let sample = tracking(sample_ns, 0.0);
+        let sample_display = sample.display_time;
+        client.duplex.send_datagram(&ClientDatagram::Tracking(sample)).unwrap();
+        wait_for(events, |e| matches!(e, Event::Tracking { sample_ns: s } if *s == sample_ns));
+        headset.send_frame(OutFrame {
+            plan: None,
+            sample_ns,
+            idr: idx == 0,
+            ltr_refresh: false,
+            ltr_token: None,
+            eye_poses: [RoomPose::default(); 2],
+            slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
+            wire_slice: None,
+        });
+        client
+            .duplex
+            .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+                stream: 0,
+                frame: idx as u32,
+                tracking_sample: sample_ns,
+                received: sample_display + extra_ms * 1_000_000 - 18_000_000,
+                decode_end: sample_display + extra_ms * 1_000_000 - 14_000_000,
+                picked: sample_display + extra_ms * 1_000_000 - 12_000_000,
+                display_time: sample_display + extra_ms * 1_000_000,
+                next_display_time: sample_display + extra_ms * 1_000_000 + period_ns,
+            }))
+            .unwrap();
+    };
+
+    // Full-rate 120 Hz frames learn a 28 ms horizon
+    for idx in 0..3u64 {
+        send_step(idx, 1_000_000_000 + idx * 8_333_333, 28, 8_333_333, &mut *events);
+    }
+    let mut full_ok = false;
+    for _ in 0..40 {
+        if headset.game_horizon_s(1_016_666_666).is_some_and(|h| (h - 0.028).abs() < 0.002) {
+            full_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(full_ok, "expected 28 ms full-rate horizon");
+    assert!(!headset.is_half_rate());
+
+    // Switch to 60 Hz SpaceWarp with a 42 ms horizon: is_half_rate turns on and stale 28 ms samples clear
+    send_step(3, 1_033_333_332, 42, 16_666_666, &mut *events);
+    let mut half_ok = false;
+    for _ in 0..40 {
+        if headset.is_half_rate() && headset.game_horizon_s(1_033_333_332).is_some_and(|h| (h - 0.042).abs() < 0.002) {
+            half_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(half_ok, "expected half_rate=true and immediate 42 ms horizon after cadence switch");
+
+    // Return to 120 Hz clears is_half_rate
+    send_step(4, 1_049_999_998, 28, 8_333_333, &mut *events);
+    let mut back_ok = false;
+    for _ in 0..40 {
+        if !headset.is_half_rate() {
+            back_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(back_ok, "expected half_rate=false after returning to 120 Hz");
+    client.duplex.close();
+}
+
+#[test]
 fn ltr_tokens_confirm_via_frame_timing_and_refresh_sets_recovery_key_flag() {
     let port = free_port();
     let (headset, mut events) = start(config(port)).unwrap();

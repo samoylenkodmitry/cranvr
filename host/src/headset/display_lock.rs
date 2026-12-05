@@ -79,6 +79,11 @@ const MAX_AHEAD_PERIODS: f64 = NEED_CAP_PERIODS + 2.0;
 const PERCENTILE: f64 = 0.9;
 /// Frames that wait for their report. An older one is forgotten.
 const IN_FLIGHT: usize = 32;
+/// Consecutive unplanned frames delayed past an achievable earlier slot (with at least
+/// `UNWEDGE_HEADROOM_MS` before that slot's pick) before `point_for` drops one queued slot
+/// instead of staying permanently wedged one full period behind.
+const UNWEDGE_STREAK: u32 = 30;
+const UNWEDGE_HEADROOM_MS: f64 = 2.0;
 
 /// What the planner decides for the next frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +158,7 @@ pub struct DisplayLock {
     need: VecDeque<f64>,
     margin_ms: f64,
     last_target: Nanos,
+    wedge_streak: u32,
     in_flight: VecDeque<InFlight>,
     stats: Stats,
     /// The same counts for the bitrate's control, which reads them more often than the stats line
@@ -209,6 +215,7 @@ impl DisplayLock {
             need: VecDeque::new(),
             margin_ms: FIRST_MARGIN_MS,
             last_target: 0,
+            wedge_streak: 0,
             in_flight: VecDeque::new(),
             stats: Stats::default(),
             counts: Counts::default(),
@@ -236,9 +243,24 @@ impl DisplayLock {
             self.pace_period = target;
             self.period = gap as f64;
             self.last_target = 0;
+            self.wedge_streak = 0;
+            self.in_flight.clear();
+            self.lead.clear();
+            self.margin_ms = FIRST_MARGIN_MS;
             return true;
         }
         false
+    }
+
+    /// Whether the headset is currently running at half refresh rate (Application SpaceWarp).
+    pub fn is_half_rate(&self) -> bool {
+        self.pace_period > self.nominal_period
+    }
+
+    /// Reference period for pipeline jitter caps: pipeline variance does not double when
+    /// SpaceWarp halves the display submission cadence.
+    fn cap_period(&self) -> f64 {
+        if self.nominal_period > 0 { self.nominal_period as f64 } else { self.period }
     }
 
     /// Notes the display time of a tracking sample. Samples may arrive out of order: a sample that
@@ -281,7 +303,7 @@ impl DisplayLock {
         let measured = percentile(&self.need, PERCENTILE).unwrap_or(FIRST_NEED_MS * 1e6);
         let planned = measured + self.margin_ms * 1e6;
         match percentile(&self.need, 0.1) {
-            Some(fast) => planned.min(fast + NEED_CAP_PERIODS * self.period),
+            Some(fast) => planned.min(fast + NEED_CAP_PERIODS * self.cap_period()),
             None => planned,
         }
     }
@@ -342,7 +364,7 @@ impl DisplayLock {
             return false;
         }
         match percentile(&self.need, 0.1) {
-            Some(fast) => self.need() + (start - now) as f64 <= fast + NEED_CAP_PERIODS * self.period,
+            Some(fast) => self.need() + (start - now) as f64 <= fast + NEED_CAP_PERIODS * self.cap_period(),
             None => true,
         }
     }
@@ -357,10 +379,27 @@ impl DisplayLock {
     pub fn point_for(&mut self, ready: Nanos) -> Option<Nanos> {
         let origin = self.origin?;
         let period = self.period;
-        let earliest = grid_at_or_after(origin, period, ready + self.lead() as Nanos);
+        let lead = self.lead();
+        let earliest = grid_at_or_after(origin, period, ready + lead as Nanos);
         let next = self.last_target + period as Nanos;
-        let target = if self.last_target != 0 && next > earliest { next.min(earliest + period as Nanos) } else { earliest };
-        self.last_target = self.last_target.max(target);
+        let target = if self.last_target != 0 && next > earliest {
+            let headroom = earliest as f64 - (ready as f64 + lead);
+            if headroom >= UNWEDGE_HEADROOM_MS * 1e6 {
+                self.wedge_streak += 1;
+            } else {
+                self.wedge_streak = 0;
+            }
+            if self.wedge_streak >= UNWEDGE_STREAK {
+                self.wedge_streak = 0;
+                earliest
+            } else {
+                next.min(earliest + period as Nanos)
+            }
+        } else {
+            self.wedge_streak = 0;
+            earliest
+        };
+        self.last_target = target;
         Some(target)
     }
 
@@ -443,7 +482,7 @@ impl DisplayLock {
     }
 
     fn miss(&mut self) {
-        let most = MAX_MARGIN_PERIODS * self.period / 1e6;
+        let most = MAX_MARGIN_PERIODS * self.cap_period() / 1e6;
         self.margin_ms = (self.margin_ms + MISS_STEP_MS).min(most);
     }
 

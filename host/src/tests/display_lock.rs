@@ -426,8 +426,85 @@ fn space_warp_half_rate_halves_host_plan_cadence_and_returns_to_full_rate() {
     assert!(lock.period().abs_diff(double) < 20_000, "{}", lock.period());
     // Turning SpaceWarp off returns immediately to 120 Hz spacing
     assert!(lock.on_pace_period(PERIOD));
+    assert!(!lock.is_half_rate());
     let full1 = lock.plan(t + 10_000_000).unwrap();
     lock.commit(full1.target, 0);
     let full2 = lock.plan(full1.start + 2 * MS as u64).unwrap();
     assert!((full2.target - full1.target).abs_diff(PERIOD) < 3, "expected 1x period spacing");
+}
+
+#[test]
+fn cadence_switch_clears_stale_state_and_bounds_caps_to_nominal_period() {
+    let mut lock = lock_with_grid();
+    let double = PERIOD * 2;
+    // Populate 120 Hz in-flight frames, lead samples, and raised margin before switching
+    for s in 1..=10u64 {
+        let target = 2_000_000_000 + s * PERIOD;
+        lock.sent(s, target, target - 30 * MS as u64);
+    }
+    lock.on_report(&report(1, 2_000_000_000 + PERIOD, 2_000_000_000 + 2 * PERIOD));
+    assert!(lock.margin_ms > FIRST_MARGIN_MS);
+
+    assert!(lock.on_pace_period(double));
+    assert!(lock.is_half_rate());
+    assert_eq!(lock.margin_ms, FIRST_MARGIN_MS, "stale margin resets on cadence switch");
+
+    // Stale 120 Hz frames must not count as replaced when the first 60 Hz frame reports back
+    let t0 = 3_000_000_000;
+    lock.sent(100, t0, t0 - 30 * MS as u64);
+    lock.on_report(&Report { sample: 100, decode_end: t0 - 28 * MS as u64, picked: t0 - 26 * MS as u64, display_time: t0 });
+    let stats = lock.take_stats();
+    assert_eq!(stats.replaced, 0, "stale 120 Hz frames must not cause false replacement misses");
+    assert!((stats.lead_ms - 26.0).abs() < 0.01, "lead must reflect 60 Hz SpaceWarp immediately, got {}", stats.lead_ms);
+
+    // Repeated misses at 60 Hz must still cap margin at 1x nominal_period, not 2x doubled period
+    for i in 0..200u64 {
+        let sample = 200 + i;
+        let target = t0 + (i + 1) * double;
+        lock.sent(sample, target, target - 40 * MS as u64);
+        lock.on_report(&Report {
+            sample,
+            decode_end: target - 10 * MS as u64,
+            picked: target - 26 * MS as u64,
+            display_time: target + double,
+        });
+    }
+    let nominal_ms = PERIOD as f64 / MS;
+    assert!(lock.margin_ms <= nominal_ms + 0.01, "margin_ms {} exceeded nominal period {}", lock.margin_ms, nominal_ms);
+}
+
+#[test]
+fn unplanned_frames_unwedge_after_a_slow_spike_without_breaking_boundary_jitter() {
+    let mut lock = lock_with_grid();
+    let double = PERIOD * 2;
+    assert!(lock.on_pace_period(double));
+    let lead = 26 * MS as u64;
+    let origin = 1_000_000_000;
+    // Teach 26 ms SpaceWarp lead
+    lock.sent_unplanned(1, origin);
+    lock.on_report(&Report { sample: 1, decode_end: origin - 30 * MS as u64, picked: origin - lead, display_time: origin });
+    lock.on_tracking(origin);
+
+    // Frame 0 is slow: arrives 2 ms past slot 2's pick -> lands on slot 3
+    let slot = |k: u64| origin + k * double;
+    let t0 = lock.point_for(slot(2) - lead + 2 * MS as u64).unwrap();
+    assert!(t0.abs_diff(slot(3)) < 100);
+
+    // Next UNWEDGE_STREAK frames arrive cleanly 5 ms before their earliest pick (slot 3, 4, ...)
+    // They stay buffered for UNWEDGE_STREAK - 1 frames, then unwedge back to earliest.
+    let mut unwedged = None;
+    for i in 0..UNWEDGE_STREAK {
+        let k = 3 + u64::from(i);
+        let ready = slot(k) - lead - 5 * MS as u64;
+        let target = lock.point_for(ready).unwrap();
+        if target.abs_diff(slot(k)) < 100 {
+            unwedged = Some(i);
+            break;
+        }
+    }
+    assert_eq!(unwedged, Some(UNWEDGE_STREAK - 1), "expected unwedge after UNWEDGE_STREAK comfortable frames");
+
+    // Subsequent normal frame stays directly on earliest with zero extra period delay
+    let after = lock.point_for(slot(3 + u64::from(UNWEDGE_STREAK)) - lead - 5 * MS as u64).unwrap();
+    assert!(after.abs_diff(slot(3 + u64::from(UNWEDGE_STREAK))) < 100);
 }

@@ -1794,9 +1794,10 @@ impl Session {
             window.network_max_ms = window.network_max_ms.max(network);
         }
         drop(stats);
-        {
+        let cadence_switched = {
             let mut lock = self.lock.lock().unwrap();
-            if lock.on_pace_period(gap) {
+            let switched = lock.on_pace_period(gap);
+            if switched {
                 info!("Native protocol: headset frame cadence switched to {:.1} Hz (period {:.2} ms)", 1e9 / gap as f64, gap as f64 / 1e6);
             }
             lock.on_report(&Report {
@@ -1805,11 +1806,15 @@ impl Session {
                 picked: t.picked,
                 display_time: t.display_time,
             });
+            switched
+        };
+        {
+            let mut horizon = self.game_horizon.lock().unwrap();
+            if cadence_switched {
+                horizon.reset_samples();
+            }
+            horizon.on_shown(t.tracking_sample, t.display_time);
         }
-        self.game_horizon
-            .lock()
-            .unwrap()
-            .on_shown(t.tracking_sample, t.display_time);
         let mut ltr = self.ltr.lock().unwrap();
         for tracker in ltr.iter_mut().take(self.slices as usize) {
             tracker.on_frame_confirmed(t.frame);
@@ -1935,6 +1940,12 @@ impl Headset for Native {
 
     fn repeats_samples(&self) -> bool {
         true
+    }
+
+    fn is_half_rate(&self) -> bool {
+        self.shared
+            .session()
+            .is_some_and(|s| s.lock.lock().unwrap().is_half_rate())
     }
 
     fn set_decoder_config(&self, config: Vec<u8>) {

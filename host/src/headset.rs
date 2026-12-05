@@ -237,6 +237,11 @@ pub trait Headset: Send + Sync {
         false
     }
 
+    /// Whether the headset is currently running at half refresh rate (Application SpaceWarp).
+    fn is_half_rate(&self) -> bool {
+        false
+    }
+
     /// The parameter sets of the HEVC stream (VPS, SPS and PPS in Annex B).
     fn set_decoder_config(&self, config: Vec<u8>);
 
