@@ -20,9 +20,9 @@ use cranvr_proto::wire::Nanos;
 use std::collections::VecDeque;
 
 /// Maximum head prediction ahead of a sample's display time, in seconds.
-pub const HEAD_MAX_HORIZON_S: f32 = 0.050;
+pub const HEAD_MAX_HORIZON_S: f32 = 0.060;
 /// Maximum controller prediction ahead of a sample's display time, in seconds.
-pub const CONTROLLER_MAX_HORIZON_S: f32 = 0.045;
+pub const CONTROLLER_MAX_HORIZON_S: f32 = 0.055;
 /// Measured game frames kept for the median horizon.
 const HORIZON_WINDOW: usize = 32;
 /// Pending game frames waiting for their `FrameTiming` report.
@@ -80,6 +80,12 @@ impl GameHorizon {
     /// Clears pending and measured horizons (for example when a game disconnects).
     pub fn clear(&mut self) {
         self.in_flight.clear();
+        self.samples_ns.clear();
+    }
+
+    /// Clears learned horizon samples while keeping in-flight frame mappings intact (for example
+    /// on a refresh-cadence switch so the first report at the new cadence is measured immediately).
+    pub fn reset_samples(&mut self) {
         self.samples_ns.clear();
     }
 

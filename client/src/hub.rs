@@ -18,7 +18,7 @@ use crate::{
 };
 use cranpose::{CropRect, DecodedFrames, ExternalSurface};
 use cranpose_xr::{
-    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, SpaceWarp, StreamStats, StreamedView, StreamedViews, SuperResolution,
+    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, StreamStats, StreamedView, StreamedViews, SuperResolution,
 };
 use cranvr_common::controls::{Action as ControlAction, Control, Controls, Hand, MenuHand, ModelsInGame};
 use cranvr_common::foveation::{Foveation, FoveationConfig};
@@ -253,7 +253,7 @@ pub enum DirectSurfaces {
 }
 
 /// How the streamed eye picture reaches the headset: through buffered `AHardwareBuffer` frames
-/// (foveated unwarp, SGSR, SpaceWarp, or flat screens) or directly into OpenXR Android surface
+/// (foveated unwarp, SGSR, or flat screens) or directly into OpenXR Android surface
 /// swapchains with zero GPU copy pass.
 #[derive(Clone, PartialEq)]
 pub enum StreamTarget {
@@ -477,16 +477,8 @@ pub struct Hub {
     super_resolution: AtomicU8,
     /// Recommended native eye resolution `(w << 32) | h` reported by OpenXR, read lock-free in `views_of`.
     native_eye: AtomicU64,
-    /// Whether the user enabled on-headset Application SpaceWarp (`XR_FB_space_warp`), read lock-free in `views_of`.
-    space_warp: AtomicBool,
-    /// Whether the connected headset runtime supports `XR_FB_space_warp`.
-    space_warp_supported: AtomicBool,
-    /// Marks the next SpaceWarp frame with `FRAME_SKIP_BIT` across cuts, connects, toggles, and recenters.
-    space_warp_skip_next: AtomicBool,
-    /// Whether unfoveated streams without SGSR or SpaceWarp may use zero-copy direct surface projection.
+    /// Whether unfoveated streams without SGSR may use zero-copy direct surface projection.
     direct_surface_enabled: AtomicBool,
-    /// Negotiated full-rate stream period in nanoseconds (`1e9 / stream.refresh_hz`).
-    stream_period_ns: AtomicU64,
     /// OpenXR direct projection surface(s) delivered by `DirectStreamedScene` / `DirectStereoStreamedScene`.
     direct_surfaces: Mutex<Option<((u32, u32), DirectSurfaces)>>,
 }
@@ -570,11 +562,7 @@ impl Hub {
             auto_connected: AtomicBool::new(false),
             super_resolution: AtomicU8::new(SuperResolutionLevel::default() as u8),
             native_eye: AtomicU64::new(0),
-            space_warp: AtomicBool::new(false),
-            space_warp_supported: AtomicBool::new(false),
-            space_warp_skip_next: AtomicBool::new(true),
             direct_surface_enabled: AtomicBool::new(false),
-            stream_period_ns: AtomicU64::new(0),
             direct_surfaces: Mutex::new(None),
         }
     }
@@ -660,7 +648,6 @@ impl Hub {
     fn end_connection(&self) {
         self.current.store(0, Ordering::Release);
         self.counters_for.store(0, Ordering::Release);
-        self.space_warp_skip_next.store(true, Ordering::Release);
         *self.counters_sent.lock().unwrap() = None;
         if let Some(connection) = self.connection.lock().unwrap().take() {
             connection.stop();
@@ -677,7 +664,6 @@ impl Hub {
             return;
         }
         self.counters_for.store(0, Ordering::Release);
-        self.space_warp_skip_next.store(true, Ordering::Release);
         *self.counters_sent.lock().unwrap() = None;
         self.console.lock().unwrap().clear();
         crate::cutout::cutouts().on_disconnect();
@@ -757,11 +743,6 @@ impl Hub {
             let [w, h] = props.eye_image_sizes[0].recommended;
             (u64::from(w) << 32) | u64::from(h)
         });
-        let sw_supported = properties.as_ref().is_some_and(|props| props.space_warp);
-        let was_supported = self.space_warp_supported.swap(sw_supported, Ordering::Relaxed);
-        if sw_supported && !was_supported {
-            log::info!("headset supports Application SpaceWarp (XR_FB_space_warp)");
-        }
         self.native_eye.store(packed_eye, Ordering::Relaxed);
         *self.headset.lock().unwrap() = properties.map(|properties| HeadsetInfo { properties, haptics });
     }
@@ -809,7 +790,6 @@ impl Hub {
 
     /// Hands the decoder's target to the UI, which gives it to the streamed scene.
     pub(crate) fn set_stream(&self, target: StreamTarget) {
-        self.space_warp_skip_next.store(true, Ordering::Release);
         let mut slot = self.stream.lock().unwrap();
         slot.target = Some(target);
         slot.generation += 1;
@@ -831,22 +811,6 @@ impl Hub {
         (slot.generation, slot.target.clone())
     }
 
-    /// Records the negotiated full-rate stream period so SpaceWarp half-rate timing can detect
-    /// whether the OpenXR runtime already doubled `predictedDisplayPeriod`.
-    pub(crate) fn set_stream_period_ns(&self, period_ns: u64) {
-        self.stream_period_ns.store(period_ns, Ordering::Relaxed);
-    }
-
-    /// True when Application SpaceWarp is both requested by the user and supported by the headset.
-    pub fn space_warp_active(&self) -> bool {
-        self.space_warp.load(Ordering::Relaxed) && self.space_warp_supported.load(Ordering::Relaxed)
-    }
-
-    /// Requests skipping SpaceWarp extrapolation on the next streamed frame (e.g. after a recenter).
-    pub fn mark_space_warp_cut(&self) {
-        self.space_warp_skip_next.store(true, Ordering::Release);
-    }
-
     /// True when the current stream should bypass `AImageReader`/GLES and decode straight into
     /// OpenXR Android surface swapchain(s).
     pub(crate) fn wants_direct_surface(&self, foveated: bool) -> bool {
@@ -854,7 +818,6 @@ impl Hub {
             && !foveated
             && self.direct_surface_enabled.load(Ordering::Relaxed)
             && SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed)) == SuperResolutionLevel::Off
-            && !self.space_warp_active()
     }
 
     /// Stores the OpenXR direct surface swapchain created by `DirectStreamedScene`.
@@ -929,17 +892,12 @@ impl Hub {
         let packed = self.native_eye.load(Ordering::Relaxed);
         let native_eye = (packed != 0).then_some([(packed >> 32) as u32, packed as u32]);
         apply_super_resolution(&mut views, native_eye, level);
-        let space_warp = self.space_warp_active();
-        apply_space_warp(&mut views, space_warp, &self.space_warp_skip_next);
         // A phone's scene shows the newest frame, so it has no target. The connection reports the
         // phone's timing when the frame arrives (see `connection.rs`).
         if self.device() == Device::Phone {
             return views;
         }
-        let Some(mut display) = self.feed.display() else { return views };
-        if space_warp {
-            display.period = space_warp_period(display.period, self.stream_period_ns.load(Ordering::Relaxed));
-        }
+        let Some(display) = self.feed.display() else { return views };
         if sent.target_display != 0 {
             views.target_display_time = self.feed.to_runtime_time(sent.target_display);
         }
@@ -1003,17 +961,16 @@ impl Hub {
     /// headset's own: it goes to the Mac once for each connection. A choice of the Mac applies here
     /// and stays for the time without a link.
     fn take_choices(&self, id: u64, choices: crate::console::HeadsetChoices) {
-        let (room, volume, interface, theme, super_resolution, space_warp) = {
+        let (room, volume, interface, theme, super_resolution) = {
             let console = self.console.lock().unwrap();
             let view = console.view();
-            (view.room, view.volume, view.interface, view.theme, view.super_resolution, view.space_warp)
+            (view.room, view.volume, view.interface, view.theme, view.super_resolution)
         };
         let untold = choices.room.is_none()
             || choices.volume.is_none()
             || choices.interface.is_none()
             || choices.theme.is_none()
-            || choices.super_resolution.is_none()
-            || choices.space_warp.is_none();
+            || choices.super_resolution.is_none();
         if untold && self.told_choices.swap(id, Ordering::AcqRel) != id {
             use cranvr_common::menu::Request;
             if choices.room.is_none() {
@@ -1031,19 +988,6 @@ impl Hub {
             if choices.super_resolution.is_none() {
                 self.send_request(&Request::set("headset_super_resolution", super_resolution.key()));
             }
-            if choices.space_warp.is_none() {
-                self.send_request(&Request::set("headset_space_warp", space_warp.key()));
-            }
-        }
-        // A launch that fixes SpaceWarp keeps it for A/B tests
-        if let Some(chosen) = choices.space_warp.filter(|chosen| *chosen != space_warp && !settings::space_warp_fixed()) {
-            log::info!("the Mac sets SpaceWarp to {}", chosen.key());
-            if chosen.is_on() {
-                self.space_warp_skip_next.store(true, Ordering::Release);
-            }
-            self.space_warp.store(chosen.is_on(), Ordering::Relaxed);
-            self.console.lock().unwrap().set_space_warp(chosen);
-            settings::remember_space_warp(chosen);
         }
         // A launch that fixes the super-resolution level keeps it for A/B tests
         if let Some(chosen) = choices.super_resolution.filter(|chosen| *chosen != super_resolution && !settings::super_resolution_fixed()) {
@@ -1453,10 +1397,8 @@ impl Hub {
         if self.settings_loaded.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (room, volume, super_resolution, space_warp) = (settings::room(), settings::volume(), settings::super_resolution(), settings::space_warp());
+        let (room, volume, super_resolution) = (settings::room(), settings::volume(), settings::super_resolution());
         self.super_resolution.store(super_resolution as u8, Ordering::Relaxed);
-        self.space_warp.store(space_warp.is_on(), Ordering::Relaxed);
-        self.space_warp_skip_next.store(true, Ordering::Release);
         self.direct_surface_enabled.store(settings::direct_surface(), Ordering::Relaxed);
         {
             let mut console = self.console.lock().unwrap();
@@ -1465,7 +1407,6 @@ impl Hub {
             console.set_interface(settings::interface());
             console.set_theme(settings::theme());
             console.set_super_resolution(super_resolution);
-            console.set_space_warp(space_warp);
             if let Some(controls) = settings::controls() {
                 console.set_controls(controls);
             }
@@ -1625,24 +1566,6 @@ pub fn streamed_views_for_slices(eye_poses: &[Pose; 2], fov: &[Fov; 2], layout: 
         super_resolution: None,
     };
     StreamedViews { left: view(0), right: view(1), target_display_time: None, space_warp: None }
-}
-
-/// Applies live Application SpaceWarp (`XR_FB_space_warp`) state to a streamed frame, skipping
-/// extrapolation on the first frame after any cut or mode switch.
-pub fn apply_space_warp(views: &mut StreamedViews, active: bool, skip_next: &AtomicBool) {
-    if active {
-        let skip = skip_next.swap(false, Ordering::AcqRel);
-        views.space_warp = Some(if skip { SpaceWarp::skip() } else { SpaceWarp::new() });
-    } else {
-        views.space_warp = None;
-    }
-}
-
-/// Returns the effective SpaceWarp app-frame period (2x the display period), without double-scaling
-/// if the OpenXR runtime already reports the doubled period.
-pub fn space_warp_period(runtime_period_ns: u64, stream_period_ns: u64) -> u64 {
-    let doubled = if stream_period_ns > 0 { stream_period_ns.saturating_mul(2) } else { runtime_period_ns.saturating_mul(2) };
-    if runtime_period_ns < doubled.saturating_mul(3) / 4 { doubled } else { runtime_period_ns }
 }
 
 /// Applies the live on-headset SGSR super-resolution setting to both eyes of a streamed frame.
@@ -1835,25 +1758,6 @@ mod tests {
         apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Off);
         assert!(views.left.super_resolution.is_none());
         assert!(views.right.super_resolution.is_none());
-    }
-
-    #[test]
-    fn space_warp_skips_first_frame_and_doubles_period_only_once() {
-        let layout = StreamLayout::new([1344, 1408], None);
-        let mut views = streamed_views_for_slices(&poses(), &fov(), &layout, 2);
-        let skip = AtomicBool::new(true);
-
-        apply_space_warp(&mut views, true, &skip);
-        assert_eq!(views.space_warp, Some(SpaceWarp::skip()));
-        apply_space_warp(&mut views, true, &skip);
-        assert_eq!(views.space_warp, Some(SpaceWarp::new()));
-        apply_space_warp(&mut views, false, &skip);
-        assert!(views.space_warp.is_none());
-
-        // 120 Hz display (8.33 ms): doubles when runtime reports 8.33 ms, keeps 16.67 ms when already doubled
-        let full = 8_333_333;
-        assert_eq!(space_warp_period(full, full), full * 2);
-        assert_eq!(space_warp_period(full * 2, full), full * 2);
     }
 
     #[test]

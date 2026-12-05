@@ -78,9 +78,8 @@ fn pulse_vibration(pulse: &cranvr_proto::message::Haptics) -> (Hand, Vibration) 
 /// The shortest vibration that the client plays. A host that asks for none means a click.
 const MIN_PULSE: Duration = Duration::from_millis(10);
 /// The pictures that the decoder keeps for the headset. The streamed scene queues three decoded
-/// frames, holds the last shown frame (also used as the previous frame for SpaceWarp), may hold
-/// one unpaired stereo eye while its sibling finishes, and the decoder needs headroom to write the
-/// next picture without stalling `AImageReader`.
+/// frames, holds the last shown frame, may hold one unpaired stereo eye while its sibling finishes,
+/// and the decoder needs headroom to write the next picture without stalling `AImageReader`.
 const DECODER_DEPTH: usize = 8;
 /// The highest refresh rate that the client sizes the eyes for. The host's default wish is 120 Hz.
 const SIZING_RATE: f32 = 120.0;
@@ -639,7 +638,6 @@ impl Shared<'_> {
         *self.stream.lock().unwrap() = stream.clone();
         let period_ns = (1e9 / f64::from(stream.refresh_hz.max(1.0))) as u64;
         self.period_ns.store(period_ns, Ordering::Relaxed);
-        self.hub.set_stream_period_ns(period_ns);
     }
 }
 
@@ -1074,7 +1072,7 @@ impl Decode<'_, '_> {
     }
 
     /// Makes decoder(s) when the parameter sets are there. Makes new ones when they change or
-    /// when direct surface mode switches on or off (for example when SGSR or SpaceWarp toggles).
+    /// when direct surface mode switches on or off (for example when SGSR toggles).
     fn sync_decoder(&mut self) {
         let s = self.s;
         let wanted = s.epoch.load(Ordering::Relaxed);

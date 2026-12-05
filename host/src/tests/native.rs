@@ -1512,6 +1512,83 @@ fn game_horizon_measures_actual_display_time_above_sample_display_time() {
 }
 
 #[test]
+fn cadence_switch_relearns_game_horizon_immediately() {
+    let port = free_port();
+    let (headset, mut events) = start(config(port)).unwrap();
+    let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &caps("Quest"), &identity(), None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+
+    let send_step = |idx: u64, sample_ns: u64, extra_ms: u64, period_ns: u64, events: &mut dyn EventSource| {
+        let sample = tracking(sample_ns, 0.0);
+        let sample_display = sample.display_time;
+        client.duplex.send_datagram(&ClientDatagram::Tracking(sample)).unwrap();
+        wait_for(events, |e| matches!(e, Event::Tracking { sample_ns: s } if *s == sample_ns));
+        headset.send_frame(OutFrame {
+            plan: None,
+            sample_ns,
+            idr: idx == 0,
+            ltr_refresh: false,
+            ltr_token: None,
+            eye_poses: [RoomPose::default(); 2],
+            slices: vec![FrameSlice { rect: [0, 0, 64, 64], data: vec![0, 0, 0, 1, 0x26] }],
+            wire_slice: None,
+        });
+        client
+            .duplex
+            .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+                stream: 0,
+                frame: idx as u32,
+                tracking_sample: sample_ns,
+                received: sample_display + extra_ms * 1_000_000 - 18_000_000,
+                decode_end: sample_display + extra_ms * 1_000_000 - 14_000_000,
+                picked: sample_display + extra_ms * 1_000_000 - 12_000_000,
+                display_time: sample_display + extra_ms * 1_000_000,
+                next_display_time: sample_display + extra_ms * 1_000_000 + period_ns,
+            }))
+            .unwrap();
+    };
+
+    // Full-rate 120 Hz frames learn a 28 ms horizon
+    for idx in 0..3u64 {
+        send_step(idx, 1_000_000_000 + idx * 8_333_333, 28, 8_333_333, &mut *events);
+    }
+    let mut full_ok = false;
+    for _ in 0..40 {
+        if headset.game_horizon_s(1_016_666_666).is_some_and(|h| (h - 0.028).abs() < 0.002) {
+            full_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(full_ok, "expected 28 ms full-rate horizon");
+
+    // Switching to 60 Hz cadence clears stale 28 ms samples so the 42 ms horizon applies immediately
+    send_step(3, 1_033_333_332, 42, 16_666_666, &mut *events);
+    let mut half_ok = false;
+    for _ in 0..40 {
+        if headset.game_horizon_s(1_033_333_332).is_some_and(|h| (h - 0.042).abs() < 0.002) {
+            half_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(half_ok, "expected immediate 42 ms horizon after cadence switch");
+
+    // Returning to 120 Hz cadence clears stale 42 ms samples immediately as well
+    send_step(4, 1_049_999_998, 28, 8_333_333, &mut *events);
+    let mut back_ok = false;
+    for _ in 0..40 {
+        if headset.game_horizon_s(1_049_999_998).is_some_and(|h| (h - 0.028).abs() < 0.002) {
+            back_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(back_ok, "expected immediate 28 ms horizon after returning to 120 Hz");
+    client.duplex.close();
+}
+
+#[test]
 fn ltr_tokens_confirm_via_frame_timing_and_refresh_sets_recovery_key_flag() {
     let port = free_port();
     let (headset, mut events) = start(config(port)).unwrap();
@@ -1722,6 +1799,130 @@ fn two_slices_share_wire_frame_index_and_arrive_independently() {
     assert_eq!(a0, vec![10]);
     assert_eq!(a1, vec![20]);
     assert!(headset.request_ltr_recovery());
+
+    client.duplex.close();
+    reader.join().ok();
+}
+
+#[test]
+fn two_slices_share_one_target_display_without_double_advancing_display_lock() {
+    let port = free_port();
+    let mut cfg = config(port);
+    cfg.wishes.slices = 2;
+    let (headset, mut events) = start(cfg).unwrap();
+    let mut client_caps = caps("Quest 3");
+    client_caps.decoders = 2;
+    let client = ClientLink::connect(
+        ([127, 0, 0, 1], port).into(),
+        &client_caps,
+        &identity(),
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+
+    // Answer host pings so clock sync becomes ready, and capture media FrameMeta
+    let client = Arc::new(client);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader_client = Arc::clone(&client);
+    let reader = thread::spawn(move || {
+        let mut frames = cranvr_proto::media::FrameReceiver::new();
+        reader_client.duplex.read_udp(|incoming| match incoming {
+            Incoming::Datagram(HostDatagram::Ping(p)) => {
+                let t = now_ns();
+                reader_client
+                    .duplex
+                    .send_datagram(&ClientDatagram::Pong(Pong {
+                        id: p.id,
+                        ping_sent: p.sent,
+                        received: t,
+                        sent: now_ns(),
+                    }))
+                    .ok();
+            }
+            Incoming::Media(p) => {
+                if let Ok(Some(u)) = frames.push(p, now_ns()) {
+                    tx.send(u.meta).ok();
+                }
+            }
+            _ => {}
+        });
+    });
+
+    // Establish 120 Hz display grid + lead
+    let period = 8_333_333u64;
+    let base = now_ns();
+    let sample0 = base;
+    let mut t0 = tracking(sample0, 0.0);
+    t0.display_time = base + 18_000_000;
+    client.duplex.send_datagram(&ClientDatagram::Tracking(t0)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Tracking { sample_ns: s } if *s == sample0));
+    client
+        .duplex
+        .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+            stream: 0,
+            frame: 999,
+            tracking_sample: sample0,
+            received: base + 6_000_000,
+            decode_end: base + 11_000_000,
+            picked: base + 12_000_000,
+            display_time: base + 30_000_000,
+            next_display_time: base + 30_000_000 + period,
+        }))
+        .unwrap();
+    // Wait until clock sync and display grid are active
+    for _ in 0..80 {
+        if headset.until_next_vsync().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(headset.until_next_vsync().is_some(), "expected synced 120 Hz display grid");
+
+    let rects = vec![[0, 0, 992, 928], [992, 0, 992, 928]];
+    let send_two_slice_frame = |sample_ns: u64| {
+        let frame_idx = headset.next_frame_index();
+        for slice in 0..2u8 {
+            headset.send_frame(OutFrame {
+                plan: None,
+                sample_ns,
+                idr: true,
+                ltr_refresh: false,
+                ltr_token: None,
+                eye_poses: [RoomPose::default(); 2],
+                slices: vec![FrameSlice {
+                    rect: rects[usize::from(slice)],
+                    data: vec![0, 0, 0, 1, 0x26, slice],
+                }],
+                wire_slice: Some(crate::headset::WireSlice {
+                    frame: frame_idx,
+                    slice,
+                    rects: rects.clone(),
+                }),
+            });
+        }
+        let m0 = rx.recv_timeout(Duration::from_secs(5)).expect("slice 0 arrived");
+        let m1 = rx.recv_timeout(Duration::from_secs(5)).expect("slice 1 arrived");
+        (m0, m1)
+    };
+
+    // Frame 1: both slices must carry the exact same non-zero target_display
+    let (a0, a1) = send_two_slice_frame(sample0);
+    assert!(a0.target_display > 0, "clock sync and display grid should produce a target");
+    assert_eq!(
+        a0.target_display, a1.target_display,
+        "slice 1 must reuse slice 0's target_display instead of calling point_for again"
+    );
+
+    // Frame 2 sent right after must advance by exactly 1 period (not 2) and share one target across slices
+    let (b0, b1) = send_two_slice_frame(sample0 + period);
+    assert_eq!(b0.target_display, b1.target_display);
+    let step = b0.target_display.saturating_sub(a0.target_display);
+    assert!(
+        step.abs_diff(period) < 1_000_000,
+        "expected 1-period step ({period} ns), got {step} ns"
+    );
 
     client.duplex.close();
     reader.join().ok();

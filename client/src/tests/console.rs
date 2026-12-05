@@ -427,17 +427,16 @@ fn the_state_comes_apart_and_a_game_that_runs_at_the_connection_keeps_the_consol
 fn the_mac_keeps_the_room_and_the_volume_and_says_null_until_the_headset_told_its_own() {
     let unknown = Menu::parse(r#"{"pages":[],"controls":{},"headset":{"room":null,"volume":null}}"#).unwrap();
     assert_eq!(unknown.headset, HeadsetChoices::default());
-    let known = Menu::parse(r#"{"pages":[],"controls":{},"headset":{"room":"scene","volume":200,"interface":"flat","theme":"amber","super_resolution":"high","space_warp":"on"}}"#).unwrap();
+    let known = Menu::parse(r#"{"pages":[],"controls":{},"headset":{"room":"scene","volume":200,"interface":"flat","theme":"amber","super_resolution":"high"}}"#).unwrap();
     let expected = HeadsetChoices {
         room: Some(Room::Scene),
         volume: Some(Volume::P200),
         interface: Some(Interface::Flat),
         theme: Some(Theme::Amber),
         super_resolution: Some(SuperResolutionLevel::High),
-        space_warp: Some(SpaceWarpMode::On),
     };
     assert_eq!(known.headset, expected);
     // A value that no choice has counts as none
-    let odd = Menu::parse(r#"{"pages":[],"controls":{},"headset":{"room":"sky","volume":175,"super_resolution":"ultra","space_warp":"half"}}"#).unwrap();
+    let odd = Menu::parse(r#"{"pages":[],"controls":{},"headset":{"room":"sky","volume":175,"super_resolution":"ultra"}}"#).unwrap();
     assert_eq!(odd.headset, HeadsetChoices::default());
 }

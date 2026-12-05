@@ -436,7 +436,7 @@ fn Client() {
         let ball_3d = interface.is_3d() && (models_drawn || menu_open.get());
         let look = hand_menu::Look { interface, ball_3d, theme: view.theme, room: view.room };
         HandPanels(hand, (view.open, look), view.controls, snapshot.get().state == LinkState::Streaming);
-        crate::record_gem::RecordGem(hand, view.theme, backdrop.get().game_runs);
+        crate::record_gem::RecordGem(hand, view.theme);
     }
 }
 
@@ -691,9 +691,6 @@ fn HeadsetFrames(hand: HandState) {
     SpatialFrameEffect(move |frame| {
         let now = now_ns();
         let mut read = reader.borrow_mut().read(frame, now);
-        if read.recenter.is_some() {
-            hub().mark_space_warp_cut();
-        }
         let open = menu_open.get_non_reactive();
         // A system menu over the app takes the controllers' poses away: that loses no controller
         if frame.focused {
