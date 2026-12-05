@@ -1506,6 +1506,7 @@ fn frame_loop(
     let ceiling = mbps * 1_000_000;
     let mut control = bitrate::Control::new(ceiling, ceiling, 120.0);
     let mut bitrate = control.target();
+    let mut applied_bitrate = bitrate;
     let mut new_bitrate = None;
     let mut tick_at = Instant::now();
     // The frames handed to the encoder since the last tick
@@ -1673,7 +1674,8 @@ fn frame_loop(
             } else {
                 [eye_w * 2, eye_h]
             };
-            let slice_bitrate = bitrate / slice_count as u64;
+            applied_bitrate = if headset.is_half_rate() { (bitrate / 2).max(1_000_000) } else { bitrate };
+            let slice_bitrate = applied_bitrate / slice_count as u64;
             let config = eye_encoder_config(
                 slice_size,
                 stream.fps,
@@ -2030,8 +2032,14 @@ fn frame_loop(
             }
             if wanted != bitrate {
                 bitrate = wanted;
-                new_bitrate = Some(wanted);
             }
+        }
+        // Keep bits per frame constant when Application SpaceWarp halves the refresh rate so
+        // frames do not double in size and inflate Quest decode and network latency.
+        let effective_bitrate = if half_rate { (bitrate / 2).max(1_000_000) } else { bitrate };
+        if effective_bitrate != applied_bitrate {
+            applied_bitrate = effective_bitrate;
+            new_bitrate = Some(effective_bitrate);
         }
         let idr = shared.force_idr.swap(false, Ordering::Relaxed);
         let ltr_enabled = encs.iter().all(|e| e.ltr_enabled());

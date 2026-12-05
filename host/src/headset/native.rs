@@ -1467,6 +1467,8 @@ struct SentFrame {
     frame: u32,
     /// The host's clock when the send began
     sent: Nanos,
+    /// The display time on the headset's clock chosen for this frame so all slices agree
+    target_display: Nanos,
 }
 
 /// The focus of the headset's app and when it began.
@@ -1965,42 +1967,69 @@ impl Headset for Native {
         let Some(session) = self.shared.session() else {
             return;
         };
-        let (index, base_slice, rects, is_first_slice): (u32, u8, Vec<Rect>, bool) =
-            match &frame.wire_slice {
-                Some(ws) => (
-                    ws.frame,
-                    ws.slice,
-                    ws.rects
-                        .iter()
-                        .map(|r| Rect {
-                            x: r[0],
-                            y: r[1],
-                            w: r[2],
-                            h: r[3],
-                        })
-                        .collect(),
-                    ws.slice == 0,
-                ),
-                None => (
-                    session.next_frame.fetch_add(1, Ordering::Relaxed),
-                    0,
-                    frame
-                        .slices
-                        .iter()
-                        .map(|s| Rect {
-                            x: s.rect[0],
-                            y: s.rect[1],
-                            w: s.rect[2],
-                            h: s.rect[3],
-                        })
-                        .collect(),
-                    true,
-                ),
-            };
+        let (index, base_slice, rects): (u32, u8, Vec<Rect>) = match &frame.wire_slice {
+            Some(ws) => (
+                ws.frame,
+                ws.slice,
+                ws.rects
+                    .iter()
+                    .map(|r| Rect {
+                        x: r[0],
+                        y: r[1],
+                        w: r[2],
+                        h: r[3],
+                    })
+                    .collect(),
+            ),
+            None => (
+                session.next_frame.fetch_add(1, Ordering::Relaxed),
+                0,
+                frame
+                    .slices
+                    .iter()
+                    .map(|s| Rect {
+                        x: s.rect[0],
+                        y: s.rect[1],
+                        w: s.rect[2],
+                        h: s.rect[3],
+                    })
+                    .collect(),
+            ),
+        };
         let now = now_ns();
-        // A frame that followed a plan has its target. Another frame aims for the first display
-        // time that it can make.
-        let target_display = frame.plan.map_or_else(|| session.target_display(now), |plan| plan.target);
+        // Multi-slice frames send each slice independently as soon as its encoder finishes.
+        // Choose `target_display` and record the frame once on the first slice that reaches
+        // `send_frame`, then reuse that target for sibling slices so `DisplayLock::point_for` is
+        // never advanced twice for one frame.
+        // Track the latest slice send time in `SentFrame::sent` so `network_ms = received - sent`
+        // matches arrival of the final slice without folding slice 1's encode wait into transit.
+        let (target_display, is_new_frame) = {
+            let mut sent = session.sent.lock().unwrap();
+            if let Some(existing) = sent.iter_mut().rev().find(|s| s.frame == index) {
+                existing.sent = existing.sent.max(now);
+                (existing.target_display, false)
+            } else {
+                drop(sent);
+                let target = frame
+                    .plan
+                    .map_or_else(|| session.target_display(now), |plan| plan.target);
+                let mut sent = session.sent.lock().unwrap();
+                if let Some(existing) = sent.iter_mut().rev().find(|s| s.frame == index) {
+                    existing.sent = existing.sent.max(now);
+                    (existing.target_display, false)
+                } else {
+                    if sent.len() >= 64 {
+                        sent.pop_front();
+                    }
+                    sent.push_back(SentFrame {
+                        frame: index,
+                        sent: now,
+                        target_display: target,
+                    });
+                    (target, true)
+                }
+            }
+        };
         let parity = session.parity.lock().unwrap().clone();
         let floor = session.floor.lock().unwrap().unwrap_or(0.0);
         // A test of the bitrate's control drops the frames that a slower link would drop. Such a frame
@@ -2045,24 +2074,7 @@ impl Headset for Native {
                 session.ltr.lock().unwrap()[slot].note_sent(index, token, send_started);
             }
         }
-        // Track the send time of the latest slice of each frame so `network_ms = received - sent`
-        // matches the client's `received` timestamp (the arrival of the final slice) without
-        // folding slice 1's encode wait into network transit time.
-        {
-            let mut sent = session.sent.lock().unwrap();
-            if let Some(existing) = sent.iter_mut().rev().find(|s| s.frame == index) {
-                existing.sent = existing.sent.max(now);
-            } else {
-                if sent.len() >= 64 {
-                    sent.pop_front();
-                }
-                sent.push_back(SentFrame {
-                    frame: index,
-                    sent: now,
-                });
-            }
-        }
-        if is_first_slice {
+        if is_new_frame {
             // The planner counts the frame. A frame without a plan teaches it the lead only: the
             // frame's measured need would start at its send and read shorter than a planned frame's.
             let sample_display = session
@@ -2112,7 +2124,7 @@ impl Headset for Native {
         {
             let send_ms = send_started.elapsed().as_secs_f64() * 1e3;
             let mut window = session.window.lock().unwrap();
-            if is_first_slice {
+            if is_new_frame {
                 window.sent_frames += 1;
             }
             window.sent_bytes += sent_bytes as u64;
@@ -2120,7 +2132,7 @@ impl Headset for Native {
             window.send_max_ms = window.send_max_ms.max(send_ms);
         }
         let mut stats = session.stats.lock().unwrap();
-        if is_first_slice {
+        if is_new_frame {
             stats.sent_frames += 1;
         }
         stats.sent_bytes += sent_bytes as u64;
