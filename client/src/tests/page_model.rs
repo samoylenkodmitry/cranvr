@@ -142,6 +142,15 @@ fn a_pressed_option_says_changing_and_a_pressed_action_says_its_running_words() 
     let rows = page_rows(&play(), Some((&start, start.progress(&menu, now))), Interface::Flat);
     let Line::Keys { keys, .. } = &rows[0].line else { panic!() };
     assert_eq!(keys[0].label, "Starting...");
+    assert_eq!(keys[0].press, Press::None, "a running start key must not fire duplicate launches");
+    let mut playing = play();
+    if let Item::Buttons(row) = &mut playing.items[0] {
+        row.buttons[0].label = "Playing".into();
+    }
+    let rows = page_rows(&playing, None, Interface::Flat);
+    let Line::Keys { keys, .. } = &rows[0].line else { panic!() };
+    assert_eq!(keys[0].label, "Playing");
+    assert_eq!(keys[0].press, Press::None, "an already playing key must not relaunch the game");
     // No answer for a long time: the key says so
     let late = now + crate::console::ANSWER_TIME + Duration::from_secs(1);
     let rows = page_rows(&stream(), Some((&change, change.progress(&menu, late))), Interface::Flat);

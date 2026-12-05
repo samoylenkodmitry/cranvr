@@ -319,13 +319,19 @@ fn ItemView(item: Item, settings: MutableState<Settings>, model: MutableState<Mo
                         Style::Danger => DANGER,
                     };
                     let press_of = button.press.clone();
-                    Styled(button.words().to_string(), color, move || match &press_of {
-                        Press::Run { .. } => {
-                            if let Some(request) = press_of.request() {
-                                press(settings, model, request);
-                            }
+                    let ignore = button.busy || (button.label == "Playing" && matches!(&press_of, Press::Run { id, .. } if id == "game.play"));
+                    Styled(button.words().to_string(), color, move || {
+                        if ignore {
+                            return;
                         }
-                        Press::Open { page } => open_page(model, page),
+                        match &press_of {
+                            Press::Run { .. } => {
+                                if let Some(request) = press_of.request() {
+                                    press(settings, model, request);
+                                }
+                            }
+                            Press::Open { page } => open_page(model, page),
+                        }
                     });
                 }
                 if !row.detail.is_empty() {
@@ -818,8 +824,7 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
             });
             Action("Choose a program".into(), move || choose_program("Choose a Windows program", steam::prefix().join("drive_c"), false));
             Action(label_of(model, &Request::StopSteam, "Stop Steam and games"), move || {
-                note(model, Request::StopSteam);
-                steam::stop_all();
+                press(settings, model, menu::Request::run("steam.stop"));
             });
         });
         Hint("Add a game: choose the program of a game that Steam does not list, such as a copy of a game with mods. cranvr reads the game's folder and fills in what the game needs. Options shows each value with its reason. Choose a program starts a program once.".into());

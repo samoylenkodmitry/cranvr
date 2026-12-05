@@ -199,6 +199,20 @@ fn play_starts_a_game_by_its_program_and_stop_ends_steam_and_games() {
     assert_eq!(out.effects, [Effect::Play(lab())]);
     assert_eq!(out.pending, Some(pending::Request::Play(program.clone())));
     assert!(!out.changed);
+    // Repeated presses while the same game is starting or already playing launch no second copy
+    let mut starting = model_with(games.to_vec());
+    starting.pending = Some(crate::pending::Pending::new(pending::Request::Play(program.clone()), &starting, Instant::now()));
+    let duplicate = apply(&mut settings, &starting, &Request::run("game.play").of(program.clone()));
+    assert!(duplicate.effects.is_empty() && duplicate.refused.is_none());
+    let plain_program = steam::program(&added()).unwrap();
+    let other_while_starting = apply(&mut settings, &starting, &Request::run("game.play").of(plain_program.clone()));
+    assert!(other_while_starting.effects.is_empty() && other_while_starting.refused.is_some());
+    let mut playing = model_with(games.to_vec());
+    playing.game_program = Some("TheLab.exe".into());
+    let while_playing = apply(&mut settings, &playing, &Request::run("game.play").of(program.clone()));
+    assert!(while_playing.effects.is_empty() && while_playing.refused.is_none());
+    let other_while_playing = apply(&mut settings, &playing, &Request::run("game.play").of(plain_program));
+    assert!(other_while_playing.effects.is_empty() && other_while_playing.refused.is_some());
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::run("steam.stop"));
     assert_eq!((out.effects, out.pending), (vec![Effect::StopAll], Some(pending::Request::StopSteam)));
     assert!(apply(&mut settings, &model_with(games.to_vec()), &Request::run("game.play").of("C:\\Gone\\gone.exe")).refused.is_some());
@@ -310,6 +324,13 @@ fn the_steam_page_offers_the_setup_that_this_mac_needs() {
     model.game_support = Some("2026.11.20.1".into());
     model.game_support_outdated = true;
     assert_eq!(steam_words(&model).1, ["Update game support", "Open Steam", "Stop Steam and games"]);
+    let outdated_pages = super::pages(&Settings::default(), &model);
+    let Item::Buttons(row) = &page(&outdated_pages, PLAY).items[0] else { panic!() };
+    assert_eq!(row.buttons[0].label, "Update game support");
+    let mut outdated_play = model_with(vec![lab()]);
+    outdated_play.game_support_outdated = true;
+    let refused = apply(&mut Settings::default(), &outdated_play, &Request::run("game.play").of(steam::program(&lab()).unwrap()));
+    assert!(refused.effects.is_empty() && refused.pending.is_none() && refused.refused.is_some());
     model.game_support_outdated = false;
     model.steam = SteamState::NeedsSetup;
     assert_eq!(steam_words(&model).1, ["Repair Steam"]);

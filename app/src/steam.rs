@@ -9,9 +9,30 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
+
+/// Prevents concurrent game launches or restarts from racing and spawning duplicate Wine copies.
+static LAUNCHING: AtomicBool = AtomicBool::new(false);
+
+struct LaunchGuard;
+
+impl LaunchGuard {
+    fn try_acquire() -> Result<Self, String> {
+        LAUNCHING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self)
+            .map_err(|_| "A game is already starting. Wait for it or press Stop first.".into())
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        LAUNCHING.store(false, Ordering::Release);
+    }
+}
 
 pub fn prefix() -> PathBuf {
     config_dir().join("wine/prefix")
@@ -54,12 +75,15 @@ pub fn game_support_outdated() -> bool {
     wine_ready() && is_older(game_support_installed().as_deref(), game_support_expected())
 }
 
+/// Error message shown when installed game support is older than this build expects.
+pub const GAME_SUPPORT_OUTDATED_MESSAGE: &str = "The game support is older than this app expects. Press Update game support.";
+
 /// An error that tells the user to update the game support, while the installed one is older than
 /// this app expects. Nothing starts with an older game support: its runtime and the host speak
 /// different versions of the control protocol.
 pub fn require_current_game_support() -> Result<(), String> {
     if game_support_outdated() {
-        return Err("The game support is older than this app expects. Press Update game support in the Play tab.".into());
+        return Err(GAME_SUPPORT_OUTDATED_MESSAGE.into());
     }
     Ok(())
 }
@@ -603,8 +627,18 @@ pub fn start() -> Result<(), String> {
 /// has a Steam check, so Steam starts first, with the game's cloud files ([`steam_for`]). A game with
 /// none (a program that the user added from a folder, with no ID in its options) starts without Steam.
 pub fn play(game: &Game) -> Result<(), String> {
+    let _guard = LaunchGuard::try_acquire()?;
+    play_locked(game)
+}
+
+fn play_locked(game: &Game) -> Result<(), String> {
     require_current_game_support()?;
     let exe = game.exe.clone().ok_or(format!("No program found for {}", game.name))?;
+    if let Some(name) = exe.file_name().and_then(|name| name.to_str()) {
+        if !prefix_program_pids(name).is_empty() {
+            return Err(format!("{} is already running. Press Stop first.", game.name));
+        }
+    }
     let program = mac_to_windows(&exe);
     let app_id = steam_id(&program, Some(&game.app_id));
     match &app_id {
@@ -623,10 +657,20 @@ pub fn play(game: &Game) -> Result<(), String> {
 
 /// Starts any Windows program (a Mac path) with cranvr's environment.
 pub fn run_program(path: &Path) -> Result<(), String> {
+    let _guard = LaunchGuard::try_acquire()?;
+    run_program_locked(path)
+}
+
+fn run_program_locked(path: &Path) -> Result<(), String> {
     if !wine_ready() {
         return Err("Set up game support first".into());
     }
     require_current_game_support()?;
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        if !prefix_program_pids(name).is_empty() {
+            return Err(format!("{name} is already running. Press Stop first."));
+        }
+    }
     let program = mac_to_windows(path);
     let app_id = steam_id(&program, backend::steam_app_id(path.parent().unwrap_or(path)).as_deref());
     if let Some(id) = &app_id {
@@ -718,6 +762,7 @@ fn stop_steam() -> bool {
 /// program is a Windows path, as the host reports it. Steam keeps running, so the game needs no
 /// new start of Steam.
 pub fn restart(program: &str) -> Result<(), String> {
+    let _guard = LaunchGuard::try_acquire()?;
     let name = program.rsplit('\\').next().unwrap_or(program);
     end_program(name);
     let settings = backend::Settings::load();
@@ -727,17 +772,36 @@ pub fn restart(program: &str) -> Result<(), String> {
     }
     let path = windows_to_mac(program).ok_or(format!("cranvr cannot start {program} again"))?;
     match games().into_iter().find(|game| self::program(game).is_some_and(|own| own.eq_ignore_ascii_case(program))) {
-        Some(game) => play(&game),
-        None => run_program(&path),
+        Some(game) => play_locked(&game),
+        None => run_program_locked(&path),
     }
 }
 
-/// Ends the Windows program with this file name and waits until its process is gone. The end is cranvr's, so
-/// the game's run gives no verdict for it (game_run.rs).
+/// Ends the Windows program with this file name and waits until its process is gone. Falls back
+/// to POSIX signals on matching PIDs inside this Wine stack if `taskkill` leaves hung copies
+/// behind. The end is cranvr's, so the game's run gives no verdict for it (game_run.rs).
 fn end_program(name: &str) {
     game_run::stopping();
     taskkill(name);
-    wait_until_gone(name, Duration::from_secs(15));
+    if !wait_until_gone(name, Duration::from_secs(5)) {
+        let leftover = prefix_program_pids(name);
+        if !leftover.is_empty() {
+            backend::log(format!("taskkill left {} process(es) of {name} running. Ending them by PID.", leftover.len()));
+            signal_pids("-TERM", &leftover);
+            let since = Instant::now();
+            while !prefix_program_pids(name).is_empty() && since.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(150));
+            }
+            let stubborn = prefix_program_pids(name);
+            if !stubborn.is_empty() {
+                signal_pids("-KILL", &stubborn);
+                let since = Instant::now();
+                while !prefix_program_pids(name).is_empty() && since.elapsed() < Duration::from_secs(2) {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
     // The host sees the end of the old connection first, then the new game connects
     thread::sleep(Duration::from_secs(2));
 }
@@ -886,43 +950,69 @@ pub fn install_steamvr() -> Result<(), String> {
 }
 
 /// Ends Steam and every game in the prefix. If `wineserver` does not answer or leaves Wine
-/// processes behind, terminates processes mapping this stack's `ntdll.so`.
+/// processes behind, terminates processes running or mapping this stack's Wine binaries.
 pub fn stop_all() {
     game_run::stopping();
     let status = Command::new(config_dir().join("wine/engine/bin/wineserver"))
         .arg("-k")
         .env("WINEPREFIX", prefix())
         .status();
-    let ntdll = config_dir().join("wine/engine/lib/wine/x86_64-unix/ntdll.so");
-    if !ntdll.is_file() {
-        return;
-    }
     if status.is_ok_and(|s| s.success()) {
         // Give Wine processes a moment to exit after wineserver -k before checking for leftovers.
         let since = Instant::now();
-        while !pids_mapping(&ntdll).is_empty() && since.elapsed() < Duration::from_secs(2) {
+        while !wine_pids().is_empty() && since.elapsed() < Duration::from_secs(2) {
             thread::sleep(Duration::from_millis(100));
         }
     }
-    let leftover = pids_mapping(&ntdll);
+    let leftover = wine_pids();
     if leftover.is_empty() {
         return;
     }
     backend::log(format!("Wine left {} process(es) after wineserver -k. Ending them by PID.", leftover.len()));
     signal_pids("-TERM", &leftover);
     let since = Instant::now();
-    while !pids_mapping(&ntdll).is_empty() && since.elapsed() < Duration::from_secs(2) {
+    while !wine_pids().is_empty() && since.elapsed() < Duration::from_secs(2) {
         thread::sleep(Duration::from_millis(100));
     }
-    let stubborn = pids_mapping(&ntdll);
+    let stubborn = wine_pids();
     if !stubborn.is_empty() {
         signal_pids("-KILL", &stubborn);
     }
 }
 
-fn pids_mapping(path: &Path) -> Vec<u32> {
-    let Ok(output) = Command::new("lsof").arg("-t").arg(path).output() else { return Vec::new() };
+/// PIDs running or mapping any core binary of cranvr's Wine engine (`ntdll.so`, `wine`,
+/// `wineserver`), so orphaned processes from refreshed libraries are still caught.
+fn wine_pids() -> Vec<u32> {
+    let root = engine();
+    let targets: Vec<PathBuf> = [
+        root.join("lib/wine/x86_64-unix/ntdll.so"),
+        root.join("lib/wine/x86_64-unix/wine"),
+        root.join("bin/wineserver"),
+    ]
+    .into_iter()
+    .filter(|path| path.is_file())
+    .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut command = Command::new("lsof");
+    command.arg("-t");
+    for path in &targets {
+        command.arg(path);
+    }
+    let Ok(output) = command.output() else { return Vec::new() };
     parse_pids(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// PIDs inside cranvr's Wine stack whose command line matches the Windows program `name`.
+fn prefix_program_pids(name: &str) -> Vec<u32> {
+    let Ok(output) = Command::new("pgrep").args(["-if", &regex_escaped(name)]).output() else { return Vec::new() };
+    let named = parse_pids(&String::from_utf8_lossy(&output.stdout));
+    if named.is_empty() {
+        return Vec::new();
+    }
+    let wine = wine_pids();
+    named.into_iter().filter(|pid| wine.binary_search(pid).is_ok()).collect()
 }
 
 fn parse_pids(text: &str) -> Vec<u32> {

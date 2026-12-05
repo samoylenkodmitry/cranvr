@@ -603,6 +603,8 @@ pub struct Model {
     pub usb: crate::usb::Status,
     pub log: VecDeque<String>,
     pub message: Option<String>,
+    /// Incremented on every `note_message` call so repeating the same failure still ends a pending button.
+    pub message_seq: u64,
     /// What cranvr cannot read in `app.json`. It has its own place: the host's messages replace
     /// `message`.
     pub settings_problem: Option<String>,
@@ -679,6 +681,7 @@ impl Model {
         let notice = crate::black_eye::Notice { window: String::new(), headset: text.clone() };
         self.notice = Some((notice, Instant::now() + crate::black_eye::NOTICE_TIME));
         self.message = Some(text);
+        self.message_seq = self.message_seq.wrapping_add(1);
     }
 }
 

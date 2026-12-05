@@ -284,9 +284,15 @@ fn KeyView(key: Key, width: Option<f32>, page: MutableState<Shown>, pending: Mut
 pub(crate) fn run(press: &Press, page: MutableState<Shown>, pending: MutableState<Option<Pending>>, notice: Option<String>) {
     match press {
         Press::Host(request) => {
+            if matches!(request, Request::Run { .. })
+                && pending.with(|active| active.as_ref().is_some_and(|p| p.is(request) && p.elapsed(Instant::now()) < crate::console::ECHO_TIME))
+            {
+                return;
+            }
             pending.set(Some(Pending::new(request.clone(), notice, Instant::now())));
             hub().send_request(request);
         }
+        Press::None => {}
         Press::Open(id) => page.set(Shown::Host(id.clone())),
         Press::Edit(edit) => page.set(Shown::Edit(edit.clone())),
         Press::Back => page.set(Shown::Main),

@@ -127,6 +127,13 @@ rm -f "${stack}/game-support-version.txt"
 wine_root=${stack}/engine
 prefix=${stack}/prefix
 
+# End running Wine processes in this prefix before replacing engine binaries so upgrades
+# never leave orphaned tray or device processes mapped to stale libraries.
+if [[ -x ${wine_root}/bin/wineserver && -d ${prefix} ]]; then
+    WINEPREFIX=${prefix} "${wine_root}/bin/wineserver" -k 2>/dev/null || true
+    sleep 1
+fi
+
 # The engine: an APFS clone of the pinned Wine when possible, falling back to a plain copy on non-APFS or cross-volume destinations.
 if [[ ! -x ${wine_root}/bin/wine ]]; then
     print "Cloning Wine 11.10 into ${wine_root}"
