@@ -194,14 +194,28 @@ pub fn begin(prefix: &Path, program: &str, choice: OpenVr, steamvr: Option<&open
 /// Ends run `generation`: puts back the path file from before it. A run that a newer one replaced changes
 /// nothing. Returns the run's verdict at its end, if any.
 pub fn end(prefix: &Path, generation: u64) -> Result<Option<Verdict>, String> {
+    Ok(end_run(prefix, generation)?.verdict)
+}
+
+struct EndedRun {
+    verdict: Option<Verdict>,
+    closed_before_connecting: Option<String>,
+}
+
+fn end_run(prefix: &Path, generation: u64) -> Result<EndedRun, String> {
     let mut run = run();
     if run.as_ref().is_none_or(|run| run.generation != generation) {
-        return Ok(None);
+        return Ok(EndedRun { verdict: None, closed_before_connecting: None });
     }
-    let Some(mut ended) = run.take() else { return Ok(None) };
+    let Some(mut ended) = run.take() else {
+        return Ok(EndedRun { verdict: None, closed_before_connecting: None });
+    };
     let verdict = ended.watch.ended(log_of(prefix, &ended.watch)).map(|why| Verdict { program: ended.watch.program.clone(), why });
+    let closed_before_connecting = (verdict.is_none() && !ended.watch.connected && !ended.watch.stopped).then(|| {
+        ended.watch.program.rsplit('\\').next().unwrap_or(&ended.watch.program).to_owned()
+    });
     openvr::end(prefix, &ended.saved).map_err(|e| format!("cranvr could not put the OpenVR path file back: {e}"))?;
-    Ok(verdict)
+    Ok(EndedRun { verdict, closed_before_connecting })
 }
 
 /// What OpenComposite's log says about the run's game, when the log is of this run
@@ -278,9 +292,12 @@ pub fn watch(prefix: &Path, generation: u64, mut child: Child) {
             }
             check(&prefix, generation);
         }
-        match end(&prefix, generation) {
-            Ok(Some(verdict)) => give(verdict),
-            Ok(None) => {}
+        match end_run(&prefix, generation) {
+            Ok(EndedRun { verdict: Some(verdict), .. }) => give(verdict),
+            Ok(EndedRun { closed_before_connecting: Some(name), .. }) => {
+                crate::backend::notify(format!("{name} closed before connecting to the headset."));
+            }
+            Ok(_) => {}
             Err(e) => crate::backend::notify(e),
         }
     });

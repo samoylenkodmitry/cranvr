@@ -573,7 +573,7 @@ impl Hub {
             space_warp: AtomicBool::new(false),
             space_warp_supported: AtomicBool::new(false),
             space_warp_skip_next: AtomicBool::new(true),
-            direct_surface_enabled: AtomicBool::new(true),
+            direct_surface_enabled: AtomicBool::new(false),
             stream_period_ns: AtomicU64::new(0),
             direct_surfaces: Mutex::new(None),
         }
@@ -1854,5 +1854,11 @@ mod tests {
         let full = 8_333_333;
         assert_eq!(space_warp_period(full, full), full * 2);
         assert_eq!(space_warp_period(full * 2, full), full * 2);
+    }
+
+    #[test]
+    fn headset_defaults_keep_super_resolution_and_direct_surface_off() {
+        assert_eq!(SuperResolutionLevel::default(), SuperResolutionLevel::Off);
+        assert!(!settings::direct_surface());
     }
 }

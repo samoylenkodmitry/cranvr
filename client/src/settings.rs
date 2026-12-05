@@ -190,11 +190,12 @@ pub fn remember_space_warp(mode: SpaceWarpMode) {
     }
 }
 
-/// Whether unfoveated headset streams without SGSR or SpaceWarp decode directly into
-/// `XR_KHR_android_surface_swapchain` (zero GPU copy pass). Enabled by default; pass
-/// `--ez direct_surface false` for A/B comparisons against the buffered GLES path.
+/// Whether unfoveated headset streams without sharpening or SpaceWarp decode directly into
+/// `XR_KHR_android_surface_swapchain`. Disabled by default because OpenGL ES projection layers on
+/// Meta Quest ignore `XR_FB_composition_layer_image_layout` (`VERTICAL_FLIP`), rendering top-down
+/// MediaCodec output upside down; pass `--ez direct_surface true` to opt in for runtime testing.
 pub fn direct_surface() -> bool {
-    launch::args().boolean("direct_surface").unwrap_or(true)
+    launch::args().boolean("direct_surface").unwrap_or(false)
 }
 
 /// What the buttons of the controllers did when a Mac last sent the mapping. The Mac's app keeps the

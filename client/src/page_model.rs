@@ -384,7 +384,10 @@ fn buttons_rows(row: &Buttons, pending: Option<(&Pending, Progress)>, rows: &mut
                 Link::Run { .. } => {
                     let request = button.press.request().expect("a run has a request");
                     let label = label_of(&request, &button.label, &button.running, button.busy, pending);
-                    Key { label, press: Press::Host(request), look }
+                    let in_flight = button.busy || pending.is_some_and(|(p, progress)| p.is(&request) && progress == Progress::Running);
+                    let already_playing = matches!(&request, Request::Run { id, .. } if id == "game.play") && button.label == "Playing";
+                    let press = if in_flight || already_playing { Press::None } else { Press::Host(request) };
+                    Key { label, press, look }
                 }
                 Link::Open { page } => Key { label: button.label.clone(), press: Press::Open(page.clone()), look },
             }

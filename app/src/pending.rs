@@ -24,6 +24,7 @@ pub struct Pending {
     pub request: Request,
     since: Instant,
     message: Option<String>,
+    message_seq: u64,
 }
 
 /// Where a request stands.
@@ -36,12 +37,12 @@ pub enum Progress {
 
 impl Pending {
     pub fn new(request: Request, model: &Model, now: Instant) -> Self {
-        Self { request, since: now, message: model.message.clone() }
+        Self { request, since: now, message: model.message.clone(), message_seq: model.message_seq }
     }
 
     /// Where the request stands in `model` at `now`.
     pub fn progress(&self, model: &Model, now: Instant) -> Progress {
-        if model.message.is_some() && model.message != self.message {
+        if model.message_seq != self.message_seq || (model.message.is_some() && model.message != self.message) {
             return Progress::Done;
         }
         let done = match &self.request {
@@ -118,5 +119,11 @@ mod tests {
         assert_eq!(label(Some(&steam), &model, &Request::StartHost, "Start"), "Start");
         model.steam_running = true;
         assert_eq!(label(Some(&steam), &model, &Request::OpenSteam, "Open Steam"), "Open Steam");
+        // Repeating the exact same error text through note_message still clears a pending action
+        model.note_message("an old message".into());
+        let retry = Pending::new(Request::Play(r"C:\Games\Beat Saber\Beat Saber.exe".into()), &model, start);
+        assert_eq!(retry.progress(&model, start), Progress::Running);
+        model.note_message("an old message".into());
+        assert_eq!(retry.progress(&model, start), Progress::Done);
     }
 }

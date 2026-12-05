@@ -234,6 +234,11 @@ impl Pending {
     pub fn is(&self, request: &Request) -> bool {
         self.request == *request
     }
+
+    /// How long this request has been in flight at `now`.
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.since)
+    }
 }
 
 /// What the headset shows behind the panels while no game runs.
@@ -319,13 +324,13 @@ impl Theme {
     }
 }
 
-/// On-headset Snapdragon Game Super Resolution level applied in the streamed XR pass.
+/// On-headset super-resolution and sharpening level applied in the streamed XR pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SuperResolutionLevel {
+    #[default]
     Off = 0,
     Low = 1,
-    #[default]
     Medium = 2,
     High = 3,
 }
@@ -348,10 +353,10 @@ impl SuperResolutionLevel {
 
     pub fn from_u8(raw: u8) -> Self {
         match raw {
-            0 => Self::Off,
             1 => Self::Low,
+            2 => Self::Medium,
             3 => Self::High,
-            _ => Self::Medium,
+            _ => Self::Off,
         }
     }
 
@@ -460,6 +465,8 @@ impl FieldEdit {
 pub enum Press {
     /// A request to the Mac: a change of a setting or an action
     Host(Request),
+    /// A non-actionable key while its action already runs or its game already plays
+    None,
     /// Opens a page of the host, by its id
     Open(String),
     /// Opens the keyboard editor for a text field of a host page

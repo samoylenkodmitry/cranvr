@@ -521,7 +521,7 @@ const HEADSET_SETTINGS: &[Setting] = &[
         id: "headset_super_resolution",
         label: "Super resolution",
         restarts: false,
-        hint: |_| "Upscales and sharpens the stream on the headset with Snapdragon Game Super Resolution in one GPU pass. Takes effect at once.",
+        hint: |_| "Upscales and sharpens the stream on the headset in one GPU pass. Takes effect at once.",
         kind: Kind::Choice {
             options: |_, _| vec![Opt::new("off", "Off"), Opt::new("low", "Low"), Opt::new("medium", "Medium"), Opt::new("high", "High")],
             get: |s| s.headset_super_resolution.clone().unwrap_or_default(),
@@ -814,7 +814,13 @@ fn play_page(settings: &Settings, model: &Model) -> Page {
     let mut items = Vec::new();
     // A Mac that cannot run games yet says so first, with the way to the setup
     if let Some(words) = steam_trouble(model) {
-        items.push(Item::Buttons(Buttons { title: words.into(), buttons: vec![Button::open("Steam", STEAM)], ..Default::default() }));
+        let mut buttons = Vec::new();
+        if model.game_support_outdated {
+            let running = model.setup.as_ref().is_some_and(Setup::running);
+            buttons.push(Button::run("Update game support", "setup.start").styled(Style::Primary).running("Setting up...", running));
+        }
+        buttons.push(Button::open("Steam", STEAM));
+        items.push(Item::Buttons(Buttons { title: words.into(), buttons, ..Default::default() }));
     }
     items.push(Item::Heading { text: "Games".into() });
     if model.games.is_empty() {
@@ -1481,7 +1487,7 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 None => Outcome::refused("That headset is not paired with this Mac".into()),
             }
         }
-        Request::Run { id, subject } => run(settings, games, id, subject.as_deref()),
+        Request::Run { id, subject } => run(settings, model, id, subject.as_deref()),
     }
 }
 
@@ -1498,20 +1504,53 @@ fn permission_key(permission: Permission) -> &'static str {
     }
 }
 
-fn run(settings: &mut Settings, games: &[Game], id: &str, subject: Option<&str>) -> Outcome {
+fn run(settings: &mut Settings, model: &Model, id: &str, subject: Option<&str>) -> Outcome {
+    let games = &model.games;
     let game = || subject.and_then(|program| games.iter().find(|game| steam::program(game).as_deref() == Some(program)));
     match id {
         "game.play" => match game() {
             Some(game) if game.exe.is_some() => {
+                if model.game_support_outdated {
+                    return Outcome::refused(steam::GAME_SUPPORT_OUTDATED_MESSAGE.into());
+                }
                 let program = steam::program(game).unwrap_or_default();
+                if runs(model, &program) || busy(model, &pending::Request::Play(program.clone())) {
+                    return Outcome::default();
+                }
+                if model.pending.as_ref().is_some_and(|p| {
+                    matches!(p.request, pending::Request::Play(_)) && p.progress(model, Instant::now()) == pending::Progress::Running
+                }) {
+                    return Outcome::refused("Another game is already starting. Wait for it or press Stop first.".into());
+                }
+                if model.game_program.is_some() {
+                    return Outcome::refused("A game is already running. Press Stop first.".into());
+                }
                 Outcome { effects: vec![Effect::Play(game.clone())], pending: Some(pending::Request::Play(program)), ..Default::default() }
             }
             _ => Outcome::refused(format!("The console asked for {}, which is not installed", subject.unwrap_or("a game"))),
         },
-        "steam.stop" => Outcome { effects: vec![Effect::StopAll], pending: Some(pending::Request::StopSteam), ..Default::default() },
+        "steam.stop" => {
+            if busy(model, &pending::Request::StopSteam) {
+                return Outcome::default();
+            }
+            Outcome { effects: vec![Effect::StopAll], pending: Some(pending::Request::StopSteam), ..Default::default() }
+        }
         "sizes.forget" => Outcome { effects: vec![Effect::ForgetSizes], ..Default::default() },
-        "setup.start" => Outcome { effects: vec![Effect::Setup], ..Default::default() },
-        "steam.open" => Outcome { effects: vec![Effect::OpenSteam], pending: Some(pending::Request::OpenSteam), ..Default::default() },
+        "setup.start" => {
+            if model.setup.as_ref().is_some_and(Setup::running) {
+                return Outcome::default();
+            }
+            Outcome { effects: vec![Effect::Setup], ..Default::default() }
+        }
+        "steam.open" => {
+            if model.game_support_outdated {
+                return Outcome::refused(steam::GAME_SUPPORT_OUTDATED_MESSAGE.into());
+            }
+            if model.steam_running || busy(model, &pending::Request::OpenSteam) {
+                return Outcome::default();
+            }
+            Outcome { effects: vec![Effect::OpenSteam], pending: Some(pending::Request::OpenSteam), ..Default::default() }
+        }
         "steam.install_steamvr" => Outcome { effects: vec![Effect::InstallSteamVr], ..Default::default() },
         "settings.reset" => Outcome { effects: vec![Effect::ResetBrokenSettings], ..Default::default() },
         "usb.download" => Outcome { effects: vec![Effect::DownloadUsb], ..Default::default() },
