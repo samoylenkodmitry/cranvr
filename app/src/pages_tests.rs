@@ -51,7 +51,7 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     let games = [lab()];
     let model = model_with(games.to_vec());
     let stream = page(&pages(&settings, &model), STREAM).clone();
-    for (id, value) in [("fps", "120"), ("mbps", "100"), ("foveation_level", "medium"), ("game_scale", "70"), ("game_msaa_limit", "2"), ("hand_controllers", "on"), ("autostart", "on")] {
+    for (id, value) in [("fps", "120"), ("mbps", "100"), ("foveation_level", "medium"), ("game_scale", "70"), ("auto_game_scale", "on"), ("game_msaa_limit", "2"), ("hand_controllers", "on"), ("autostart", "on")] {
         assert_eq!(stream.find(id, None).and_then(Item::value), Some(value), "{id}");
     }
     // A change that the host reads at its start restarts it
@@ -60,6 +60,8 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     assert_eq!(settings.foveation_level, FoveationLevel::High);
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_scale", "85"));
     assert!(out.restart && (settings.game_scale - 0.85).abs() < 1e-6);
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("auto_game_scale", "off"));
+    assert_eq!((out.changed, out.restart, settings.auto_game_scale), (true, true, false));
     // The anti-aliasing limit counts at a game's start, so the stream goes on
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_msaa_limit", "0"));
     assert_eq!((out.changed, out.restart, settings.game_msaa_limit), (true, false, 0));
@@ -117,6 +119,51 @@ fn a_game_s_page_shows_and_sets_its_vr_system_and_its_eyes_and_cranvrs_reason() 
     assert!(apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.openvr", "oculus").of(program.clone())).refused.is_some());
     assert!(apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.openvr", "off").of("C:\\Gone\\gone.exe")).refused.is_some());
     assert_eq!(settings, before);
+}
+
+#[test]
+fn per_game_render_size_shows_learned_badge_allows_reset_and_locks_manual_choice() {
+    let games = [lab(), added()];
+    let program = steam::program(&lab()).unwrap();
+    let mut settings = Settings { game_scale: 1.0, ..Default::default() };
+    let mut model = model_with(games.to_vec());
+    model.learned_sizes = vec![cranvr_common::game_sizes::Entry { program: program.clone(), share: 0.921 }];
+
+    // Play page shows the auto-scaled share; Options shows status + Reset learned size button
+    let built = pages(&settings, &model);
+    let Some(Item::Buttons(row)) = page(&built, PLAY).find("game.play", Some(&program)) else { panic!() };
+    assert_eq!(row.detail, "OpenComposite · 92% auto");
+    let game = page(&built, &game_page(&program));
+    assert_eq!(game.find("game.render_scale", Some(&program)).and_then(Item::value), Some("auto"));
+    assert!(game.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("Auto-scaled to 92%"))));
+    assert!(game.find("game.size.forget", Some(&program)).is_some());
+
+    // Single-game reset emits ForgetGameSize for this game only; unknown programs are refused
+    let out = apply(&mut settings, &model, &Request::run("game.size.forget").of(program.clone()));
+    assert_eq!(out.effects, vec![Effect::ForgetGameSize(program.clone())]);
+    assert!(apply(&mut settings, &model, &Request::run("game.size.forget").of("C:\\Gone\\gone.exe")).refused.is_some());
+
+    // Picking a fixed percentage syncs game-sizes.txt without restarting the host
+    let out = apply(&mut settings, &model, &Request::set("game.render_scale", "85").of(program.clone()));
+    assert!(out.changed && !out.restart);
+    assert_eq!(out.effects, vec![Effect::SyncGameSizes]);
+    assert_eq!(settings.launch[&program].render_scale, Some(85));
+
+    let built_locked = pages(&settings, &model);
+    let Some(Item::Buttons(row_locked)) = page(&built_locked, PLAY).find("game.play", Some(&program)) else { panic!() };
+    assert_eq!(row_locked.detail, "OpenComposite · 85%");
+    let game_locked = page(&built_locked, &game_page(&program));
+    assert_eq!(game_locked.find("game.render_scale", Some(&program)).and_then(Item::value), Some("85"));
+    assert!(game_locked.find("game.size.forget", Some(&program)).is_none());
+
+    // Switching back to Auto clears the entry and triggers SyncGameSizes to unlock
+    let out = apply(&mut settings, &model, &Request::set("game.render_scale", "auto").of(program.clone()));
+    assert!(out.changed && !out.restart);
+    assert_eq!(out.effects, vec![Effect::SyncGameSizes]);
+    assert!(!settings.launch.contains_key(&program));
+
+    // Rejects unsupported scale values
+    assert!(apply(&mut settings, &model, &Request::set("game.render_scale", "125").of(program)).refused.is_some());
 }
 
 #[test]

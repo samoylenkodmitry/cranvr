@@ -47,6 +47,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
     for effect in outcome.effects {
         match effect {
             Effect::Play(game) => {
+                backend::sync_manual_game_sizes(settings);
                 // Games see the headset only while the host runs
                 if !backend::host_running() {
                     match backend::start_host(settings) {
@@ -66,6 +67,14 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
             }
             Effect::ForgetSizes => {
                 backend::forget_game_sizes();
+                model.learned_sizes = backend::learned_game_sizes();
+            }
+            Effect::ForgetGameSize(program) => {
+                backend::forget_game_size(&program);
+                model.learned_sizes = backend::learned_game_sizes();
+            }
+            Effect::SyncGameSizes => {
+                backend::sync_manual_game_sizes(settings);
                 model.learned_sizes = backend::learned_game_sizes();
             }
             Effect::Setup => crate::setup::start(),

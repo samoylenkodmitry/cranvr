@@ -4,7 +4,7 @@ use crate::{
     launch::{GameOptions, WineOptions},
     usb::Connection,
 };
-use cranvr_common::{controls::Controls, foveation::FoveationLevel};
+use cranvr_common::{controls::Controls, foveation::FoveationLevel, game_sizes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -133,6 +133,8 @@ pub struct Settings {
     pub window_in_vr: bool,
     /// A game renders each eye at this share of the stream's eye size
     pub game_scale: f32,
+    /// Automatically lower a game's per-game render size after a slow run of 5 minutes or more
+    pub auto_game_scale: bool,
     /// Games under Wine may use at most this many MSAA samples; 0 leaves it to the game
     pub game_msaa_limit: u32,
     /// While a game runs, a display in a scaled mode shows its panel's own pixels
@@ -192,6 +194,7 @@ impl Default for Settings {
             vr_main_display: false,
             window_in_vr: false,
             game_scale: 0.7,
+            auto_game_scale: true,
             game_msaa_limit: 2,
             unscale_displays: true,
             hand_controllers: true,
@@ -640,7 +643,7 @@ pub struct Model {
     /// The request of a button that runs now, such as a game's start (see pending.rs)
     pub pending: Option<crate::pending::Pending>,
     /// The render sizes that the host learned for games (see [`learned_game_sizes`])
-    pub learned_sizes: Vec<(String, f32)>,
+    pub learned_sizes: Vec<game_sizes::Entry>,
     /// A setup ran at the last refresh, so its end shows at once
     pub setup_was_running: bool,
     /// The connected headset's own page: its panels, its displays and its actions (see
@@ -690,24 +693,29 @@ pub const HEADSET_STATS_PAGE: &str = "headset.stats";
 /// The console's line in VR for a game that keeps the eye size of its start at a new link
 const GAME_EYE_KEPT: &str = "The game keeps its start size. Start it again for the new size.";
 
-/// The render sizes that the host learned for games: each program's file name and its share
-/// of the size set in the app (game-sizes.txt, written by the host).
-pub fn learned_game_sizes() -> Vec<(String, f32)> {
-    let text = fs::read_to_string(config_dir().join("game-sizes.txt")).unwrap_or_default();
-    text.lines()
-        .filter_map(|line| {
-            let (share, program) = line.split_once(' ')?;
-            let name = program.rsplit('\\').next().unwrap_or(program);
-            Some((name.to_string(), share.parse().ok()?))
-        })
-        .collect()
+/// The render sizes that the host learned for games (excluding manually locked per-game sizes).
+pub fn learned_game_sizes() -> Vec<game_sizes::Entry> {
+    game_sizes::Sizes::new(&config_dir()).learned()
 }
 
-/// Forgets the learned sizes: every game starts at the size set in the app again.
+/// Syncs manually locked per-game render sizes into `game-sizes.txt` and `game-sizes-locked.txt`
+/// while preserving auto-learned entries for games left on Auto.
+pub fn sync_manual_game_sizes(settings: &Settings) {
+    let pinned = settings
+        .launch
+        .iter()
+        .filter_map(|(program, opts)| opts.render_scale.map(|pct| (program.as_str(), f32::from(pct) / 100.0)));
+    let _ = game_sizes::Sizes::new(&config_dir()).sync_manual(pinned);
+}
+
+/// Forgets the auto-learned render size for a single game (leaving locked games untouched).
+pub fn forget_game_size(program: &str) {
+    let _ = game_sizes::Sizes::new(&config_dir()).forget(program);
+}
+
+/// Forgets all auto-learned sizes while preserving manually locked per-game sizes.
 pub fn forget_game_sizes() {
-    for name in ["game-sizes.txt", "game-rates.txt"] {
-        fs::remove_file(config_dir().join(name)).ok();
-    }
+    let _ = game_sizes::Sizes::new(&config_dir()).forget_all_learned();
 }
 
 impl Model {
@@ -1200,6 +1208,9 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool) -> Vec<OsString
         args.push("--no-game-audio".into());
     }
     args.extend(["--game-scale", &settings.game_scale.to_string()].map(OsString::from));
+    if !settings.auto_game_scale {
+        args.push("--no-auto-game-scale".into());
+    }
     if !settings.unscale_displays {
         args.push("--keep-display-modes".into());
     }
@@ -1221,6 +1232,7 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool) -> Vec<OsString
 /// Starts the host with these settings, after stopping a running one.
 pub fn start_host(settings: &Settings) -> Result<(), String> {
     stop_host();
+    sync_manual_game_sizes(settings);
     let mut command = Command::new(host_binary()?);
     command.args(host_args(settings, &config_dir(), env::var_os("CRANVR_TEST_TRUST_ALL").is_some()));
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
@@ -1760,13 +1772,14 @@ mod tests {
         let quiet = Settings {
             foveation_level: FoveationLevel::Off,
             game_audio: false,
+            auto_game_scale: false,
             hand_controllers: false,
             virtual_display: Some((1920, 1080)),
             connection: Connection::WiFi,
             ..Default::default()
         };
         let args = host_options(&quiet);
-        for wanted in ["off", "--no-game-audio", "--no-hand-controllers", "--virtual-display", "1920x1080", "--no-cable"] {
+        for wanted in ["off", "--no-game-audio", "--no-auto-game-scale", "--no-hand-controllers", "--virtual-display", "1920x1080", "--no-cable"] {
             assert!(args.contains(&wanted.to_string()), "{wanted} in {args:?}");
         }
         assert!(!args.contains(&"--vr-main-display".to_string()));

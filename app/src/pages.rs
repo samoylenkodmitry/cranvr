@@ -117,6 +117,9 @@ fn numbers<T: ToString>(values: &[T], unit: &str) -> Vec<Opt> {
 const FPS_CHOICES: [u32; 3] = [72, 90, 120];
 const MBPS_CHOICES: [u32; 4] = [50, 100, 150, 200];
 const GAME_SCALE_CHOICES: [f32; 5] = [0.5, 0.6, 0.7, 0.85, 1.0];
+const GAME_RENDER_SCALE_CHOICES: [u8; 6] = [40, 50, 60, 70, 85, 100];
+const AUTO_SCALE: &str = "auto";
+const RENDER_SCALE_HINT: &str = "Share of Game render size in Stream settings. Applies when the game starts. Auto starts at 100% and follows Auto-scale slow games; picking a percentage locks this game's size.";
 
 /// A render size as a request names it: its percent, such as "85"
 fn scale_value(scale: f32) -> String {
@@ -191,6 +194,13 @@ const STREAM_SETTINGS: &[Setting] = &[
             get: |s| GAME_SCALE_CHOICES.iter().find(|scale| (s.game_scale - **scale).abs() < 0.01).map_or_else(|| scale_value(s.game_scale), |scale| scale_value(*scale)),
             set: |s, _, v| s.game_scale = v.parse::<f32>().map_or(s.game_scale, |percent| percent / 100.0),
         },
+    },
+    Setting {
+        id: "auto_game_scale",
+        label: "Auto-scale slow games",
+        restarts: true,
+        hint: |_| "After a run of 5 minutes or more whose median stays below 95% of the refresh rate, lowers that game's render size on its next start. Games with a fixed Render size in Options are never changed.",
+        kind: Kind::Toggle { get: |s| s.auto_game_scale, set: |s, on| s.auto_game_scale = on },
     },
     Setting {
         id: "game_msaa_limit",
@@ -579,6 +589,25 @@ const GAME_S_OWN: &str = "own";
 
 const GAME_SETTINGS: &[GameSetting] = &[
     GameSetting {
+        id: "game.render_scale",
+        label: "Render size",
+        kind: GameKind::Choice {
+            options: |_| {
+                let mut options = vec![Opt::new(AUTO_SCALE, "Auto")];
+                options.extend(GAME_RENDER_SCALE_CHOICES.iter().map(|pct| Opt::new(pct.to_string(), format!("{pct}%"))));
+                options
+            },
+            get: |o| o.render_scale.map_or_else(|| AUTO_SCALE.to_string(), |pct| pct.to_string()),
+            set: |o, v| {
+                o.render_scale = if v == AUTO_SCALE {
+                    None
+                } else {
+                    v.parse::<u8>().ok().filter(|pct| GAME_RENDER_SCALE_CHOICES.contains(pct))
+                };
+            },
+        },
+    },
+    GameSetting {
         id: "game.graphics",
         label: "Graphics",
         kind: GameKind::Choice {
@@ -818,7 +847,9 @@ fn play_page(settings: &Settings, model: &Model) -> Page {
     for game in &model.games {
         let Some(program) = steam::program(game) else { continue };
         let runs = runs(model, &program);
-        let vr = launch::openvr(&settings.wine, &settings.launch.get(&program).cloned().unwrap_or_default());
+        let options = settings.launch.get(&program).cloned().unwrap_or_default();
+        let vr = launch::openvr(&settings.wine, &options);
+        let detail = game_row_detail(vr.label(), &options, learned_share(model, &program));
         let mut buttons = Vec::new();
         if game.exe.is_some() {
             let label = if runs { "Playing" } else { "Play" };
@@ -828,7 +859,7 @@ fn play_page(settings: &Settings, model: &Model) -> Page {
         if runs {
             buttons.push(Button::run("Stop", "steam.stop").styled(Style::Danger).running("Stopping...", busy(model, &pending::Request::StopSteam)));
         }
-        items.push(Item::Buttons(Buttons { title: game.name.clone(), detail: vr.label().into(), buttons, hint: String::new() }));
+        items.push(Item::Buttons(Buttons { title: game.name.clone(), detail, buttons, hint: String::new() }));
         items.extend(cloud_note(settings, model, game, &program));
     }
     items.push(Item::Buttons(Buttons {
@@ -947,16 +978,57 @@ fn runs(model: &Model, program: &str) -> bool {
     model.game_program.as_deref().is_some_and(|running| pending::same_program(running, program))
 }
 
+/// Auto-learned render scale share of `program`, when `game-sizes.txt` holds an unlocked entry.
+fn learned_share(model: &Model, program: &str) -> Option<f32> {
+    model.learned_sizes.iter().find(|entry| entry.program.eq_ignore_ascii_case(program)).map(|entry| entry.share)
+}
+
+/// Detail line under a game on the Play page: its OpenVR runtime, plus its render scale when below 100%.
+fn game_row_detail(vr_label: &str, options: &GameOptions, learned: Option<f32>) -> String {
+    if let Some(pct) = options.render_scale {
+        return if pct < 100 { format!("{vr_label} · {pct}%") } else { vr_label.into() };
+    }
+    if let Some(share) = learned.filter(|&s| s < 0.995) {
+        return format!("{vr_label} · {:.0}% auto", share * 100.0);
+    }
+    vr_label.into()
+}
+
+/// Status line under a game's Render size option explaining either the fixed lock or the learned scale.
+fn render_scale_line(global_scale: f32, manual: Option<u8>, learned: Option<f32>) -> String {
+    let global_pct = (global_scale * 100.0).round() as u32;
+    if let Some(pct) = manual {
+        if global_scale < 0.995 {
+            let eff = (f32::from(pct) * global_scale).round() as u32;
+            return format!("Locked to {pct}% of the {global_pct}% Game render size ({eff}% of stream eye; auto-scaling skips this game).");
+        }
+        return format!("Locked to {pct}% of Game render size (auto-scaling skips this game).");
+    }
+    let Some(share) = learned else {
+        return String::new();
+    };
+    if share >= 0.995 {
+        return "Kept at 100%: a smaller size did not raise frame rate.".into();
+    }
+    let pct = (share * 100.0).round() as u32;
+    if global_scale < 0.995 {
+        let eff = (share * global_scale * 100.0).round() as u32;
+        format!("Auto-scaled to {pct}% of the {global_pct}% Game render size ({eff}% of stream eye) after a slow run.")
+    } else {
+        format!("Auto-scaled to {pct}% of Game render size after a slow run.")
+    }
+}
+
 fn stream_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Stream".into() }];
     items.extend(STREAM_SETTINGS.iter().map(|setting| setting.item(settings, model)));
     // The sizes that the host learned for games that stayed below the refresh rate
-    let sizes = model.learned_sizes.iter().map(|(name, share)| format!("{name} {:.0}%", share * 100.0)).collect::<Vec<_>>();
+    let sizes = model.learned_sizes.iter().map(|entry| format!("{} {:.0}%", entry.name(), entry.share * 100.0)).collect::<Vec<_>>();
     items.push(Item::Buttons(Buttons {
         title: if sizes.is_empty() { "No learned game sizes".into() } else { format!("Learned: {}", sizes.join(", ")) },
         detail: String::new(),
         buttons: if sizes.is_empty() { Vec::new() } else { vec![Button::run("Forget learned sizes", "sizes.forget")] },
-        hint: "A game whose run of 5 minutes or more stays below the refresh rate in its median renders smaller at its next start, as a share of the size above. A game reads its size only when it starts.".into(),
+        hint: "Auto-learned shares of Game render size. Each game can also set a fixed Render size or reset its own learned size in Options. Fixed sizes are kept when forgetting learned sizes.".into(),
     }));
     Page { id: STREAM.into(), title: "Stream".into(), short: "Stream".into(), listed: true, items }
 }
@@ -1241,6 +1313,7 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
                 options: offered(settings),
                 value: get(&options),
                 hint: match setting.id {
+                    "game.render_scale" => RENDER_SCALE_HINT.into(),
                     "game.openvr" => OPENVR_HINT.into(),
                     "game.graphics" => GRAPHICS_HINT.into(),
                     "game.window" => WINDOW_HINT.into(),
@@ -1276,7 +1349,9 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
             }),
         });
         // cranvr's reason for a value that it chose stands under the setting
+        let learned = learned_share(model, program);
         let reason = match setting.id {
+            "game.render_scale" => render_scale_line(settings.game_scale, options.render_scale, learned),
             "game.graphics" => graphics_line(&options, engine),
             "game.window" => window_line(&settings.wine, &options, engine),
             "game.openvr" if options.openvr.is_some() => options.openvr_reason.clone(),
@@ -1287,6 +1362,12 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
         };
         if !reason.is_empty() {
             items.push(Item::Text { text: reason, tone: Tone::Muted });
+        }
+        if setting.id == "game.render_scale" && options.render_scale.is_none() && learned.is_some() {
+            items.push(Item::Buttons(Buttons {
+                buttons: vec![Button::run("Reset learned size", "game.size.forget").of(program.to_string())],
+                ..Default::default()
+            }));
         }
     }
     if launch::openvr(&settings.wine, &options) == OpenVr::SteamVr && model.steam == SteamState::Ready && !model.steamvr_installed {
@@ -1313,6 +1394,10 @@ pub enum Effect {
     StopAll,
     /// Forgets the render sizes that the host learned
     ForgetSizes,
+    /// Forgets the auto-learned render size for a single game program
+    ForgetGameSize(String),
+    /// Writes manually locked per-game render sizes to `game-sizes.txt` and `game-sizes-locked.txt`
+    SyncGameSizes,
     /// Runs the steps of the setup that this Mac needs: Rosetta, the game support, Steam
     Setup,
     /// Starts Steam
@@ -1458,7 +1543,13 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
             } else {
                 settings.launch.insert(program.clone(), options);
             }
-            Outcome { changed: settings.launch != before, ..Default::default() }
+            let changed = settings.launch != before;
+            let effects = if changed && setting.id == "game.render_scale" {
+                vec![Effect::SyncGameSizes]
+            } else {
+                Vec::new()
+            };
+            Outcome { changed, effects, ..Default::default() }
         }
         Request::Run { id, subject } if id.starts_with("programs.") => {
             // Only a program that the Mac found itself: a request names no other path to start
@@ -1524,6 +1615,12 @@ fn run(settings: &mut Settings, model: &Model, id: &str, subject: Option<&str>) 
             Outcome { effects: vec![Effect::StopAll], pending: Some(pending::Request::StopSteam), ..Default::default() }
         }
         "sizes.forget" => Outcome { effects: vec![Effect::ForgetSizes], ..Default::default() },
+        "game.size.forget" => match subject {
+            Some(program) if known_program(settings, games, program) => {
+                Outcome { effects: vec![Effect::ForgetGameSize(program.to_string())], ..Default::default() }
+            }
+            _ => Outcome::refused(format!("cranvr knows no game with the program {}", subject.unwrap_or("without a path"))),
+        },
         "setup.start" => {
             if model.setup.as_ref().is_some_and(Setup::running) {
                 return Outcome::default();
