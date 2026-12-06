@@ -14,7 +14,6 @@ mod game_audio;
 mod game_eye;
 mod game_pose;
 mod game_screen;
-mod game_sizes;
 mod gpu_health;
 mod hand_controller;
 mod hand_interaction;
@@ -51,6 +50,7 @@ mod window_list;
 
 use cranvr_common::{
     foveation::{Foveation, FoveationLevel},
+    game_sizes,
     inputs::{RIGHT_THUMBSTICK_CLICK_ID, RIGHT_THUMBSTICK_Y_ID, RIGHT_TRIGGER_VALUE_ID},
 };
 use cranvr_proto::{message::HostWishes, wire::Codec};
@@ -143,7 +143,7 @@ impl Default for Views {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cranvr-host [--native-port PORT] [--fps 72|80|90|120, default 120] [--eye-width PIXELS] [--mbps N] [--trust-all] [--approve-loopback] [--no-cable] [--discovery-port N] [--loopback] [--no-display-lock] [--tcp] [--foveation off|low|medium|high] [--game-scale F] [--strict-rate-control] [--no-game-audio] [--no-microphone] [--no-hand-controllers] [--desktop] [--desktop-fps N] [--virtual-display WxH] [--vr-main-display] [--pointer-pitch DEG] [--screen-in-view] [--no-desktop-layer] [--config-dir DIR] [--status]\n\
+        "usage: cranvr-host [--native-port PORT] [--fps 72|80|90|120, default 120] [--eye-width PIXELS] [--mbps N] [--trust-all] [--approve-loopback] [--no-cable] [--discovery-port N] [--loopback] [--no-display-lock] [--tcp] [--foveation off|low|medium|high] [--game-scale F] [--no-auto-game-scale] [--strict-rate-control] [--no-game-audio] [--no-microphone] [--no-hand-controllers] [--desktop] [--desktop-fps N] [--virtual-display WxH] [--vr-main-display] [--pointer-pitch DEG] [--screen-in-view] [--no-desktop-layer] [--config-dir DIR] [--status]\n\
          \n  --native-port N   the TCP port to listen on (default 9950)\
          \n  --trust-all       accept any client on the network without a pairing (for tests)\
          \n  --approve-loopback  ask for approval for unknown clients on 127.0.0.1 too (for pairing tests)\
@@ -170,6 +170,7 @@ fn usage() -> ! {
          \n  --game-scale F    a game renders each eye at this share of the stream's eye size\
          \n                    (0.3 to 1, default 0.7; foveated encoding sends about a third of\
          \n                    the pixels anyway)\
+         \n  --no-auto-game-scale  do not auto-lower a game's per-game render size after slow runs\
          \n  --strict-rate-control  VideoToolbox's low-latency rate control: even frame sizes, one\
          \n                    frame at a time; slower per frame on an M5 (6.1 ms against 3.6 to 5.0)\
          \n  --no-game-audio   do not send this Mac's sound to the headset (it needs Screen Recording)\
@@ -220,6 +221,7 @@ fn default_options() -> Options {
         tcp: false,
         foveation: FoveationLevel::default(),
         game_scale: 0.7,
+        auto_game_scale: true,
         strict_rate: false,
         game_audio: true,
         microphone: true,
@@ -280,6 +282,7 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
             "--game-scale" => {
                 options.game_scale = value().parse::<f32>().ok().filter(|s| (0.3..=1.0).contains(s)).unwrap_or_else(|| usage())
             }
+            "--no-auto-game-scale" => options.auto_game_scale = false,
             "--strict-rate-control" => options.strict_rate = true,
             "--slices" => {
                 options.slices = value()
@@ -600,7 +603,7 @@ fn main() {
         let mac_capture = Arc::clone(&mac_capture);
         thread::Builder::new()
             .name("frames".into())
-            .spawn(move || frame_loop(headset, shared, link, game_events, (options.mbps, options.strict_rate, options.unscale_displays), desktop, mac_capture))
+            .spawn(move || frame_loop(headset, shared, link, game_events, FrameConfig { mbps: options.mbps, strict_rate: options.strict_rate, unscale_displays: options.unscale_displays, auto_game_scale: options.auto_game_scale }, desktop, mac_capture))
             .unwrap();
     }
 
@@ -1232,6 +1235,8 @@ struct Game {
     eye_watch: eye_check::Watch,
     /// Set the displays to their panels' pixels while the game runs
     unscale: bool,
+    /// Automatically learn per-game render sizes after slow runs of 5 minutes or more
+    auto_scale: bool,
     /// The helper that holds those modes
     unscaled: Option<display_modes::Unscaled>,
     /// The game's skybox override, shown while the game holds no picture
@@ -1319,7 +1324,13 @@ impl Game {
                     status::emit(json!({"type": "game", "connected": false}));
                     // A connection that the host refused before its hello had no run
                     if let Some(program) = &self.program {
-                        learn_size(sizes, program, &std::mem::take(&mut self.run));
+                        let run = std::mem::take(&mut self.run);
+                        if self.auto_scale {
+                            learn_size(sizes, program, &run);
+                        } else {
+                            let name = program.rsplit('\\').next().unwrap_or(program);
+                            info!("Game: {name} disconnected; automatic render scaling is off.");
+                        }
                     }
                 }
                 *newest = None;
@@ -1340,23 +1351,27 @@ impl Game {
 fn learn_size(sizes: &game_sizes::Sizes, program: &str, run: &game_sizes::Run) {
     let name = program.rsplit('\\').next().unwrap_or(program);
     match sizes.learn(program, run) {
-        game_sizes::Verdict::Short { windows } => info!(
+        Ok(game_sizes::Verdict::Short { windows }) => info!(
             "Game: {name} ran {windows} stats windows after its first 20 s. The host decides on a game's size after {} windows (5 minutes).",
             game_sizes::MIN_WINDOWS
         ),
-        game_sizes::Verdict::Keeps { fps, windows } => {
+        Ok(game_sizes::Verdict::Locked) => {
+            info!("Game: {name} has a fixed render size in its options; automatic scaling skipped.")
+        }
+        Ok(game_sizes::Verdict::Keeps { fps, windows }) => {
             info!("Game: {name} made {fps:.0} fps in the median of {windows} stats windows. Its next start keeps its size.")
         }
-        game_sizes::Verdict::Step(game_sizes::Step::Smaller { old, new }) => warn!(
+        Ok(game_sizes::Verdict::Step(game_sizes::Step::Smaller { old, new })) => warn!(
             "Game: {name} stayed below the headset's rate. Its next start renders at {:.0}% of the size set in cranvr, after {:.0}%.",
             new * 100.0,
             old * 100.0
         ),
-        game_sizes::Verdict::Step(game_sizes::Step::Back { old, new, fps }) => warn!(
+        Ok(game_sizes::Verdict::Step(game_sizes::Step::Back { old, new, fps })) => warn!(
             "Game: {name} made {fps:.0} fps at {:.0}% of the size set in cranvr. The smaller size did not raise its frame rate, so its size does not limit it. Its next start renders at {:.0}% again.",
             old * 100.0,
             new * 100.0
         ),
+        Err(e) => warn!("Game sizes: cannot update files for {name}: {e}"),
     }
 }
 
@@ -1400,6 +1415,13 @@ fn watch_gpu_waits(wait: render::GpuWait) {
     });
 }
 
+struct FrameConfig {
+    mbps: u64,
+    strict_rate: bool,
+    unscale_displays: bool,
+    auto_game_scale: bool,
+}
+
 /// Encodes one frame per game frame while a game runs, and one test scene frame per headset
 /// frame otherwise.
 fn frame_loop(
@@ -1407,10 +1429,11 @@ fn frame_loop(
     shared: Arc<Shared>,
     link: Arc<RuntimeLink>,
     game_events: mpsc::Receiver<GameEvent>,
-    (mbps, strict_rate, unscale_displays): (u64, bool, bool),
+    frame_cfg: FrameConfig,
     desktop_options: DesktopOptions,
     mac_capture: Arc<mac_capture::MacCapture>,
 ) {
+    let FrameConfig { mbps, strict_rate, unscale_displays, auto_game_scale } = frame_cfg;
     realtime_thread();
     let mut renderer = match Renderer::new() {
         Ok(r) => r,
@@ -1493,7 +1516,7 @@ fn frame_loop(
 
     let mut encoder: Option<(Vec<Arc<Encoder>>, Negotiated, Option<Foveation>)> = None;
     let mut time_line = TimeLine::new(120.0);
-    let mut game = Game { unscale: unscale_displays, ..Game::default() };
+    let mut game = Game { unscale: unscale_displays, auto_scale: auto_game_scale, ..Game::default() };
     let mut last_sample = 0;
     // How many frames in a row rendered again for `last_sample`
     let mut repeats = 0u64;

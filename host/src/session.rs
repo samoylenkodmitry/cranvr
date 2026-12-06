@@ -34,6 +34,8 @@ pub struct Options {
     /// about a third of the eye's pixels, and a base M5 drew Beat Saber at 37 to 41 frames per
     /// second at the full size.
     pub game_scale: f32,
+    /// Automatically lower a game's per-game render size after a slow run of 5 minutes or more.
+    pub auto_game_scale: bool,
     /// VideoToolbox's low-latency rate control; see `cranvr_vt::EncoderConfig::strict_rate`
     pub strict_rate: bool,
     /// The Mac's sound plays in the headset (see game_audio.rs)

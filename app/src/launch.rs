@@ -64,6 +64,9 @@ pub struct GameOptions {
     pub direct3d_args: String,
     /// The game's own window on the Mac: None follows [`WineOptions::mac_window`] (see [`window`])
     pub window: Option<Window>,
+    /// Fixed per-game render size as a percent (`40..=100`) of the global `game_scale`. `None`
+    /// (`Auto`) starts at 100% of `game_scale` and follows `auto_game_scale`.
+    pub render_scale: Option<u8>,
     /// Keep legacy OpenGL 2.1 for a context request that asks for no version (`CRANVR_GL_LEGACY=1`,
     /// cranvr's Wine patch 0010). Off by default: a plain `wglCreateContext` gets OpenGL 4.1 core
     /// profile so modern OpenGL VR games can use GLSL 1.50 and MSAA textures. Turn this on for an

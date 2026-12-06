@@ -298,7 +298,7 @@ bool ReadControl(Control &out) {
     return true;
 }
 
-// The game's share of the eye size, as the host learned it (host/src/game_sizes.rs): game-sizes.txt beside the
+// The game's share of the eye size, as the host learned or the app pinned it (common/src/game_sizes.rs): game-sizes.txt beside the
 // control file holds lines "<share> <program>", and the last line of the game wins. The OpenXR runtime reads the
 // same file in the game's own process (cranvr's runtime patch 0002). The driver runs in vrserver.exe, so it learns
 // the game's program from CRANVR_GAME, which cranvr sets for the game and SteamVR inherits from it. 1 without both.

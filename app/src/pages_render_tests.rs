@@ -41,9 +41,10 @@ fn the_window_draws_every_item_of_every_page() {
         Game { app_id: "450390".into(), name: "The Lab".into(), exe: Some(PathBuf::from("/Users/x/The Lab/TheLab.exe")), ..Default::default() },
         Game { name: "Plain".into(), exe: Some(PathBuf::from("/Users/x/Plain/plain.exe")), ..Default::default() },
     ];
+    let lab_program = crate::steam::program(&games[0]).unwrap();
     let model = Model {
         games,
-        learned_sizes: vec![("TheLab.exe".into(), 0.85)],
+        learned_sizes: vec![cranvr_common::game_sizes::Entry { program: lab_program, share: 0.85 }],
         native: Some(Native { port: 9950, paired: vec![PairedHeadset { key: "a".repeat(64), name: "Meta Quest 3".into() }], pending: Vec::new() }),
         ..Default::default()
     };
