@@ -36,6 +36,8 @@ fn plist_reads_bundle_short_version_string() {
 </dict>
 </plist>"#;
     assert_eq!(version_from_plist(plist), Some(Version { major: 0, minor: 1, patch: 16 }));
+    let dev_plist = plist.replace("0.1.16", "0.2.3-dev");
+    assert_eq!(version_from_plist(&dev_plist), Some(Version { major: 0, minor: 2, patch: 3 }));
     assert_eq!(version_from_plist("<dict></dict>"), None);
 }
 

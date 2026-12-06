@@ -77,7 +77,14 @@ fn the_period_follows_the_display_times_of_the_samples() {
 }
 
 fn report(sample: Nanos, target: Nanos, display: Nanos) -> Report {
-    Report { sample, decode_end: target - 25 * MS as u64, picked: display - 17 * MS as u64, display_time: display }
+    Report {
+        sample,
+        decode_end: target - 25 * MS as u64,
+        picked: display - 17 * MS as u64,
+        display_time: display,
+        network_ns: None,
+        decode_ns: None,
+    }
 }
 
 #[test]
@@ -131,7 +138,7 @@ fn a_frame_without_a_plan_teaches_the_lead_and_nothing_else() {
     assert_eq!(lock.lead() as Nanos, 2 * PERIOD);
     let (need, margin) = (lock.need(), lock.margin_ms);
     for sample in 1..20 {
-        lock.sent_unplanned(sample, 2_000_000_000);
+        lock.sent_unplanned(sample, 2_000_000_000, 0);
         // Shown one point late, with a lead of 17 ms
         lock.on_report(&report(sample, 2_000_000_000, 2_000_000_000 + PERIOD));
     }
@@ -288,7 +295,14 @@ fn simulate(locked: bool, pipeline_ms: f64, jitter_ms: f64, seed: u64) -> Outcom
                 }
                 last_shown = Some(frames[i].2);
                 if locked {
-                    lock.on_report(&Report { sample: frames[i].2, decode_end: frames[i].0, picked: u, display_time: slot_time(next_slot) });
+                    lock.on_report(&Report {
+                        sample: frames[i].2,
+                        decode_end: frames[i].0,
+                        picked: u,
+                        display_time: slot_time(next_slot),
+                        network_ns: None,
+                        decode_ns: None,
+                    });
                 }
             }
             if next_slot >= 200 {
@@ -399,10 +413,17 @@ fn the_first_report_after_a_silence_counts_the_frames_before_it_as_replaced() {
     let mut lock = DisplayLock::new(period);
     lock.on_tracking(1_000_000_000);
     for i in 0..32u64 {
-        lock.sent_unplanned(i + 1, 1_000_000_000 + i * period);
+        lock.sent_unplanned(i + 1, 1_000_000_000 + i * period, 0);
     }
     let newest = 1_000_000_000 + 31 * period;
-    lock.on_report(&Report { sample: 32, decode_end: newest - 20_000_000, picked: newest - 16_000_000, display_time: newest });
+    lock.on_report(&Report {
+        sample: 32,
+        decode_end: newest - 20_000_000,
+        picked: newest - 16_000_000,
+        display_time: newest,
+        network_ns: None,
+        decode_ns: None,
+    });
     assert_eq!(lock.take_counts(), Counts { frames: 32, late: 0, replaced: 31 });
     assert_eq!(lock.take_counts(), Counts::default());
 }
@@ -450,7 +471,14 @@ fn cadence_switch_clears_stale_state_and_bounds_caps_to_nominal_period() {
     // Stale 120 Hz frames must not count as replaced when the first 60 Hz frame reports back
     let t0 = 3_000_000_000;
     lock.sent(100, t0, t0 - 30 * MS as u64);
-    lock.on_report(&Report { sample: 100, decode_end: t0 - 28 * MS as u64, picked: t0 - 26 * MS as u64, display_time: t0 });
+    lock.on_report(&Report {
+        sample: 100,
+        decode_end: t0 - 28 * MS as u64,
+        picked: t0 - 26 * MS as u64,
+        display_time: t0,
+        network_ns: None,
+        decode_ns: None,
+    });
     let stats = lock.take_stats();
     assert_eq!(stats.replaced, 0, "stale 120 Hz frames must not cause false replacement misses");
     assert!((stats.lead_ms - 26.0).abs() < 0.01, "lead must reflect new cadence immediately, got {}", stats.lead_ms);
@@ -465,6 +493,8 @@ fn cadence_switch_clears_stale_state_and_bounds_caps_to_nominal_period() {
             decode_end: target - 10 * MS as u64,
             picked: target - 26 * MS as u64,
             display_time: target + double,
+            network_ns: None,
+            decode_ns: None,
         });
     }
     let nominal_ms = PERIOD as f64 / MS;
@@ -479,8 +509,15 @@ fn unplanned_frames_unwedge_after_a_slow_spike_without_breaking_boundary_jitter(
     let lead = 26 * MS as u64;
     let origin = 1_000_000_000;
     // Teach 26 ms compositor lead
-    lock.sent_unplanned(1, origin);
-    lock.on_report(&Report { sample: 1, decode_end: origin - 30 * MS as u64, picked: origin - lead, display_time: origin });
+    lock.sent_unplanned(1, origin, 0);
+    lock.on_report(&Report {
+        sample: 1,
+        decode_end: origin - 30 * MS as u64,
+        picked: origin - lead,
+        display_time: origin,
+        network_ns: None,
+        decode_ns: None,
+    });
     lock.on_tracking(origin);
 
     // Frame 0 is slow: arrives 2 ms past slot 2's pick -> lands on slot 3
@@ -505,4 +542,110 @@ fn unplanned_frames_unwedge_after_a_slow_spike_without_breaking_boundary_jitter(
     // Subsequent normal frame stays directly on earliest with zero extra period delay
     let after = lock.point_for(slot(3 + u64::from(UNWEDGE_STREAK)) - lead - 5 * MS as u64).unwrap();
     assert!(after.abs_diff(slot(3 + u64::from(UNWEDGE_STREAK))) < 100);
+}
+
+#[test]
+fn unplanned_point_for_uses_p75_lead_despite_isolated_spikes() {
+    let mut lock = lock_with_grid();
+    let origin = 1_000_000_000u64;
+    // 53 normal frames at 21 ms compositor lead + 11 spike frames at 32 ms (p90 = 32 ms, p75 = 21 ms)
+    for i in 0..64u64 {
+        let sample = i + 1;
+        let display = origin + (i + 1) * PERIOD;
+        let lead = if i % 6 == 0 { 32 * MS as u64 } else { 21 * MS as u64 };
+        lock.sent_unplanned(sample, display, display - lead - 3 * MS as u64);
+        lock.on_report(&Report {
+            sample,
+            decode_end: display - lead - 3 * MS as u64,
+            picked: display - lead,
+            display_time: display,
+            network_ns: Some(600_000),
+            decode_ns: Some(4_200_000),
+        });
+    }
+    assert!((lock.lead() / MS - 32.0).abs() < 0.5, "planned p90 lead stays at 32 ms");
+    assert!((lock.unplanned_lead() / MS - 21.0).abs() < 0.5, "unplanned p75 lead ignores 15% spikes");
+
+    // A game frame ready 4 ms before slot S's actual pick (21 ms lead) must target slot S,
+    // not jump +8.33 ms to slot S+1 because of the 32 ms p90 spike.
+    let slot_s = origin + 100 * PERIOD;
+    let ready = slot_s - 21 * MS as u64 - 4 * MS as u64;
+    let target = lock.point_for(ready).unwrap();
+    assert!(target.abs_diff(slot_s) < 100, "expected slot_s {slot_s}, got {target} (delta {} ms)", (target as i64 - slot_s as i64) as f64 / MS);
+
+    // When sustained Quest load raises compositor lead to 35 ms on >= 25% of frames, unplanned
+    // lead adapts so frames do not suffer 25%+ late misses.
+    for i in 64..128u64 {
+        let sample = i + 1;
+        let display = origin + (i + 1) * PERIOD;
+        let lead = if i % 3 == 0 { 35 * MS as u64 } else { 21 * MS as u64 };
+        lock.sent_unplanned(sample, display, display - lead - 3 * MS as u64);
+        lock.on_report(&Report {
+            sample,
+            decode_end: display - lead - 3 * MS as u64,
+            picked: display - lead,
+            display_time: display,
+            network_ns: Some(600_000),
+            decode_ns: Some(4_200_000),
+        });
+    }
+    assert!((lock.unplanned_lead() / MS - 35.0).abs() < 0.5, "unplanned p75 lead adapts under sustained 33% high-lead frames");
+}
+
+#[test]
+fn unplanned_late_frames_only_blame_link_when_network_or_decode_is_slow() {
+    let mut lock = lock_with_grid();
+    let t = 2_000_000_000u64;
+
+    // Case 1: Frame decoded before expected_ready (only Quest compositor lead spiked) -> honest
+    // stats.late, but counts.late stays 0 so bitrate control does not slash a healthy USB link.
+    lock.sent_unplanned(1, t, t - 22 * MS as u64);
+    lock.on_report(&Report {
+        sample: 1,
+        decode_end: t - 23 * MS as u64,
+        picked: t - 20 * MS as u64,
+        display_time: t + PERIOD,
+        network_ns: Some(600_000),
+        decode_ns: Some(4_200_000),
+    });
+
+    // Case 2: Decoded slightly after expected_ready (e.g. Mac GPU slice-1 stagger), yet both
+    // network (0.7 ms) and decode (4.5 ms) were healthy -> stats.late rises, counts.late stays 0.
+    lock.sent_unplanned(2, t + PERIOD, t + PERIOD - 24 * MS as u64);
+    lock.on_report(&Report {
+        sample: 2,
+        decode_end: t + PERIOD - 21 * MS as u64,
+        picked: t + PERIOD - 18 * MS as u64,
+        display_time: t + 2 * PERIOD,
+        network_ns: Some(700_000),
+        decode_ns: Some(4_500_000),
+    });
+
+    assert_eq!(lock.take_counts(), Counts { frames: 2, late: 0, replaced: 0 });
+    assert_eq!(lock.take_stats().late, 2);
+
+    // Case 3: Congested Wi-Fi network (6.5 ms) -> counts.late increments so bitrate control cuts.
+    lock.sent_unplanned(3, t + 3 * PERIOD, t + 3 * PERIOD - 25 * MS as u64);
+    lock.on_report(&Report {
+        sample: 3,
+        decode_end: t + 3 * PERIOD - 18 * MS as u64,
+        picked: t + 3 * PERIOD - 16 * MS as u64,
+        display_time: t + 4 * PERIOD,
+        network_ns: Some(6_500_000),
+        decode_ns: Some(4_200_000),
+    });
+
+    // Case 4: Overloaded decoder (9.0 ms) -> counts.late increments so bitrate control cuts.
+    lock.sent_unplanned(4, t + 5 * PERIOD, t + 5 * PERIOD - 25 * MS as u64);
+    lock.on_report(&Report {
+        sample: 4,
+        decode_end: t + 5 * PERIOD - 16 * MS as u64,
+        picked: t + 5 * PERIOD - 14 * MS as u64,
+        display_time: t + 6 * PERIOD,
+        network_ns: Some(800_000),
+        decode_ns: Some(9_000_000),
+    });
+
+    assert_eq!(lock.take_counts(), Counts { frames: 2, late: 2, replaced: 0 });
+    assert_eq!(lock.take_stats().late, 2);
 }

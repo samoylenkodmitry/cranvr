@@ -115,6 +115,10 @@ const PARITY_MAX: f32 = 0.5;
 const HISTORY: usize = 128;
 /// Without any packet from the client for this long the session ends while visible or focused.
 const SILENCE: Duration = Duration::from_secs(5);
+/// Without any packet from a visible session for this long, a new authenticated connection with
+/// the same headset key replaces it immediately (for example when a USB cable drops out and the
+/// headset fails over to Wi-Fi before `SILENCE` expires).
+const SAME_KEY_SILENCE: Duration = Duration::from_secs(1);
 /// While the headset app is hidden (headset asleep or another app open), Horizon OS may pause its
 /// threads. Keep the paused zero-traffic session alive this long so waking resumes without a drop.
 const HIDDEN_SILENCE: Duration = Duration::from_secs(60);
@@ -238,14 +242,15 @@ impl Shared {
         }
     }
 
-    fn clear_replaceable_hidden(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
+    fn clear_replaceable(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
         let Some(existing) = self.session() else {
             return true;
         };
         if !existing.replaceable_by(incoming_key) {
             return false;
         }
-        info!("Native protocol: replacing a hidden headset session for the incoming connection");
+        let reason = if existing.is_hidden() { "hidden" } else { "silent" };
+        info!("Native protocol: replacing a {reason} headset session for the incoming connection");
         existing.stop();
         let guard = self.session.lock().unwrap();
         let (guard, _) = self.session_ended.wait_timeout_while(guard, Duration::from_secs(2), |s| s.is_some()).unwrap();
@@ -746,7 +751,7 @@ const APPROVAL_POLL: Duration = Duration::from_millis(100);
 fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: &str) {
     let _starting = shared.starting.lock().unwrap();
     // Another headset may have connected while this one waited for the user
-    if !shared.clear_replaceable_hidden(&pending.client_key) {
+    if !shared.clear_replaceable(&pending.client_key) {
         warn!("Native protocol: {name} at {} was refused: another headset is connected", pending.peer);
         pending.reject(RejectReason::Busy);
         return;
@@ -1386,16 +1391,29 @@ struct Display {
     decode: f64,
     /// The network times of the last frames, from the start of the send to the last packet, in ns
     network: VecDeque<Nanos>,
+    /// Measured time from the first slice's send start to the end of decode on the client clock, in ns.
+    /// Captures multi-slice encode stagger, network transit, and decode in one distribution whose
+    /// constant clock-sync bias cancels out in `target_display`.
+    send_to_decode: VecDeque<Nanos>,
 }
 
 /// The network times that the estimate of a frame's arrival takes
 const NETWORK_WINDOW: usize = 64;
 /// The share of those frames that came within the estimate
 const NETWORK_PERCENTILE: f64 = 0.9;
+/// Ignore implausible single-frame send-to-decode samples (such as after pause or wake).
+const MAX_SEND_TO_DECODE_NS: Nanos = 200_000_000;
 
 impl Display {
     fn new(period: Nanos) -> Self {
-        Self { next: 0, nominal_period: period, period, decode: 0.0, network: VecDeque::with_capacity(NETWORK_WINDOW) }
+        Self {
+            next: 0,
+            nominal_period: period,
+            period,
+            decode: 0.0,
+            network: VecDeque::with_capacity(NETWORK_WINDOW),
+            send_to_decode: VecDeque::with_capacity(NETWORK_WINDOW),
+        }
     }
 
     fn note_network(&mut self, network: Nanos) {
@@ -1403,6 +1421,16 @@ impl Display {
             self.network.pop_front();
         }
         self.network.push_back(network);
+    }
+
+    fn note_send_to_decode(&mut self, send_to_decode: Nanos) {
+        if send_to_decode > MAX_SEND_TO_DECODE_NS {
+            return;
+        }
+        if self.send_to_decode.len() == NETWORK_WINDOW {
+            self.send_to_decode.pop_front();
+        }
+        self.send_to_decode.push_back(send_to_decode);
     }
 
     /// How long a frame takes from the start of its send to its last packet: the 90th percentile of
@@ -1413,13 +1441,31 @@ impl Display {
     /// came late at 200 Mbps over the cable and 48 percent over Wi-Fi. With this estimate 1.2 percent
     /// came late at 120 Mbps over the cable and none over Wi-Fi.
     fn network_ns(&self, half_round_trip: Nanos) -> Nanos {
-        if self.network.is_empty() {
-            return half_round_trip;
-        }
-        let mut sorted: Vec<Nanos> = self.network.iter().copied().collect();
-        sorted.sort_unstable();
-        sorted[((sorted.len() as f64 * NETWORK_PERCENTILE).ceil() as usize).clamp(1, sorted.len()) - 1]
+        percentile_ns(&self.network, NETWORK_PERCENTILE).unwrap_or(half_round_trip)
     }
+
+    /// Estimated time from sending the first slice until the headset finishes decoding all slices.
+    /// Uses the 90th percentile of measured end-to-end `decode_end - first_sent` once available,
+    /// falling back to `network_ns + decode + DISPLAY_MARGIN` on cold start.
+    fn send_to_decode_ns(&self, half_round_trip: Nanos) -> Nanos {
+        percentile_ns(&self.send_to_decode, NETWORK_PERCENTILE).unwrap_or_else(|| {
+            self.network_ns(half_round_trip) + self.decode as Nanos + DISPLAY_MARGIN.as_nanos() as Nanos
+        })
+    }
+}
+
+fn percentile_ns(window: &VecDeque<Nanos>, share: f64) -> Option<Nanos> {
+    let n = window.len().min(NETWORK_WINDOW);
+    if n == 0 {
+        return None;
+    }
+    let mut sorted = [0u64; NETWORK_WINDOW];
+    for (dst, &src) in sorted[..n].iter_mut().zip(window.iter()) {
+        *dst = src;
+    }
+    sorted[..n].sort_unstable();
+    let index = ((n as f64 * share).ceil() as usize).clamp(1, n) - 1;
+    Some(sorted[index])
 }
 
 /// The first point of the grid `origin + k * period` at or after `t`, for any whole `k`. The
@@ -1465,10 +1511,14 @@ struct Stats {
 
 struct SentFrame {
     frame: u32,
-    /// The host's clock when the send began
+    /// The host's clock when the first slice began sending (when `target_display` was chosen)
+    first_sent: Nanos,
+    /// The host's clock when the last slice began sending (for per-frame `network_ms`)
     sent: Nanos,
     /// The display time on the headset's clock chosen for this frame so all slices agree
     target_display: Nanos,
+    /// Predicted `decode_end` on the headset's clock when `target_display` was chosen (0 for planned frames)
+    expected_ready: Nanos,
 }
 
 /// The focus of the headset's app and when it began.
@@ -1594,7 +1644,11 @@ impl Session {
     }
 
     fn replaceable_by(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
-        self.is_hidden() && (self.client_key == *incoming_key || self.silent_for() > SILENCE)
+        if self.client_key == *incoming_key {
+            self.is_hidden() || self.silent_for() >= SAME_KEY_SILENCE
+        } else {
+            self.is_hidden() && self.silent_for() > SILENCE
+        }
     }
 
     /// The controllers' input came, with the hands that the app holds back from the game. The
@@ -1731,31 +1785,34 @@ impl Session {
         (display.next != 0).then(|| Duration::from_nanos(grid_at_or_after(display.next, display.period, now) - now))
     }
 
-    /// The display time that a frame sent now can make, on the headset's clock: the first point of
-    /// the display's grid after the frame has crossed the network (as the frames before it did),
-    /// decoded and waited for the headset's take, which comes one lead before the point. A target
-    /// that leaves the lead out lies before the display time of the headset frame that takes the
-    /// frame, so the headset's queue counts the frame as late and skips frames. The planner gives successive frames
-    /// successive points (see `DisplayLock::point_for`). 0 while the clocks are not in sync.
-    fn target_display(&self, now: Nanos) -> Nanos {
-        let (Some(client_now), Some(estimate)) = (self.client_time(now), self.clock.lock().unwrap().estimate()) else { return 0 };
+    /// The display time that an unplanned frame sent now can make, on the headset's clock, along
+    /// with its predicted `decode_end` (`ready`). Uses the measured `first_sent -> decode_end`
+    /// distribution and the 75th-percentile compositor lead (`DisplayLock::point_for`), returning `(0, 0)`
+    /// while clocks or display grid are not in sync.
+    fn target_display(&self, now: Nanos) -> (Nanos, Nanos) {
+        let (Some(client_now), Some(estimate)) = (self.client_time(now), self.clock.lock().unwrap().estimate()) else {
+            return (0, 0);
+        };
         let ready = {
             let display = self.display.lock().unwrap();
             if display.next == 0 {
-                return 0;
+                return (0, 0);
             }
-            client_now + display.network_ns(estimate.rtt_ns / 2) + display.decode as Nanos + DISPLAY_MARGIN.as_nanos() as Nanos
+            client_now + display.send_to_decode_ns(estimate.rtt_ns / 2)
         };
-        self.lock.lock().unwrap().point_for(ready).unwrap_or(0)
+        (self.lock.lock().unwrap().point_for(ready).unwrap_or(0), ready)
     }
 
     fn on_timing(&self, t: &FrameTiming) {
-        let sent = {
+        let sent_times = {
             let sent = self.sent.lock().unwrap();
-            sent.iter().rev().find(|s| s.frame == t.frame).map(|s| s.sent)
+            sent.iter().rev().find(|s| s.frame == t.frame).map(|s| (s.first_sent, s.sent))
         };
-        let sent_on_client = sent.and_then(|s| self.client_time(s));
+        let first_sent_on_client = sent_times.and_then(|(first, _)| self.client_time(first));
+        let sent_on_client = sent_times.and_then(|(_, last)| self.client_time(last));
         let gap = t.next_display_time.saturating_sub(t.display_time);
+        let decode_ns = t.decode_end.saturating_sub(t.received);
+        let network_ns = sent_on_client.map(|sent| t.received.saturating_sub(sent));
         {
             let mut display = self.display.lock().unwrap();
             let nominal = display.nominal_period;
@@ -1766,10 +1823,15 @@ impl Session {
             if is_full || is_half {
                 display.period = gap;
             }
-            let decode = t.decode_end.saturating_sub(t.received) as f64;
+            let decode = decode_ns as f64;
             display.decode = if display.decode == 0.0 { decode } else { display.decode * 0.9 + decode * 0.1 };
-            if let Some(sent) = sent_on_client {
-                display.note_network(t.received.saturating_sub(sent));
+            if let Some(network) = network_ns {
+                display.note_network(network);
+            }
+            if let Some(first_sent) = first_sent_on_client {
+                if t.decode_end >= first_sent {
+                    display.note_send_to_decode(t.decode_end - first_sent);
+                }
             }
         }
         let ms = |ns: u64| ns as f64 / 1e6;
@@ -1777,7 +1839,7 @@ impl Session {
         stats.started.get_or_insert_with(Instant::now);
         stats.frames += 1;
         stats.total += ms(t.display_time.saturating_sub(t.tracking_sample));
-        stats.decode += ms(t.decode_end.saturating_sub(t.received));
+        stats.decode += ms(decode_ns);
         stats.decode_queue += ms(t.picked.saturating_sub(t.decode_end));
         stats.vsync_wait += ms(t.display_time.saturating_sub(t.picked));
         {
@@ -1786,7 +1848,7 @@ impl Session {
             window.display_ms += ms(t.display_time.saturating_sub(t.tracking_sample));
         }
         if let Some(sent) = sent_on_client {
-            let network = ms(t.received.saturating_sub(sent));
+            let network = ms(network_ns.unwrap_or(0));
             stats.pose_to_send += ms(sent.saturating_sub(t.tracking_sample));
             stats.network += network;
             stats.network_frames += 1;
@@ -1807,6 +1869,8 @@ impl Session {
                 decode_end: t.decode_end,
                 picked: t.picked,
                 display_time: t.display_time,
+                network_ns,
+                decode_ns: Some(decode_ns),
             });
             switched
         };
@@ -1855,6 +1919,12 @@ impl Native {
 impl Headset for Native {
     fn until_next_vsync(&self) -> Option<Duration> {
         self.shared.session()?.until_next_vsync()
+    }
+
+    fn display_period(&self) -> Option<Duration> {
+        let session = self.shared.session()?;
+        let period = session.lock.lock().unwrap().pace_period();
+        Some(Duration::from_nanos(period))
     }
 
     fn motion(&self, device: Device, sample_ns: u64) -> Option<DeviceMotion> {
@@ -1997,30 +2067,32 @@ impl Headset for Native {
         // never advanced twice for one frame.
         // Track the latest slice send time in `SentFrame::sent` so `network_ms = received - sent`
         // matches arrival of the final slice without folding slice 1's encode wait into transit.
-        let (target_display, is_new_frame) = {
+        let (target_display, expected_ready, is_new_frame) = {
             let mut sent = session.sent.lock().unwrap();
             if let Some(existing) = sent.iter_mut().rev().find(|s| s.frame == index) {
                 existing.sent = existing.sent.max(now);
-                (existing.target_display, false)
+                (existing.target_display, existing.expected_ready, false)
             } else {
                 drop(sent);
-                let target = frame
+                let (target, expected_ready) = frame
                     .plan
-                    .map_or_else(|| session.target_display(now), |plan| plan.target);
+                    .map_or_else(|| session.target_display(now), |plan| (plan.target, 0));
                 let mut sent = session.sent.lock().unwrap();
                 if let Some(existing) = sent.iter_mut().rev().find(|s| s.frame == index) {
                     existing.sent = existing.sent.max(now);
-                    (existing.target_display, false)
+                    (existing.target_display, existing.expected_ready, false)
                 } else {
                     if sent.len() >= 64 {
                         sent.pop_front();
                     }
                     sent.push_back(SentFrame {
                         frame: index,
+                        first_sent: now,
                         sent: now,
                         target_display: target,
+                        expected_ready,
                     });
-                    (target, true)
+                    (target, expected_ready, true)
                 }
             }
         };
@@ -2096,7 +2168,7 @@ impl Headset for Native {
                         .lock
                         .lock()
                         .unwrap()
-                        .sent_unplanned(frame.sample_ns, target_display),
+                        .sent_unplanned(frame.sample_ns, target_display, expected_ready),
                 }
                 if let Some(seconds) = horizon_seconds(sample_display, target_display) {
                     let mut stats = session.stats.lock().unwrap();

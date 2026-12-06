@@ -660,6 +660,33 @@ fn a_hidden_headset_reconnecting_with_the_same_key_replaces_its_hidden_session()
 }
 
 #[test]
+fn same_headset_reconnecting_after_link_silence_replaces_stalled_session() {
+    let port = free_port();
+    let (_headset, mut events) = start(config(port)).unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let quest = identity();
+    let other = cranvr_proto::identity::Identity::from_seed([78; 32]);
+
+    let first = ClientLink::connect(addr, &caps("Quest"), &quest, None, Duration::from_secs(10)).unwrap();
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+
+    // Let the active session go silent past SAME_KEY_SILENCE (like a USB cable dropout)
+    std::thread::sleep(SAME_KEY_SILENCE + Duration::from_millis(100));
+
+    // A different headset still gets Busy while the visible session has not hit SILENCE
+    let stranger = ClientLink::connect(addr, &caps("Other"), &other, None, Duration::from_secs(10));
+    assert!(matches!(stranger, Err(cranvr_proto::Error::Rejected(RejectReason::Busy))), "{:?}", stranger.err());
+
+    // The same authenticated headset failing over (e.g. USB -> Wi-Fi) replaces its stalled link
+    let failover = ClientLink::connect(addr, &caps("Quest"), &quest, None, Duration::from_secs(10))
+        .expect("same headset reconnecting after link silence must replace its stalled session");
+    wait_for(&mut *events, |e| matches!(e, Event::Disconnected));
+    wait_for(&mut *events, |e| matches!(e, Event::Connected { .. }));
+    failover.duplex.close();
+    first.duplex.close();
+}
+
+#[test]
 fn the_status_line_tells_the_app_who_is_paired_and_who_waits() {
     let dir = config_dir(1);
     // Nobody is paired and nobody waits

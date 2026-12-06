@@ -42,7 +42,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     net::TcpStream,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -608,6 +608,8 @@ impl Landscape {
 fn main() {
     let (mut control, mut fps, mut seconds, mut expect_input, mut expect_held) = (None, 72.0f64, 10.0f64, false, false);
     let mut moving = false;
+    let mut wait_pose = false;
+    let mut render_ms = 0.0f64;
     let (mut use_tracking, mut expect_tracking, mut expect_hand_controllers, mut expect_no_controllers) = (String::new(), false, false, false);
     let mut expect_hand_held = false;
     let mut release_tracking = false;
@@ -634,8 +636,10 @@ fn main() {
             }
             "--face-source" => face_source = args.next().as_deref().and_then(tracked::FaceSource::parse).expect("--face-source visual|audio|unknown"),
             "--moving" => moving = true,
+            "--wait-pose" => wait_pose = true,
+            "--render-ms" => render_ms = args.next().and_then(|v| v.parse().ok()).expect("--render-ms MS"),
             _ => {
-                eprintln!("usage: cranvr-fake-game --control FILE [--fps N] [--seconds N] [--expect-input] [--expect-held] [--use-tracking FEATURES] [--expect-tracking] [--face-source visual|audio|unknown] [--expect-hand-controllers] [--expect-hand-held] [--expect-no-controllers] [--release-tracking] [--stall AT:FOR] [--moving]");
+                eprintln!("usage: cranvr-fake-game --control FILE [--fps N] [--seconds N] [--expect-input] [--expect-held] [--use-tracking FEATURES] [--expect-tracking] [--face-source visual|audio|unknown] [--expect-hand-controllers] [--expect-hand-held] [--expect-no-controllers] [--release-tracking] [--stall AT:FOR] [--moving] [--wait-pose] [--render-ms MS]");
                 std::process::exit(2);
             }
         }
@@ -661,13 +665,14 @@ fn main() {
 
     // The reader thread keeps the newest pose and view config, and reports acks and consumed frames.
     let head_state = Arc::new(Mutex::new((0u64, [0.0f32, 0.0, 0.0, 1.0], [0.0f32, 1.6, 0.0])));
+    let pose_wake = Arc::new(Condvar::new());
     let view_cfg = Arc::new(Mutex::new((0.064f32, [[-0.8f32, 0.8, 0.8, -0.8]; 2])));
     let input = Arc::new(Mutex::new(Input::default()));
     let tracked_data = Arc::new(Mutex::new(Tracked::default()));
     let (acks, ack_rx) = mpsc::channel::<u16>();
     let (consumed, consumed_rx) = mpsc::channel::<u64>();
     {
-        let (head_state, view_cfg, input, tracked_data) = (Arc::clone(&head_state), Arc::clone(&view_cfg), Arc::clone(&input), Arc::clone(&tracked_data));
+        let (head_state, pose_wake, view_cfg, input, tracked_data) = (Arc::clone(&head_state), Arc::clone(&pose_wake), Arc::clone(&view_cfg), Arc::clone(&input), Arc::clone(&tracked_data));
         let tracking_file = tracking_file.clone();
         let mut reader = stream.try_clone().unwrap();
         let mut haptic_stream = stream.try_clone().unwrap();
@@ -682,6 +687,7 @@ fn main() {
                         let q = [f32_at(&p, 8), f32_at(&p, 12), f32_at(&p, 16), f32_at(&p, 20)];
                         let pos = [f32_at(&p, 24), f32_at(&p, 28), f32_at(&p, 32)];
                         *head_state.lock().unwrap() = (ts, q, pos);
+                        pose_wake.notify_all();
                     }
                     VIEW_CONFIG if p.len() >= 36 => {
                         let mut cfg = view_cfg.lock().unwrap();
@@ -785,8 +791,11 @@ fn main() {
     let land = moving.then(|| Landscape::new(w as usize * 2, h as usize * 9 / 8));
 
     let period = Duration::from_secs_f64(1.0 / fps);
+    let render_dur = Duration::from_secs_f64(render_ms.max(0.0) / 1000.0);
     let start = Instant::now();
     let mut next = start;
+    let mut last_wake: Option<Instant> = None;
+    let mut last_waited_pose = 0u64;
     let mut in_flight: [Option<u64>; IMAGES] = [None; IMAGES];
     let (mut sent, mut done, mut no_pose, mut stalled) = (0u64, 0u64, 0u64, 0u64);
     let mut number = 0u64;
@@ -812,9 +821,48 @@ fn main() {
                 stream.write_all(&message(TRACKING_REQUEST, &0u32.to_le_bytes())).unwrap();
             }
         }
-        next += period;
-        if let Some(wait) = next.checked_duration_since(Instant::now()) {
-            thread::sleep(wait);
+        if wait_pose {
+            // Mirrors BasaltVR patch 0028: wake on fresh pose at or after min_wake (period / 2),
+            // or fall back to deadline (period), re-anchoring deadline when a pose woke the wait.
+            let deadline = next;
+            let min_wake = last_wake.map_or(start, |t| t + period / 2);
+            let mut woke_on_pose = false;
+            {
+                let mut guard = head_state.lock().unwrap();
+                loop {
+                    let now = Instant::now();
+                    if guard.0 > last_waited_pose && now >= min_wake {
+                        last_waited_pose = guard.0;
+                        woke_on_pose = true;
+                        break;
+                    }
+                    if now >= deadline {
+                        if guard.0 > last_waited_pose {
+                            last_waited_pose = guard.0;
+                        }
+                        break;
+                    }
+                    let wake_target = if guard.0 > last_waited_pose && min_wake < deadline {
+                        min_wake
+                    } else {
+                        deadline
+                    };
+                    let remain = wake_target.saturating_duration_since(now);
+                    let (g, _) = pose_wake.wait_timeout(guard, remain).unwrap();
+                    guard = g;
+                }
+            }
+            let woke = Instant::now();
+            last_wake = Some(woke);
+            next = if woke_on_pose { woke + period } else { deadline + period };
+            if next <= woke {
+                next = woke + period;
+            }
+        } else {
+            next += period;
+            if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                thread::sleep(wait);
+            }
         }
         // A stall: the game sends no frame, as while it loads a level
         if let Some((at, length)) = stall {
@@ -840,6 +888,9 @@ fn main() {
         if tracking == 0 {
             no_pose += 1;
             continue;
+        }
+        if !render_dur.is_zero() {
+            thread::sleep(render_dur);
         }
         let image = (number as usize) % IMAGES;
         if in_flight[image].is_some() {
