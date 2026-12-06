@@ -1787,7 +1787,7 @@ impl Session {
 
     /// The display time that an unplanned frame sent now can make, on the headset's clock, along
     /// with its predicted `decode_end` (`ready`). Uses the measured `first_sent -> decode_end`
-    /// distribution and the median compositor lead (`DisplayLock::point_for`), returning `(0, 0)`
+    /// distribution and the 75th-percentile compositor lead (`DisplayLock::point_for`), returning `(0, 0)`
     /// while clocks or display grid are not in sync.
     fn target_display(&self, now: Nanos) -> (Nanos, Nanos) {
         let (Some(client_now), Some(estimate)) = (self.client_time(now), self.clock.lock().unwrap().estimate()) else {

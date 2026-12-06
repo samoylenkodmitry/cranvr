@@ -88,7 +88,7 @@ impl GamePacer {
         self.budget >= READY
     }
 
-    /// Consumes one display slot from the budget after a game frame is submitted to the encoder.
+    /// Consumes one display slot from the budget when a game frame is admitted for composition and encoding.
     pub fn spend(&mut self) {
         self.spend_at(Instant::now());
     }

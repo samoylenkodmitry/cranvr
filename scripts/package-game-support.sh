@@ -425,6 +425,8 @@ dxmt_commit=$(git -C "${runtime}/build/dxmt/src" rev-parse HEAD)
     print "on a shared WGL context."
     print "Patch 0028 phase-locks xrWaitFrame to fresh tracking samples and predicts head and controller poses to the"
     print "predicted display time right before GPU submit."
+    print "Patch 0029 raises the xrWaitFrame minimum wake interval to 3/4 of a display period, propagates pose wakes on"
+    print "slow frames, and adds 1/3 period of jitter headroom to the fallback deadline after a pose wake."
 } > "${root}/SOURCES.md"
 
 print -r -- "${version}" > "${root}/VERSION"
