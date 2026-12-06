@@ -115,6 +115,10 @@ const PARITY_MAX: f32 = 0.5;
 const HISTORY: usize = 128;
 /// Without any packet from the client for this long the session ends while visible or focused.
 const SILENCE: Duration = Duration::from_secs(5);
+/// Without any packet from a visible session for this long, a new authenticated connection with
+/// the same headset key replaces it immediately (for example when a USB cable drops out and the
+/// headset fails over to Wi-Fi before `SILENCE` expires).
+const SAME_KEY_SILENCE: Duration = Duration::from_secs(1);
 /// While the headset app is hidden (headset asleep or another app open), Horizon OS may pause its
 /// threads. Keep the paused zero-traffic session alive this long so waking resumes without a drop.
 const HIDDEN_SILENCE: Duration = Duration::from_secs(60);
@@ -238,14 +242,15 @@ impl Shared {
         }
     }
 
-    fn clear_replaceable_hidden(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
+    fn clear_replaceable(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
         let Some(existing) = self.session() else {
             return true;
         };
         if !existing.replaceable_by(incoming_key) {
             return false;
         }
-        info!("Native protocol: replacing a hidden headset session for the incoming connection");
+        let reason = if existing.is_hidden() { "hidden" } else { "silent" };
+        info!("Native protocol: replacing a {reason} headset session for the incoming connection");
         existing.stop();
         let guard = self.session.lock().unwrap();
         let (guard, _) = self.session_ended.wait_timeout_while(guard, Duration::from_secs(2), |s| s.is_some()).unwrap();
@@ -746,7 +751,7 @@ const APPROVAL_POLL: Duration = Duration::from_millis(100);
 fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: &str) {
     let _starting = shared.starting.lock().unwrap();
     // Another headset may have connected while this one waited for the user
-    if !shared.clear_replaceable_hidden(&pending.client_key) {
+    if !shared.clear_replaceable(&pending.client_key) {
         warn!("Native protocol: {name} at {} was refused: another headset is connected", pending.peer);
         pending.reject(RejectReason::Busy);
         return;
@@ -1639,7 +1644,11 @@ impl Session {
     }
 
     fn replaceable_by(&self, incoming_key: &[u8; KEY_LEN]) -> bool {
-        self.is_hidden() && (self.client_key == *incoming_key || self.silent_for() > SILENCE)
+        if self.client_key == *incoming_key {
+            self.is_hidden() || self.silent_for() >= SAME_KEY_SILENCE
+        } else {
+            self.is_hidden() && self.silent_for() > SILENCE
+        }
     }
 
     /// The controllers' input came, with the hands that the app holds back from the game. The

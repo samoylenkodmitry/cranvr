@@ -165,12 +165,15 @@ pub fn bundle_root(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Reads `CFBundleShortVersionString` from a bundle's `Info.plist` XML text.
+/// Ignores a trailing `-prerelease` tag (such as `0.2.3-dev` on local dev bundles) so a dev build
+/// reports its base version instead of falling back to `0.1.0` and offering a downgrade.
 pub fn version_from_plist(xml: &str) -> Option<Version> {
     const KEY: &str = "<key>CFBundleShortVersionString</key>";
     let after_key = xml.split_once(KEY)?.1;
     let after_open = after_key.split_once("<string>")?.1;
-    let value = after_open.split_once("</string>")?.0;
-    Version::parse(value)
+    let value = after_open.split_once("</string>")?.0.trim();
+    let base = value.split_once('-').map_or(value, |(v, _)| v);
+    Version::parse(base)
 }
 
 fn current_version_from_exe(exe: &Path) -> Option<Version> {
