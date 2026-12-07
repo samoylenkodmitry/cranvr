@@ -33,6 +33,18 @@ const MAX_SAMPLE_GAP_S: f32 = 0.050;
 /// Speeds below these thresholds are treated as near-rest, skipping braking estimation.
 const MIN_LINEAR_SPEED: f32 = 0.05;
 const MIN_ANGULAR_SPEED: f32 = 0.25;
+/// EMA time constant for controller acceleration smoothing (about alpha 0.67 at 120 Hz).
+const ACCEL_TAU_S: f32 = 0.0075;
+/// Acceleration deadbands that suppress IMU velocity noise during steady holds and UI pointing.
+const LIN_ACCEL_DEADBAND: f32 = 3.0;
+const ANG_ACCEL_DEADBAND: f32 = 18.0;
+/// Share of smoothed non-braking acceleration applied as a second-order lead term.
+const LIN_ACCEL_GAIN: f32 = 0.6;
+const ANG_ACCEL_GAIN: f32 = 0.7;
+/// Per-frame caps on the second-order acceleration displacement and angle terms.
+const MAX_LIN_ACCEL_STEP_M: f32 = 0.06;
+const MAX_LIN_REST_STEP_M: f32 = 0.03;
+const MAX_ANG_ACCEL_STEP_RAD: f32 = 0.22;
 /// Ignore implausible single-frame horizons (such as after a pause or wake).
 const MAX_MEASURED_HORIZON_NS: Nanos = 150_000_000;
 
@@ -109,6 +121,16 @@ struct HandHistory {
     display_time: Nanos,
     linear_velocity: Vec3,
     angular_velocity: Vec3,
+    linear_accel: Option<Vec3>,
+    angular_accel: Option<Vec3>,
+}
+
+#[derive(Clone, Copy)]
+struct HandAccel {
+    raw_lin: Vec3,
+    raw_ang: Vec3,
+    smooth_lin: Vec3,
+    smooth_ang: Vec3,
 }
 
 /// Predicts head and controller poses for a running game.
@@ -154,13 +176,11 @@ impl GamePredictor {
         horizon_s: f32,
     ) -> (DeviceMotion, Option<DeviceMotion>) {
         let dt = horizon_s.clamp(0.0, CONTROLLER_MAX_HORIZON_S);
-        let (lin_accel, ang_accel) = self.update_hand(hand, display_time, grip);
+        let accel = self.update_hand(hand, display_time, grip);
         if dt <= 0.0 {
             return (*grip, aim.copied());
         }
-        let t_lin = damped_horizon(dt, grip.linear_velocity, lin_accel, MIN_LINEAR_SPEED);
-        let t_rot = damped_horizon(dt, grip.angular_velocity, ang_accel, MIN_ANGULAR_SPEED);
-        let grip_pose = extrapolate_pose(&grip.pose, grip.linear_velocity, grip.angular_velocity, t_lin, t_rot);
+        let grip_pose = extrapolate_controller(&grip.pose, grip.linear_velocity, grip.angular_velocity, accel, dt);
         let grip_out = DeviceMotion { pose: grip_pose, ..*grip };
         let aim_out = aim.map(|aim| {
             let inv_grip = grip.pose.orientation.conjugate();
@@ -175,57 +195,156 @@ impl GamePredictor {
         (grip_out, aim_out)
     }
 
-    fn update_hand(&mut self, hand: usize, display_time: Nanos, grip: &DeviceMotion) -> (Option<Vec3>, Option<Vec3>) {
-        let Some(slot) = self.hands.get_mut(hand) else {
-            return (None, None);
-        };
+    fn update_hand(&mut self, hand: usize, display_time: Nanos, grip: &DeviceMotion) -> Option<HandAccel> {
+        let slot = self.hands.get_mut(hand)?;
         let prev = *slot;
+        let Some(prev) = prev else {
+            *slot = Some(HandHistory {
+                display_time,
+                linear_velocity: grip.linear_velocity,
+                angular_velocity: grip.angular_velocity,
+                linear_accel: None,
+                angular_accel: None,
+            });
+            return None;
+        };
+        if display_time <= prev.display_time {
+            return None;
+        }
+        let gap_s = (display_time - prev.display_time) as f64 / 1e9;
+        if !(f64::from(MIN_SAMPLE_GAP_S)..=f64::from(MAX_SAMPLE_GAP_S)).contains(&gap_s) {
+            *slot = Some(HandHistory {
+                display_time,
+                linear_velocity: grip.linear_velocity,
+                angular_velocity: grip.angular_velocity,
+                linear_accel: None,
+                angular_accel: None,
+            });
+            return None;
+        }
+        let gap = gap_s as f32;
+        let raw_lin = (grip.linear_velocity - prev.linear_velocity) / gap;
+        let raw_ang = (grip.angular_velocity - prev.angular_velocity) / gap;
+        let alpha = 1.0 - (-gap / ACCEL_TAU_S).exp();
+        let smooth_lin = prev.linear_accel.map_or(raw_lin, |a| a.lerp(raw_lin, alpha));
+        let smooth_ang = prev.angular_accel.map_or(raw_ang, |a| a.lerp(raw_ang, alpha));
         *slot = Some(HandHistory {
             display_time,
             linear_velocity: grip.linear_velocity,
             angular_velocity: grip.angular_velocity,
+            linear_accel: Some(smooth_lin),
+            angular_accel: Some(smooth_ang),
         });
-        let Some(prev) = prev else {
-            return (None, None);
-        };
-        if display_time <= prev.display_time {
-            return (None, None);
-        }
-        let gap_s = (display_time - prev.display_time) as f64 / 1e9;
-        if !(f64::from(MIN_SAMPLE_GAP_S)..=f64::from(MAX_SAMPLE_GAP_S)).contains(&gap_s) {
-            return (None, None);
-        }
-        let gap = gap_s as f32;
-        (
-            Some((grip.linear_velocity - prev.linear_velocity) / gap),
-            Some((grip.angular_velocity - prev.angular_velocity) / gap),
-        )
+        Some(HandAccel { raw_lin, raw_ang, smooth_lin, smooth_ang })
     }
 }
 
-/// Effective prediction time along velocity `v` under acceleration `a`.
+/// Effective prediction time along velocity `v` under deceleration `raw_a` and `smooth_a`.
 ///
-/// When braking (`a · v < 0`), caps integration at the stopping time `|v| / decel` so the
-/// predicted pose reaches the stopping point smoothly without overshooting it. Smooth or
-/// accelerating motion uses the full `dt` so velocity noise is never amplified.
-fn damped_horizon(dt: f32, v: Vec3, a: Option<Vec3>, min_speed: f32) -> f32 {
+/// Uses the stronger braking magnitude between raw and smoothed acceleration so sudden stops clamp
+/// with zero filter lag while avoiding overshoot past the stopping point.
+fn damped_horizon(dt: f32, v: Vec3, raw_a: Vec3, smooth_a: Vec3, min_speed: f32) -> f32 {
     if dt <= 0.0 {
         return 0.0;
     }
-    let Some(a) = a else {
-        return dt;
-    };
     let speed = v.length();
     if speed < min_speed {
         return dt;
     }
-    let decel = -a.dot(v) / speed;
+    let decel = (-raw_a.dot(v) / speed).max(-smooth_a.dot(v) / speed);
     if decel <= 0.0 {
         return dt;
     }
     let t_stop = speed / decel;
     let t = dt.min(t_stop);
     t * (1.0 - 0.5 * t / t_stop)
+}
+
+/// Integrates circular-arc displacement when smoothed acceleration agrees with `angular x linear`.
+fn curved_displacement(linear: Vec3, angular: Vec3, smooth_lin: Vec3, t: f32) -> Vec3 {
+    let omega = angular.length();
+    if omega <= MIN_ANGULAR_SPEED || linear.length() <= MIN_LINEAR_SPEED {
+        return linear * t;
+    }
+    let centripetal = angular.cross(linear);
+    let cent_sq = centripetal.length_squared();
+    if cent_sq <= 1e-4 {
+        return linear * t;
+    }
+    let blend = (smooth_lin.dot(centripetal) / cent_sq).clamp(0.0, 1.0);
+    let rate = omega * blend;
+    let theta = rate * t;
+    if theta <= 1e-5 {
+        return linear * t;
+    }
+    let axis = angular / omega;
+    let parallel = axis * axis.dot(linear);
+    let perp = linear - parallel;
+    parallel * t + perp * (theta.sin() / rate) + axis.cross(perp) * ((1.0 - theta.cos()) / rate)
+}
+
+fn deadband_scale(len: f32, deadband: f32) -> f32 {
+    if len <= deadband { 0.0 } else { (len - deadband) / len }
+}
+
+fn extrapolate_controller(
+    pose: &Pose,
+    linear: Vec3,
+    angular: Vec3,
+    accel: Option<HandAccel>,
+    dt: f32,
+) -> Pose {
+    let Some(a) = accel else {
+        return extrapolate_pose(pose, linear, angular, dt, dt);
+    };
+    let t_lin = damped_horizon(dt, linear, a.raw_lin, a.smooth_lin, MIN_LINEAR_SPEED);
+    let mut disp = curved_displacement(linear, angular, a.smooth_lin, t_lin);
+    let lin_len = a.smooth_lin.length();
+    let lin_scale = deadband_scale(lin_len, LIN_ACCEL_DEADBAND);
+    if lin_scale > 0.0 {
+        let half_dt2 = 0.5 * dt * dt * lin_scale * LIN_ACCEL_GAIN;
+        let speed = linear.length();
+        if speed >= MIN_LINEAR_SPEED {
+            let along = a.smooth_lin.dot(linear) / speed;
+            if along > 0.0 && a.raw_lin.dot(linear) >= 0.0 {
+                disp += linear * ((along * half_dt2).min(MAX_LIN_ACCEL_STEP_M) / speed);
+            }
+        } else {
+            disp += a.smooth_lin * ((lin_len * half_dt2).min(MAX_LIN_REST_STEP_M) / lin_len);
+        }
+    }
+
+    let t_rot = damped_horizon(dt, angular, a.raw_ang, a.smooth_ang, MIN_ANGULAR_SPEED);
+    let mut rot = angular * t_rot;
+    let ang_len = a.smooth_ang.length();
+    let ang_scale = deadband_scale(ang_len, ANG_ACCEL_DEADBAND);
+    if ang_scale > 0.0 {
+        let speed = angular.length();
+        // Keep forward and axis-turn acceleration. Braking stays clamped inside `damped_horizon`.
+        let non_braking = if speed >= MIN_ANGULAR_SPEED {
+            let axis = angular / speed;
+            let along = a.smooth_ang.dot(axis);
+            let perp = a.smooth_ang - axis * along;
+            let fwd = if a.raw_ang.dot(axis) >= 0.0 { along.max(0.0) } else { 0.0 };
+            axis * fwd + perp
+        } else {
+            a.smooth_ang
+        };
+        let mut step = non_braking * (0.5 * dt * dt * ang_scale * ANG_ACCEL_GAIN);
+        let step_len = step.length();
+        if step_len > MAX_ANG_ACCEL_STEP_RAD {
+            step *= MAX_ANG_ACCEL_STEP_RAD / step_len;
+        }
+        rot += step;
+    }
+
+    let angle = rot.length();
+    let orientation = if angle < 1e-9 {
+        pose.orientation
+    } else {
+        (Quat::from_axis_angle(rot / angle, angle) * pose.orientation).normalize()
+    };
+    Pose { orientation, position: pose.position + disp }
 }
 
 fn extrapolate_pose(pose: &Pose, linear_velocity: Vec3, angular_velocity: Vec3, t_lin: f32, t_rot: f32) -> Pose {
