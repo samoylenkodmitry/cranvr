@@ -120,6 +120,7 @@ const GAME_SCALE_CHOICES: [f32; 5] = [0.5, 0.6, 0.7, 0.85, 1.0];
 const GAME_RENDER_SCALE_CHOICES: [u8; 6] = [40, 50, 60, 70, 85, 100];
 const AUTO_SCALE: &str = "auto";
 const RENDER_SCALE_HINT: &str = "Share of Game render size in Stream settings. Applies when the game starts. Auto starts at 100% and follows Auto-scale slow games; picking a percentage locks this game's size.";
+const REFRESH_RATE_HINT: &str = "Stream refresh rate for this game. The choice applies when the game starts from Play. Auto follows Refresh rate in Stream settings. A lower rate gives the Mac more time for each frame on a heavy game. The host restarts briefly when the rate differs from the active stream. The host restores the Stream setting after the game exits.";
 
 /// A render size as a request names it: its percent, such as "85"
 fn scale_value(scale: f32) -> String {
@@ -608,6 +609,25 @@ const GAME_SETTINGS: &[GameSetting] = &[
         },
     },
     GameSetting {
+        id: "game.refresh_rate",
+        label: "Refresh rate",
+        kind: GameKind::Choice {
+            options: |_| {
+                let mut options = vec![Opt::new(AUTO_SCALE, "Auto")];
+                options.extend(launch::REFRESH_RATES.iter().map(|hz| Opt::new(hz.to_string(), format!("{hz} Hz"))));
+                options
+            },
+            get: |o| launch::refresh_rate_override(o).map_or_else(|| AUTO_SCALE.to_string(), |hz| hz.to_string()),
+            set: |o, v| {
+                o.refresh_rate = if v == AUTO_SCALE {
+                    None
+                } else {
+                    v.parse::<u32>().ok().filter(|hz| launch::REFRESH_RATES.contains(hz))
+                };
+            },
+        },
+    },
+    GameSetting {
         id: "game.graphics",
         label: "Graphics",
         kind: GameKind::Choice {
@@ -983,15 +1003,32 @@ fn learned_share(model: &Model, program: &str) -> Option<f32> {
     model.learned_sizes.iter().find(|entry| entry.program.eq_ignore_ascii_case(program)).map(|entry| entry.share)
 }
 
-/// Detail line under a game on the Play page: its OpenVR runtime, plus its render scale when below 100%.
+/// Detail line under a game on the Play page: its OpenVR runtime, render scale when below 100%,
+/// and pinned refresh rate when set.
 fn game_row_detail(vr_label: &str, options: &GameOptions, learned: Option<f32>) -> String {
+    let mut parts = vec![vr_label.to_string()];
     if let Some(pct) = options.render_scale {
-        return if pct < 100 { format!("{vr_label} · {pct}%") } else { vr_label.into() };
+        if pct < 100 {
+            parts.push(format!("{pct}%"));
+        }
+    } else if let Some(share) = learned.filter(|&s| s < 0.995) {
+        parts.push(format!("{:.0}% auto", share * 100.0));
     }
-    if let Some(share) = learned.filter(|&s| s < 0.995) {
-        return format!("{vr_label} · {:.0}% auto", share * 100.0);
+    if let Some(hz) = launch::refresh_rate_override(options) {
+        parts.push(format!("{hz} Hz"));
     }
-    vr_label.into()
+    parts.join(" · ")
+}
+
+/// Status line under a game's Refresh rate option describing the pinned stream rate.
+fn refresh_rate_line(global_fps: u32, override_fps: Option<u32>) -> String {
+    let Some(hz) = override_fps else {
+        return String::new();
+    };
+    if hz == global_fps {
+        return format!("Locked to {hz} Hz. This matches the current Stream setting.");
+    }
+    format!("Switches the stream to {hz} Hz when this game starts. Restores {global_fps} Hz after exit.")
 }
 
 /// Status line under a game's Render size option explaining either the fixed lock or the learned scale.
@@ -1314,6 +1351,7 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
                 value: get(&options),
                 hint: match setting.id {
                     "game.render_scale" => RENDER_SCALE_HINT.into(),
+                    "game.refresh_rate" => REFRESH_RATE_HINT.into(),
                     "game.openvr" => OPENVR_HINT.into(),
                     "game.graphics" => GRAPHICS_HINT.into(),
                     "game.window" => WINDOW_HINT.into(),
@@ -1352,6 +1390,7 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
         let learned = learned_share(model, program);
         let reason = match setting.id {
             "game.render_scale" => render_scale_line(settings.game_scale, options.render_scale, learned),
+            "game.refresh_rate" => refresh_rate_line(settings.fps, launch::refresh_rate_override(&options)),
             "game.graphics" => graphics_line(&options, engine),
             "game.window" => window_line(&settings.wine, &options, engine),
             "game.openvr" if options.openvr.is_some() => options.openvr_reason.clone(),

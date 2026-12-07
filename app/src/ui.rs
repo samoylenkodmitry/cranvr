@@ -123,6 +123,7 @@ fn start_host(settings: MutableState<Settings>, model: MutableState<Model>) {
     model.update(|m| {
         m.network.clear();
         m.audio = None;
+        m.game_refresh_override = None;
     });
     let result = backend::start_host(&settings.with(Clone::clone));
     model.update(|m| {

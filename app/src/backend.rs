@@ -572,6 +572,14 @@ pub struct PairRequest {
     pub code: String,
 }
 
+/// Temporary stream refresh-rate override held while a game launched from Play starts and runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameRefreshOverride {
+    pub fps: u32,
+    pub seen_game: bool,
+    pub since: Instant,
+}
+
 /// What the window shows.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Model {
@@ -671,6 +679,8 @@ pub struct Model {
     pub media_sync_blocked: bool,
     /// Latest Mac release check and one-click updater state (see update.rs)
     pub update: crate::update::Status,
+    /// Active per-game refresh rate applied when starting a game from Play; cleared after exit.
+    pub game_refresh_override: Option<GameRefreshOverride>,
 }
 
 impl Model {
@@ -905,6 +915,10 @@ pub fn take_chosen() -> Vec<Chosen> {
 }
 
 static HOST: Mutex<Option<Child>> = Mutex::new(None);
+/// Refresh rate passed to the running host process (`0` when stopped).
+static ACTIVE_HOST_FPS: AtomicU32 = AtomicU32::new(0);
+/// Per-game refresh-rate override to preserve across crash recovery (`0` when following `settings.fps`).
+static HOST_FPS_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 /// The process ID of the last host whose output ended: all its lines are in the channel then
 static LAST_EXITED: AtomicU32 = AtomicU32::new(0);
 static WATCH: Mutex<Watch> = Mutex::new(Watch { started: None, quick_ends: 0, ended_at: None });
@@ -986,7 +1000,8 @@ pub fn watch_host(settings: &Settings, model: &Model) -> Option<String> {
     }
     watch.count(lived);
     drop(watch);
-    Some(match start_host(settings) {
+    let override_fps = stored_host_fps_override();
+    Some(match start_host_with_fps(settings, override_fps) {
         Ok(()) => {
             let line = format!("cranvr: {reason}; the app started it again");
             HostLog::note(&line);
@@ -1180,11 +1195,53 @@ pub fn open_headset_menu() {
     }
 }
 
+/// Returns the refresh rate passed to the currently running host, or `None` when stopped.
+pub fn active_host_fps() -> Option<u32> {
+    if !host_running() {
+        return None;
+    }
+    let fps = ACTIVE_HOST_FPS.load(Ordering::Acquire);
+    (fps != 0).then_some(fps)
+}
+
+fn stored_host_fps_override() -> Option<u32> {
+    let fps = HOST_FPS_OVERRIDE.load(Ordering::Acquire);
+    (fps != 0).then_some(fps)
+}
+
+/// Tracks a per-game refresh-rate override across ticks and returns `true` when the game ended
+/// (or failed to connect) so the caller should restore `settings.fps`.
+pub fn advance_game_refresh_override(model: &mut Model, settings: &Settings, now: Instant) -> bool {
+    let Some(mut ov) = model.game_refresh_override else {
+        return false;
+    };
+    if model.game.is_some() || model.game_program.is_some() {
+        ov.seen_game = true;
+        model.game_refresh_override = Some(ov);
+        return false;
+    }
+    if ov.seen_game {
+        model.game_refresh_override = None;
+        return ov.fps != settings.fps;
+    }
+    let play_ended = model.pending.as_ref().is_some_and(|pending| {
+        matches!(pending.request, crate::pending::Request::Play(_))
+            && pending.progress(model, now) != crate::pending::Progress::Running
+    });
+    let timed_out = now.saturating_duration_since(ov.since) > crate::pending::ANSWER_TIME;
+    if play_ended || timed_out {
+        model.game_refresh_override = None;
+        return ov.fps != settings.fps;
+    }
+    false
+}
+
 /// The command line of `cranvr-host`. `test` is for tests on one Mac: the probe needs no pairing and
 /// TCP media.
-fn host_args(settings: &Settings, config_dir: &Path, test: bool) -> Vec<OsString> {
+fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: Option<u32>) -> Vec<OsString> {
+    let fps = fps_override.filter(|hz| crate::launch::REFRESH_RATES.contains(hz)).unwrap_or(settings.fps);
     let mut args: Vec<OsString> = vec![];
-    args.extend(["--status", "--fps", &settings.fps.to_string(), "--mbps", &settings.mbps.to_string()].map(OsString::from));
+    args.extend(["--status", "--fps", &fps.to_string(), "--mbps", &settings.mbps.to_string()].map(OsString::from));
     if native_port() != NATIVE_PORT {
         args.extend(["--native-port".into(), native_port().to_string().into()]);
     }
@@ -1231,11 +1288,20 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool) -> Vec<OsString
 
 /// Starts the host with these settings, after stopping a running one.
 pub fn start_host(settings: &Settings) -> Result<(), String> {
+    start_host_with_fps(settings, None)
+}
+
+/// Starts the host with `settings`, optionally replacing `--fps` with a validated per-game override.
+pub fn start_host_with_fps(settings: &Settings, fps_override: Option<u32>) -> Result<(), String> {
     stop_host();
     sync_manual_game_sizes(settings);
+    let validated = fps_override.filter(|hz| crate::launch::REFRESH_RATES.contains(hz));
+    let effective_fps = validated.unwrap_or(settings.fps);
     let mut command = Command::new(host_binary()?);
-    command.args(host_args(settings, &config_dir(), env::var_os("CRANVR_TEST_TRUST_ALL").is_some()));
+    command.args(host_args(settings, &config_dir(), env::var_os("CRANVR_TEST_TRUST_ALL").is_some(), validated));
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    HOST_FPS_OVERRIDE.store(validated.unwrap_or(0), Ordering::Release);
+    ACTIVE_HOST_FPS.store(effective_fps, Ordering::Release);
     let pid = child.id();
     {
         let mut watch = WATCH.lock().unwrap();
@@ -1354,6 +1420,8 @@ pub fn vr_menu(settings: &Settings, model: &Model) -> String {
 
 pub fn stop_host() {
     HOST_INPUT.lock().unwrap().take();
+    ACTIVE_HOST_FPS.store(0, Ordering::Release);
+    HOST_FPS_OVERRIDE.store(0, Ordering::Release);
     if let Some(mut child) = HOST.lock().unwrap().take() {
         // A host that ended by itself needs no signal
         if child.try_wait().ok().flatten().is_some() {
@@ -1751,7 +1819,7 @@ mod tests {
     }
 
     fn host_options(settings: &Settings) -> Vec<String> {
-        host_args(settings, Path::new("/cfg"), false).into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        host_args(settings, Path::new("/cfg"), false, None).into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
@@ -1763,8 +1831,48 @@ mod tests {
         );
         // `--tcp` would force TCP media on every client: only a test asks for it
         assert!(!args.contains(&"--tcp".to_string()));
-        let test = host_args(&Settings::default(), Path::new("/cfg"), true);
+        let test = host_args(&Settings::default(), Path::new("/cfg"), true, None);
         assert!(test.iter().any(|a| a == "--tcp") && test.iter().any(|a| a == "--trust-all"));
+        let overridden: Vec<String> = host_args(&Settings::default(), Path::new("/cfg"), false, Some(80))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&overridden[..3], ["--status", "--fps", "80"]);
+        let ignored: Vec<String> = host_args(&Settings::default(), Path::new("/cfg"), false, Some(144))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&ignored[..3], ["--status", "--fps", "120"]);
+    }
+
+    #[test]
+    fn game_refresh_override_restores_on_exit_failure_and_timeout() {
+        let start = Instant::now();
+        let settings = Settings { fps: 120, ..Default::default() };
+        let mut model = Model {
+            game_refresh_override: Some(GameRefreshOverride { fps: 90, seen_game: false, since: start }),
+            ..Default::default()
+        };
+        assert!(!advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(10)));
+        // Connect then disconnect restores global fps
+        model.game_program = Some("Heavy.exe".into());
+        assert!(!advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(15)));
+        model.game_program = None;
+        assert!(advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(20)));
+        assert!(model.game_refresh_override.is_none());
+
+        // Failed launch message restores immediately
+        model.pending = Some(crate::pending::Pending::new(crate::pending::Request::Play("C:\\Heavy.exe".into()), &model, start));
+        model.game_refresh_override = Some(GameRefreshOverride { fps: 80, seen_game: false, since: start });
+        model.note_message("Wine failed".into());
+        assert!(advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(2)));
+        assert!(model.game_refresh_override.is_none());
+
+        // Launch without game connection restores after ANSWER_TIME
+        model.pending = None;
+        model.game_refresh_override = Some(GameRefreshOverride { fps: 72, seen_game: false, since: start });
+        assert!(advance_game_refresh_override(&mut model, &settings, start + crate::pending::ANSWER_TIME + Duration::from_secs(1)));
+        assert!(model.game_refresh_override.is_none());
     }
 
     #[test]

@@ -167,6 +167,50 @@ fn per_game_render_size_shows_learned_badge_allows_reset_and_locks_manual_choice
 }
 
 #[test]
+fn per_game_refresh_rate_shows_badge_explains_override_and_rejects_unknown_rates() {
+    let games = [lab(), added()];
+    let program = steam::program(&lab()).unwrap();
+    let mut settings = Settings { fps: 120, ..Default::default() };
+    let model = model_with(games.to_vec());
+
+    // Default is Auto with no extra badge or status line
+    let built = pages(&settings, &model);
+    let game = page(&built, &game_page(&program));
+    assert_eq!(game.find("game.refresh_rate", Some(&program)).and_then(Item::value), Some("auto"));
+    let Some(Item::Choice(choice)) = game.find("game.refresh_rate", Some(&program)) else { panic!() };
+    let keys: Vec<&str> = choice.options.iter().map(|opt| opt.value.as_str()).collect();
+    assert_eq!(keys, ["auto", "72", "80", "90", "120"]);
+
+    // Pinning 80 Hz alongside 85% render scale shows both badges and explains the switch
+    apply(&mut settings, &model, &Request::set("game.render_scale", "85").of(program.clone()));
+    let out = apply(&mut settings, &model, &Request::set("game.refresh_rate", "80").of(program.clone()));
+    assert!(out.changed && !out.restart && out.effects.is_empty());
+    assert_eq!(settings.launch[&program].refresh_rate, Some(80));
+    assert_eq!(launch::program_refresh_rate(&settings.launch, &program.to_ascii_lowercase()), Some(80));
+    let built = pages(&settings, &model);
+    let Some(Item::Buttons(row)) = page(&built, PLAY).find("game.play", Some(&program)) else { panic!() };
+    assert_eq!(row.detail, "OpenComposite · 85% · 80 Hz");
+    let game = page(&built, &game_page(&program));
+    assert!(game.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("Switches the stream to 80 Hz") && text.contains("Restores 120 Hz"))));
+
+    // Pinning the same rate as global Stream settings notes the match
+    apply(&mut settings, &model, &Request::set("game.refresh_rate", "120").of(program.clone()));
+    let built = pages(&settings, &model);
+    let game = page(&built, &game_page(&program));
+    assert!(game.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("matches the current Stream setting"))));
+
+    // Returning both options to Auto removes the empty launch entry
+    apply(&mut settings, &model, &Request::set("game.render_scale", "auto").of(program.clone()));
+    let out = apply(&mut settings, &model, &Request::set("game.refresh_rate", "auto").of(program.clone()));
+    assert!(out.changed && !out.restart);
+    assert!(!settings.launch.contains_key(&program));
+
+    // Rejects unsupported refresh rates
+    assert!(apply(&mut settings, &model, &Request::set("game.refresh_rate", "60").of(program.clone())).refused.is_some());
+    assert!(apply(&mut settings, &model, &Request::set("game.refresh_rate", "144").of(program)).refused.is_some());
+}
+
+#[test]
 fn a_game_s_graphics_choice_adds_its_engine_s_argument_and_says_where_it_comes_from() {
     let unity = launch::Engine { small_window: None, ..launch::UNITY };
     let games = [Game { engine: Some(unity), ..lab() }, added()];

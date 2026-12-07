@@ -67,6 +67,9 @@ pub struct GameOptions {
     /// Fixed per-game render size as a percent (`40..=100`) of the global `game_scale`. `None`
     /// (`Auto`) starts at 100% of `game_scale` and follows `auto_game_scale`.
     pub render_scale: Option<u8>,
+    /// Fixed per-game stream refresh rate in Hz (`72`, `80`, `90`, or `120`). `None` (`Auto`)
+    /// follows the global Stream refresh rate.
+    pub refresh_rate: Option<u32>,
     /// Keep legacy OpenGL 2.1 for a context request that asks for no version (`CRANVR_GL_LEGACY=1`,
     /// cranvr's Wine patch 0010). Off by default: a plain `wglCreateContext` gets OpenGL 4.1 core
     /// profile so modern OpenGL VR games can use GLSL 1.50 and MSAA textures. Turn this on for an
@@ -292,6 +295,23 @@ impl Default for WineOptions {
     fn default() -> Self {
         Self { mac_window: false, dll_overrides: String::new(), env: String::new(), openvr: OpenVr::OpenComposite }
     }
+}
+
+/// Stream refresh rates a game may lock in Options (Hz).
+pub const REFRESH_RATES: [u32; 4] = [72, 80, 90, 120];
+
+/// Returns `game.refresh_rate` when it names a supported rate in [`REFRESH_RATES`].
+pub fn refresh_rate_override(game: &GameOptions) -> Option<u32> {
+    game.refresh_rate.filter(|hz| REFRESH_RATES.contains(hz))
+}
+
+/// Returns the supported refresh-rate override stored for `program`, matching Windows paths
+/// without case when no exact key matches.
+pub fn program_refresh_rate(launch: &BTreeMap<String, GameOptions>, program: &str) -> Option<u32> {
+    let options = launch
+        .get(program)
+        .or_else(|| launch.iter().find(|(key, _)| key.eq_ignore_ascii_case(program)).map(|(_, options)| options))?;
+    refresh_rate_override(options)
 }
 
 /// The program's OpenVR runtime: its own choice, else the choice for every program.
