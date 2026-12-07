@@ -20,6 +20,18 @@ fn record_at(now: Instant) {
     }
 }
 
+/// Clears the previous packet time so a focus pause does not create one synthetic gap.
+pub fn pause() {
+    GAPS.lock().unwrap().0 = None;
+}
+
+/// Clears both the previous packet time and recorded gaps when a headset disconnects.
+pub fn reset() {
+    let mut gaps = GAPS.lock().unwrap();
+    gaps.0 = None;
+    gaps.1.clear();
+}
+
 /// The gaps since the last call, over `secs` seconds: packets per second, the median, the 90th and
 /// 99th percentile and the longest gap in milliseconds. Null without gaps.
 pub fn take(secs: f64) -> Value {

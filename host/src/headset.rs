@@ -209,6 +209,9 @@ pub trait Headset: Send + Sync {
     /// Clears learned game display horizons when a game session ends.
     fn reset_game_horizon(&self) {}
 
+    /// Drops pending display-lock frames across an unseen or paused gap.
+    fn clear_in_flight(&self) {}
+
     /// Where the next frame of the host's own scene should start so that it reaches the headset's
     /// display on its grid. `None` when the link does not lock its frames to the display, or does
     /// not know the display yet. The frame loop then renders at the arrival of a pose.

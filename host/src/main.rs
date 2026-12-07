@@ -661,6 +661,7 @@ fn main() {
             }
             Event::Disconnected => {
                 info!("Headset disconnected");
+                pose_gaps::reset();
                 console.disconnected();
                 game_predictor.reset();
                 game_was_connected = false;
@@ -793,6 +794,7 @@ fn main() {
                         link.controller_mask(last_sample, 0);
                     }
                     tracking.pause();
+                    pose_gaps::pause();
                     game_predictor.reset();
                 } else {
                     // The headset's decoder may have dropped what came while the app was away
@@ -1559,6 +1561,8 @@ fn frame_loop(
     let mut slow_windows = 0u32;
     // Whether the app on the headset had no input focus in the last turn
     let mut was_paused = false;
+    // Whether the headset showed no eye stream right before the active game connected
+    let mut unseen_before_game = false;
     let mut last_frame_sent = Instant::now() - UNSEEN_SCENE_INTERVAL;
     let sizes = game_sizes::Sizes::new(link.control_dir());
     // frames not encoded: no new tracking sample, no free buffer, encoder still busy, game frames
@@ -1613,6 +1617,7 @@ fn frame_loop(
         let mut early = Duration::ZERO;
         match game_events.recv_timeout(wait) {
             Ok(event) => {
+                let was_game_connected = game.connected;
                 let mut pose = false;
                 let mut next = Some(event);
                 while let Some(event) = next {
@@ -1626,6 +1631,27 @@ fn frame_loop(
                         }
                     }
                     next = game_events.try_recv().ok();
+                }
+                if was_game_connected && !game.connected {
+                    let _ = headset.take_link_window();
+                    tick_sent = 0;
+                    let queued = queue.take_counts();
+                    (send_dropped, send_most) = (send_dropped + queued.dropped, send_most.max(queued.most));
+                    tick_at = Instant::now();
+                    if std::mem::take(&mut unseen_before_game) && test_bitrate::fixed_mbps().is_none() {
+                        if let Some(bitrate::Change::Unseen { from, to }) = control.enter_unseen() {
+                            info!("Eye stream bitrate: {} -> {} Mbps (game ended)", from / 1_000_000, to / 1_000_000);
+                            if to != bitrate {
+                                bitrate = to;
+                                new_bitrate = Some(to);
+                            }
+                        }
+                        headset.clear_in_flight();
+                        pending_plan = None;
+                        last_frame_sent = Instant::now();
+                    } else {
+                        control.hold();
+                    }
                 }
                 // Update the desktop-hiding flag at once. A turn without a rendered frame still
                 // clears it when a game ends.
@@ -1684,6 +1710,8 @@ fn frame_loop(
         let Some(stream) = shared.stream.lock().unwrap().clone() else {
             give_back(&game_frame);
             game_pacer.reset();
+            unseen_before_game = false;
+            pending_plan = None;
             encoder = None;
             // Without a headset nobody sees the desktop. A running capture would make WindowServer
             // work on every change of the screen (issue #118): it ran from the host's start until
@@ -1849,7 +1877,10 @@ fn frame_loop(
         if was_paused && !paused {
             if headset.take_link_window().is_some_and(|w| w.first) {
                 control = bitrate::Control::new(ceiling, bitrate::start_for(ceiling, headset.link_is_cable().unwrap_or(false), stream.fps), stream.fps);
+                unseen_before_game = false;
             }
+            headset.clear_in_flight();
+            pending_plan = None;
             control.hold();
             tick_sent = 0;
             queue.take_counts();
@@ -1892,6 +1923,12 @@ fn frame_loop(
         // Wake the bitrate controller immediately when a game starts while the headset was in passthrough.
         if (game.connected || game_frame.is_some()) && test_bitrate::fixed_mbps().is_none() {
             if let Some(bitrate::Change::Seen { from, to }) = control.wake_if_unseen() {
+                unseen_before_game = true;
+                headset.clear_in_flight();
+                pending_plan = None;
+                let _ = headset.take_link_window();
+                tick_sent = 0;
+                tick_at = Instant::now();
                 info!("Eye stream bitrate: {} -> {} Mbps (game active)", from / 1_000_000, to / 1_000_000);
                 if to != bitrate {
                     bitrate = to;
@@ -2119,6 +2156,7 @@ fn frame_loop(
             let fixed = test_bitrate::fixed_mbps();
             if let Some(w) = window.filter(|w| w.first || fixed.is_some()) {
                 control = bitrate::Control::new(ceiling, bitrate::start_for(ceiling, w.cable, stream.fps), stream.fps);
+                unseen_before_game = false;
             }
             let sent = std::mem::take(&mut tick_sent);
             let queued = queue.take_counts();
@@ -2127,6 +2165,10 @@ fn frame_loop(
                 let network_ms = w.network_ms / f64::from(w.network_frames.max(1));
                 control.tick(Some(bitrate::Second { frames: w.frames, missed: w.missed(), sent, dropped: queued.dropped, network_ms }))
             });
+            if matches!(change, Some(bitrate::Change::Unseen { .. } | bitrate::Change::Seen { .. })) {
+                headset.clear_in_flight();
+                pending_plan = None;
+            }
             let wanted = fixed.map_or(control.target(), |m| m * 1_000_000);
             if let Some(w) = window.filter(|_| change.is_some() || test_bitrate::active()) {
                 info!("{}", bitrate::describe(&w, sent, queued, change, wanted));
@@ -2385,14 +2427,16 @@ fn frame_loop(
             );
             // A game below the headset's rate cost 10 to 18 ms in tests: the headset waits for frames and
             // its own loop slows down. The count starts 20 s after the game connects, past its
-            // loading, and the warning needs two slow windows in a row.
+            // loading, and the warning needs three slow windows in a row.
             // The frames that the game delivered: a frame that comes without a new pose is not
             // encoded, and a smaller size would not change that
             let game_fps = std::mem::take(&mut game.delivered) as f64 / secs;
             let rate = stream.fps as f64;
+            let pose_hz = poses["hz"].as_f64().filter(|&hz| hz > 0.0);
+            let target_rate = pose_hz.map_or(rate, |hz| rate.min(hz));
             let loaded = game.since.is_some_and(|t| t.elapsed() > Duration::from_secs(20));
-            slow_windows = if loaded && game.active() && game_fps < 0.95 * rate { slow_windows + 1 } else { 0 };
-            if slow_windows % 12 == 2 {
+            slow_windows = if loaded && game.active() && game_fps < 0.95 * target_rate { slow_windows + 1 } else { 0 };
+            if slow_windows % 12 == 3 {
                 warn!(
                     "Game: {game_fps:.0} fps, below the headset's {rate:.0} Hz, which adds latency. Lower the game's anti-aliasing, or the game render size in cranvr's settings (--game-scale)."
                 );

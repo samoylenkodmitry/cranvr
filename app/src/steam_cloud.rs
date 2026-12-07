@@ -315,16 +315,21 @@ impl Look {
 
     /// The lines of Steam's cloud log for the game since Steam's start, without their time and app ID.
     fn log_lines(&self) -> Vec<String> {
-        let Ok(mut file) = fs::File::open(self.steam.join(CLOUD_LOG)) else { return Vec::new() };
-        // Steam starts a new log when the old one grew large: then every line is new
-        let from = if file.metadata().is_ok_and(|meta| meta.len() < self.log_from) { 0 } else { self.log_from };
-        let mut bytes = Vec::new();
-        if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut bytes).is_err() {
-            return Vec::new();
-        }
+        let text = read_log_tail(&self.steam.join(CLOUD_LOG), self.log_from);
         let tag = format!("[AppID {}] ", self.app_id);
-        String::from_utf8_lossy(&bytes).lines().filter_map(|line| line.split_once(&tag).map(|(_, rest)| rest.trim().to_owned())).collect()
+        text.lines().filter_map(|line| line.split_once(&tag).map(|(_, rest)| rest.trim().to_owned())).collect()
     }
+}
+
+/// Reads bytes appended to a Steam log file after offset `from`, resetting to the start after rotation.
+pub(crate) fn read_log_tail(path: &Path, from: u64) -> String {
+    let Ok(mut file) = fs::File::open(path) else { return String::new() };
+    let start = if file.metadata().is_ok_and(|meta| meta.len() < from) { 0 } else { from };
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Steam's cloud log, in Steam's folder
