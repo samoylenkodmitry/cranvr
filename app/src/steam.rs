@@ -722,19 +722,31 @@ fn steam_for(app_id: &str) -> Result<(), String> {
     }
     // Steam in offline mode writes no line about a game's files: the game starts with the files of Steam's last look
     let look = login.filter(|login| !login.offline).map(|login| steam_cloud::Look::before_start(&steam, login.account, app_id));
-    let conn_log_from = fs::metadata(steam.join(STEAM_CONNECTION_LOG)).map_or(0, |meta| meta.len());
     if waiting > 0 {
         steam_cloud::set_note(app_id, Some(steam_cloud::waiting_note(waiting)));
     }
-    start()?;
-    // Steam needs an active user session before the game calls SteamAPI_Init.
     let since = Instant::now();
-    while !running() && since.elapsed() < Duration::from_secs(20) {
-        thread::sleep(Duration::from_millis(500));
-    }
-    if running() && wait_for_steam_user(&steam, conn_log_from, login, STEAM_READY_TIME, running) == SteamSession::TimedOut {
-        backend::log(format!("Steam did not finish signing in within {} s. cranvr starts the game now.", STEAM_READY_TIME.as_secs()));
-    }
+    // Steam needs an active user session before the game calls SteamAPI_Init. On a cold Wine
+    // start its web helper can stall at logon; stopping and starting Steam once recovers it.
+    start_steam_session(
+        || {
+            let log_from = fs::metadata(steam.join(STEAM_CONNECTION_LOG)).map_or(0, |meta| meta.len());
+            start()?;
+            Ok(log_from)
+        },
+        |log_from| {
+            let spawn_wait = Instant::now();
+            while !running() && spawn_wait.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(500));
+            }
+            if !running() {
+                return SteamSession::Ended;
+            }
+            wait_for_steam_user(&steam, log_from, login, STEAM_READY_TIME, running)
+        },
+        force_stop_steam,
+        backend::log,
+    )?;
     if let Some(look) = look {
         look.wait(steam_cloud::SYNC_TIME, running).map_err(refuse)?;
     }
@@ -804,18 +816,61 @@ fn wait_for_steam_user(steam: &Path, log_from: u64, login: Option<steam_cloud::L
     }
 }
 
+fn start_steam_session<T>(
+    mut start_once: impl FnMut() -> Result<T, String>,
+    mut wait_ready: impl FnMut(T) -> SteamSession,
+    mut stop_once: impl FnMut(),
+    mut on_log: impl FnMut(String),
+) -> Result<SteamSession, String> {
+    let first_token = start_once()?;
+    let first = wait_ready(first_token);
+    if first != SteamSession::TimedOut {
+        return Ok(first);
+    }
+    on_log(format!(
+        "Steam did not finish signing in within {} s. cranvr restarts Steam once.",
+        STEAM_READY_TIME.as_secs()
+    ));
+    stop_once();
+    let second_token = start_once()?;
+    let second = wait_ready(second_token);
+    if second == SteamSession::TimedOut {
+        on_log(format!(
+            "Steam did not finish signing in after restart within {} s. cranvr starts the game now.",
+            STEAM_READY_TIME.as_secs()
+        ));
+    }
+    Ok(second)
+}
+
 /// Ends Steam as the Exit of its menu does, so Steam finishes its own work, and waits until it is gone. Returns
 /// whether it ended within 30 s.
 fn stop_steam() -> bool {
+    stop_steam_within(Duration::from_secs(30))
+}
+
+fn stop_steam_within(timeout: Duration) -> bool {
     wine("steam.exe").arg("-shutdown").current_dir(steam_dir()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
     let since = Instant::now();
     while running() {
-        if since.elapsed() > Duration::from_secs(30) {
+        if since.elapsed() > timeout {
             return false;
         }
         thread::sleep(Duration::from_millis(250));
     }
     true
+}
+
+/// Stops a stalled Steam instance with a short graceful wait before terminating leftover helpers.
+fn force_stop_steam() {
+    if !stop_steam_within(Duration::from_secs(10)) {
+        terminate_program("steam.exe");
+    }
+    for helper in ["steamwebhelper.exe", "steamwebhelper.basalt-original.exe"] {
+        if !prefix_program_pids(helper).is_empty() {
+            terminate_program(helper);
+        }
+    }
 }
 
 /// Ends a running program and starts it again with the launch options that are saved now. The
@@ -842,6 +897,10 @@ pub fn restart(program: &str) -> Result<(), String> {
 /// behind. The end is cranvr's, so the game's run gives no verdict for it (game_run.rs).
 fn end_program(name: &str) {
     game_run::stopping();
+    terminate_program(name);
+}
+
+fn terminate_program(name: &str) {
     taskkill(name);
     if !wait_until_gone(name, Duration::from_secs(5)) {
         let leftover = prefix_program_pids(name);

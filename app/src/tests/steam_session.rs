@@ -57,3 +57,76 @@ fn wait_for_steam_user_handles_offline_account_failure_rotation_and_exit() {
     assert_eq!(wait_for_steam_user(&dir, 0, None, Duration::from_secs(1), || true), SteamSession::Ready);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn start_steam_session_restarts_once_on_timeout_and_skips_restart_otherwise() {
+    // TimedOut -> stop + single restart -> Ready, with a fresh log offset token on retry.
+    let mut starts = 0u64;
+    let mut stops = 0u32;
+    let mut seen_tokens = Vec::new();
+    let mut logs = Vec::new();
+    let state = start_steam_session(
+        || {
+            starts += 1;
+            Ok(starts * 100)
+        },
+        |token| {
+            seen_tokens.push(token);
+            if token == 100 { SteamSession::TimedOut } else { SteamSession::Ready }
+        },
+        || stops += 1,
+        |line| logs.push(line),
+    )
+    .unwrap();
+    assert_eq!(state, SteamSession::Ready);
+    assert_eq!((starts, stops), (2, 1));
+    assert_eq!(seen_tokens, vec![100, 200]);
+    assert_eq!(logs.len(), 1);
+
+    // Double TimedOut stops after one restart and logs both events.
+    let (mut starts, mut stops, mut logs) = (0u32, 0u32, Vec::new());
+    let state = start_steam_session(
+        || {
+            starts += 1;
+            Ok(())
+        },
+        |()| SteamSession::TimedOut,
+        || stops += 1,
+        |line| logs.push(line),
+    )
+    .unwrap();
+    assert_eq!(state, SteamSession::TimedOut);
+    assert_eq!((starts, stops), (2, 1));
+    assert_eq!(logs.len(), 2);
+
+    // Ready, Failed and Ended do not restart Steam.
+    for immediate in [SteamSession::Ready, SteamSession::Failed, SteamSession::Ended] {
+        let (mut starts, mut stops) = (0u32, 0u32);
+        let state = start_steam_session(
+            || {
+                starts += 1;
+                Ok(())
+            },
+            |()| immediate,
+            || stops += 1,
+            |_| panic!("unexpected log for {immediate:?}"),
+        )
+        .unwrap();
+        assert_eq!(state, immediate);
+        assert_eq!((starts, stops), (1, 0));
+    }
+
+    // Error during the retry start propagates cleanly.
+    let mut starts = 0u32;
+    let err = start_steam_session(
+        || {
+            starts += 1;
+            if starts == 1 { Ok(()) } else { Err("spawn failed".into()) }
+        },
+        |()| SteamSession::TimedOut,
+        || {},
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err, "spawn failed");
+}
