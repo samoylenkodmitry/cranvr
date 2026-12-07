@@ -153,6 +153,21 @@ fn a_headset_that_shows_no_stream_gets_the_floor_and_the_start_again_when_it_sho
     // Room at Passthrough and no game: the headset decodes the frames and reports none
     let unseen = Some(Second { frames: 0, missed: 0, sent: 120, dropped: 0, network_ms: 0.0 });
     assert_eq!(control.tick(unseen), None);
+    assert!(!control.is_unseen());
+    assert_eq!(control.tick(unseen), Some(Change::Unseen { from: 200 * MBPS, to: FLOOR_BPS }));
+    assert!(control.is_unseen());
+    assert_eq!(control.tick(Some(Second { frames: 0, missed: 0, sent: 2, dropped: 0, network_ms: 0.0 })), None, "unreported 2 Hz probes stay unseen");
+    assert_eq!(
+        control.tick(Some(Second { frames: 1, missed: 0, sent: 2, dropped: 0, network_ms: 1.0 })),
+        Some(Change::Seen { from: FLOOR_BPS, to: 200 * MBPS }),
+        "a shown 2 Hz probe frame wakes the stream immediately"
+    );
+    assert!(!control.is_unseen());
+    assert_eq!(control.tick(unseen), None);
+    assert_eq!(control.tick(unseen), Some(Change::Unseen { from: 200 * MBPS, to: FLOOR_BPS }));
+    assert_eq!(control.wake_if_unseen(), Some(Change::Seen { from: FLOOR_BPS, to: 200 * MBPS }));
+    assert_eq!(control.wake_if_unseen(), None);
+    assert_eq!(control.tick(unseen), None);
     assert_eq!(control.tick(unseen), Some(Change::Unseen { from: 200 * MBPS, to: FLOOR_BPS }));
     for _ in 0..60 {
         assert_eq!(control.tick(unseen), None);

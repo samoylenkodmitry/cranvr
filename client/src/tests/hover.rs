@@ -34,6 +34,16 @@ fn each_hand_has_its_own_hover_and_an_unnamed_pointer_counts_for_both() {
     set(CONNECTION, 2, true);
     assert_eq!(hands_off_menu(), [false, true]);
     clear();
+    // Passive floating cutout screenshots stay trackable via is_panel_hovered without holding back hands
+    set(CUTOUT_PIECE + 3, 1, true);
+    assert!(is_panel_hovered(CUTOUT_PIECE + 3));
+    assert_eq!(hands(), [false, false]);
+    assert_eq!(hands_off_menu(), [false, false]);
+    // Their interactive X close button still holds back the pointing hand
+    set(CUTOUT_CLOSE + 3, 1, true);
+    assert_eq!(hands(), [true, false]);
+    assert_eq!(hands_off_menu(), [true, false]);
+    clear();
     assert!(!on_menu());
     assert_eq!(idle_for(5000), None);
     mark(1000);

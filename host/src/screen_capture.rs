@@ -77,6 +77,20 @@ pub fn start(stream: &SCStream) -> Result<(), String> {
         .map_err(|e| format!("the capture did not start: {e}"))
 }
 
+/// `SCStreamErrorAttemptToStopStreamState` from Apple's `ScreenCaptureKit/SCError.h`.
+const SC_STREAM_ERROR_ATTEMPT_TO_STOP_STATE: isize = -3808;
+
+/// True when `error` reports that an `SCStream` was already stopped or removed by macOS.
+pub fn is_already_stopped(error: *mut NSError) -> bool {
+    match unsafe { error.as_ref() } {
+        Some(e) => {
+            e.code() == SC_STREAM_ERROR_ATTEMPT_TO_STOP_STATE
+                || e.localizedDescription().to_string().contains("already stopped")
+        }
+        None => false,
+    }
+}
+
 pub fn describe(error: *mut NSError) -> String {
     match unsafe { error.as_ref() } {
         Some(e) => e.localizedDescription().to_string(),
