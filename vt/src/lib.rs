@@ -469,24 +469,52 @@ impl Encoder {
         unsafe {
             let ltr_refresh = self.ltr_enabled && options.force_ltr_refresh && !options.force_idr;
             (*self.output).submitted.lock().unwrap().push_back((timestamp_ns, Instant::now(), ltr_refresh));
-            let mut pairs: Vec<(CFStringRef, CFTypeRef)> = Vec::with_capacity(3);
-            let mut owned: Vec<CFTypeRef> = Vec::new();
+            let mut pairs: [(CFStringRef, CFTypeRef); 3] = [(ptr::null(), ptr::null()); 3];
+            let mut pair_len = 0usize;
+            let mut ack_array: CFTypeRef = ptr::null();
             if options.force_idr {
-                pairs.push((kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue));
+                pairs[pair_len] = (kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+                pair_len += 1;
             }
             if ltr_refresh {
-                pairs.push((kVTEncodeFrameOptionKey_ForceLTRRefresh, kCFBooleanTrue));
+                pairs[pair_len] = (kVTEncodeFrameOptionKey_ForceLTRRefresh, kCFBooleanTrue);
+                pair_len += 1;
             }
             if self.ltr_enabled && !options.acknowledged_ltr_tokens.is_empty() {
-                let nums: Vec<CFNumberRef> = options.acknowledged_ltr_tokens.iter().map(|&t| number_i64(t)).collect();
-                let array = CFArrayCreate(kCFAllocatorDefault, nums.as_ptr(), nums.len() as CFIndex, &kCFTypeArrayCallBacks);
-                for n in nums {
-                    CFRelease(n);
-                }
-                owned.push(array);
-                pairs.push((kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, array));
+                let tokens = options.acknowledged_ltr_tokens;
+                let array = if tokens.len() <= 8 {
+                    let mut nums: [CFNumberRef; 8] = [ptr::null(); 8];
+                    for (slot, &t) in nums.iter_mut().zip(tokens) {
+                        *slot = number_i64(t);
+                    }
+                    let array = CFArrayCreate(
+                        kCFAllocatorDefault,
+                        nums.as_ptr(),
+                        tokens.len() as CFIndex,
+                        &kCFTypeArrayCallBacks,
+                    );
+                    for &n in &nums[..tokens.len()] {
+                        CFRelease(n);
+                    }
+                    array
+                } else {
+                    let nums: Vec<CFNumberRef> = tokens.iter().map(|&t| number_i64(t)).collect();
+                    let array = CFArrayCreate(
+                        kCFAllocatorDefault,
+                        nums.as_ptr(),
+                        nums.len() as CFIndex,
+                        &kCFTypeArrayCallBacks,
+                    );
+                    for n in nums {
+                        CFRelease(n);
+                    }
+                    array
+                };
+                ack_array = array;
+                pairs[pair_len] = (kVTEncodeFrameOptionKey_AcknowledgedLTRTokens, array);
+                pair_len += 1;
             }
-            let props = (!pairs.is_empty()).then(|| dictionary(&pairs));
+            let props = (pair_len > 0).then(|| dictionary(&pairs[..pair_len]));
             let status = VTCompressionSessionEncodeFrame(
                 self.session,
                 buffer.0,
@@ -499,8 +527,8 @@ impl Encoder {
             if let Some(p) = props {
                 CFRelease(p);
             }
-            for cf in owned {
-                CFRelease(cf);
+            if !ack_array.is_null() {
+                CFRelease(ack_array);
             }
             match status {
                 0 => Ok(()),
@@ -581,9 +609,13 @@ unsafe fn read_sample(sample: CMSampleBufferRef, timestamp_ns: u64) -> Option<En
         return None;
     }
     let len = CMBlockBufferGetDataLength(block);
-    let mut avcc = vec![0u8; len];
-    if CMBlockBufferCopyDataBytes(block, 0, len, avcc.as_mut_ptr() as *mut c_void) != 0 {
-        return None;
+    let mut data = Vec::with_capacity(len);
+    if len > 0 {
+        if CMBlockBufferCopyDataBytes(block, 0, len, data.as_mut_ptr() as *mut c_void) != 0 {
+            return None;
+        }
+        data.set_len(len);
+        avcc_to_annex_b_in_place(&mut data);
     }
     Some(EncodedFrame {
         timestamp_ns,
@@ -591,7 +623,7 @@ unsafe fn read_sample(sample: CMSampleBufferRef, timestamp_ns: u64) -> Option<En
         is_ltr_refresh: false,
         ltr_token,
         config_nals,
-        data: avcc_to_annex_b(&avcc),
+        data,
         encode_time: Duration::ZERO,
     })
 }
@@ -705,20 +737,26 @@ impl Drop for Flipper {
     }
 }
 
-/// 4-byte length prefixes (VideoToolbox) to start codes (Annex-B).
-pub fn avcc_to_annex_b(avcc: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(avcc.len() + 16);
+/// Replaces 4-byte length prefixes (VideoToolbox) with 4-byte Annex-B start codes in place.
+/// The buffer truncates at the first zero-length or incomplete NAL.
+pub fn avcc_to_annex_b_in_place(buf: &mut Vec<u8>) {
     let mut off = 0;
-    while off + 4 <= avcc.len() {
-        let n = u32::from_be_bytes([avcc[off], avcc[off + 1], avcc[off + 2], avcc[off + 3]]) as usize;
-        off += 4;
-        if n == 0 || off + n > avcc.len() {
+    while off + 4 <= buf.len() {
+        let n = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let payload_start = off + 4;
+        if n == 0 || payload_start.checked_add(n).is_none_or(|end| end > buf.len()) {
             break;
         }
-        out.extend_from_slice(&START_CODE);
-        out.extend_from_slice(&avcc[off..off + n]);
-        off += n;
+        buf[off..payload_start].copy_from_slice(&START_CODE);
+        off = payload_start + n;
     }
+    buf.truncate(off);
+}
+
+/// 4-byte length prefixes (VideoToolbox) to start codes (Annex-B).
+pub fn avcc_to_annex_b(avcc: &[u8]) -> Vec<u8> {
+    let mut out = avcc.to_vec();
+    avcc_to_annex_b_in_place(&mut out);
     out
 }
 

@@ -177,6 +177,7 @@ pub struct Renderer {
     upload_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pattern: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     compose: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    compose_copy: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     skybox_cube: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     skybox_equirect: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     texture_cache: CVMetalTextureCacheRef,
@@ -229,13 +230,50 @@ impl Drop for Upload {
     }
 }
 
-/// Releases the CoreVideo textures of one dispatch.
-struct CvTextures(Vec<CVMetalTextureRef>);
+/// Releases the CoreVideo textures of one dispatch without heap allocation.
+struct CvTextures {
+    items: [CVMetalTextureRef; 6],
+    len: usize,
+}
+
+impl CvTextures {
+    fn new() -> Self {
+        Self { items: [ptr::null_mut(); 6], len: 0 }
+    }
+
+    fn push(&mut self, texture: CVMetalTextureRef) -> Result<(), String> {
+        let Some(slot) = self.items.get_mut(self.len) else {
+            unsafe { CFRelease(texture) };
+            return Err("too many CoreVideo textures for one dispatch".into());
+        };
+        *slot = texture;
+        self.len += 1;
+        Ok(())
+    }
+}
 
 impl Drop for CvTextures {
     fn drop(&mut self) {
-        for t in &self.0 {
-            unsafe { CFRelease(*t) };
+        for &t in &self.items[..self.len] {
+            unsafe { CFRelease(t) };
+        }
+    }
+}
+
+/// A committed Metal compute dispatch waiting for GPU completion.
+/// Dropping an unawaited dispatch blocks until the GPU finishes, so callers may not release source
+/// swapchain images while the GPU still reads them.
+pub struct PendingDispatch {
+    commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    _textures: CvTextures,
+    committed: Instant,
+    finished: bool,
+}
+
+impl Drop for PendingDispatch {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.commands.waitUntilCompleted();
         }
     }
 }
@@ -253,9 +291,10 @@ impl Renderer {
             let function = library.newFunctionWithName(&NSString::from_str(name)).ok_or(format!("no {name} function"))?;
             device.newComputePipelineStateWithFunction_error(&function).map_err(|e| format!("{name} pipeline failed: {e}"))
         };
-        let (pattern, compose, skybox_cube, skybox_equirect) = (
+        let (pattern, compose, compose_copy, skybox_cube, skybox_equirect) = (
             pipeline("pattern")?,
             pipeline("compose")?,
+            pipeline("compose_copy")?,
             pipeline("skybox_cube")?,
             pipeline("skybox_equirect")?,
         );
@@ -279,6 +318,7 @@ impl Renderer {
             upload_queue,
             pattern,
             compose,
+            compose_copy,
             skybox_cube,
             skybox_equirect,
             texture_cache,
@@ -307,6 +347,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// Releases unused cached CoreVideo Metal textures. Call when swapchains, encoder pools or
+    /// desktop captures end so backing IOSurfaces free at once instead of flushing every frame.
+    pub fn flush_texture_cache(&mut self) {
+        unsafe { CVMetalTextureCacheFlush(self.texture_cache, 0) };
+    }
+
     /// The watch of this renderer's waits for the GPU, for a thread of its own.
     pub fn gpu_wait(&self) -> GpuWait {
         GpuWait { waiting_since: Arc::clone(&self.waiting_since), epoch: self.epoch }
@@ -325,8 +371,8 @@ impl Renderer {
             Some(t) => t,
             None => mipmapped_texture(&self.device, w, h)?,
         };
-        let mut keep = CvTextures(Vec::new());
-        let source = self.texture(frame, 0, MTLPixelFormat::BGRA8Unorm, w, h, &mut keep)?;
+        let mut keep = CvTextures::new();
+        let source = cv_texture(self.texture_cache, frame, 0, MTLPixelFormat::BGRA8Unorm, w, h, &mut keep)?;
         unsafe {
             let commands = self.upload_queue.commandBuffer().ok_or("no command buffer")?;
             let blit = commands.blitCommandEncoder().ok_or("no blit encoder")?;
@@ -363,19 +409,74 @@ impl Renderer {
         self.device.name().to_string()
     }
 
+    /// Commits drawing the scene into `out`. Call [`Self::finish`] before handing `out` to the encoder.
+    pub fn begin_render(&mut self, out: &PixelBuffer, params: &Params) -> Result<PendingDispatch, RenderError> {
+        self.finish_upload();
+        let (w, h) = (out.width(), out.height());
+        let mut keep = CvTextures::new();
+        let textures = [
+            cv_texture(self.texture_cache, out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?,
+            cv_texture(self.texture_cache, out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?,
+            &*self.desktop as *const ProtocolObject<dyn MTLTexture>,
+        ];
+        commit_dispatch(&self.device, &self.queue, &mut self.stall_at, Dispatch {
+            pipeline: &self.pattern,
+            textures: &textures,
+            params: bytes_of(params),
+            size: [w, h],
+            keep,
+        })
+    }
+
     /// Draws the scene into `out` and waits for the GPU. The screen in `params` shows the last
     /// image given to `set_desktop`.
+    #[cfg(test)]
     pub fn render(&mut self, out: &PixelBuffer, params: &Params) -> Result<(), RenderError> {
-        self.finish_upload();
-        let (pipeline, desktop) = (self.pattern.clone(), self.desktop.clone());
-        self.run(&pipeline, out, &[], &[&desktop], bytes_of(params))
+        let pending = self.begin_render(out, params)?;
+        self.finish(pending)
+    }
+
+    /// Commits copying the game eye(s) into `out`. Call [`Self::finish`] before reading `out` or
+    /// returning the game's swapchain images.
+    pub fn begin_compose(&mut self, out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> Result<PendingDispatch, RenderError> {
+        let (w, h) = (out.width(), out.height());
+        let mut keep = CvTextures::new();
+        let out_y = cv_texture(self.texture_cache, out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?;
+        let out_uv = cv_texture(self.texture_cache, out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?;
+        // BGRA8Unorm, not the sRGB format: the shader wants the stored display values.
+        let (src_left, src_right) = if w <= params.eye_w as usize && params.eye_offset < 2 {
+            let src = if params.eye_offset == 0 { left } else { right };
+            let tex = cv_texture(self.texture_cache, src, 0, MTLPixelFormat::BGRA8Unorm, src.width(), src.height(), &mut keep)?;
+            (tex, tex)
+        } else if left.raw() == right.raw() {
+            let tex = cv_texture(self.texture_cache, left, 0, MTLPixelFormat::BGRA8Unorm, left.width(), left.height(), &mut keep)?;
+            (tex, tex)
+        } else {
+            let l = cv_texture(self.texture_cache, left, 0, MTLPixelFormat::BGRA8Unorm, left.width(), left.height(), &mut keep)?;
+            let r = cv_texture(self.texture_cache, right, 0, MTLPixelFormat::BGRA8Unorm, right.width(), right.height(), &mut keep)?;
+            (l, r)
+        };
+        let pipeline = if can_direct_copy(out, left, right, params) {
+            &self.compose_copy
+        } else {
+            &self.compose
+        };
+        let textures = [out_y, out_uv, src_left, src_right];
+        commit_dispatch(&self.device, &self.queue, &mut self.stall_at, Dispatch {
+            pipeline,
+            textures: &textures,
+            params: bytes_of(params),
+            size: [w, h],
+            keep,
+        })
     }
 
     /// Copies the two eyes of a game frame into `out` and waits for the GPU. After this returns,
     /// the game may reuse its images.
+    #[cfg(test)]
     pub fn compose(&mut self, out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> Result<(), RenderError> {
-        let pipeline = self.compose.clone();
-        self.run(&pipeline, out, &[left, right], &[], bytes_of(params))
+        let pending = self.begin_compose(out, left, right, params)?;
+        self.finish(pending)
     }
 
     pub fn has_skybox(&self) -> bool {
@@ -411,16 +512,16 @@ impl Renderer {
             }
         };
 
-        let mut keep = CvTextures(Vec::new());
-        let mut sources = Vec::with_capacity(images.len());
-        for img in images {
-            sources.push(self.texture(img, 0, MTLPixelFormat::BGRA8Unorm, img.width(), img.height(), &mut keep)?);
+        let mut keep = CvTextures::new();
+        let mut sources = [ptr::null(); 6];
+        for (slot, img) in sources.iter_mut().zip(images) {
+            *slot = cv_texture(self.texture_cache, img, 0, MTLPixelFormat::BGRA8Unorm, img.width(), img.height(), &mut keep)?;
         }
 
         let gpu_error = unsafe {
             let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
             let blit = commands.blitCommandEncoder().ok_or("no blit encoder")?;
-            for (source, &dst_slice) in sources.into_iter().zip(slices.iter()) {
+            for (&source, &dst_slice) in sources[..images.len()].iter().zip(slices.iter()) {
                 blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                     &*source,
                     0,
@@ -452,91 +553,170 @@ impl Renderer {
         Ok(())
     }
 
-    /// Draws the loaded skybox override around the head into `out` and waits for the GPU.
-    pub fn render_skybox(&mut self, out: &PixelBuffer, params: &Params) -> Result<(), RenderError> {
+    /// Commits drawing the loaded skybox override around the head into `out`.
+    pub fn begin_render_skybox(&mut self, out: &PixelBuffer, params: &Params) -> Result<PendingDispatch, RenderError> {
+        let (w, h) = (out.width(), out.height());
+        let mut keep = CvTextures::new();
+        let out_y = cv_texture(self.texture_cache, out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?;
+        let out_uv = cv_texture(self.texture_cache, out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?;
         match &self.skybox {
             Some(SkyboxTexture::Cube(sky)) => {
-                let (pipeline, sky) = (self.skybox_cube.clone(), sky.clone());
-                self.run(&pipeline, out, &[], &[&sky], bytes_of(params))
+                let textures = [out_y, out_uv, &**sky as *const ProtocolObject<dyn MTLTexture>];
+                commit_dispatch(&self.device, &self.queue, &mut self.stall_at, Dispatch {
+                    pipeline: &self.skybox_cube,
+                    textures: &textures,
+                    params: bytes_of(params),
+                    size: [w, h],
+                    keep,
+                })
             }
             Some(SkyboxTexture::Equirect { texture, stereo }) => {
-                let (pipeline, sky, stereo) = (self.skybox_equirect.clone(), texture.clone(), *stereo);
                 let mut p = *params;
-                p.scene = u32::from(stereo);
-                self.run(&pipeline, out, &[], &[&sky], bytes_of(&p))
+                p.scene = u32::from(*stereo);
+                let textures = [out_y, out_uv, &**texture as *const ProtocolObject<dyn MTLTexture>];
+                commit_dispatch(&self.device, &self.queue, &mut self.stall_at, Dispatch {
+                    pipeline: &self.skybox_equirect,
+                    textures: &textures,
+                    params: bytes_of(&p),
+                    size: [w, h],
+                    keep,
+                })
             }
             None => Err(RenderError::Setup("no skybox override loaded".into())),
         }
     }
 
-    fn texture(&self, buffer: &PixelBuffer, plane: usize, format: MTLPixelFormat, w: usize, h: usize, keep: &mut CvTextures) -> Result<*const ProtocolObject<dyn MTLTexture>, String> {
-        let mut texture = ptr::null_mut();
-        let status = unsafe {
-            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, self.texture_cache, buffer.raw(), ptr::null(), format.0, w, h, plane, &mut texture)
-        };
-        if status != 0 || texture.is_null() {
-            return Err(format!("no Metal texture for plane {plane}: {status}"));
-        }
-        keep.0.push(texture);
-        Ok(unsafe { CVMetalTextureGetTexture(texture) } as *const ProtocolObject<dyn MTLTexture>)
+    /// Draws the loaded skybox override around the head into `out` and waits for the GPU.
+    #[cfg(test)]
+    pub fn render_skybox(&mut self, out: &PixelBuffer, params: &Params) -> Result<(), RenderError> {
+        let pending = self.begin_render_skybox(out, params)?;
+        self.finish(pending)
     }
 
-    fn run(
-        &mut self,
-        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
-        out: &PixelBuffer,
-        sources: &[&PixelBuffer],
-        textures_after: &[&ProtocolObject<dyn MTLTexture>],
-        params: &[u8],
-    ) -> Result<(), RenderError> {
-        let (w, h) = (out.width(), out.height());
-        let mut keep = CvTextures(Vec::new());
-        let mut textures = vec![
-            self.texture(out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?,
-            self.texture(out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?,
-        ];
-        for s in sources {
-            // BGRA8Unorm, not the sRGB format: the shader wants the stored display values
-            textures.push(self.texture(s, 0, MTLPixelFormat::BGRA8Unorm, s.width(), s.height(), &mut keep)?);
+    /// Waits for a committed dispatch to finish on the GPU and records its timings.
+    pub fn finish(&mut self, mut pending: PendingDispatch) -> Result<(), RenderError> {
+        let wait_ms = pending.committed.duration_since(self.epoch).as_millis() as u64 + 1;
+        self.waiting_since.store(wait_ms, Ordering::Relaxed);
+        pending.commands.waitUntilCompleted();
+        pending.finished = true;
+        self.waiting_since.store(0, Ordering::Relaxed);
+        self.last_wall_s = pending.committed.elapsed().as_secs_f64();
+        self.last_gpu_s = pending.commands.GPUEndTime() - pending.commands.GPUStartTime();
+        match pending.commands.error() {
+            Some(e) => Err(RenderError::Gpu(GpuError {
+                code: e.code() as usize,
+                text: e.localizedDescription().to_string(),
+                wall_ms: self.last_wall_s * 1000.0,
+                gpu_ms: self.last_gpu_s * 1000.0,
+            })),
+            None => Ok(()),
         }
-        textures.extend(textures_after.iter().map(|t| *t as *const ProtocolObject<dyn MTLTexture>));
-        let result = unsafe {
-            let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
-            if self.stall_at.is_some_and(|at| Instant::now() >= at) {
-                self.stall_at = None;
-                let never = self.device.newSharedEvent().ok_or("no shared event")?;
-                log::warn!("Render: a test makes this frame wait for an event that nobody signals");
-                commands.encodeWaitForEvent_value(ProtocolObject::from_ref(&*never), 1);
-            }
-            let encoder = commands.computeCommandEncoder().ok_or("no compute encoder")?;
-            encoder.setComputePipelineState(pipeline);
-            for (i, t) in textures.iter().enumerate() {
-                encoder.setTexture_atIndex(Some(&**t), i);
-            }
-            encoder.setBytes_length_atIndex(NonNull::new(params.as_ptr() as *mut c_void).unwrap(), params.len(), 0);
-            let grid = MTLSize { width: w.div_ceil(2), height: h.div_ceil(2), depth: 1 };
-            encoder.dispatchThreads_threadsPerThreadgroup(grid, MTLSize { width: 16, height: 16, depth: 1 });
-            encoder.endEncoding();
-            let committed = Instant::now();
-            self.waiting_since.store(committed.duration_since(self.epoch).as_millis() as u64 + 1, Ordering::Relaxed);
-            commands.commit();
-            commands.waitUntilCompleted();
-            self.waiting_since.store(0, Ordering::Relaxed);
-            self.last_wall_s = committed.elapsed().as_secs_f64();
-            self.last_gpu_s = commands.GPUEndTime() - commands.GPUStartTime();
-            match commands.error() {
-                Some(e) => Err(RenderError::Gpu(GpuError {
-                    code: e.code() as usize,
-                    text: e.localizedDescription().to_string(),
-                    wall_ms: self.last_wall_s * 1000.0,
-                    gpu_ms: self.last_gpu_s * 1000.0,
-                })),
-                None => Ok(()),
-            }
-        };
-        drop(keep);
-        unsafe { CVMetalTextureCacheFlush(self.texture_cache, 0) };
-        result
+    }
+}
+
+fn cv_texture(
+    cache: CVMetalTextureCacheRef,
+    buffer: &PixelBuffer,
+    plane: usize,
+    format: MTLPixelFormat,
+    w: usize,
+    h: usize,
+    keep: &mut CvTextures,
+) -> Result<*const ProtocolObject<dyn MTLTexture>, String> {
+    let mut texture = ptr::null_mut();
+    let status = unsafe {
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, buffer.raw(), ptr::null(), format.0, w, h, plane, &mut texture)
+    };
+    if status != 0 || texture.is_null() {
+        return Err(format!("no Metal texture for plane {plane}: {status}"));
+    }
+    keep.push(texture)?;
+    Ok(unsafe { CVMetalTextureGetTexture(texture) } as *const ProtocolObject<dyn MTLTexture>)
+}
+
+struct Dispatch<'a> {
+    pipeline: &'a ProtocolObject<dyn MTLComputePipelineState>,
+    textures: &'a [*const ProtocolObject<dyn MTLTexture>],
+    params: &'a [u8],
+    size: [usize; 2],
+    keep: CvTextures,
+}
+
+fn commit_dispatch(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    stall_at: &mut Option<Instant>,
+    dispatch: Dispatch<'_>,
+) -> Result<PendingDispatch, RenderError> {
+    let [w, h] = dispatch.size;
+    unsafe {
+        let commands = queue.commandBuffer().ok_or("no command buffer")?;
+        if stall_at.is_some_and(|at| Instant::now() >= at) {
+            *stall_at = None;
+            let never = device.newSharedEvent().ok_or("no shared event")?;
+            log::warn!("Render: a test makes this frame wait for an event that nobody signals");
+            commands.encodeWaitForEvent_value(ProtocolObject::from_ref(&*never), 1);
+        }
+        let encoder = commands.computeCommandEncoder().ok_or("no compute encoder")?;
+        encoder.setComputePipelineState(dispatch.pipeline);
+        for (i, t) in dispatch.textures.iter().enumerate() {
+            encoder.setTexture_atIndex(Some(&**t), i);
+        }
+        encoder.setBytes_length_atIndex(
+            NonNull::new(dispatch.params.as_ptr() as *mut c_void).unwrap(),
+            dispatch.params.len(),
+            0,
+        );
+        let grid = MTLSize { width: w.div_ceil(2), height: h.div_ceil(2), depth: 1 };
+        encoder.dispatchThreads_threadsPerThreadgroup(grid, MTLSize { width: 16, height: 16, depth: 1 });
+        encoder.endEncoding();
+        let committed = Instant::now();
+        commands.commit();
+        Ok(PendingDispatch { commands, _textures: dispatch.keep, committed, finished: false })
+    }
+}
+
+fn fov_matches(a: [f32; 4], b: [f32; 4]) -> bool {
+    let span_x = (b[1] - b[0]).abs();
+    let span_y = (b[2] - b[3]).abs();
+    if span_x <= 1e-6 || span_y <= 1e-6 {
+        return false;
+    }
+    (a[0] - b[0]).abs() <= 1e-5 * span_x
+        && (a[1] - b[1]).abs() <= 1e-5 * span_x
+        && (a[2] - b[2]).abs() <= 1e-5 * span_y
+        && (a[3] - b[3]).abs() <= 1e-5 * span_y
+}
+
+fn eye_is_identity(src: &PixelBuffer, eye: usize, params: &ComposeParams) -> bool {
+    src.width() == params.eye_w as usize
+        && src.height() == params.eye_h as usize
+        && params.src_rect[eye] == [0.0, 0.0, 1.0, 1.0]
+        && fov_matches(params.fov[eye], params.src_fov[eye])
+}
+
+fn can_direct_copy(out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> bool {
+    let eye_w = params.eye_w as usize;
+    let eye_h = params.eye_h as usize;
+    if params.foveated != 0
+        || eye_w == 0
+        || eye_h == 0
+        || !eye_w.is_multiple_of(2)
+        || !eye_h.is_multiple_of(2)
+        || !out.width().is_multiple_of(2)
+        || out.height() != eye_h
+        || out.width() > eye_w * 2
+    {
+        return false;
+    }
+    if out.width() <= eye_w {
+        match params.eye_offset {
+            0 => eye_is_identity(left, 0, params),
+            1 => eye_is_identity(right, 1, params),
+            _ => false,
+        }
+    } else {
+        params.eye_offset == 0 && eye_is_identity(left, 0, params) && eye_is_identity(right, 1, params)
     }
 }
 
@@ -588,6 +768,10 @@ fn skybox_array_texture(device: &ProtocolObject<dyn MTLDevice>, w: usize, h: usi
 #[cfg(test)]
 #[path = "tests/render_skybox.rs"]
 mod skybox_tests;
+
+#[cfg(test)]
+#[path = "tests/render_compose.rs"]
+mod compose_fast_tests;
 
 fn bytes_of<T: Copy>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) }

@@ -240,20 +240,129 @@ static float3 compose_tap(float2 pe, uint eye, constant ComposeParams &p, textur
     return any(src < 0.0) || any(src > 1.0) ? float3(0.0) : rgb;
 }
 
-kernel void compose(texture2d<float, access::write> luma [[texture(0)]],
-                    texture2d<float, access::write> chroma [[texture(1)]],
+static void write_nv12_block(texture2d<half, access::write> luma,
+                             texture2d<half, access::write> chroma,
+                             uint2 base,
+                             uint2 gid,
+                             half3 c00,
+                             half3 c10,
+                             half3 c01,
+                             half3 c11,
+                             bool full_range) {
+    // Adjust BT.709 weights by under 2e-4 in fp16 so their sum equals 1.0h.
+    const half3 ky = half3(0.21264648h, 0.71533203h, 0.07202148h);
+    half y00 = dot(c00, ky);
+    half y10 = dot(c10, ky);
+    half y01 = dot(c01, ky);
+    half y11 = dot(c11, ky);
+    if (!full_range) {
+        const half scale_y = half(219.0 / 255.0);
+        const half bias_y = half(16.0 / 255.0);
+        y00 = fma(y00, scale_y, bias_y);
+        y10 = fma(y10, scale_y, bias_y);
+        y01 = fma(y01, scale_y, bias_y);
+        y11 = fma(y11, scale_y, bias_y);
+    }
+    luma.write(half4(y00), base);
+    luma.write(half4(y10), base + uint2(1, 0));
+    luma.write(half4(y01), base + uint2(0, 1));
+    luma.write(half4(y11), base + uint2(1, 1));
+
+    half3 avg = (c00 + c10 + c01 + c11) * 0.25h;
+    half y = dot(avg, ky);
+    half2 c = half2((avg.b - y) * half(1.0 / 1.8556), (avg.r - y) * half(1.0 / 1.5748));
+    c = full_range ? (c + 0.5h) : fma(c, half(224.0 / 255.0), half(128.0 / 255.0));
+    chroma.write(half4(c, 0.0h, 0.0h), gid);
+}
+
+static half3 sample_linear_tap(texture2d<float, access::sample> eye_tex,
+                               sampler s,
+                               float2 sv,
+                               float4 rect) {
+    if (any(sv < 0.0) || any(sv > 1.0)) {
+        return half3(0.0h);
+    }
+    return half3(eye_tex.sample(s, fma(sv, rect.zw, rect.xy), level(0)).rgb);
+}
+
+static void write_linear_block(texture2d<half, access::write> luma,
+                               texture2d<half, access::write> chroma,
+                               texture2d<float, access::sample> eye_tex,
+                               sampler s,
+                               uint2 gid,
+                               uint2 src_px,
+                               constant ComposeParams &p,
+                               uint eye) {
+    float4 fov = p.fov[eye];
+    float4 src_fov = p.src_fov[eye];
+    float4 rect = p.src_rect[eye];
+    float2 inv_eye = 1.0 / float2(p.eye_w, p.eye_h);
+    float2 inv_g = float2(1.0 / (src_fov.y - src_fov.x), 1.0 / (src_fov.z - src_fov.w));
+    float2 src_step = float2((fov.y - fov.x) * inv_g.x, (fov.z - fov.w) * inv_g.y) * inv_eye;
+    float2 src_base = float2((fov.x - src_fov.x) * inv_g.x, (src_fov.z - fov.z) * inv_g.y)
+        + (float2(src_px) + 0.5) * src_step;
+    half3 c00 = sample_linear_tap(eye_tex, s, src_base, rect);
+    half3 c10 = sample_linear_tap(eye_tex, s, src_base + float2(src_step.x, 0.0), rect);
+    half3 c01 = sample_linear_tap(eye_tex, s, src_base + float2(0.0, src_step.y), rect);
+    half3 c11 = sample_linear_tap(eye_tex, s, src_base + src_step, rect);
+    write_nv12_block(luma, chroma, gid * 2, gid, c00, c10, c01, c11, p.full_range != 0);
+}
+
+// Fast 1:1 non-foveated game frame copy using direct integer texel reads.
+kernel void compose_copy(texture2d<half, access::write> luma [[texture(0)]],
+                         texture2d<half, access::write> chroma [[texture(1)]],
+                         texture2d<half, access::read> left [[texture(2)]],
+                         texture2d<half, access::read> right [[texture(3)]],
+                         constant ComposeParams &p [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint2 base = gid * 2;
+    if (base.x >= luma.get_width() || base.y >= p.eye_h) {
+        return;
+    }
+    uint right_half = base.x >= p.eye_w ? 1 : 0;
+    uint eye = right_half + p.eye_offset;
+    uint2 src = uint2(base.x - right_half * p.eye_w, base.y);
+    half3 c00, c10, c01, c11;
+    if (eye == 0) {
+        c00 = left.read(src).rgb;
+        c10 = left.read(src + uint2(1, 0)).rgb;
+        c01 = left.read(src + uint2(0, 1)).rgb;
+        c11 = left.read(src + uint2(1, 1)).rgb;
+    } else {
+        c00 = right.read(src).rgb;
+        c10 = right.read(src + uint2(1, 0)).rgb;
+        c01 = right.read(src + uint2(0, 1)).rgb;
+        c11 = right.read(src + uint2(1, 1)).rgb;
+    }
+    write_nv12_block(luma, chroma, base, gid, c00, c10, c01, c11, p.full_range != 0);
+}
+
+kernel void compose(texture2d<half, access::write> luma [[texture(0)]],
+                    texture2d<half, access::write> chroma [[texture(1)]],
                     texture2d<float, access::sample> left [[texture(2)]],
                     texture2d<float, access::sample> right [[texture(3)]],
                     constant ComposeParams &p [[buffer(0)]],
                     uint2 gid [[thread_position_in_grid]]) {
     constexpr sampler s(filter::linear, address::clamp_to_zero, coord::normalized);
+    uint2 base = gid * 2;
     uint width = luma.get_width();
-    if (gid.x * 2 >= width || gid.y * 2 >= p.eye_h) {
+    if (base.x >= width || base.y >= p.eye_h) {
+        return;
+    }
+    if (p.foveated == 0 && (p.eye_w & 1) == 0) {
+        uint right_half = base.x >= p.eye_w ? 1 : 0;
+        uint eye = right_half + p.eye_offset;
+        uint2 src_px = uint2(base.x - right_half * p.eye_w, base.y);
+        if (eye == 0) {
+            write_linear_block(luma, chroma, left, s, gid, src_px, p, 0);
+        } else {
+            write_linear_block(luma, chroma, right, s, gid, src_px, p, 1);
+        }
         return;
     }
     float3 sum = float3(0.0);
     for (uint k = 0; k < 4; k++) {
-        uint2 px = gid * 2 + uint2(k & 1, k >> 1);
+        uint2 px = base + uint2(k & 1, k >> 1);
         uint right_half = px.x >= p.eye_w ? 1 : 0;
         uint eye = right_half + p.eye_offset;
         float2 pe = float2(float(px.x - right_half * p.eye_w), float(px.y));
@@ -275,14 +384,14 @@ kernel void compose(texture2d<float, access::write> luma [[texture(0)]],
         }
         rgb /= float(taps.x * taps.y);
         float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), px);
+        luma.write(half4(half(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0)), px);
         sum += rgb;
     }
     float3 rgb = sum * 0.25;
     float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     float2 c = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
     c = p.full_range != 0 ? c + 0.5 : (c * 224.0 + 128.0) / 255.0;
-    chroma.write(float4(c, 0.0, 0.0), gid);
+    chroma.write(half4(half2(c), 0.0h, 0.0h), gid);
 }
 
 // World-space eye ray and angular pixel size for a skybox override sample.
