@@ -327,3 +327,61 @@ fn units_that_parity_could_not_save_push_the_parity_up_even_at_a_low_rate() {
     assert_eq!(c.parity_count(100), 50);
     assert_eq!(c.parity_count(1), 1);
 }
+
+#[test]
+fn reports_taken_mid_frame_or_before_trailing_parity_show_zero_false_loss() {
+    let mut rng = Rng(77);
+    let payload = rng.bytes(160_000);
+    let sent = packets(&meta(1), &payload, 0.05);
+    let header = MediaHeader::parse(&sent[0]).unwrap().0;
+    let data_count = header.data_count as usize;
+    let parity_count = header.parity_count as usize;
+    assert!(parity_count >= 2);
+
+    let mut receiver = FrameReceiver::new();
+    // Split B: take_report fires halfway through data packets of an active frame.
+    let mid = data_count / 2;
+    assert!(push_all(&mut receiver, &sent[..mid]).is_empty());
+    let r1 = receiver.take_report();
+    assert_eq!((r1.packets_expected, r1.packets_received), (0, 0));
+
+    // Split A: remaining data completes the frame, take_report fires before trailing parity lands.
+    let done = push_all(&mut receiver, &sent[mid..data_count]);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].1, payload);
+    let r2 = receiver.take_report();
+    assert_eq!(r2.units_complete, 1);
+    assert_eq!((r2.packets_expected, r2.packets_received), (0, 0));
+
+    // Trailing parity arrives in full: expected and received flush together with zero loss.
+    assert!(push_all(&mut receiver, &sent[data_count..]).is_empty());
+    let r3 = receiver.take_report();
+    assert_eq!(r3.packets_expected as usize, sent.len());
+    assert_eq!(r3.packets_received as usize, sent.len());
+
+    // A genuinely lost trailing parity packet is accounted once the unit expires.
+    let sent2 = packets(&meta(2), &payload, 0.05);
+    let done2 = push_all(&mut receiver, &sent2[..sent2.len() - 1]);
+    assert_eq!(done2.len(), 1);
+    assert_eq!(receiver.take_report().packets_expected, 0);
+    receiver.expire(1_000_000_000, 100_000_000);
+    let r4 = receiver.take_report();
+    assert_eq!(r4.packets_expected as usize, sent2.len());
+    assert_eq!(r4.packets_received as usize, sent2.len() - 1);
+}
+
+#[test]
+fn parity_controller_cancels_adjacent_split_frame_surplus_without_carrying_stale_credit() {
+    let mut c = ParityController::new(0.05, 0.5);
+    let floor = c.parity_count(120);
+    // Adjacent surplus (+50) followed by matching deficit (-50) stays at floor.
+    c.on_report(&report(3000, 3050, 0));
+    c.on_report(&report(3126, 3076, 0));
+    assert_eq!(c.parity_count(120), floor);
+
+    // Surplus expires after one quiet report so later real loss raises parity immediately.
+    c.on_report(&report(3000, 3050, 0));
+    c.on_report(&report(3000, 3000, 0));
+    c.on_report(&report(3000, 2950, 0));
+    assert!(c.parity_count(120) > floor, "real loss after quiet report must raise parity");
+}

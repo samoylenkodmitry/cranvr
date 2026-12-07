@@ -1572,7 +1572,7 @@ fn frame_loop(
     let sizes = game_sizes::Sizes::new(link.control_dir());
     // frames not encoded: no new tracking sample, no free buffer, encoder still busy, game frames
     // replaced by a newer one, game frames with an unknown swapchain image
-    let (mut no_sample, mut no_buffer, mut busy, mut dropped, mut missing, mut paused_frames) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut no_sample, mut no_buffer, mut busy, mut dropped, mut paced, mut missing, mut paused_frames) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
 
     loop {
         game.skybox.sync(&game.swapchains, &mut renderer);
@@ -1755,7 +1755,7 @@ fn frame_loop(
                 "waits_for_pose": waits_for_pose(no_sample, no_buffer, busy, missing),
             }));
             (count, game_count, gpu_ms, gpu_exec_ms, since) = (0, 0, 0.0, 0.0, Instant::now());
-            (no_sample, no_buffer, busy, dropped, missing) = (0, 0, 0, 0, 0);
+            (no_sample, no_buffer, busy, dropped, paced, missing) = (0, 0, 0, 0, 0, 0);
             (send_dropped, send_most) = (0, 0);
             encoded_frames.store(0, Ordering::Relaxed);
             encoder_time_us.store(0, Ordering::Relaxed);
@@ -1981,6 +1981,7 @@ fn frame_loop(
         if game_frame.is_some() && !game_pacer.ready() {
             give_back(&game_frame);
             dropped += 1;
+            paced += 1;
             continue;
         }
         let sample_id = if repeat { sample + repeats + 1 } else { sample };
@@ -2465,7 +2466,7 @@ fn frame_loop(
             }));
             let idle_note = if control.is_unseen() && !game.connected { ", unseen idle" } else { "" };
             info!(
-                "{:.1} fps ({game_count} game frames{idle_note}), render {:.2} ms (GPU {:.2} ms), encode {:.2} ms (p95 {encode_p95_ms:.2} ms), {sent_mbps:.1} Mbps of {} Mbps target ({mbps} set), skipped: {no_sample} no new pose, {paused_frames} loop turns while the headset's app had no focus, {no_buffer} no buffer, {busy} encoder busy, {dropped} game frames replaced, {missing} unknown images; send queue: up to {send_most} frames waited, {send_dropped} dropped; desktop layer {layer_fps:.1} fps; poses {poses}",
+                "{:.1} fps ({game_count} game frames{idle_note}), render {:.2} ms (GPU {:.2} ms), encode {:.2} ms (p95 {encode_p95_ms:.2} ms), {sent_mbps:.1} Mbps of {} Mbps target ({mbps} set), skipped: {no_sample} no new pose, {paused_frames} loop turns while the headset's app had no focus, {no_buffer} no buffer, {busy} encoder busy, {dropped} game frames replaced ({paced} paced), {missing} unknown images; send queue: up to {send_most} frames waited, {send_dropped} dropped; desktop layer {layer_fps:.1} fps; poses {poses}",
                 count as f64 / secs,
                 gpu_ms / n,
                 gpu_exec_ms / n,
@@ -2493,7 +2494,7 @@ fn frame_loop(
                 game.run.push(game_fps, rate);
             }
             (count, game_count, gpu_ms, gpu_exec_ms, since) = (0, 0, 0.0, 0.0, Instant::now());
-            (no_sample, no_buffer, busy, dropped, missing, paused_frames) = (0, 0, 0, 0, 0, 0);
+            (no_sample, no_buffer, busy, dropped, paced, missing, paused_frames) = (0, 0, 0, 0, 0, 0, 0);
             (send_dropped, send_most) = (0, 0);
         }
     }
