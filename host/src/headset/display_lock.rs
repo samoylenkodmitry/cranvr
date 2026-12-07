@@ -85,8 +85,8 @@ const IN_FLIGHT: usize = 32;
 /// Consecutive unplanned frames delayed past an achievable earlier slot (with at least
 /// `UNWEDGE_HEADROOM_MS` before that slot's pick) before `point_for` drops one queued slot
 /// instead of staying permanently wedged one full period behind.
-const UNWEDGE_STREAK: u32 = 12;
-const UNWEDGE_HEADROOM_MS: f64 = 1.5;
+const UNWEDGE_STREAK: u32 = 6;
+const UNWEDGE_HEADROOM_MS: f64 = 1.0;
 /// Thresholds that separate link or decoder overload from compositor lead or Mac slice jitter
 /// when blaming unplanned game frames in `counts.late` (the input to `bitrate::Control`).
 /// A decoder that finishes within one display period keeps pace with the refresh rate.
@@ -426,13 +426,20 @@ impl DisplayLock {
     /// shows each of them. Two frames for one point would leave the first one out, and the point
     /// after it would show the picture before. `None` while the grid is unknown.
     pub fn point_for(&mut self, ready: Nanos) -> Option<Nanos> {
+        let lead = self.unplanned_lead();
+        self.point_for_earliest(ready.saturating_add(lead as Nanos))
+    }
+
+    /// Picks the target display grid point for an unplanned frame whose earliest display time is
+    /// `earliest_display`. Successive frames take successive points unless `UNWEDGE_STREAK` frames
+    /// clear an earlier point by at least `UNWEDGE_HEADROOM_MS`.
+    pub fn point_for_earliest(&mut self, earliest_display: Nanos) -> Option<Nanos> {
         let origin = self.origin?;
         let period = self.period;
-        let lead = self.unplanned_lead();
-        let earliest = grid_at_or_after(origin, period, ready + lead as Nanos);
+        let earliest = grid_at_or_after(origin, period, earliest_display);
         let next = self.last_target + period as Nanos;
         let target = if self.last_target != 0 && next > earliest {
-            let headroom = earliest as f64 - (ready as f64 + lead);
+            let headroom = earliest as f64 - earliest_display as f64;
             if headroom >= UNWEDGE_HEADROOM_MS * 1e6 {
                 self.wedge_streak += 1;
             } else {

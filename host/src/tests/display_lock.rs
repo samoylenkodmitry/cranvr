@@ -686,3 +686,29 @@ fn clear_in_flight_prevents_stale_misses_and_skipped_points_after_unseen_gap() {
     assert!(stats.margin_ms <= margin_before, "margin stayed low: {} vs {margin_before}", stats.margin_ms);
     assert_eq!(lock.take_counts(), Counts { frames: 1, late: 0, replaced: 0 });
 }
+
+#[test]
+fn point_for_earliest_resets_unwedge_streak_when_headroom_is_tight() {
+    let mut lock = lock_with_grid();
+    let origin = 1_000_000_000u64;
+    let slot = |k: u64| origin + k * PERIOD;
+    // Slow frame lands on slot 3 instead of slot 2.
+    let t0 = lock.point_for_earliest(slot(2) + 2 * MS as u64).unwrap();
+    assert!(t0.abs_diff(slot(3)) < 100);
+
+    // Tight headroom (0.5 ms < UNWEDGE_HEADROOM_MS) stays buffered one slot ahead.
+    for i in 0..(UNWEDGE_STREAK * 2) {
+        let k = 3 + u64::from(i);
+        let target = lock.point_for_earliest(slot(k) - (0.5 * MS) as u64).unwrap();
+        assert!(target.abs_diff(slot(k + 1)) < 100, "frame {i} unwedged without enough headroom");
+    }
+
+    // Comfortable headroom (1.2 ms >= UNWEDGE_HEADROOM_MS) unwedges on the UNWEDGE_STREAK-th frame.
+    let base = 3 + u64::from(UNWEDGE_STREAK * 2);
+    for i in 0..UNWEDGE_STREAK {
+        let k = base + u64::from(i);
+        let target = lock.point_for_earliest(slot(k) - (1.2 * MS) as u64).unwrap();
+        let expected = if i + 1 == UNWEDGE_STREAK { slot(k) } else { slot(k + 1) };
+        assert!(target.abs_diff(expected) < 100, "frame {i}: got {target}, want {expected}");
+    }
+}

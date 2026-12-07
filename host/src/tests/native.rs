@@ -1954,3 +1954,33 @@ fn two_slices_share_one_target_display_without_double_advancing_display_lock() {
     client.duplex.close();
     reader.join().ok();
 }
+
+#[test]
+fn joint_unplanned_span_avoids_double_counting_isolated_tails_and_adapts_to_union_load() {
+    let ms = 1_000_000u64;
+    let mut display = Display::new(8_333_333);
+    assert_eq!(display.send_to_display_ns(), None);
+
+    // 10% decode spikes (+4 ms) and 9% disjoint lead spikes (+6 ms): union is 19% (< 20%).
+    // Joint p80 stays at steady 9 + 23 = 32 ms instead of summing separate tails (13 + 29 = 42 ms).
+    for i in 0..64u64 {
+        let s2d = if i < 6 { 13 * ms } else { 9 * ms };
+        let lead = if (6..12).contains(&i) { 29 * ms } else { 23 * ms };
+        display.note_span(s2d, lead);
+    }
+    assert_eq!(display.send_to_display_ns(), Some(32 * ms));
+    assert_eq!(display.send_to_decode_ns(0), 9 * ms);
+
+    // Implausible pause/wake spike is ignored.
+    display.note_span(250 * ms, 23 * ms);
+    assert_eq!(display.send_to_display_ns(), Some(32 * ms));
+
+    // When disjoint spikes reach 25% union (> 20%), joint p80 raises the estimate.
+    display.clear_spans();
+    for i in 0..64u64 {
+        let s2d = if i < 8 { 13 * ms } else { 9 * ms };
+        let lead = if (8..16).contains(&i) { 29 * ms } else { 23 * ms };
+        display.note_span(s2d, lead);
+    }
+    assert_eq!(display.send_to_display_ns(), Some(36 * ms));
+}
