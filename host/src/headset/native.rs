@@ -1391,18 +1391,27 @@ struct Display {
     decode: f64,
     /// The network times of the last frames, from the start of the send to the last packet, in ns
     network: VecDeque<Nanos>,
-    /// Measured time from the first slice's send start to the end of decode on the client clock, in ns.
-    /// Captures multi-slice encode stagger, network transit, and decode in one distribution whose
-    /// constant clock-sync bias cancels out in `target_display`.
-    send_to_decode: VecDeque<Nanos>,
+    /// Measured spans from the first slice's send start to decode end and display time, in ns.
+    /// Constant clock-sync bias cancels out when `target_display` adds a span back to `client_now`.
+    spans: VecDeque<UnplannedSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct UnplannedSpan {
+    send_to_decode: Nanos,
+    send_to_display: Nanos,
 }
 
 /// The network times that the estimate of a frame's arrival takes
 const NETWORK_WINDOW: usize = 64;
 /// The share of those frames that came within the estimate
 const NETWORK_PERCENTILE: f64 = 0.9;
-/// Ignore implausible single-frame send-to-decode samples (such as after pause or wake).
+/// Joint percentile of `first_sent -> display_time` for unplanned game frames. One joint quantile
+/// avoids summing separate upper tails of frame delivery and compositor lead.
+const UNPLANNED_SPAN_PERCENTILE: f64 = 0.8;
+/// Ignore implausible single-frame spans (such as after pause or wake).
 const MAX_SEND_TO_DECODE_NS: Nanos = 200_000_000;
+const MAX_SEND_TO_DISPLAY_NS: Nanos = 300_000_000;
 
 impl Display {
     fn new(period: Nanos) -> Self {
@@ -1412,7 +1421,7 @@ impl Display {
             period,
             decode: 0.0,
             network: VecDeque::with_capacity(NETWORK_WINDOW),
-            send_to_decode: VecDeque::with_capacity(NETWORK_WINDOW),
+            spans: VecDeque::with_capacity(NETWORK_WINDOW),
         }
     }
 
@@ -1423,14 +1432,19 @@ impl Display {
         self.network.push_back(network);
     }
 
-    fn note_send_to_decode(&mut self, send_to_decode: Nanos) {
-        if send_to_decode > MAX_SEND_TO_DECODE_NS {
+    fn note_span(&mut self, send_to_decode: Nanos, lead: Nanos) {
+        let send_to_display = send_to_decode.saturating_add(lead);
+        if send_to_decode > MAX_SEND_TO_DECODE_NS || send_to_display > MAX_SEND_TO_DISPLAY_NS {
             return;
         }
-        if self.send_to_decode.len() == NETWORK_WINDOW {
-            self.send_to_decode.pop_front();
+        if self.spans.len() == NETWORK_WINDOW {
+            self.spans.pop_front();
         }
-        self.send_to_decode.push_back(send_to_decode);
+        self.spans.push_back(UnplannedSpan { send_to_decode, send_to_display });
+    }
+
+    fn clear_spans(&mut self) {
+        self.spans.clear();
     }
 
     /// How long a frame takes from the start of its send to its last packet: the 90th percentile of
@@ -1441,27 +1455,32 @@ impl Display {
     /// came late at 200 Mbps over the cable and 48 percent over Wi-Fi. With this estimate 1.2 percent
     /// came late at 120 Mbps over the cable and none over Wi-Fi.
     fn network_ns(&self, half_round_trip: Nanos) -> Nanos {
-        percentile_ns(&self.network, NETWORK_PERCENTILE).unwrap_or(half_round_trip)
+        percentile_by(&self.network, NETWORK_PERCENTILE, |&ns| ns).unwrap_or(half_round_trip)
     }
 
     /// Estimated time from sending the first slice until the headset finishes decoding all slices.
-    /// Uses the 90th percentile of measured end-to-end `decode_end - first_sent` once available,
-    /// falling back to `network_ns + decode + DISPLAY_MARGIN` on cold start.
+    /// Falls back to `network_ns + decode + DISPLAY_MARGIN` on cold start.
     fn send_to_decode_ns(&self, half_round_trip: Nanos) -> Nanos {
-        percentile_ns(&self.send_to_decode, NETWORK_PERCENTILE).unwrap_or_else(|| {
+        percentile_by(&self.spans, UNPLANNED_SPAN_PERCENTILE, |s| s.send_to_decode).unwrap_or_else(|| {
             self.network_ns(half_round_trip) + self.decode as Nanos + DISPLAY_MARGIN.as_nanos() as Nanos
         })
     }
+
+    /// Joint span from sending the first slice to the display time, in ns. It combines frame
+    /// delivery time with compositor lead in one distribution.
+    fn send_to_display_ns(&self) -> Option<Nanos> {
+        percentile_by(&self.spans, UNPLANNED_SPAN_PERCENTILE, |s| s.send_to_display)
+    }
 }
 
-fn percentile_ns(window: &VecDeque<Nanos>, share: f64) -> Option<Nanos> {
+fn percentile_by<T>(window: &VecDeque<T>, share: f64, key: impl Fn(&T) -> Nanos) -> Option<Nanos> {
     let n = window.len().min(NETWORK_WINDOW);
     if n == 0 {
         return None;
     }
     let mut sorted = [0u64; NETWORK_WINDOW];
-    for (dst, &src) in sorted[..n].iter_mut().zip(window.iter()) {
-        *dst = src;
+    for (dst, src) in sorted[..n].iter_mut().zip(window.iter()) {
+        *dst = key(src);
     }
     sorted[..n].sort_unstable();
     let index = ((n as f64 * share).ceil() as usize).clamp(1, n) - 1;
@@ -1785,22 +1804,29 @@ impl Session {
         (display.next != 0).then(|| Duration::from_nanos(grid_at_or_after(display.next, display.period, now) - now))
     }
 
-    /// The display time that an unplanned frame sent now can make, on the headset's clock, along
-    /// with its predicted `decode_end` (`ready`). Uses the measured `first_sent -> decode_end`
-    /// distribution and the 75th-percentile compositor lead (`DisplayLock::point_for`), returning `(0, 0)`
-    /// while clocks or display grid are not in sync.
+    /// Returns the display target and predicted `decode_end` (`ready`) for an unplanned frame sent
+    /// now, on the headset's clock. Uses the joint 80th-percentile `first_sent -> display_time`
+    /// span once measured, falling back to `point_for(ready)` on cold start. Returns `(0, 0)` while
+    /// clocks or display grid lack sync.
     fn target_display(&self, now: Nanos) -> (Nanos, Nanos) {
         let (Some(client_now), Some(estimate)) = (self.client_time(now), self.clock.lock().unwrap().estimate()) else {
             return (0, 0);
         };
-        let ready = {
+        let (ready, earliest_display) = {
             let display = self.display.lock().unwrap();
             if display.next == 0 {
                 return (0, 0);
             }
-            client_now + display.send_to_decode_ns(estimate.rtt_ns / 2)
+            let ready = client_now.saturating_add(display.send_to_decode_ns(estimate.rtt_ns / 2));
+            let earliest = display.send_to_display_ns().map(|span| client_now.saturating_add(span));
+            (ready, earliest)
         };
-        (self.lock.lock().unwrap().point_for(ready).unwrap_or(0), ready)
+        let mut lock = self.lock.lock().unwrap();
+        let target = match earliest_display {
+            Some(earliest) => lock.point_for_earliest(earliest),
+            None => lock.point_for(ready),
+        };
+        (target.unwrap_or(0), ready)
     }
 
     fn on_timing(&self, t: &FrameTiming) {
@@ -1827,11 +1853,6 @@ impl Session {
             display.decode = if display.decode == 0.0 { decode } else { display.decode * 0.9 + decode * 0.1 };
             if let Some(network) = network_ns {
                 display.note_network(network);
-            }
-            if let Some(first_sent) = first_sent_on_client {
-                if t.decode_end >= first_sent {
-                    display.note_send_to_decode(t.decode_end - first_sent);
-                }
             }
         }
         let ms = |ns: u64| ns as f64 / 1e6;
@@ -1874,6 +1895,17 @@ impl Session {
             });
             switched
         };
+        if cadence_switched || first_sent_on_client.is_some() {
+            let mut display = self.display.lock().unwrap();
+            if cadence_switched {
+                display.clear_spans();
+            }
+            if let Some(first_sent) = first_sent_on_client {
+                if t.decode_end >= first_sent {
+                    display.note_span(t.decode_end - first_sent, t.display_time.saturating_sub(t.picked));
+                }
+            }
+        }
         {
             let mut horizon = self.game_horizon.lock().unwrap();
             if cadence_switched {
