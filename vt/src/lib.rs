@@ -255,7 +255,9 @@ pub const KEY_EVERY: Duration = Duration::from_secs(10);
 
 /// Hard limits on the data that the encoder sends without strict rate control: for each window,
 /// the share of the average bitrate and the window's length in seconds.
-const RATE_WINDOWS: [(f64, f64); 1] = [(1.0, 1.0)];
+/// VideoToolbox keeps ~30% safety headroom below `DataRateLimits`. A 1.35 share reaches ~93% of
+/// `AverageBitRate` on steady 120 Hz video while keeping down-shifts below the new target.
+const RATE_WINDOWS: [(f64, f64); 1] = [(1.35, 1.0)];
 
 /// What the output callback needs: where frames go, and when each frame went in.
 struct Output {
@@ -357,6 +359,10 @@ impl Encoder {
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
             encoder.set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue).ok();
             encoder.set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse).ok();
+            // Tag BT.709 color metadata in the HEVC SPS VUI so hardware decoders match `pattern.metal`.
+            encoder.set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2).ok();
+            encoder.set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2).ok();
+            encoder.set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2).ok();
             encoder.set_number(kVTCompressionPropertyKey_ExpectedFrameRate, config.fps as f64)?;
             // The host asks for an IDR frame when a client needs one; a long interval avoids bitrate spikes.
             // 0 means no interval: key frames come only when the host asks.
@@ -447,6 +453,10 @@ impl Encoder {
             if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &mut buffer) != 0 || buffer.is_null() {
                 return None;
             }
+            // kCMAttachmentMode_ShouldPropagate = 1
+            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
+            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, 1);
+            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, 1);
             Some(PixelBuffer(buffer))
         }
     }
