@@ -7,8 +7,9 @@
 //! game or stops one. Nothing here holds Cranpose state.
 
 use crate::{
-    backend::{self, Model, Settings},
+    backend::{self, GameRefreshOverride, Model, Settings},
     black_eye,
+    launch,
     pages::{self, Effect},
     pending::Pending,
     steam::{self, SteamState},
@@ -36,6 +37,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
     if outcome.changed {
         settings.save();
         if outcome.restart && backend::host_running() {
+            model.game_refresh_override = None;
             if let Err(e) = backend::start_host(settings) {
                 model.message = Some(e);
             }
@@ -48,13 +50,8 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
         match effect {
             Effect::Play(game) => {
                 backend::sync_manual_game_sizes(settings);
-                // Games see the headset only while the host runs
-                if !backend::host_running() {
-                    match backend::start_host(settings) {
-                        Ok(()) => model.running = true,
-                        Err(e) => model.message = Some(e),
-                    }
-                }
+                let program = steam::program(&game);
+                ensure_host_for_program(settings, model, program.as_deref());
                 // Steam may need seconds to start: keep the window responsive
                 thread::spawn(move || {
                     if let Err(e) = steam::play(&game) {
@@ -63,6 +60,9 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                 });
             }
             Effect::StopAll => {
+                if model.game_refresh_override.is_some_and(|ov| !ov.seen_game) {
+                    restore_global_host_fps(settings, model);
+                }
                 thread::spawn(steam::stop_all);
             }
             Effect::ForgetSizes => {
@@ -83,6 +83,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
             Effect::RestartHost => {
                 model.network.clear();
                 model.audio = None;
+                model.game_refresh_override = None;
                 match backend::start_host(settings) {
                     Ok(()) => model.running = true,
                     Err(e) => model.message = Some(e),
@@ -141,6 +142,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                     model.settings_problem = None;
                     model.settings_broken = false;
                     if backend::host_running() {
+                        model.game_refresh_override = None;
                         if let Err(e) = backend::start_host(settings) {
                             model.message = Some(e);
                         }
@@ -185,6 +187,9 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
     let reports = std::mem::take(&mut model.black_eyes);
     black_eye_reports(settings, model, reports);
     vr_system_verdicts(settings, model, crate::game_run::take_verdicts());
+    if backend::advance_game_refresh_override(model, settings, Instant::now()) {
+        restore_global_host_fps(settings, model);
+    }
     for chosen in backend::take_chosen() {
         chosen_program(settings, model, chosen);
     }
@@ -228,6 +233,10 @@ fn black_eye_reports(settings: &mut Settings, model: &mut Model, reports: Vec<se
         let black_eye::Response { notice, restart } = black_eye::respond(&mut settings.launch, &model.games, program, report["eye"].as_str().unwrap_or("right"), images);
         model.notice = Some((notice, Instant::now() + black_eye::NOTICE_TIME));
         if let Some(program) = restart {
+            if let Some(ov) = model.game_refresh_override.as_mut() {
+                ov.seen_game = false;
+                ov.since = Instant::now();
+            }
             // The new start reads the saved options
             settings.save();
             thread::spawn(move || {
@@ -252,6 +261,10 @@ fn vr_system_verdicts(settings: &mut Settings, model: &mut Model, verdicts: Vec<
         model.log(notice.window.clone());
         model.notice = Some((notice, Instant::now() + black_eye::NOTICE_TIME));
         if let Some(program) = restart {
+            if let Some(ov) = model.game_refresh_override.as_mut() {
+                ov.seen_game = false;
+                ov.since = Instant::now();
+            }
             settings.save();
             thread::spawn(move || {
                 if let Err(e) = steam::restart(&program) {
@@ -276,17 +289,42 @@ fn chosen_program(settings: &mut Settings, model: &mut Model, chosen: backend::C
             model.message = result.err();
         }
         backend::Chosen::Run(path) => {
-            // Games see the headset only while the host runs
-            if !backend::host_running() {
-                match backend::start_host(settings) {
-                    Ok(()) => model.running = true,
-                    Err(e) => model.message = Some(e),
-                }
-            }
+            let program = steam::mac_to_windows(&path);
+            ensure_host_for_program(settings, model, Some(&program));
             let result = steam::run_program(&path);
             settings.game = path.display().to_string();
             settings.save();
             model.message = result.err();
+        }
+    }
+}
+
+/// Ensures the host runs at the game's pinned refresh rate (when set) or `settings.fps`.
+fn ensure_host_for_program(settings: &Settings, model: &mut Model, program: Option<&str>) {
+    let override_fps = program
+        .and_then(|p| launch::program_refresh_rate(&settings.launch, p))
+        .filter(|&hz| hz != settings.fps);
+    let target_fps = override_fps.unwrap_or(settings.fps);
+    model.game_refresh_override =
+        override_fps.map(|fps| GameRefreshOverride { fps, seen_game: false, since: Instant::now() });
+    if !backend::host_running() || backend::active_host_fps() != Some(target_fps) {
+        match backend::start_host_with_fps(settings, override_fps) {
+            Ok(()) => model.running = true,
+            Err(e) => {
+                model.game_refresh_override = None;
+                model.message = Some(e);
+            }
+        }
+    }
+}
+
+/// Restores `settings.fps` when the running host still carries a finished game's refresh override.
+fn restore_global_host_fps(settings: &Settings, model: &mut Model) {
+    model.game_refresh_override = None;
+    if backend::host_running() && backend::active_host_fps() != Some(settings.fps) {
+        match backend::start_host(settings) {
+            Ok(()) => model.running = true,
+            Err(e) => model.message = Some(e),
         }
     }
 }
