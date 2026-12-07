@@ -192,8 +192,10 @@ fn run(hub: &'static Hub) {
             }
             hub.set_usb(found.clone());
         }
-        if let Some(mac) = &found {
-            hub.try_auto_connect_usb(mac);
+        hub.note_usb_probed();
+        let connected = found.as_ref().is_some_and(|mac| hub.try_auto_connect_usb(mac));
+        if !connected {
+            hub.try_auto_connect_lan(&hub.found());
         }
         thread::sleep(ASK_EVERY);
     }
