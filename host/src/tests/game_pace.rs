@@ -100,3 +100,45 @@ fn cadence_switch_adapts_immediately_between_full_and_half_rate() {
     pacer.set_period_at(PERIOD_120, resumed);
     assert!(pacer.ready_at(resumed + PERIOD_120));
 }
+
+#[test]
+fn slow_frame_recovery_passes_while_post_stall_double_wake_and_smooth_oversend_drop() {
+    let start = Instant::now();
+    let mut pacer = GamePacer::new_at(PERIOD_120, start);
+    assert!(pacer.ready_at(start));
+    pacer.spend_at(start);
+
+    // One 15 ms frame followed by 5.5 to 7.0 ms recovery frames (average below 120 Hz over the
+    // cycle) must pass without spurious drops.
+    let mut t = start;
+    for (i, &gap_us) in [15_000u64, 5_500, 6_000, 6_500, 7_000, 10_500].iter().cycle().take(120).enumerate() {
+        t += Duration::from_micros(gap_us);
+        assert!(pacer.ready_at(t), "recovery frame {i} (gap {gap_us} us) dropped unexpectedly");
+        pacer.spend_at(t);
+    }
+
+    // Even after a 50 ms stall fills the bucket to CAP, sub-2 ms double-wakes still drop.
+    t += Duration::from_millis(50);
+    assert!(pacer.ready_at(t));
+    pacer.spend_at(t);
+    assert!(!pacer.ready_at(t + Duration::from_micros(600)));
+    assert!(!pacer.ready_at(t + Duration::from_micros(1_800)));
+
+    // Sustained smooth 135 fps oversend (7.41 ms gap, above MIN_GAP) stays capped to display rate.
+    t += Duration::from_secs(1);
+    pacer.reset_at(t);
+    let end = t + Duration::from_secs(2);
+    let mut admitted = 0u32;
+    let mut dropped = 0u32;
+    while t < end {
+        if pacer.ready_at(t) {
+            pacer.spend_at(t);
+            admitted += 1;
+        } else {
+            dropped += 1;
+        }
+        t += Duration::from_micros(7_407);
+    }
+    assert!((235..=242).contains(&admitted), "admitted {admitted} frames in 2 s");
+    assert!(dropped >= 25, "expected smooth oversend drops, got {dropped}");
+}

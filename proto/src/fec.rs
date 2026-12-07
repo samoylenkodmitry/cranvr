@@ -96,6 +96,9 @@ pub struct ParityController {
     loss: f32,
     /// A rate added after units that parity could not save, whatever the rate says
     boost: f32,
+    /// Surplus (`received > expected`) from the immediately preceding report. Cancels a matching
+    /// deficit in the next report when an un-updated peer splits one active frame across a boundary.
+    prior_surplus: u32,
 }
 
 /// The chance of losing a unit that the parity may leave.
@@ -109,7 +112,7 @@ const DECAY: f32 = 0.9;
 impl ParityController {
     /// `min` is the parity share with no loss at all, `max` the largest share.
     pub fn new(min: f32, max: f32) -> Self {
-        Self { min, max, loss: 0.0, boost: 0.0 }
+        Self { min, max, loss: 0.0, boost: 0.0, prior_surplus: 0 }
     }
 
     /// The parity packets for a unit of `data_count` data packets.
@@ -146,9 +149,15 @@ impl ParityController {
 
     pub fn on_report(&mut self, report: &LossReport) {
         if report.packets_expected == 0 {
+            self.prior_surplus = report.packets_received;
             return;
         }
-        let lost = report.packets_expected.saturating_sub(report.packets_received);
+        let raw_lost = report.packets_expected.saturating_sub(report.packets_received);
+        let credit = std::mem::replace(
+            &mut self.prior_surplus,
+            report.packets_received.saturating_sub(report.packets_expected),
+        );
+        let lost = raw_lost.saturating_sub(credit);
         let rate = lost as f32 / report.packets_expected as f32;
         self.loss = if rate > self.loss { rate } else { self.loss * DECAY + rate * (1.0 - DECAY) };
         // A rate below a thousandth of a percent counts as none, so the parity can fall back.

@@ -202,8 +202,7 @@ impl FrameSender {
         encode(meta, &mut self.unit)?;
         let meta_len = u16::try_from(self.unit.len() - 2).map_err(|_| Error::TooLarge(self.unit.len()))?;
         self.unit[..2].copy_from_slice(&meta_len.to_le_bytes());
-        self.unit.extend_from_slice(payload);
-        let unit_len = self.unit.len();
+        let unit_len = self.unit.len().checked_add(payload.len()).ok_or(Error::TooLarge(usize::MAX))?;
         if unit_len > MAX_UNIT_LEN {
             return Err(Error::TooLarge(unit_len));
         }
@@ -224,7 +223,8 @@ impl FrameSender {
             shard_len: shard as u16,
         };
         let mut stats = SendStats::default();
-        for (i, chunk) in self.unit.chunks(shard).enumerate() {
+        for i in 0..data_count {
+            let chunk = shard_slice(&self.unit, payload, &mut self.pad, i, shard, false);
             header.index = i as u16;
             let buf = self.packet.begin(KIND_MEDIA);
             header.append_after_kind(buf);
@@ -235,16 +235,9 @@ impl FrameSender {
         }
         if parity_count > 0 {
             let encoder = self.fec.encoder(data_count, parity_count, shard)?;
-            for chunk in self.unit.chunks(shard) {
-                let added = if chunk.len() == shard {
-                    encoder.add_original_shard(chunk)
-                } else {
-                    self.pad.clear();
-                    self.pad.extend_from_slice(chunk);
-                    self.pad.resize(shard, 0);
-                    encoder.add_original_shard(&self.pad)
-                };
-                added.map_err(|_| Error::Malformed("FEC input"))?;
+            for i in 0..data_count {
+                let chunk = shard_slice(&self.unit, payload, &mut self.pad, i, shard, true);
+                encoder.add_original_shard(chunk).map_err(|_| Error::Malformed("FEC input"))?;
             }
             let result = encoder.encode().map_err(|_| Error::Malformed("FEC encode"))?;
             header.parity = true;
@@ -260,6 +253,44 @@ impl FrameSender {
         }
         Ok(stats)
     }
+}
+
+/// Returns shard `index` across `[head, payload]` without copying `payload` except for the single
+/// shard that straddles the header boundary or a short tail shard that needs zero padding.
+fn shard_slice<'a>(
+    head: &'a [u8],
+    payload: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+    index: usize,
+    shard: usize,
+    pad_to_shard: bool,
+) -> &'a [u8] {
+    let start = index * shard;
+    let total = head.len() + payload.len();
+    let end = (start + shard).min(total);
+    let len = end - start;
+    if !pad_to_shard || len == shard {
+        if end <= head.len() {
+            return &head[start..end];
+        }
+        if start >= head.len() {
+            return &payload[start - head.len()..end - head.len()];
+        }
+    }
+    scratch.clear();
+    if start < head.len() {
+        let head_end = end.min(head.len());
+        scratch.extend_from_slice(&head[start..head_end]);
+    }
+    if end > head.len() {
+        let pay_start = start.saturating_sub(head.len());
+        let pay_end = end - head.len();
+        scratch.extend_from_slice(&payload[pay_start..pay_end]);
+    }
+    if pad_to_shard && scratch.len() < shard {
+        scratch.resize(shard, 0);
+    }
+    scratch.as_slice()
 }
 
 /// A unit that arrived whole.
@@ -347,10 +378,34 @@ fn unit_key(stream: u8, slice: u8, frame: u32) -> u64 {
     (stream as u64) << 40 | (slice as u64) << 32 | frame as u64
 }
 
+/// Recently finished or expired unit. Keeps expected and received packet counts paired until
+/// trailing parity packets finish arriving or the unit expires, so `take_report` never splits one
+/// frame across two loss reports.
+#[derive(Clone, Copy)]
+struct ClosedUnit {
+    key: u64,
+    expected: u32,
+    received: u32,
+    first_at: Nanos,
+    all_data_seen: bool,
+    accounted: bool,
+}
+
+impl ClosedUnit {
+    const EMPTY: Self = Self {
+        key: u64::MAX,
+        expected: 0,
+        received: 0,
+        first_at: 0,
+        all_data_seen: false,
+        accounted: true,
+    };
+}
+
 /// Reassembles units from packets that arrive in any order, with gaps and duplicates.
 pub struct FrameReceiver {
     slots: Vec<Slot>,
-    closed: [u64; CLOSED],
+    closed: [ClosedUnit; CLOSED],
     closed_next: usize,
     fec: Fec,
     pool: Vec<Vec<u8>>,
@@ -369,7 +424,7 @@ impl FrameReceiver {
     pub fn new() -> Self {
         Self {
             slots: (0..SLOTS).map(|_| Slot::new()).collect(),
-            closed: [u64::MAX; CLOSED],
+            closed: [ClosedUnit::EMPTY; CLOSED],
             closed_next: 0,
             fec: Fec::new(),
             pool: Vec::new(),
@@ -384,9 +439,16 @@ impl FrameReceiver {
     pub fn push(&mut self, packet: &[u8], now: Nanos) -> Result<Option<Received>, Error> {
         let (header, payload) = MediaHeader::parse(packet)?;
         let key = unit_key(header.stream, header.slice, header.frame);
-        if self.closed.contains(&key) {
-            // A parity packet after its unit completed, or a straggler of a unit given up
-            self.counters.packets_received += 1;
+        if let Some(pos) = self.closed.iter().position(|c| c.key == key) {
+            let entry = &mut self.closed[pos];
+            if !entry.accounted && (!entry.all_data_seen || header.parity) {
+                entry.received = (entry.received + 1).min(entry.expected);
+                if entry.received == entry.expected {
+                    self.counters.packets_expected += entry.expected;
+                    self.counters.packets_received += entry.received;
+                    entry.accounted = true;
+                }
+            }
             return Ok(None);
         }
         let at = match self.slots.iter().position(|s| s.active && s.key == key) {
@@ -408,7 +470,6 @@ impl FrameReceiver {
             return Ok(None);
         }
         slot.got[place] = true;
-        self.counters.packets_received += 1;
         if header.parity {
             let from = header.index as usize * shard;
             slot.parity[from..from + shard].copy_from_slice(payload);
@@ -462,8 +523,13 @@ impl FrameReceiver {
         at
     }
 
-    fn close(&mut self, key: u64) {
-        self.closed[self.closed_next] = key;
+    fn close(&mut self, entry: ClosedUnit) {
+        let evicted = self.closed[self.closed_next];
+        if !evicted.accounted {
+            self.counters.packets_expected += evicted.expected;
+            self.counters.packets_received += evicted.received;
+        }
+        self.closed[self.closed_next] = entry;
         self.closed_next = (self.closed_next + 1) % CLOSED;
     }
 
@@ -474,12 +540,14 @@ impl FrameReceiver {
             return;
         }
         slot.active = false;
-        let (key, packets) = (slot.key, slot.packets());
+        let (key, packets, first_at) = (slot.key, slot.packets(), slot.first_at);
+        let received = (slot.data_got + slot.parity_got) as u32;
         let h = slot.header;
         self.counters.packets_expected += packets;
+        self.counters.packets_received += received;
         self.counters.units_lost += 1;
         self.lost.push(LostUnit { stream: h.stream, frame: h.frame, slice: h.slice });
-        self.close(key);
+        self.close(ClosedUnit { key, expected: packets, received, first_at, all_data_seen: false, accounted: true });
     }
 
     /// Restores the missing data packets of a slot from its parity. It returns how many.
@@ -507,10 +575,16 @@ impl FrameReceiver {
         let slot = &mut self.slots[at];
         slot.active = false;
         let (key, packets, first_at, unit_len) = (slot.key, slot.packets(), slot.first_at, slot.header.unit_len as usize);
+        let received = (slot.data_got + slot.parity_got) as u32;
+        let all_data_seen = recovered == 0;
         let mut buf = std::mem::take(&mut slot.data);
         buf.truncate(unit_len);
-        self.close(key);
-        self.counters.packets_expected += packets;
+        let accounted = received >= packets;
+        if accounted {
+            self.counters.packets_expected += packets;
+            self.counters.packets_received += received.min(packets);
+        }
+        self.close(ClosedUnit { key, expected: packets, received: received.min(packets), first_at, all_data_seen, accounted });
         self.counters.units_complete += 1;
         self.counters.units_recovered += u32::from(recovered > 0);
         self.counters.packets_recovered += recovered as u32;
@@ -536,6 +610,13 @@ impl FrameReceiver {
         for at in 0..SLOTS {
             if self.slots[at].active && now.saturating_sub(self.slots[at].first_at) > timeout {
                 self.give_up(at);
+            }
+        }
+        for entry in &mut self.closed {
+            if !entry.accounted && now.saturating_sub(entry.first_at) > timeout {
+                self.counters.packets_expected += entry.expected;
+                self.counters.packets_received += entry.received;
+                entry.accounted = true;
             }
         }
     }
