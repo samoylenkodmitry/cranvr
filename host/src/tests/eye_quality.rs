@@ -165,10 +165,12 @@ struct Setup {
     pause: Option<(f64, f64)>,
     /// From this frame on the encoder takes this bitrate in Mbps, as the frame loop's `set_bitrate`
     rate_change: Option<(usize, u64)>,
+    /// Rate at which frames arrive on `TimeLine` (`None` matches the encoder's `fps`).
+    submit_fps: Option<f32>,
 }
 
 fn measure(setup: Setup) -> Measure {
-    let Setup { scene, spacing, fps, mbps, strict, frames, paced, pause, rate_change } = setup;
+    let Setup { scene, spacing, fps, mbps, strict, frames, paced, pause, rate_change, submit_fps } = setup;
     let foveation = Foveation::new(EYE, &FoveationConfig::default());
     let [eye_w, eye_h] = foveation.optimized;
     let (sender, encoded) = mpsc::channel();
@@ -217,7 +219,7 @@ fn measure(setup: Setup) -> Measure {
         m
     });
     let start = Instant::now();
-    let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let period = Duration::from_secs_f64(1.0 / f64::from(submit_fps.unwrap_or(fps)));
     let mut time_line = TimeLine::new(fps);
     let mut busy = 0;
     for n in 0..frames {
@@ -330,7 +332,7 @@ fn report(label: &str, m: &Measure, mbps: u64) -> String {
 #[test]
 fn the_eye_stream_spends_its_bitrate_on_a_moving_picture() {
     let (fps, mbps, frames) = (120.0, 100, 120);
-    let setup = Setup { scene: Scene::Game, spacing: Spacing::Real, fps, mbps, strict: false, frames, paced: false, pause: None, rate_change: None };
+    let setup = Setup { scene: Scene::Game, spacing: Spacing::Real, fps, mbps, strict: false, frames, paced: false, pause: None, rate_change: None, submit_fps: None };
     let real = measure(setup);
     let old = measure(Setup { spacing: Spacing::OneMs, ..setup });
     let sent = |m: &Measure| m.bytes as f64 * 8.0 / m.seconds / 1e6;
@@ -353,27 +355,35 @@ fn eye_quality_curve() {
     let spacing = if std::env::var("CRANVR_EYE_SPACING").is_ok_and(|v| v == "1ms") { Spacing::OneMs } else { Spacing::Real };
     let strict = std::env::var("CRANVR_EYE_STRICT").is_ok_and(|v| v == "1");
     let pause = std::env::var("CRANVR_EYE_PAUSE").is_ok_and(|v| v == "1").then_some((4.0, 5.0));
-    let m = measure(Setup { scene, spacing, fps, mbps, strict, frames: (seconds * f64::from(fps)) as usize, paced: true, pause, rate_change: None });
+    let m = measure(Setup { scene, spacing, fps, mbps, strict, frames: (seconds * f64::from(fps)) as usize, paced: true, pause, rate_change: None, submit_fps: None });
     println!("{}", report(&format!("{scene:?}, {spacing:?}, {fps} Hz{}", if strict { ", strict" } else { "" }), &m, mbps));
 }
 
-/// The time line follows the real gaps between frames, two frames at most, and always grows.
+/// The time line preserves full bitrate across early/late jitter pairs, caps sustained slow frames
+/// and pauses to one nominal display period, and always grows.
 #[test]
 fn the_time_line_follows_the_frames_and_a_pause_saves_up_no_bits() {
     let start = Instant::now();
     let ms = |n: f64| Duration::from_secs_f64(n / 1000.0);
+    let period_ms = 1000.0 / 120.0;
     let mut line = TimeLine::new(120.0);
     assert_eq!(line.at(start), Duration::ZERO);
-    assert_eq!(line.at(start + ms(8.0)), ms(8.0));
-    // A frame late by one frame keeps its real gap
-    assert_eq!(line.at(start + ms(24.0)), ms(24.0));
-    // A pause of a second counts as two frames, 16.7 ms
-    let after_pause = line.at(start + ms(1024.0));
-    assert!((after_pause.as_secs_f64() * 1000.0 - (24.0 + 2000.0 / 120.0)).abs() < 0.01, "{after_pause:?}");
-    // The next frame stands at its real gap after that one
-    assert_eq!(line.at(start + ms(1032.0)), after_pause + ms(8.0));
+    // An early frame followed by a compensating late frame preserves the full two-frame step
+    assert_eq!(line.at(start + ms(6.0)), ms(6.0));
+    let pair_end = line.at(start + ms(2.0 * period_ms));
+    assert!((pair_end.as_secs_f64() * 1000.0 - 2.0 * period_ms).abs() < 0.01, "{pair_end:?}");
+    // Sustained 60 fps (16.7 ms gaps) advances by one 120 Hz period per frame, not two
+    let slow_1 = line.at(start + ms(2.0 * period_ms + 16.67));
+    let slow_2 = line.at(start + ms(2.0 * period_ms + 33.34));
+    assert!((slow_1.as_secs_f64() * 1000.0 - 3.0 * period_ms).abs() < 0.01, "{slow_1:?}");
+    assert!((slow_2.as_secs_f64() * 1000.0 - 4.0 * period_ms).abs() < 0.01, "{slow_2:?}");
+    // A pause of a second also advances by one period
+    let after_pause = line.at(start + ms(1050.0));
+    assert!((after_pause.as_secs_f64() * 1000.0 - 5.0 * period_ms).abs() < 0.01, "{after_pause:?}");
+    // The next normal frame keeps its real gap
+    assert_eq!(line.at(start + ms(1058.0)), after_pause + ms(8.0));
     // Two frames at the same instant still stand apart
-    let at = line.at(start + ms(1032.0));
+    let at = line.at(start + ms(1058.0));
     assert_eq!(at, after_pause + ms(8.0) + Duration::from_micros(1));
 }
 
@@ -382,10 +392,27 @@ fn the_time_line_follows_the_frames_and_a_pause_saves_up_no_bits() {
 #[test]
 fn the_encoder_follows_a_lower_bitrate_in_its_session() {
     let (fps, frames) = (120.0, 360);
-    let setup = Setup { scene: Scene::Game, spacing: Spacing::Real, fps, mbps: 100, strict: false, frames, paced: false, pause: None, rate_change: Some((120, 20)) };
+    let setup = Setup { scene: Scene::Game, spacing: Spacing::Real, fps, mbps: 100, strict: false, frames, paced: false, pause: None, rate_change: Some((120, 20)), submit_fps: None };
     let m = measure(setup);
     let mbps = |from: usize, to: usize| m.sizes[from..to].iter().sum::<usize>() as f64 * 8.0 * f64::from(fps) / (to - from) as f64 / 1e6;
     let (first, last) = (mbps(10, 120), mbps(240, 360));
     println!("{first:.1} Mbps at a target of 100, {last:.1} Mbps a second after the change to 20");
     assert!(first > 50.0 && last < 20.0, "{first:.1} Mbps, then {last:.1} Mbps");
+}
+
+/// A slow game (60 fps on a 120 Hz stream) must keep its per-frame encoded byte size near the
+/// 120 Hz per-frame budget instead of doubling it and stalling the headset decoder (#317).
+#[test]
+fn slow_game_frames_do_not_inflate_per_frame_bytes() {
+    let (fps, mbps, frames) = (120.0, 100, 120);
+    let full = measure(Setup { scene: Scene::Game, spacing: Spacing::Real, fps, mbps, strict: false, frames, paced: false, pause: None, rate_change: None, submit_fps: None });
+    let half = measure(Setup { scene: Scene::Game, spacing: Spacing::Real, fps, mbps, strict: false, frames, paced: false, pause: None, rate_change: None, submit_fps: Some(60.0) });
+    let avg_kb = |m: &Measure| m.sizes[20..].iter().sum::<usize>() as f64 / (m.sizes.len() - 20) as f64 / 1000.0;
+    let (full_kb, half_kb) = (avg_kb(&full), avg_kb(&half));
+    let nominal_kb = mbps as f64 * 1e6 / 8.0 / f64::from(fps) / 1000.0;
+    println!("120 Hz budget={nominal_kb:.1} KB/frame: at 120 fps={full_kb:.1} KB, at 60 fps={half_kb:.1} KB");
+    assert!(
+        half_kb <= nominal_kb * 1.25 && half_kb <= full_kb * 1.35,
+        "60 fps inflated frame size to {half_kb:.1} KB (120 fps={full_kb:.1} KB, budget={nominal_kb:.1} KB)"
+    );
 }

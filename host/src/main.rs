@@ -907,32 +907,43 @@ fn eye_encoder_config([width, height]: [u32; 2], fps: f32, full_range: bool, bit
 }
 
 /// Where the eye stream's frames stand on the encoder's time line: each frame stands after the one
-/// before by the real time between them, at which they left the render. VideoToolbox's rate control
-/// gives a frame the bits of that time: at 120 Hz and 100 Mbps, 104 KB. Before, the frames stood 1 ms
-/// apart, so a frame got 12.5 KB and the stream sent 5 to 8 percent of its bitrate (issue #90).
+/// before by the real time between them, capped at one display period plus any unused time carried
+/// from early frames in a jitter pair (at most half a period). VideoToolbox's rate control gives a
+/// frame the bits of that step: at 120 Hz and 100 Mbps, 104 KB for 8.33 ms. Keeping the sustained
+/// step at or below `1.0 / fps` prevents slow-game dips (such as 60 fps on a 120 Hz stream) and
+/// loading pauses from doubling single-frame byte budgets (#317) while keeping full bitrate across
+/// steady 120 Hz jitter (#90).
 struct TimeLine {
-    /// The longest step: two frames at the stream's rate
-    longest: Duration,
-    /// The last frame: when it left the render and where it stands
+    /// One nominal frame period at the stream's refresh rate.
+    period: Duration,
+    /// Unused presentation time carried from early frames in a jitter pair (at most `period / 2`).
+    slack: Duration,
+    /// The last frame: when it left the render and where it stands.
     last: Option<(Instant, Duration)>,
 }
 
 impl TimeLine {
     fn new(fps: f32) -> Self {
-        Self { longest: Duration::from_secs_f64(2.0 / f64::from(fps.max(1.0))), last: None }
+        Self {
+            period: Duration::from_secs_f64(1.0 / f64::from(fps.max(1.0))),
+            slack: Duration::ZERO,
+            last: None,
+        }
     }
 
-    /// The place of a frame that leaves the render at `now`. A frame after a pause, such as a game's
-    /// load, stands two frames after the last: the pause saves up no bits for it, which made the
-    /// first frame after a pause of 1 s 1.5 times the largest of the others. The time line grows by a
-    /// microsecond at least.
+    /// The place of a frame that leaves the render at `now`. Sustained gaps above one period (slow
+    /// games or loading pauses) advance by one period so each frame stays inside the nominal
+    /// per-frame byte budget. An early frame banks its unused fraction (up to half a period) so the
+    /// following late frame in a jitter pair keeps full bitrate. The time line grows by at least a
+    /// microsecond.
     fn at(&mut self, now: Instant) -> Duration {
         let at = match self.last {
             None => Duration::ZERO,
             Some((then, at)) => {
-                at + now
-                    .saturating_duration_since(then)
-                    .clamp(Duration::from_micros(1), self.longest)
+                let dt = now.saturating_duration_since(then);
+                let step = dt.clamp(Duration::from_micros(1), self.period + self.slack);
+                self.slack = (self.slack + self.period).saturating_sub(step).min(self.period / 2);
+                at + step
             }
         };
         self.last = Some((now, at));
