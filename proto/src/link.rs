@@ -121,17 +121,29 @@ struct CryptoCounters {
 
 impl CryptoCounters {
     fn sealed(&self, bytes: usize, since: Instant) {
-        self.sealed.fetch_add(1, Ordering::Relaxed);
-        self.sealed_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.seal_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.sealed_batch(1, bytes as u64, since.elapsed().as_nanos() as u64);
+    }
+
+    fn sealed_batch(&self, packets: u64, bytes: u64, ns: u64) {
+        self.sealed.fetch_add(packets, Ordering::Relaxed);
+        self.sealed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.seal_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
     fn opened(&self, bytes: usize, since: Instant) {
-        self.opened.fetch_add(1, Ordering::Relaxed);
-        self.opened_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.open_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.opened_batch(1, bytes as u64, since.elapsed().as_nanos() as u64);
+    }
+
+    fn opened_batch(&self, packets: u64, bytes: u64, ns: u64) {
+        self.opened.fetch_add(packets, Ordering::Relaxed);
+        self.opened_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.open_ns.fetch_add(ns, Ordering::Relaxed);
     }
 }
+
+/// Sample one packet in `CRYPTO_SAMPLE_STRIDE` for `seal_ns` / `open_ns` on high-rate UDP media
+/// paths so per-packet clock reads stay off the inner loop.
+const CRYPTO_SAMPLE_STRIDE: u64 = 16;
 
 /// The connection of one session, as seen from one side.
 pub struct Duplex<S: Side> {
@@ -199,26 +211,35 @@ impl<S: Side> Duplex<S> {
         self.send_wire(&mut out)
     }
 
+    /// Sends one UDP packet and returns its wire length and optional seal timing without touching
+    /// the shared atomic counters; callers sending a full media unit commit one batch at the end.
+    fn send_udp_sampled(&self, udp: &UdpSocket, buf: &mut PacketBuf, timed: bool) -> Result<(u64, u64), Error> {
+        if buf.content().len() + OVERHEAD > MTU {
+            return Err(Error::TooLarge(buf.content().len() + OVERHEAD));
+        }
+        let started = timed.then(Instant::now);
+        self.udp_tx.seal(buf)?;
+        let elapsed = started.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        let len = buf.datagram().len() as u64;
+        match udp.send(buf.datagram()) {
+            Ok(_) => Ok((len, elapsed)),
+            Err(e) if is_transient(&e) => {
+                self.dropped_sends.fetch_add(1, Ordering::Relaxed);
+                Ok((len, elapsed))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Seals a packet that [`PacketBuf::begin`] started and sends it by UDP, or through TCP when
     /// there is no UDP socket. The packet is sealed in its own buffer. A UDP send that the system
     /// refuses for lack of buffer space counts as a lost packet.
     pub fn send_wire(&self, buf: &mut PacketBuf) -> Result<(), Error> {
         match &self.udp {
             Some(udp) => {
-                if buf.content().len() + OVERHEAD > MTU {
-                    return Err(Error::TooLarge(buf.content().len() + OVERHEAD));
-                }
-                let started = Instant::now();
-                self.udp_tx.seal(buf)?;
-                self.crypto.sealed(buf.datagram().len(), started);
-                match udp.send(buf.datagram()) {
-                    Ok(_) => Ok(()),
-                    Err(e) if is_transient(&e) => {
-                        self.dropped_sends.fetch_add(1, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(e) => Err(e.into()),
-                }
+                let (len, elapsed) = self.send_udp_sampled(udp, buf, true)?;
+                self.crypto.sealed_batch(1, len, elapsed);
+                Ok(())
             }
             None => self.write_tcp(buf),
         }
@@ -306,13 +327,18 @@ impl<S: Side> Duplex<S> {
     pub fn read_udp(&self, mut handler: impl FnMut(Incoming<'_, S>)) -> Error {
         let Some(udp) = &self.udp else { return Error::Unexpected("no UDP path") };
         let mut buf = vec![0u8; 2048];
+        let mut seen = 0u64;
         while !self.closed.load(Ordering::Relaxed) {
             match udp.recv(&mut buf) {
                 Ok(n) => {
-                    let started = Instant::now();
-                    match self.udp_rx.lock().unwrap().open(&mut buf[..n]) {
+                    let timed = seen.is_multiple_of(CRYPTO_SAMPLE_STRIDE);
+                    let started = timed.then(Instant::now);
+                    let opened = self.udp_rx.lock().unwrap().open(&mut buf[..n]);
+                    match opened {
                         Ok(content) => {
-                            self.crypto.opened(n, started);
+                            seen += 1;
+                            let ns = started.map_or(0, |t| t.elapsed().as_nanos() as u64 * if seen == 1 { 1 } else { CRYPTO_SAMPLE_STRIDE });
+                            self.crypto.opened_batch(1, n as u64, ns);
                             Self::dispatch(content, true, &mut handler);
                         }
                         Err(_) => {
@@ -697,8 +723,32 @@ impl HostLink {
     /// Sends one slice with the parity that the controller asks for. Over TCP the parity is
     /// zero, because TCP loses nothing.
     pub fn send_unit(&self, meta: &FrameMeta, payload: &[u8], parity: &ParityController) -> Result<SendStats, Error> {
-        let udp = self.duplex.has_udp();
-        self.sender.lock().unwrap().send_unit(meta, payload, |n| if udp { parity.parity_count(n) } else { 0 }, |packet| self.duplex.send_wire(packet))
+        if let Some(udp) = &self.duplex.udp {
+            let (mut packets, mut bytes, mut sampled, mut sample_ns) = (0u64, 0u64, 0u64, 0u64);
+            let result = self.sender.lock().unwrap().send_unit(
+                meta,
+                payload,
+                |n| parity.parity_count(n),
+                |packet| {
+                    let timed = packets.is_multiple_of(CRYPTO_SAMPLE_STRIDE);
+                    let (len, elapsed) = self.duplex.send_udp_sampled(udp, packet, timed)?;
+                    packets += 1;
+                    bytes += len;
+                    if timed {
+                        sampled += 1;
+                        sample_ns += elapsed;
+                    }
+                    Ok(())
+                },
+            );
+            if packets > 0 {
+                let estimated_ns = sample_ns.saturating_mul(packets).checked_div(sampled).unwrap_or(0);
+                self.duplex.crypto.sealed_batch(packets, bytes, estimated_ns);
+            }
+            result
+        } else {
+            self.sender.lock().unwrap().send_unit(meta, payload, |_| 0, |packet| self.duplex.write_tcp(packet))
+        }
     }
 }
 

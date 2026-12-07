@@ -717,3 +717,19 @@ fn the_lower_version_is_the_side_to_update() {
     assert!(cranvr_proto::message::peer_must_update(8, 1));
     assert!(!cranvr_proto::message::peer_must_update(8, 9));
 }
+
+#[test]
+fn sealed_udp_packet_matches_rfc8439_wire_vector() {
+    let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let cipher = cranvr_proto::secure::Cipher::new(&key);
+    let mut buf = cranvr_proto::wire::PacketBuf::new();
+    let content = buf.begin(b'c');
+    content.extend_from_slice(b"ranvr-wire-v24");
+    buf.seal(&cipher, 7).expect("seal");
+    let expected: [u8; 39] = [
+        7, 0, 0, 0, 0, 0, 0, 0, // 8-byte little-endian counter
+        0x92, 0x7d, 0xe5, 0x26, 0x54, 0x9a, 0x57, 0xfe, 0x0b, 0x44, 0x2b, 0x1e, 0x8a, 0xba, 0x24,
+        0x96, 0x9b, 0x5b, 0xeb, 0x2d, 0x4c, 0x7f, 0x47, 0x4a, 0xbd, 0xcd, 0xb6, 0x0d, 0x1a, 0xe3, 0x01,
+    ];
+    assert_eq!(buf.datagram(), expected);
+}
