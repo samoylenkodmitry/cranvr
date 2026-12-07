@@ -999,11 +999,11 @@ impl FrameNote {
     fn take(notes: &Mutex<VecDeque<FrameNote>>, sample: u64) -> FrameNote {
         let mut notes = notes.lock().unwrap();
         if let Some(pos) = notes.iter().position(|n| n.sample == sample) {
-            let note = notes[pos].clone();
-            notes[pos].remaining = notes[pos].remaining.saturating_sub(1);
-            if notes[pos].remaining == 0 {
-                notes.remove(pos);
+            if notes[pos].remaining <= 1 {
+                return notes.remove(pos).unwrap();
             }
+            let note = notes[pos].clone();
+            notes[pos].remaining -= 1;
             return note;
         }
         FrameNote {
@@ -1219,16 +1219,21 @@ impl SkyboxState {
         }
     }
 
-    fn draw(&mut self, renderer: &mut Renderer, buffer: &PixelBuffer, params: &Params, full_range: bool) -> Result<bool, RenderError> {
+    fn begin_draw(
+        &mut self,
+        renderer: &mut Renderer,
+        buffer: &PixelBuffer,
+        params: &Params,
+    ) -> Result<render::PendingDispatch, RenderError> {
         if !self.drawing {
             self.drawing = true;
             info!("Game skybox: drawing");
         }
-        let result = renderer.render_skybox(buffer, params).map(|()| true);
-        if result.as_ref().is_ok_and(|&ok| ok) {
-            eye_check::dump_skybox(&mut self.last_dump, buffer, params.eye_w, params.eye_h, full_range);
-        }
-        result
+        renderer.begin_render_skybox(buffer, params)
+    }
+
+    fn after_draw(&mut self, buffer: &PixelBuffer, params: &Params, full_range: bool) {
+        eye_check::dump_skybox(&mut self.last_dump, buffer, params.eye_w, params.eye_h, full_range);
     }
 }
 
@@ -1624,10 +1629,19 @@ fn frame_loop(
                     match event {
                         GameEvent::HeadPose => pose = true,
                         event => {
+                            let flush_cache = matches!(
+                                event,
+                                GameEvent::Connected { .. }
+                                    | GameEvent::SwapchainGone { .. }
+                                    | GameEvent::Disconnected
+                            );
                             if matches!(event, GameEvent::Connected { .. } | GameEvent::Disconnected) {
                                 game_pacer.reset();
                             }
                             game.apply(event, &mut game_frame, &link, &sizes, &mut dropped);
+                            if flush_cache {
+                                renderer.flush_texture_cache();
+                            }
                         }
                     }
                     next = game_events.try_recv().ok();
@@ -1712,11 +1726,14 @@ fn frame_loop(
             game_pacer.reset();
             unseen_before_game = false;
             pending_plan = None;
-            encoder = None;
+            if encoder.take().is_some() {
+                renderer.flush_texture_cache();
+            }
             // Without a headset nobody sees the desktop. A running capture would make WindowServer
             // work on every change of the screen (issue #118): it ran from the host's start until
             // the first headset came.
             if let Some(c) = capture.as_ref().filter(|c| c.set_running(false)) {
+                renderer.flush_texture_cache();
                 info!("Desktop: no headset streams, so the capture of display {} stops", c.display_id);
             }
             continue;
@@ -1746,6 +1763,9 @@ fn frame_loop(
             encoded_bytes.store(0, Ordering::Relaxed);
         }
         if encoder.as_ref().is_none_or(|(_, n, _)| *n != stream) {
+            if encoder.take().is_some() {
+                renderer.flush_texture_cache();
+            }
             let foveation = stream
                 .foveated
                 .then(|| Foveation::new([stream.eye_width, stream.eye_height], &stream.foveation));
@@ -1898,8 +1918,8 @@ fn frame_loop(
             give_back(&game_frame);
             game_pacer.reset();
             paused_frames += 1;
-            if let Some(c) = &capture {
-                c.set_running(false);
+            if capture.as_ref().is_some_and(|c| c.set_running(false)) {
+                renderer.flush_texture_cache();
             }
             // The stats block below runs only for a frame that went out. The cranvr app keeps the last
             // numbers that it heard, so a pause says so: no frames, nothing sent.
@@ -1945,8 +1965,8 @@ fn frame_loop(
             && test_bitrate::fixed_mbps().is_none()
             && last_frame_sent.elapsed() < UNSEEN_SCENE_INTERVAL
         {
-            if let Some(c) = &capture {
-                c.set_running(false);
+            if capture.as_ref().is_some_and(|c| c.set_running(false)) {
+                renderer.flush_texture_cache();
             }
             continue;
         }
@@ -1971,19 +1991,21 @@ fn frame_loop(
             retry_later();
             continue;
         }
-        let mut buffers = Vec::with_capacity(slice_count);
-        for enc in encs {
+        let mut buffers: [Option<cranvr_vt::PixelBuffer>; 2] = [None, None];
+        let mut acquired = 0usize;
+        for (slot, enc) in buffers.iter_mut().zip(encs.iter()) {
             let Some(buffer) = enc.pixel_buffer() else {
                 break;
             };
-            buffers.push(buffer);
+            *slot = Some(buffer);
+            acquired += 1;
         }
-        if buffers.len() != slice_count {
+        if acquired != slice_count {
             give_back(&game_frame);
             no_buffer += 1;
             retry_later();
             continue;
-        };
+        }
         // Spend the game cadence slot at admission (before GPU compose) so compose time cannot be
         // clipped against CAP and distort the inter-frame budget.
         if game_frame.is_some() {
@@ -2012,7 +2034,10 @@ fn frame_loop(
         mac_capture.set_game_running(game_frame.is_some() || game.holds_picture());
         // The eye stream needs the desktop capture only without a game and without the layer
         if let Some(c) = &capture {
-            c.set_running(!game.connected && game_frame.is_none() && !shared.layer.active.load(Ordering::Relaxed));
+            let want = !game.connected && game_frame.is_none() && !shared.layer.active.load(Ordering::Relaxed);
+            if c.set_running(want) && !want {
+                renderer.flush_texture_cache();
+            }
         }
         game.skybox.sync(&game.swapchains, &mut renderer);
 
@@ -2216,108 +2241,130 @@ fn frame_loop(
         let mut submitted_slices = 0usize;
         let mut frame_gpu_s = 0.0f64;
         let mut render_ok = true;
-        for (slice_idx, (enc, buffer)) in encs.iter().zip(buffers).enumerate() {
-            let drawn = match &render_plan {
-                RenderPlan::Game {
-                    left,
-                    right,
-                    params,
-                    ..
-                } => {
+        // Commit all slice command buffers before waiting so two-slice GPUs run both eyes back to back.
+        let mut pending: [Option<render::PendingDispatch>; 2] = [None, None];
+        for (slice_idx, slot) in pending.iter_mut().take(slice_count).enumerate() {
+            let buffer = buffers[slice_idx].as_ref().expect("acquired slice buffer");
+            let started = match &render_plan {
+                RenderPlan::Game { left, right, params, .. } => {
                     let mut p = *params;
                     p.eye_offset = slice_idx as u32;
-                    renderer.compose(&buffer, left, right, &p).map(|()| true)
+                    renderer.begin_compose(buffer, left, right, &p)
                 }
                 RenderPlan::Skybox(params) => {
                     let mut p = *params;
                     p.eye_offset = slice_idx as u32;
-                    game.skybox
-                        .draw(&mut renderer, &buffer, &p, stream.full_range)
+                    game.skybox.begin_draw(&mut renderer, buffer, &p)
                 }
                 RenderPlan::Scene(params) => {
                     let mut p = *params;
                     p.eye_offset = slice_idx as u32;
-                    renderer.render(&buffer, &p).map(|()| true)
+                    renderer.begin_render(buffer, &p)
                 }
             };
-            match drawn {
-                Ok(true) => {
-                    if slice_idx == 0 && game_frame.is_none() {
-                        mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range);
-                    }
-                    if let Some(line) = gpu_health.drew(
-                        renderer.last_wall_s * 1000.0,
-                        renderer.last_gpu_s * 1000.0,
-                        Instant::now(),
-                    ) {
-                        warn!("{line}");
-                    }
-                    frame_gpu_s += renderer.last_gpu_s;
-                }
-                Ok(false) => {
-                    render_ok = false;
-                    break;
-                }
+            match started {
+                Ok(dispatch) => *slot = Some(dispatch),
                 Err(RenderError::Setup(e)) => {
                     error!("Render: {e}");
                     render_ok = false;
                     break;
                 }
                 Err(RenderError::Gpu(e)) => {
-                    let (verdict, line) = gpu_health.failed(&e, Instant::now());
-                    if let Some(line) = line {
-                        error!("{line}");
-                    }
-                    match verdict {
-                        gpu_health::Verdict::Continue => {}
-                        gpu_health::Verdict::NewQueues => {
-                            warn!("Render: macOS ignores the GPU work of this host; the host tries new command queues");
-                            if let Err(e) = renderer.renew_queues() {
-                                end_for_gpu(&format!("no new command queue: {e}"));
-                            }
-                            // A desktop copy may have failed while macOS ignored the host: the next
-                            // frame copies the newest capture again
-                            desktop_seq = 0;
-                        }
-                        gpu_health::Verdict::Exit(reason) => end_for_gpu(&reason),
-                    }
+                    error!("Render: {e}");
                     render_ok = false;
                     break;
                 }
-            }
-            let acknowledged_ltr_tokens = if ltr_enabled {
-                headset.take_ltr_acks_for(slice_idx)
-            } else {
-                Vec::new()
-            };
-            let job = EncodeJob {
-                encoder: Arc::clone(enc),
-                buffer,
-                presentation,
-                sample: sample_id,
-                idr,
-                ltr_refresh,
-                acknowledged_ltr_tokens,
-                bitrate: slice_bitrate,
-            };
-            match jobs[slice_idx].try_send(job) {
-                Ok(()) => submitted_slices += 1,
-                Err(mpsc::TrySendError::Full(job)) => {
-                    busy += 1;
-                    if job.idr {
-                        shared.force_idr.store(true, Ordering::Relaxed);
-                    } else if job.ltr_refresh {
-                        shared.force_ltr_refresh.store(true, Ordering::Relaxed);
-                    }
-                    if let Some(b) = job.bitrate {
-                        new_bitrate = Some(b * slice_count as u64);
-                    }
-                    render_ok = false;
-                    break;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
         }
+        if render_ok {
+            for (slice_idx, enc) in encs.iter().enumerate() {
+                let Some(dispatch) = pending[slice_idx].take() else {
+                    render_ok = false;
+                    break;
+                };
+                let buffer = buffers[slice_idx].take().expect("acquired slice buffer");
+                match renderer.finish(dispatch) {
+                    Ok(()) => {
+                        if let RenderPlan::Skybox(params) = &render_plan {
+                            let mut p = *params;
+                            p.eye_offset = slice_idx as u32;
+                            game.skybox.after_draw(&buffer, &p, stream.full_range);
+                        }
+                        if slice_idx == 0 && game_frame.is_none() {
+                            mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range);
+                        }
+                        if let Some(line) = gpu_health.drew(
+                            renderer.last_wall_s * 1000.0,
+                            renderer.last_gpu_s * 1000.0,
+                            Instant::now(),
+                        ) {
+                            warn!("{line}");
+                        }
+                        frame_gpu_s += renderer.last_gpu_s;
+                    }
+                    Err(RenderError::Setup(e)) => {
+                        error!("Render: {e}");
+                        render_ok = false;
+                        break;
+                    }
+                    Err(RenderError::Gpu(e)) => {
+                        let (verdict, line) = gpu_health.failed(&e, Instant::now());
+                        if let Some(line) = line {
+                            error!("{line}");
+                        }
+                        match verdict {
+                            gpu_health::Verdict::Continue => {}
+                            gpu_health::Verdict::NewQueues => {
+                                warn!("Render: macOS ignores the GPU work of this host; the host tries new command queues");
+                                if let Err(e) = renderer.renew_queues() {
+                                    end_for_gpu(&format!("no new command queue: {e}"));
+                                }
+                                // A desktop copy may have failed while macOS ignored the host: the next
+                                // frame copies the newest capture again
+                                desktop_seq = 0;
+                            }
+                            gpu_health::Verdict::Exit(reason) => end_for_gpu(&reason),
+                        }
+                        render_ok = false;
+                        break;
+                    }
+                }
+                let acknowledged_ltr_tokens = if ltr_enabled {
+                    headset.take_ltr_acks_for(slice_idx)
+                } else {
+                    Vec::new()
+                };
+                let job = EncodeJob {
+                    encoder: Arc::clone(enc),
+                    buffer,
+                    presentation,
+                    sample: sample_id,
+                    idr,
+                    ltr_refresh,
+                    acknowledged_ltr_tokens,
+                    bitrate: slice_bitrate,
+                };
+                match jobs[slice_idx].try_send(job) {
+                    Ok(()) => submitted_slices += 1,
+                    Err(mpsc::TrySendError::Full(job)) => {
+                        busy += 1;
+                        if job.idr {
+                            shared.force_idr.store(true, Ordering::Relaxed);
+                        } else if job.ltr_refresh {
+                            shared.force_ltr_refresh.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(b) = job.bitrate {
+                            new_bitrate = Some(b * slice_count as u64);
+                        }
+                        render_ok = false;
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+        }
+        // Dropping any remaining dispatch waits for the GPU before releasing swapchain images.
+        drop(pending);
         if let RenderPlan::Game { number, .. } = render_plan {
             // compose() waited for the GPU on all slices, so the game may draw into these images again
             link.frame_consumed(number);
