@@ -21,6 +21,7 @@ const CONTROLS_KEY: &str = "controls";
 const INTERFACE_KEY: &str = "interface";
 const THEME_KEY: &str = "theme";
 const SUPER_RESOLUTION_KEY: &str = "super_resolution";
+const AUTO_CONNECT_KEY: &str = "auto_connect";
 /// The address that works over USB with `adb reverse tcp:9950 tcp:9950`, and on the same Mac
 const DEFAULT_HOST: &str = "127.0.0.1:9950";
 
@@ -211,10 +212,27 @@ pub fn connect_on_launch() -> bool {
     launch::args().boolean("connect").unwrap_or(false)
 }
 
-/// Whether a normal launch may auto-connect to a paired Mac behind the USB cable (issue #80).
-/// An explicit `--connect=true` connects via `connect_on_launch`; `--connect=false` disables both.
-pub fn auto_connect_usb() -> bool {
-    launch::args().boolean("connect").is_none()
+/// Whether the user kept automatic launch connection enabled on the connect panel.
+/// Defaults to `true` so a paired headset enters the stream without an extra press (#80).
+pub fn auto_connect_enabled() -> bool {
+    !matches!(preferences().get(AUTO_CONNECT_KEY).as_deref(), Some("off" | "false"))
+}
+
+/// Saves the connect panel's Auto-connect toggle across launches.
+pub fn remember_auto_connect(on: bool) {
+    if !saves_choices() {
+        return;
+    }
+    if let Err(e) = preferences().set(AUTO_CONNECT_KEY, if on { "on" } else { "off" }) {
+        log::warn!("the auto-connect setting was not saved: {e}");
+    }
+}
+
+/// Whether a normal launch may auto-connect to a paired Mac over USB or when a single paired Mac
+/// answers on the LAN (issue #80). An explicit `--connect=true` connects via `connect_on_launch`;
+/// `--connect=false`, `--address_entry`, or toggling Auto-connect off disables it.
+pub fn auto_connect_on_launch() -> bool {
+    launch::args().boolean("connect").is_none() && !address_entry_on_launch() && auto_connect_enabled()
 }
 
 /// Whether the launch asks for the console open and kept open, with `--console` or the extra

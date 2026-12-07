@@ -116,8 +116,22 @@ fn run(hub: &'static Hub) {
             }
         }
         seen.retain(|(_, at)| at.elapsed() < FORGET_AFTER);
-        hub.set_found(list(&seen));
+        let hosts = list(&seen);
+        hub.set_found(hosts.clone());
+        hub.try_auto_connect_lan(&hosts);
     }
+}
+
+/// Picks the sole paired, protocol-compatible Mac in `found` for automatic launch connection (#80).
+/// Returns `None` when zero paired compatible Macs answered or when two distinct hosts (different
+/// key fingerprint or port) answered so the user chooses between them. A single Mac answering on
+/// multiple interfaces (same fingerprint and port) counts as one candidate.
+pub fn auto_connect_candidate(found: &[FoundHost]) -> Option<&FoundHost> {
+    let mut eligible = found.iter().filter(|host| host.paired && host.update_advice().is_none());
+    let first = eligible.next()?;
+    let ambiguous = eligible
+        .any(|other| other.fingerprint != first.fingerprint || other.address.port() != first.address.port());
+    (!ambiguous).then_some(first)
 }
 
 /// The hosts for the panel, the paired ones first, then by name. A host on this machine answers
@@ -138,6 +152,10 @@ fn list(seen: &[(FoundHost, Instant)]) -> Vec<FoundHost> {
     hosts.sort_by(|a, b| b.paired.cmp(&a.paired).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.address.cmp(&b.address)));
     hosts
 }
+
+#[cfg(test)]
+#[path = "tests/lan_auto_connect.rs"]
+mod auto_connect_tests;
 
 #[cfg(test)]
 mod tests {

@@ -471,8 +471,11 @@ pub struct Hub {
     /// The headset asked the Mac to enable Desktop view, so display 1 should show on arrival
     show_desktop_pending: AtomicBool,
     /// True once this launch has connected (automatically or manually) or explicitly disconnected,
-    /// preventing repeated automatic cable connects after user disconnect or a failed first attempt.
+    /// preventing repeated automatic connects after user disconnect or a failed first attempt.
     auto_connected: AtomicBool,
+    /// True once the USB thread has completed its first cable probe so LAN auto-connect never
+    /// beats an attached USB cable on launch.
+    usb_probed: AtomicBool,
     /// Live on-headset SGSR super-resolution level (`SuperResolutionLevel as u8`), read lock-free in `views_of`.
     super_resolution: AtomicU8,
     /// Recommended native eye resolution `(w << 32) | h` reported by OpenXR, read lock-free in `views_of`.
@@ -560,6 +563,7 @@ impl Hub {
             game_screen: Mutex::new(GameScreenSlot::default()),
             show_desktop_pending: AtomicBool::new(false),
             auto_connected: AtomicBool::new(false),
+            usb_probed: AtomicBool::new(false),
             super_resolution: AtomicU8::new(SuperResolutionLevel::default() as u8),
             native_eye: AtomicU64::new(0),
             direct_surface_enabled: AtomicBool::new(false),
@@ -608,10 +612,22 @@ impl Hub {
         self.start(host, fingerprint, media, false);
     }
 
+    /// Marks that the USB probe thread has completed at least one check on this launch.
+    pub fn note_usb_probed(&self) {
+        self.usb_probed.store(true, Ordering::Release);
+    }
+
+    fn usb_can_auto_connect(&self) -> bool {
+        self.usb.lock().unwrap().as_ref().is_some_and(|mac| {
+            let known = mac.fingerprint().is_some_and(|fp| settings::host_key_by_fingerprint(&fp).is_some());
+            crate::usb::should_auto_connect(mac, known)
+        })
+    }
+
     /// Connects once at launch to a paired Mac answering behind the USB cable when no explicit
-    /// `connect` launch argument was given and the user has not disconnected yet.
+    /// `connect` launch argument was given, Auto-connect is on, and the user has not disconnected.
     pub fn try_auto_connect_usb(&'static self, mac: &UsbMac) -> bool {
-        if !self.device().is_live() || !settings::auto_connect_usb() || self.auto_connected.load(Ordering::Acquire) {
+        if !self.device().is_live() || !settings::auto_connect_on_launch() || self.auto_connected.load(Ordering::Acquire) {
             return false;
         }
         if self.snapshot.lock().unwrap().state != LinkState::Idle {
@@ -626,6 +642,31 @@ impl Hub {
         }
         log::info!("auto-connecting to paired Mac behind the USB cable at {}", mac.address);
         self.start(mac.address.to_string(), mac.fingerprint(), settings::media_choice(), false);
+        true
+    }
+
+    /// Connects once at launch to the sole paired, compatible Mac answering on the LAN after the
+    /// first USB check finds no eligible cable link (issue #80). Suppressed after manual connect,
+    /// manual disconnect, or toggling Auto-connect off.
+    pub fn try_auto_connect_lan(&'static self, found: &[FoundHost]) -> bool {
+        if !self.device().is_live()
+            || !settings::auto_connect_on_launch()
+            || !self.usb_probed.load(Ordering::Acquire)
+            || self.auto_connected.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.snapshot.lock().unwrap().state != LinkState::Idle || self.usb_can_auto_connect() {
+            return false;
+        }
+        let Some(host) = crate::discovery::auto_connect_candidate(found) else {
+            return false;
+        };
+        if self.auto_connected.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        log::info!("auto-connecting to single paired Mac on the LAN: {} ({})", host.name, host.address);
+        self.start(host.address_text(), Some(host.fingerprint), settings::media_choice(), false);
         true
     }
 

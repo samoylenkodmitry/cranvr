@@ -34,6 +34,7 @@ fn connect_panel_hologram_switches_to_flat_address_keyboard_and_back() {
     let texts = robot.get_all_text();
     assert!(texts.iter().any(|t| t == "cranvr"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "Enter an address"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Auto-connect: On" || t == "Auto-connect: Off"), "{texts:?}");
 
     assert!(robot.find_by_text("Enter an address").click());
     assert!(typing_holder.borrow().unwrap().get_non_reactive());

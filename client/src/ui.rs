@@ -960,6 +960,10 @@ pub(crate) fn ConnectPanel(snapshot: MutableState<Snapshot>, address: TextFieldS
     });
 }
 
+fn auto_connect_label(on: bool) -> &'static str {
+    if on { "Auto-connect: On" } else { "Auto-connect: Off" }
+}
+
 /// The hologram form of the connect panel while the address keyboard is closed (#111).
 #[composable]
 fn ConnectHologramBody(snapshot: MutableState<Snapshot>, address: TextFieldState, modifier: Modifier, typing: MutableState<bool>, style: PanelStyle) {
@@ -969,6 +973,7 @@ fn ConnectHologramBody(snapshot: MutableState<Snapshot>, address: TextFieldState
     let path = snap.path;
     let colors = style.colors();
     let words = style.words();
+    let auto_connect = rememberMutableStateOf(settings::auto_connect_enabled);
     Column(
         modifier.padding(CONNECT_PADDING),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(CONNECT_GAP)),
@@ -987,6 +992,18 @@ fn ConnectHologramBody(snapshot: MutableState<Snapshot>, address: TextFieldState
                             GlassButton("Forget host key".into(), Modifier::empty().weight(1.0).fill_max_height(), colors.glass, 21.0, move || {
                                 settings::forget_host_key(&crate::connection::host_name(&address.text()));
                             });
+                        },
+                    );
+                    let auto_on = auto_connect.get();
+                    GlassButton(
+                        auto_connect_label(auto_on).into(),
+                        Modifier::empty().fill_max_width().height(50.0),
+                        if auto_on { colors.chosen } else { colors.glass },
+                        20.0,
+                        move || {
+                            let next = !auto_on;
+                            auto_connect.set(next);
+                            settings::remember_auto_connect(next);
                         },
                     );
                 }
@@ -1213,6 +1230,7 @@ fn WaitingBody(code: String, host: String) {
 #[composable]
 fn AddressButtons(typing: MutableState<bool>, address: TextFieldState) {
     let shown = typing.get();
+    let auto_connect = rememberMutableStateOf(settings::auto_connect_enabled);
     Row(
         Modifier::empty(),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(12.0)),
@@ -1228,6 +1246,21 @@ fn AddressButtons(typing: MutableState<bool>, address: TextFieldState) {
             ForgetHostButton(address);
         },
     );
+    if !shown {
+        let auto_on = auto_connect.get();
+        Button(
+            Modifier::empty().background(if auto_on { ACCENT_COLOR } else { KEY_COLOR }).rounded_corners(12.0).padding_symmetric(24.0, 12.0),
+            ButtonSpec::default(),
+            move || {
+                let next = !auto_on;
+                auto_connect.set(next);
+                settings::remember_auto_connect(next);
+            },
+            move || {
+                Text(auto_connect_label(auto_on), Modifier::empty(), text_style(22.0, if auto_on { TEXT_COLOR } else { MUTED_COLOR }, None));
+            },
+        );
+    }
 }
 
 /// The address of a Mac that the search does not find: a headset on USB (`127.0.0.1`) or on another
