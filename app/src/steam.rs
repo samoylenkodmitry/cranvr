@@ -722,16 +722,19 @@ fn steam_for(app_id: &str) -> Result<(), String> {
     }
     // Steam in offline mode writes no line about a game's files: the game starts with the files of Steam's last look
     let look = login.filter(|login| !login.offline).map(|login| steam_cloud::Look::before_start(&steam, login.account, app_id));
+    let conn_log_from = fs::metadata(steam.join(STEAM_CONNECTION_LOG)).map_or(0, |meta| meta.len());
     if waiting > 0 {
         steam_cloud::set_note(app_id, Some(steam_cloud::waiting_note(waiting)));
     }
     start()?;
-    // Steam must answer the game's Steam check: give it time to come up
+    // Steam needs an active user session before the game calls SteamAPI_Init.
     let since = Instant::now();
     while !running() && since.elapsed() < Duration::from_secs(20) {
         thread::sleep(Duration::from_millis(500));
     }
-    thread::sleep(Duration::from_secs(5));
+    if running() && wait_for_steam_user(&steam, conn_log_from, login, STEAM_READY_TIME, running) == SteamSession::TimedOut {
+        backend::log(format!("Steam did not finish signing in within {} s. cranvr starts the game now.", STEAM_READY_TIME.as_secs()));
+    }
     if let Some(look) = look {
         look.wait(steam_cloud::SYNC_TIME, running).map_err(refuse)?;
     }
@@ -742,6 +745,63 @@ fn steam_for(app_id: &str) -> Result<(), String> {
     }
     steam_cloud::set_note(app_id, None);
     Ok(())
+}
+
+/// Steam's connection log inside the Steam folder.
+const STEAM_CONNECTION_LOG: &str = "logs/connection_log.txt";
+/// Maximum time cranvr waits for Steam to establish a user session after spawning `steam.exe`.
+const STEAM_READY_TIME: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamSession {
+    Ready,
+    Failed,
+    Ended,
+    TimedOut,
+}
+
+fn parse_steam_session(tail: &str, login: Option<steam_cloud::Login>) -> Option<SteamSession> {
+    if let Some(login) = login.filter(|login| login.offline) {
+        let marker = format!("CCMInterface::SetSteamID( [U:1:{}] )", login.account);
+        return tail.lines().any(|line| line.contains(&marker)).then_some(SteamSession::Ready);
+    }
+    let expected_ok = login.map(|login| format!("[U:1:{}] 'OK'", login.account));
+    let mut failed = false;
+    for line in tail.lines() {
+        let Some((_, rest)) = line.split_once("RecvMsgClientLogOnResponse() : ") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let ok = match &expected_ok {
+            Some(expected) => rest == expected,
+            None => rest.starts_with("[U:1:") && !rest.starts_with("[U:1:0]") && rest.ends_with("'OK'"),
+        };
+        if ok {
+            return Some(SteamSession::Ready);
+        }
+        if rest.contains('\'') && !rest.ends_with("'OK'") {
+            failed = true;
+        }
+    }
+    failed.then_some(SteamSession::Failed)
+}
+
+fn wait_for_steam_user(steam: &Path, log_from: u64, login: Option<steam_cloud::Login>, timeout: Duration, steam_runs: impl Fn() -> bool) -> SteamSession {
+    let path = steam.join(STEAM_CONNECTION_LOG);
+    let begun = Instant::now();
+    loop {
+        let tail = steam_cloud::read_log_tail(&path, log_from);
+        if let Some(state) = parse_steam_session(&tail, login) {
+            return state;
+        }
+        if !steam_runs() {
+            return SteamSession::Ended;
+        }
+        if begun.elapsed() >= timeout {
+            return SteamSession::TimedOut;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Ends Steam as the Exit of its menu does, so Steam finishes its own work, and waits until it is gone. Returns
@@ -1753,3 +1813,7 @@ mod tests {
         assert_ne!(settings["driver_cranvr"]["blocked_by_safe_mode"], true, "SteamVR loads the driver");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/steam_session.rs"]
+mod session_tests;

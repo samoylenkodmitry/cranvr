@@ -1977,6 +1977,12 @@ impl Headset for Native {
         }
     }
 
+    fn clear_in_flight(&self) {
+        if let Some(session) = self.shared.session() {
+            session.lock.lock().unwrap().clear_in_flight();
+        }
+    }
+
     fn frame_plan(&self) -> Option<FramePlan> {
         let session = self.shared.session()?;
         if !session.lock_on {

@@ -621,8 +621,20 @@ fn unplanned_late_frames_only_blame_link_when_network_or_decode_is_slow() {
         decode_ns: Some(4_500_000),
     });
 
-    assert_eq!(lock.take_counts(), Counts { frames: 2, late: 0, replaced: 0 });
-    assert_eq!(lock.take_stats().late, 2);
+    // Case 2b: Normal 120 Hz Quest hardware decode (7.2 ms, within one 8.33 ms period) on a healthy
+    // USB link (1.1 ms) -> stats.late rises, counts.late stays 0.
+    lock.sent_unplanned(20, t + 2 * PERIOD, t + 2 * PERIOD - 24 * MS as u64);
+    lock.on_report(&Report {
+        sample: 20,
+        decode_end: t + 2 * PERIOD - 20 * MS as u64,
+        picked: t + 2 * PERIOD - 17 * MS as u64,
+        display_time: t + 3 * PERIOD,
+        network_ns: Some(1_100_000),
+        decode_ns: Some(7_200_000),
+    });
+
+    assert_eq!(lock.take_counts(), Counts { frames: 3, late: 0, replaced: 0 });
+    assert_eq!(lock.take_stats().late, 3);
 
     // Case 3: Congested Wi-Fi network (6.5 ms) -> counts.late increments so bitrate control cuts.
     lock.sent_unplanned(3, t + 3 * PERIOD, t + 3 * PERIOD - 25 * MS as u64);
@@ -635,7 +647,7 @@ fn unplanned_late_frames_only_blame_link_when_network_or_decode_is_slow() {
         decode_ns: Some(4_200_000),
     });
 
-    // Case 4: Overloaded decoder (9.0 ms) -> counts.late increments so bitrate control cuts.
+    // Case 4: Overloaded decoder (8.5 ms, above one 8.33 ms period) -> counts.late increments.
     lock.sent_unplanned(4, t + 5 * PERIOD, t + 5 * PERIOD - 25 * MS as u64);
     lock.on_report(&Report {
         sample: 4,
@@ -643,9 +655,34 @@ fn unplanned_late_frames_only_blame_link_when_network_or_decode_is_slow() {
         picked: t + 5 * PERIOD - 14 * MS as u64,
         display_time: t + 6 * PERIOD,
         network_ns: Some(800_000),
-        decode_ns: Some(9_000_000),
+        decode_ns: Some(8_500_000),
     });
 
     assert_eq!(lock.take_counts(), Counts { frames: 2, late: 2, replaced: 0 });
     assert_eq!(lock.take_stats().late, 2);
+}
+
+#[test]
+fn clear_in_flight_prevents_stale_misses_and_skipped_points_after_unseen_gap() {
+    let mut lock = lock_with_grid();
+    let t = 2_000_000_000u64;
+    let margin_before = lock.take_stats().margin_ms;
+    // Queue 30 unshown planned frames sent before entering passthrough.
+    for i in 1..=30u64 {
+        let target = t + i * PERIOD;
+        lock.commit(target, 0);
+        lock.sent(i, target, target - 16 * MS as u64);
+    }
+    // Resume 100 s later after the headset leaves unseen passthrough.
+    lock.clear_in_flight();
+    let resumed_target = t + 12_000 * PERIOD;
+    lock.commit(resumed_target, 0);
+    lock.sent(999, resumed_target, resumed_target - 16 * MS as u64);
+    lock.on_report(&report(999, resumed_target - 8 * MS as u64, resumed_target));
+    let stats = lock.take_stats();
+    assert_eq!(stats.skipped_points, 0);
+    assert_eq!(stats.replaced, 0);
+    assert_eq!(stats.on_time, 1);
+    assert!(stats.margin_ms <= margin_before, "margin stayed low: {} vs {margin_before}", stats.margin_ms);
+    assert_eq!(lock.take_counts(), Counts { frames: 1, late: 0, replaced: 0 });
 }

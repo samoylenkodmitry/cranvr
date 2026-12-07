@@ -229,6 +229,21 @@ impl Control {
         Some(Change::Seen { from, to: self.target })
     }
 
+    /// Enters the unseen state immediately when a game ends and the headset showed no eye stream
+    /// before that game started. Probes at `UNSEEN_SCENE_INTERVAL` wake the control again if the
+    /// headset now displays the stream.
+    pub fn enter_unseen(&mut self) -> Option<Change> {
+        self.silent = SILENT_TICKS;
+        self.span.clear();
+        self.calm = 0;
+        if self.target <= self.floor {
+            return None;
+        }
+        let from = self.target;
+        self.target = self.floor;
+        Some(Change::Unseen { from, to: self.floor })
+    }
+
     /// One second passed with these reports, or none. Returns the change of the target, if any.
     pub fn tick(&mut self, second: Option<Second>) -> Option<Change> {
         self.probe_in = self.probe_in.saturating_sub(1);

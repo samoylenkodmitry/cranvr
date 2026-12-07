@@ -309,3 +309,25 @@ fn the_seconds_after_a_pause_decide_nothing_and_keep_the_target() {
     // After that the control judges again
     assert!(matches!(control.tick(Some(second(120, 30))), Some(Change::Cut { .. })));
 }
+
+#[test]
+fn enter_unseen_drops_to_floor_and_wakes_on_shown_probe() {
+    let mut control = Control::new(200 * MBPS, 200 * MBPS, FPS);
+    for _ in 0..5 {
+        control.tick(calm());
+    }
+    assert_eq!(control.enter_unseen(), Some(Change::Unseen { from: 200 * MBPS, to: FLOOR_BPS }));
+    assert!(control.is_unseen());
+    assert_eq!(control.target(), FLOOR_BPS);
+    // Calling again at floor stays unseen without emitting a duplicate change.
+    assert_eq!(control.enter_unseen(), None);
+    assert!(control.is_unseen());
+    assert_eq!(control.tick(Some(Second { frames: 0, missed: 0, sent: 2, dropped: 0, network_ms: 0.0 })), None);
+    // A headset that switched to a visible room wakes on its first shown probe.
+    assert_eq!(
+        control.tick(Some(Second { frames: 1, missed: 0, sent: 2, dropped: 0, network_ms: 1.0 })),
+        Some(Change::Seen { from: FLOOR_BPS, to: 200 * MBPS })
+    );
+    assert!(!control.is_unseen());
+    assert_eq!(control.target(), 200 * MBPS);
+}

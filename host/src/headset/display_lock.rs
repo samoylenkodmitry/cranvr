@@ -87,10 +87,11 @@ const IN_FLIGHT: usize = 32;
 /// instead of staying permanently wedged one full period behind.
 const UNWEDGE_STREAK: u32 = 12;
 const UNWEDGE_HEADROOM_MS: f64 = 1.5;
-/// Thresholds separating genuine link/decoder slowness from compositor lead or Mac slice jitter
+/// Thresholds that separate link or decoder overload from compositor lead or Mac slice jitter
 /// when blaming unplanned game frames in `counts.late` (the input to `bitrate::Control`).
+/// A decoder that finishes within one display period keeps pace with the refresh rate.
 const HEALTHY_LINK_NETWORK_SHARE: f64 = 0.25;
-const HEALTHY_LINK_DECODE_SHARE: f64 = 0.75;
+const HEALTHY_LINK_DECODE_SHARE: f64 = 1.0;
 
 /// What the planner decides for the next frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,6 +536,15 @@ impl DisplayLock {
     fn miss(&mut self) {
         let most = MAX_MARGIN_PERIODS * self.cap_period() / 1e6;
         self.margin_ms = (self.margin_ms + MISS_STEP_MS).min(most);
+    }
+
+    /// Clears pending frames and `last_target` across an unseen or paused gap while keeping
+    /// learned grid, lead, need and margin estimates intact.
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
+        self.last_target = 0;
+        self.wedge_streak = 0;
+        self.counts = Counts::default();
     }
 
     /// The frames since the last call, for the bitrate's control.
