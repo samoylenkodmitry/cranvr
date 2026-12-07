@@ -28,8 +28,8 @@ use crate::{
     identity::{self, KEY_LEN, SIGNATURE_LEN},
     wire::{Error, PacketBuf},
 };
-use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, Key, KeyInit, Nonce, Tag};
 use hkdf::Hkdf;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
@@ -58,23 +58,27 @@ const COMMIT_LABEL: &[u8] = b"cranvr approval commitment v5";
 const APPROVAL_LABEL: &[u8] = b"cranvr approval code v5";
 
 /// One key for one direction of one path.
-pub struct Cipher(ChaCha20Poly1305);
+pub struct Cipher(LessSafeKey);
 
 impl Cipher {
     pub fn new(key: &[u8; KEY_LEN]) -> Self {
-        Self(ChaCha20Poly1305::new(&Key::from(*key)))
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key).expect("32-byte ChaCha20-Poly1305 key");
+        Self(LessSafeKey::new(unbound))
     }
 
     fn nonce(counter: u64) -> Nonce {
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        Nonce::from(nonce)
+        Nonce::assume_unique_for_key(nonce)
     }
 
     /// Encrypts `content` in place and returns the tag.
     pub(crate) fn seal_in_place(&self, counter: u64, content: &mut [u8]) -> Result<[u8; TAG_LEN], Error> {
-        let tag = self.0.encrypt_inout_detached(&Self::nonce(counter), &[], content.into()).map_err(|_| Error::Crypto("seal"))?;
-        Ok(tag.into())
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(Self::nonce(counter), Aad::empty(), content)
+            .map_err(|_| Error::Crypto("seal"))?;
+        tag.as_ref().try_into().map_err(|_| Error::Crypto("seal"))
     }
 
     /// Opens `packet` (the counter, the encrypted content, the tag) in place. It returns the
@@ -85,11 +89,7 @@ impl Cipher {
         }
         let (counter, rest) = packet.split_at_mut(COUNTER_LEN);
         let counter = u64::from_le_bytes(counter.try_into().expect("eight bytes"));
-        let (content, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
-        let tag = Tag::from(<[u8; TAG_LEN]>::try_from(&*tag).expect("sixteen bytes"));
-        self.0
-            .decrypt_inout_detached(&Self::nonce(counter), &[], (&mut *content).into(), &tag)
-            .map_err(|_| Error::Crypto("tag"))?;
+        let content = self.0.open_in_place(Self::nonce(counter), Aad::empty(), rest).map_err(|_| Error::Crypto("tag"))?;
         Ok((counter, content))
     }
 }

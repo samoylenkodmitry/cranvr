@@ -73,11 +73,8 @@ cranpose-basisu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = 
 [profile.dev.package.reed-solomon-simd]
 opt-level = 3
 
-# The cipher of the sealed packets is about fifty times slower without optimization.
-[profile.dev.package.chacha20]
-opt-level = 3
-
-[profile.dev.package.poly1305]
+# The cipher of the sealed packets stays fast in debug builds too.
+[profile.dev.package.ring]
 opt-level = 3
 
 [profile.release]
