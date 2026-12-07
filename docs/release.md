@@ -9,7 +9,7 @@ A tag `vMAJOR.MINOR.PATCH` on a green commit of main makes a release: `git tag v
 
 It publishes `cranvr-VERSION.dmg` and `cranvr-client-VERSION.apk` as the GitHub release of the tag (excluding the entitlement-locked Horizon Store APK). The same tag run then updates the other channels automatically:
 
-- **SideQuest:** a repository `release` webhook updates `https://sidequestvr.com/app/64888/cranvr` from the new GitHub release.
+- **SideQuest:** a repository `release` webhook updates `https://sidequestvr.com/app/64888/cranvr` from the new GitHub release. The workflow uploads release assets to a draft before publishing the tag as latest. When `CRANVR_SIDEQUEST_WEBHOOK_URL` is set, `scripts/release/sync-sidequest.sh` waits until GitHub exposes the APK at `/releases/latest` and sends a `released` notification so CDN lag cannot leave SideQuest on the previous version.
 - **Homebrew:** `scripts/release/update-homebrew-cask.sh` updates `Casks/cranvr.rb` in `samoylenkodmitry/homebrew-cranvr` when `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` is set.
 - **itch.io:** `scripts/release/upload-itch.sh` pushes the DMG (`macos-arm64`) and sideload APK (`quest-android`) to `samoylenkodmitry/cranvr` with `butler` when `BUTLER_API_KEY` is set.
 - **Meta Horizon Store:** the `horizon` job on `samarch1` runs `scripts/release/upload-horizon-store.sh` to upload `cranvr-client-horizon-VERSION.apk` to the channel in `CRANVR_META_RELEASE_CHANNEL` when `CRANVR_META_APP_ID` and `CRANVR_META_APP_SECRET` are set.
@@ -31,6 +31,7 @@ The signatures come from the repository's secrets (Settings, Secrets and variabl
 | `CRANVR_HOMEBREW_TAP_DEPLOY_KEY` | SSH deploy key with write access to `samoylenkodmitry/homebrew-cranvr` |
 | `CRANVR_META_APP_SECRET` | Meta Horizon App Secret for automatic `ovr-platform-util` uploads |
 | `BUTLER_API_KEY` | itch.io API key for automatic `butler` uploads to `samoylenkodmitry/cranvr` |
+| `CRANVR_SIDEQUEST_WEBHOOK_URL` | SideQuest release webhook URL for `scripts/release/sync-sidequest.sh` after `/releases/latest` updates |
 
 Without the Apple secrets the Mac app gets an ad-hoc signature and no notarization. The release notes then tell the user to clear the quarantine flag. Without the keystore secrets the APK carries the runner's debug key, which differs on each run. The release notes then tell the user to uninstall the old app first.
 

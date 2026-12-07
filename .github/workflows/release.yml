@@ -180,6 +180,7 @@ jobs:
     env:
       HAS_TAP_KEY: ${{ secrets.CRANVR_HOMEBREW_TAP_DEPLOY_KEY != '' }}
       HAS_ITCH_KEY: ${{ secrets.BUTLER_API_KEY != '' }}
+      HAS_SIDEQUEST_WEBHOOK: ${{ secrets.CRANVR_SIDEQUEST_WEBHOOK_URL != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -229,8 +230,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Create as draft so all release assets finish uploading before GitHub emits the released webhook.
           gh release create "$GITHUB_REF_NAME" artifacts/mac/* artifacts/headset/* --repo "$GITHUB_REPOSITORY" \
-            --title "cranvr ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
+            --title "cranvr ${GITHUB_REF_NAME#v}" --notes-file notes.md --draft --verify-tag
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
       - name: Update Homebrew tap
         if: env.HAS_TAP_KEY == 'true'
         env:
@@ -254,6 +257,12 @@ jobs:
             "$version" \
             "artifacts/mac/cranvr-$version.dmg" \
             "artifacts/headset/cranvr-client-$version.apk"
+      - name: Sync SideQuest listing
+        if: env.HAS_SIDEQUEST_WEBHOOK == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRANVR_SIDEQUEST_WEBHOOK_URL: ${{ secrets.CRANVR_SIDEQUEST_WEBHOOK_URL }}
+        run: bash scripts/release/sync-sidequest.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY"
 
   horizon:
     name: Meta Horizon Store

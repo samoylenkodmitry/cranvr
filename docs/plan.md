@@ -1,32 +1,22 @@
 # cranvr plan
 
-cranvr's host and the Cranpose client speak one protocol (`proto/`). Both ends are ours, so the protocol and the pipeline can change together. The client is a Cranpose XR app (see `cranpose-xr.md`). One APK can also run on Steam Frame and Pico.
+cranvr's host and the Cranpose client speak one protocol (`proto/`). Both ends live in this repository, so the protocol and the streaming pipeline evolve together. The client is a Cranpose XR app (see `docs/cranpose-xr.md`). One APK codebase targets Meta Quest, Android XR, Pico, Steam Frame and Android phones or tablets.
 
-## What exists
+## What ships today
 
-- The protocol: an encrypted and authenticated handshake, control messages over TCP, datagrams and media over UDP with Reed-Solomon parity or over TCP for a USB cable, the clock sync, the discovery and the pairing that the user allows on the Mac.
-- The host: a Metal test scene, Windows OpenXR games under Wine through BasaltVR's runtime, the Mac desktop as a second stream, the Mac's sound as PCM, foveated HEVC encoding and the display lock.
-- The client: a Cranpose app for the Quest and for Android phones and tablets.
-- The `cranvr` window: it starts the host, shows the headsets that wait for the user's answer, sets up Wine and Steam and starts games.
-- Hands, body, face and eyes for games: the protocol, the host, the runtime's OpenXR extensions and the controllers that a hand makes for a game without hand code (README, "Hands, body, face and eyes in games"). The client sends the data when Cranpose has the API.
-- `scripts/e2e.sh`: a test client on the Mac or a Quest, with the latency by stage in the host's report.
+- **Transport and security:** Authenticated ChaCha20-Poly1305 encryption, TCP control, UDP media with per-frame Reed-Solomon parity, USB NCM link-local networking without Developer Mode (`client/src/usb_network.rs`) with `adb reverse` fallback, same-headset failover after 1 s of link silence, LAN discovery, pairing codes and clock sync.
+- **Host pipeline:** Metal composition, Windows OpenXR/OpenVR/Vulkan/OpenGL VR games under Wine via BasaltVR and OpenComposite (plus the SteamVR driver), up to four virtual HiDPI Mac displays, window cutouts, low-latency PCM audio and headset microphone forwarding.
+- **120 Hz streaming and latency:** Centered foveated HEVC encoding, 2-slice parallel encode/send/decode, VideoToolbox long-term reference (`LTR`) packet-loss recovery, Snapdragon Game Super Resolution (SGSR) upscaling on Quest, zero-copy `AHardwareBuffer` decode projection, late predicted poses right before GPU submit (runtime patch 0028), `xrWaitFrame` pose phase-lock (runtime patch 0029), zero-hold `GamePacer` admission gating and `DisplayLock` target scheduling.
+- **App controls and distribution:** Native Mac app with per-game render size controls, single-game reset, auto-scale toggle, game-support archive updates, in-app update checker and automated release publishing to GitHub Releases, Homebrew, itch.io, SideQuest and Meta Horizon Store.
 
-## What the protocol allows next
+## Active priorities
 
-Ordered by expected gain. The numbers are estimates unless the text says that they were measured.
+Tracked in GitHub issue #317:
 
-1. **Get past the encoder limit.** Measured: with VideoToolbox's low-latency rate control the M5 HEVC encoder needed about 2 ms per megapixel and took one frame at a time. Without it and with two frames in flight, a foveated Quest 3 frame (2432 x 1152, 2.8 megapixels) takes 3.5 ms and the encoder keeps up with about 230 frames a second. Quest 3 shows about 9 megapixels per frame at native resolution.
-   - Foveated encoding (done): full density in the center, less at the edges. It cuts the encoded pixels to about a third.
-   - Super resolution on the Quest: encode at a lower size, then upscale with Snapdragon Game Super Resolution in one GPU pass. Virtual Desktop ships this.
-   - Together these fit Quest 3 sharpness into the encoder's limit at 120 Hz.
-2. **Frame generation on the Quest.** The Mac renders and encodes 60 or 72 frames per second. The Quest shows 120 through `XR_FB_space_warp`. The Quest needs motion vectors and depth for each frame:
-   - Cranpose apps have exact motion vectors and depth.
-   - Windows games give depth at best. The Mac can estimate motion vectors from the last two frames on the GPU.
-   - This halves the encoder load.
-3. **Encode, send and decode in slices.** The frame splits into slices, for example two per eye, each in its own encoder session. Each slice goes out as soon as it is encoded. The Quest decodes the slices in parallel. Encode, network and decode then overlap. Expected: 4 to 8 ms less latency. Two encoder sessions may also raise the encoder's throughput; this needs a measurement. The message format has the slice rectangles already.
-4. **Recover from packet loss without a keyframe.**
-   - UDP with forward error correction sized per frame (done).
-   - Long-term reference frames: VideoToolbox has `kVTCompressionPropertyKey_EnableLTR` and an LTR refresh option. After a loss, the next frame can reference the last frame the Quest confirmed. A full keyframe is not needed, so no bitrate spike follows. Apple documents the acknowledgement flow poorly, so this needs an experiment first.
-5. **Late poses for games.** The display lock plans the host's own scene only. A game's frames set their own pace. The host can read the pose right before it submits GPU work. Controllers are predicted on their own, because the sabers in Beat Saber show any error.
-6. **No copies on the Quest.** MediaCodec decodes into an AHardwareBuffer. Vulkan uses that buffer directly as the layer image. Cranpose's `StreamedScene` does the composition today.
-7. **Store builds.** `docs/cranpose-xr.md` covers the Cranpose apps for the VR stores.
+1. **Low-FPS frame-size capping.** Scale VideoToolbox bitrate with active game frame rate so temporary GPU dips (for example 57 to 70 fps at a 200 Mbps target) do not inflate single frames from ~165 KB to 253 to 282 KB and cause slow Quest decodes or bitrate cuts.
+2. **Per-game refresh rate.** Let each game choose `Auto`, `72`, `80`, `90` or `120 Hz` alongside its render size so GPU-heavy titles hold a steady cadence.
+3. **Steady-state display queue latency.** Measure unplanned `send_to_decode` target percentiles on Quest 3 with paired A/B runs to test reducing `decode_queue_ms` (~10.5 ms at 120 Hz) without increasing late frames.
+4. **Quest pose gap investigation.** Isolate the `28 to 36 ms` tracking packet gaps (`p99 = 27 to 31 ms`) observed during steady 120 Hz play.
+5. **Onboarding ergonomics.** Auto-connect to a known paired Mac at launch (with an opt-out setting and pause after manual disconnect) and show clear startup and shader-compilation progress before a game delivers its first frame.
+6. **Broader store and headset reach.** Complete the Meta Horizon Store `LIVE` switch after review (#298), expand worn-headset compatibility testing and validate additional XR headsets.
+7. **Frame generation (deferred).** A prior `XR_FB_space_warp` implementation (#307) was removed in #312 after pacing latency regressions. Revisit only if motion-vector generation produces a measured win on GPU-bound titles without degrading steady 120 Hz motion.
