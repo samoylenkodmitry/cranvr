@@ -588,6 +588,10 @@ pub struct Model {
     pub game: Option<String>,
     /// The program of the game that is connected, as the runtime or cranvr's SteamVR driver names it
     pub game_program: Option<String>,
+    /// When the current game connected to the VR runtime.
+    pub game_connected_at: Option<Instant>,
+    /// True once a host stats window reports at least one frame from the connected game.
+    pub game_drew_frame: bool,
     pub desktop: Option<(bool, String)>,
     /// Whether the host captures this Mac's sound for the headset, and why not
     pub audio: Option<(bool, String)>,
@@ -775,8 +779,19 @@ impl Model {
             }
             Some("game") => {
                 let connected = v["connected"].as_bool().unwrap_or(false);
+                let program = v["program"].as_str().filter(|_| connected).map(str::to_string);
+                if connected {
+                    let same = program.is_some() && self.game_program == program;
+                    if !same {
+                        self.game_connected_at = Some(Instant::now());
+                        self.game_drew_frame = false;
+                    }
+                } else {
+                    self.game_connected_at = None;
+                    self.game_drew_frame = false;
+                }
                 self.game = connected.then(|| v["name"].as_str().unwrap_or("game").to_string());
-                self.game_program = v["program"].as_str().filter(|_| connected).map(str::to_string);
+                self.game_program = program;
             }
             Some("desktop") => {
                 self.desktop = Some((v["ok"].as_bool().unwrap_or(false), v["message"].as_str().unwrap_or("").to_string()));
@@ -855,9 +870,13 @@ impl Model {
                 if live {
                     self.stats_at = Some(Instant::now());
                 }
+                let game_frames = v["game_frames"].as_u64().unwrap_or(0);
+                if game_frames > 0 && (self.game.is_some() || self.game_program.is_some()) {
+                    self.game_drew_frame = true;
+                }
                 self.stats = Some(Stats {
                     fps: v["fps"].as_f64().unwrap_or(0.0),
-                    game_frames: v["game_frames"].as_u64().unwrap_or(0),
+                    game_frames,
                     render_ms: v["render_ms"].as_f64().unwrap_or(0.0),
                     encode_ms: v["encode_ms"].as_f64().unwrap_or(0.0),
                     mbps: v["mbps"].as_u64().unwrap_or(0),
@@ -1401,7 +1420,13 @@ pub fn write_vr_menu(settings: &Settings, model: &Model) {
 /// The text of vr-menu.json. The headset shows no hints, so the pages go without them: the host
 /// sends the menu again at each change of the stream's numbers.
 pub fn vr_menu(settings: &Settings, model: &Model) -> String {
-    let notice = model.notice.as_ref().map(|(notice, _)| notice.headset.as_str()).filter(|notice| !notice.is_empty());
+    let explicit_notice = model.notice.as_ref().map(|(notice, _)| notice.headset.as_str()).filter(|notice| !notice.is_empty());
+    let startup_notice = if explicit_notice.is_none() {
+        crate::pages::game_startup_status(model, Instant::now())
+    } else {
+        None
+    };
+    let notice = explicit_notice.or(startup_notice.as_deref());
     let mut pages = crate::pages::pages(settings, model);
     for page in &mut pages {
         page.items.iter_mut().for_each(cranvr_common::menu::Item::drop_hint);
@@ -1462,6 +1487,8 @@ pub fn pump(model: &mut Model) {
                 model.media_sync_blocked = false;
                 model.game = None;
                 model.game_program = None;
+                model.game_connected_at = None;
+                model.game_drew_frame = false;
                 model.stats = None;
                 model.headset_page = None;
                 model.headset_stats = None;

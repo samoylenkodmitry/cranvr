@@ -211,6 +211,61 @@ fn per_game_refresh_rate_shows_badge_explains_override_and_rejects_unknown_rates
 }
 
 #[test]
+fn game_startup_status_tracks_launch_shader_compile_and_clears_on_first_frame() {
+    let start = Instant::now();
+    let games = [lab()];
+    let program = steam::program(&lab()).unwrap();
+    let mut model = model_with(games.to_vec());
+    assert_eq!(game_startup_status(&model, start), None);
+
+    // Before Steam is up: mentions Steam, Wine, and shader compilation without per-second jitter
+    model.steam_running = false;
+    model.pending = Some(pending::Pending::new(pending::Request::Play(program.clone()), &model, start));
+    let s0 = game_startup_status(&model, start + std::time::Duration::from_secs(5)).unwrap();
+    assert!(s0.contains("Starting Steam and Wine for The Lab") && s0.contains("compile shaders"), "{s0}");
+    assert!(!s0.contains("5 s"), "{s0}");
+
+    // With Steam running and 35 s elapsed: buckets down to 30 s
+    model.steam_running = true;
+    let s35 = game_startup_status(&model, start + std::time::Duration::from_secs(35)).unwrap();
+    assert!(s35.contains("Starting The Lab in Wine (30 s)"), "{s35}");
+
+    // Past ANSWER_TIME: keeps a calm shader-compile hint and Stop instructions
+    let s95 = game_startup_status(&model, start + std::time::Duration::from_secs(95)).unwrap();
+    assert!(s95.contains("Still starting The Lab (1 min 30 s)") && s95.contains("Press Stop"), "{s95}");
+
+    // Play page and vr_menu carry the startup status when no explicit notice is active
+    let built = pages(&Settings::default(), &model);
+    assert!(page(&built, PLAY).items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("The Lab"))));
+    let menu: Value = serde_json::from_str(&vr_menu(&Settings::default(), &model)).unwrap();
+    assert!(menu["notice"].as_str().is_some_and(|n| n.contains("The Lab")), "{menu}");
+
+    // Connected without headset prompts connecting headset
+    model.apply_status_for_test(&serde_json::json!({"type": "game", "connected": true, "name": "The Lab", "program": program}));
+    let no_hmd = game_startup_status(&model, Instant::now()).unwrap();
+    assert!(no_hmd.contains("Connect the headset"), "{no_hmd}");
+
+    // Connected with headset waits for the first rendered frame
+    model.apply_status_for_test(&serde_json::json!({"type": "headset", "connected": true, "eye": [1248, 1306], "fps": 120.0}));
+    model.game_connected_at = Some(start);
+    let waiting = game_startup_status(&model, start + std::time::Duration::from_secs(60)).unwrap();
+    assert!(waiting.contains("The Lab connected (1 min)") && waiting.contains("first frame"), "{waiting}");
+
+    // Zero game frames keeps status; first non-zero game_frames clears it
+    model.apply_status_for_test(&serde_json::json!({"type": "stats", "fps": 120.0, "game_frames": 0}));
+    assert!(game_startup_status(&model, start + std::time::Duration::from_secs(65)).is_some());
+    model.apply_status_for_test(&serde_json::json!({"type": "stats", "fps": 120.0, "game_frames": 12}));
+    assert_eq!(game_startup_status(&model, start + std::time::Duration::from_secs(70)), None);
+
+    // Explicit error/black-eye notice wins over startup status in vr_menu
+    model.apply_status_for_test(&serde_json::json!({"type": "game", "connected": false}));
+    model.pending = Some(pending::Pending::new(pending::Request::Play(program), &model, Instant::now()));
+    model.note_message("Wine exited with 1".into());
+    let menu: Value = serde_json::from_str(&vr_menu(&Settings::default(), &model)).unwrap();
+    assert_eq!(menu["notice"].as_str(), Some("Wine exited with 1"));
+}
+
+#[test]
 fn a_game_s_graphics_choice_adds_its_engine_s_argument_and_says_where_it_comes_from() {
     let unity = launch::Engine { small_window: None, ..launch::UNITY };
     let games = [Game { engine: Some(unity), ..lab() }, added()];

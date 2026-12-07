@@ -800,6 +800,9 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
     let library = model.with(|m| m.rosetta && m.steam == SteamState::Ready && !m.game_support_outdated) && !running;
     Card(move || {
         PageItems(steam_page.clone(), settings, model);
+        if let Some(status) = model.with(|m| pages::game_startup_status(m, Instant::now())) {
+            Text(status, Modifier::empty(), colored(230, 195, 110));
+        }
         if library {
             SteamGames(settings, model);
         }
@@ -846,11 +849,15 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
                 LaunchOptions(settings, model, program);
             }
         }
-        match model.with(|m| m.game.clone()) {
-            Some(name) => {
+        let startup = model.with(|m| pages::game_startup_status(m, Instant::now()));
+        match (model.with(|m| m.game.clone()), startup) {
+            (Some(name), None) => {
                 Text(format!("A game is connected ({name})."), Modifier::empty(), colored(110, 200, 140));
             }
-            None => {
+            (_, Some(status)) => {
+                Text(status, Modifier::empty(), colored(230, 195, 110));
+            }
+            (None, None) => {
                 Text("No game connected.".to_string(), Modifier::empty(), dim_style());
             }
         }

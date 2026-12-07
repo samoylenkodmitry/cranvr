@@ -292,6 +292,9 @@ fn chosen_program(settings: &mut Settings, model: &mut Model, chosen: backend::C
             let program = steam::mac_to_windows(&path);
             ensure_host_for_program(settings, model, Some(&program));
             let result = steam::run_program(&path);
+            if result.is_ok() {
+                model.pending = Some(Pending::new(crate::pending::Request::Play(program), model, Instant::now()));
+            }
             settings.game = path.display().to_string();
             settings.save();
             model.message = result.err();
