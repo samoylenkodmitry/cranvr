@@ -53,6 +53,9 @@ const CUTOUT_NOTE_TIME: Duration = Duration::from_secs(3);
 const CUTOUT_NOTE_POLL: Duration = Duration::from_millis(150);
 /// Brief grace period keeping the hover close button visible while moving the ray from the cutout
 /// image onto the close button.
+/// Dwell before spawning the hover-only close layer so fast controller swings through a pinned
+/// cutout during a game do not allocate and destroy an OpenXR swapchain on each pass.
+const CLOSE_HOVER_SHOW_DELAY: Duration = Duration::from_millis(250);
 const CLOSE_HOVER_GRACE: Duration = Duration::from_millis(250);
 /// How long the toolbar reminds the user to drag a larger shape after an accidental tiny click.
 const TOO_SMALL_HINT_TIME: Duration = Duration::from_secs(2);
@@ -550,7 +553,12 @@ pub fn CutoutPiecePanel(piece_id: u32, style: PanelStyle) {
             close_hovered.set(false);
             close_visible.set(false);
         } else if hovering_any {
-            close_visible.set(true);
+            if !close_visible.get_non_reactive() {
+                delay(CLOSE_HOVER_SHOW_DELAY).await;
+                if (hovered_local.get_non_reactive() || close_hovered.get_non_reactive()) && !carrying.get_non_reactive() {
+                    close_visible.set(true);
+                }
+            }
         } else {
             delay(CLOSE_HOVER_GRACE).await;
             if !(hovered_local.get_non_reactive() || close_hovered.get_non_reactive()) || carrying.get_non_reactive() {

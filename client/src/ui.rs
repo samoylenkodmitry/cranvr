@@ -486,8 +486,9 @@ fn run_fire(
 }
 
 /// What fills the view behind the panels. While no game runs and the user kept the Room setting at
-/// Passthrough, the room shows and the streamed scene stays out of the composition. The host still
-/// sends its scene then and the decoder drops the pictures that nobody takes. While a game runs, or
+/// Passthrough, the room shows and the streamed scene stays out of the composition. Once the host
+/// sees no frame reports for two seconds it throttles the unseen scene to 2 Hz probes at floor
+/// bitrate, freeing the Mac encoder and the headset decoder for Mac display panels. While a game runs, or
 /// with the Room setting at Scene, the streamed scene shows the host's picture and the app asks for
 /// no passthrough. A headset that cannot show the room keeps the scene, because the app's own
 /// background is black.

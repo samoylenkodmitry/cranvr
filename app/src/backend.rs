@@ -1130,22 +1130,37 @@ pub fn send_headset_request(request: &cranvr_common::menu::Request) {
     }
 }
 
-/// Tells the running host the state of the recording of what the headset shows, which it passes to
-/// the headset (`HostMsg::Recording`, see recorder.rs).
-pub fn tell_host_recording(state: &Value) {
+static LAST_RECORDING_SENT: Mutex<Option<String>> = Mutex::new(None);
+static LAST_SCREENSHOT_SENT: Mutex<Option<String>> = Mutex::new(None);
+
+fn clear_last_capture_lines() {
+    *LAST_RECORDING_SENT.lock().unwrap() = None;
+    *LAST_SCREENSHOT_SENT.lock().unwrap() = None;
+}
+
+fn write_deduped_host_line(cache: &Mutex<Option<String>>, line: String) {
+    let mut last = cache.lock().unwrap();
+    if last.as_deref() == Some(line.as_str()) {
+        return;
+    }
     let mut input = HOST_INPUT.lock().unwrap();
     if let Some(input) = input.as_mut() {
-        input.write_all(format!("recording {state}\n").as_bytes()).and_then(|()| input.flush()).ok();
+        if input.write_all(line.as_bytes()).and_then(|()| input.flush()).is_ok() {
+            *last = Some(line);
+        }
     }
 }
 
+/// Tells the running host the state of the recording of what the headset shows, which it passes to
+/// the headset (`HostMsg::Recording`, see recorder.rs). Skips duplicate consecutive payloads.
+pub fn tell_host_recording(state: &Value) {
+    write_deduped_host_line(&LAST_RECORDING_SENT, format!("recording {state}\n"));
+}
+
 /// Tells the running host the state of the headset screenshoter, which it passes to the headset
-/// (`HostMsg::Screenshot`, see recorder.rs).
+/// (`HostMsg::Screenshot`, see recorder.rs). Skips duplicate consecutive payloads.
 pub fn tell_host_screenshot(state: &Value) {
-    let mut input = HOST_INPUT.lock().unwrap();
-    if let Some(input) = input.as_mut() {
-        input.write_all(format!("screenshot {state}\n").as_bytes()).and_then(|()| input.flush()).ok();
-    }
+    write_deduped_host_line(&LAST_SCREENSHOT_SENT, format!("screenshot {state}\n"));
 }
 
 /// Sends a non-ADB headset capture or media-sync command to the host (`HostMsg::ClientCapture`).
@@ -1445,6 +1460,7 @@ pub fn vr_menu(settings: &Settings, model: &Model) -> String {
 
 pub fn stop_host() {
     HOST_INPUT.lock().unwrap().take();
+    clear_last_capture_lines();
     ACTIVE_HOST_FPS.store(0, Ordering::Release);
     HOST_FPS_OVERRIDE.store(0, Ordering::Release);
     if let Some(mut child) = HOST.lock().unwrap().take() {

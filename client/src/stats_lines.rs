@@ -50,7 +50,12 @@ pub fn counter_lines(
         return lines;
     };
     let stats = &snap.stats;
-    lines.push(("Frames", frames_text(stats, stream.refresh_hz, device), fps_level(stats.decoded_fps, stream.refresh_hz)));
+    let level = if device == Device::Headset && stats.shown_fps == 0.0 && stats.decoded_fps > 0.0 {
+        Level::Normal
+    } else {
+        fps_level(stats.decoded_fps, stream.refresh_hz)
+    };
+    lines.push(("Frames", frames_text(stats, stream.refresh_hz, device), level));
     let (decoder, decoder_level) = decoder_text(stats);
     lines.push(("Decoder", decoder, decoder_level));
     lines.push(("Loss", loss_text(stats), if stats.units_lost > 0 { Level::Bad } else { Level::Normal }));

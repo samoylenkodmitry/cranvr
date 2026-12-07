@@ -146,21 +146,33 @@ pub fn idle_for(now_ms: u64) -> Option<std::time::Duration> {
     }
 }
 
-/// Whether the left hand's and the right hand's pointers are over a panel of the app. A pointer that
-/// names no hand counts for both.
+/// Passive screenshot cutout bitmaps (`CUTOUT_PIECE..CUTOUT_PIECE+8`): read-only images whose
+/// only interactive targets are their `X` close button (`CUTOUT_CLOSE`) and move/resize handles
+/// (`XrFrame::handle`). Excluded from `hands()` so sweeping a controller through a pinned cutout
+/// during a game does not flash controller models or hold back game inputs.
+const PASSIVE_BITS: u64 = 0xFF << CUTOUT_PIECE;
+
+/// Whether the left hand's and the right hand's pointers are over an interactive panel of the app.
+/// A pointer that names no hand counts for both.
 pub fn hands() -> [bool; 2] {
-    let (left, right, other) = (HOVERED[0].load(Ordering::Relaxed), HOVERED[1].load(Ordering::Relaxed), HOVERED[2].load(Ordering::Relaxed));
+    let mask = !PASSIVE_BITS;
+    let (left, right, other) = (
+        HOVERED[0].load(Ordering::Relaxed) & mask,
+        HOVERED[1].load(Ordering::Relaxed) & mask,
+        HOVERED[2].load(Ordering::Relaxed) & mask,
+    );
     [left | other != 0, right | other != 0]
 }
 
 /// The bits of the hand menu and of its balls
 const MENU_BITS: u64 = 1 << MENU | 1 << STRIP | 1 << PALM;
 
-/// Whether the left hand's and the right hand's pointers are over a panel of the app other than the
-/// hand menu and its ball. A pointer that names no hand counts for both.
+/// Whether the left hand's and the right hand's pointers are over an interactive panel of the app
+/// other than the hand menu and its ball. A pointer that names no hand counts for both.
 pub fn hands_off_menu() -> [bool; 2] {
-    let other = HOVERED[2].load(Ordering::Relaxed) & !MENU_BITS;
-    [0, 1].map(|slot| (HOVERED[slot].load(Ordering::Relaxed) & !MENU_BITS) | other != 0)
+    let mask = !(MENU_BITS | PASSIVE_BITS);
+    let other = HOVERED[2].load(Ordering::Relaxed) & mask;
+    [0, 1].map(|slot| (HOVERED[slot].load(Ordering::Relaxed) & mask) | other != 0)
 }
 
 /// Whether any pointer is over the hand menu or its ball.

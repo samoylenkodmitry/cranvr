@@ -1103,6 +1103,10 @@ fn realtime_thread() {
 /// How long the frame loop sleeps between two turns while the headset's app has no input focus. A
 /// game's frames go back to it within this time, and the stream starts again within it.
 const PAUSED_TURN: Duration = Duration::from_millis(4);
+/// Frame interval while the headset discards the eye scene (passthrough room with no game running).
+/// Keeps one probe frame every 500 ms (2 Hz) so switching back to the streamed room reports a frame
+/// and wakes full refresh rate within a second without starving the 4K desktop VideoToolbox encoder.
+const UNSEEN_SCENE_INTERVAL: Duration = Duration::from_millis(500);
 /// A game that sent no frame for this long no longer counts as running at the headset's rate: the stats
 /// leave its slow windows out. The headset still shows the game's last picture (see `GAME_STALL`).
 const GAME_IDLE: Duration = Duration::from_millis(500);
@@ -1555,6 +1559,7 @@ fn frame_loop(
     let mut slow_windows = 0u32;
     // Whether the app on the headset had no input focus in the last turn
     let mut was_paused = false;
+    let mut last_frame_sent = Instant::now() - UNSEEN_SCENE_INTERVAL;
     let sizes = game_sizes::Sizes::new(link.control_dir());
     // frames not encoded: no new tracking sample, no free buffer, encoder still busy, game frames
     // replaced by a newer one, game frames with an unknown swapchain image
@@ -1573,7 +1578,11 @@ fn frame_loop(
         // A plan holds while its start lies ahead: a pose that arrives meanwhile wakes the loop,
         // and the loop goes on waiting for the same start. A plan whose start passed without a
         // frame is made again.
-        let planned = if game.holds_picture() {
+        let unseen_throttle = control.is_unseen()
+            && !game.connected
+            && !game.holds_picture()
+            && test_bitrate::fixed_mbps().is_none();
+        let planned = if game.holds_picture() || unseen_throttle {
             pending_plan = None;
             None
         } else {
@@ -1592,6 +1601,8 @@ fn frame_loop(
         let planned_at = Instant::now();
         let wait = if game.holds_picture() {
             GAME_IDLE
+        } else if unseen_throttle {
+            UNSEEN_SCENE_INTERVAL.saturating_sub(last_frame_sent.elapsed()).min(GAME_IDLE)
         } else if let Some(plan) = &planned {
             plan.start_in.saturating_sub(START_SPIN)
         } else {
@@ -1876,6 +1887,30 @@ fn frame_loop(
             }
             // Nothing is due until the focus returns: the loop turns slowly
             thread::sleep(PAUSED_TURN);
+            continue;
+        }
+        // Wake the bitrate controller immediately when a game starts while the headset was in passthrough.
+        if (game.connected || game_frame.is_some()) && test_bitrate::fixed_mbps().is_none() {
+            if let Some(bitrate::Change::Seen { from, to }) = control.wake_if_unseen() {
+                info!("Eye stream bitrate: {} -> {} Mbps (game active)", from / 1_000_000, to / 1_000_000);
+                if to != bitrate {
+                    bitrate = to;
+                    new_bitrate = Some(to);
+                }
+            }
+        }
+        // Skip invisible eye renders and encodes between 2 Hz probes while in passthrough with no game.
+        if control.is_unseen()
+            && !game.connected
+            && game_frame.is_none()
+            && !game.holds_picture()
+            && !shared.force_idr.load(Ordering::Relaxed)
+            && test_bitrate::fixed_mbps().is_none()
+            && last_frame_sent.elapsed() < UNSEEN_SCENE_INTERVAL
+        {
+            if let Some(c) = &capture {
+                c.set_running(false);
+            }
             continue;
         }
         if sample == 0 || (sample == last_sample && !repeat) {
@@ -2264,6 +2299,7 @@ fn frame_loop(
         headset.frame_submitted(sample_id);
         count += 1;
         tick_sent += 1;
+        last_frame_sent = Instant::now();
         game_count += game_frame.is_some() as u32;
 
         if since.elapsed() >= Duration::from_secs(5) {
@@ -2338,8 +2374,9 @@ fn frame_loop(
                 "audio_s": audio_s,
                 "latency": latency,
             }));
+            let idle_note = if control.is_unseen() && !game.connected { ", unseen idle" } else { "" };
             info!(
-                "{:.1} fps ({game_count} game frames), render {:.2} ms (GPU {:.2} ms), encode {:.2} ms (p95 {encode_p95_ms:.2} ms), {sent_mbps:.1} Mbps of {} Mbps target ({mbps} set), skipped: {no_sample} no new pose, {paused_frames} loop turns while the headset's app had no focus, {no_buffer} no buffer, {busy} encoder busy, {dropped} game frames replaced, {missing} unknown images; send queue: up to {send_most} frames waited, {send_dropped} dropped; desktop layer {layer_fps:.1} fps; poses {poses}",
+                "{:.1} fps ({game_count} game frames{idle_note}), render {:.2} ms (GPU {:.2} ms), encode {:.2} ms (p95 {encode_p95_ms:.2} ms), {sent_mbps:.1} Mbps of {} Mbps target ({mbps} set), skipped: {no_sample} no new pose, {paused_frames} loop turns while the headset's app had no focus, {no_buffer} no buffer, {busy} encoder busy, {dropped} game frames replaced, {missing} unknown images; send queue: up to {send_most} frames waited, {send_dropped} dropped; desktop layer {layer_fps:.1} fps; poses {poses}",
                 count as f64 / secs,
                 gpu_ms / n,
                 gpu_exec_ms / n,

@@ -212,9 +212,31 @@ impl Control {
         self.target
     }
 
+    /// True once the headset went `SILENT_TICKS` consecutive seconds without reporting shown eye
+    /// frames (for example while displaying its passthrough room with no game running).
+    pub fn is_unseen(&self) -> bool {
+        self.silent >= SILENT_TICKS
+    }
+
+    /// Leaves the unseen state immediately when a game starts or becomes visible so the first
+    /// active frame encodes at the link's starting bitrate without waiting for the next tick.
+    pub fn wake_if_unseen(&mut self) -> Option<Change> {
+        if !self.is_unseen() {
+            return None;
+        }
+        let from = self.target;
+        *self = Self::new(self.ceiling, self.start, self.fps);
+        Some(Change::Seen { from, to: self.target })
+    }
+
     /// One second passed with these reports, or none. Returns the change of the target, if any.
     pub fn tick(&mut self, second: Option<Second>) -> Option<Change> {
         self.probe_in = self.probe_in.saturating_sub(1);
+        // While unseen the host throttles the invisible eye scene to a slow probe (`sent < min_frames`).
+        // A single shown frame from those probes means the headset mounted the stream again.
+        if self.is_unseen() && second.is_some_and(|s| s.frames > 0 && s.sent > 0 && s.sent < self.min_frames) {
+            return self.wake_if_unseen();
+        }
         // A second whose frames the queue before the send dropped, so that few reached the link, tells of a full
         // link. Its few reports are no sign of a headset that shows no stream (#157): such a second counted as one
         // before, and two of them dropped the target to the floor and then started the control again at its start.
@@ -227,10 +249,8 @@ impl Control {
                 _ => None,
             };
         };
-        if self.silent >= SILENT_TICKS {
-            let from = self.target;
-            *self = Self::new(self.ceiling, self.start, self.fps);
-            return Some(Change::Seen { from, to: self.target });
+        if let Some(change) = self.wake_if_unseen() {
+            return Some(change);
         }
         self.silent = 0;
         if self.hold > 0 {

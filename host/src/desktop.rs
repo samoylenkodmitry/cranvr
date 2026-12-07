@@ -259,12 +259,20 @@ impl Capture {
         let done = block2::RcBlock::new(move |error: *mut objc2_foundation::NSError| {
             // The first few failures go to the log: the retries come every few milliseconds
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            *failed_at.lock().unwrap() = (!error.is_null()).then(std::time::Instant::now);
             if !error.is_null() {
+                if !run && screen_capture::is_already_stopped(error) {
+                    // Stream was already torn down by macOS (for example when removing a virtual display).
+                    *failed_at.lock().unwrap() = None;
+                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                *failed_at.lock().unwrap() = Some(std::time::Instant::now());
                 running.store(!run, std::sync::atomic::Ordering::Relaxed);
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                     warn!("Desktop: the capture did not {}: {}", if run { "start" } else { "stop" }, screen_capture::describe(error));
                 }
+            } else {
+                *failed_at.lock().unwrap() = None;
             }
         });
         unsafe {
