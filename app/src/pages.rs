@@ -861,6 +861,9 @@ fn play_page(settings: &Settings, model: &Model) -> Page {
         items.push(Item::Buttons(Buttons { title: words.into(), buttons, ..Default::default() }));
     }
     items.push(Item::Heading { text: "Games".into() });
+    if let Some(status) = game_startup_status(model, Instant::now()) {
+        items.push(Item::Text { text: status, tone: Tone::Normal });
+    }
     if model.games.is_empty() {
         items.push(Item::Text { text: "No games installed in cranvr's Steam".into(), tone: Tone::Muted });
     }
@@ -991,6 +994,85 @@ fn steam_page(model: &Model) -> Page {
         items.push(Item::Buttons(Buttons { buttons, hint: hint.into(), ..Default::default() }));
     }
     Page { id: STEAM.into(), title: "Steam and game support".into(), short: "Steam".into(), listed: true, items }
+}
+
+/// Human-readable startup and shader-compilation progress while a game launches or waits for its
+/// first rendered frame. Returns `None` when idle or after the first game frame arrives.
+///
+/// Elapsed time is rounded down to 15-second steps so `vr-menu.json` updates rarely.
+pub fn game_startup_status(model: &Model, now: Instant) -> Option<String> {
+    if let Some(program) = model.game_program.as_deref() {
+        if model.game_drew_frame {
+            return None;
+        }
+        let name = model
+            .game
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| program_display_name(model, program));
+        if model.headset.is_none() {
+            return Some(format!("{name} connected to VR. Connect the headset to show frames."));
+        }
+        let suffix = model
+            .game_connected_at
+            .and_then(|at| elapsed_bucket(now.saturating_duration_since(at)))
+            .map(|text| format!(" ({text})"))
+            .unwrap_or_default();
+        return Some(format!(
+            "{name} connected{suffix}. Waiting for the first frame. First launch can take a few minutes to compile shaders."
+        ));
+    }
+    let pending = model.pending.as_ref()?;
+    let pending::Request::Play(program) = &pending.request else {
+        return None;
+    };
+    let progress = pending.progress(model, now);
+    if progress == pending::Progress::Done {
+        return None;
+    }
+    let name = program_display_name(model, program);
+    let suffix = elapsed_bucket(now.saturating_duration_since(pending.since()))
+        .map(|text| format!(" ({text})"))
+        .unwrap_or_default();
+    if progress == pending::Progress::NoAnswer {
+        return Some(format!(
+            "Still starting {name}{suffix}. Heavy games compile shaders before opening VR. Press Stop to cancel."
+        ));
+    }
+    if !model.steam_running {
+        Some(format!(
+            "Starting Steam and Wine for {name}{suffix}. First launch can take a few minutes to compile shaders."
+        ))
+    } else {
+        Some(format!(
+            "Starting {name} in Wine{suffix}. First launch can take a few minutes to compile shaders."
+        ))
+    }
+}
+
+fn program_display_name(model: &Model, program: &str) -> String {
+    model
+        .games
+        .iter()
+        .find(|game| steam::program(game).as_deref().is_some_and(|path| pending::same_program(path, program)))
+        .map(|game| game.name.clone())
+        .unwrap_or_else(|| program.rsplit(['\\', '/']).next().unwrap_or(program).to_string())
+}
+
+fn elapsed_bucket(elapsed: std::time::Duration) -> Option<String> {
+    let secs = elapsed.as_secs();
+    if secs < 15 {
+        return None;
+    }
+    let bucket = (secs / 15) * 15;
+    let minutes = bucket / 60;
+    let rem = bucket % 60;
+    Some(match (minutes, rem) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    })
 }
 
 /// Whether the game of `program` runs: the host names its program.

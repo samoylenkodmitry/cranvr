@@ -40,6 +40,11 @@ impl Pending {
         Self { request, since: now, message: model.message.clone(), message_seq: model.message_seq }
     }
 
+    /// When the user pressed the button that started this pending request.
+    pub fn since(&self) -> Instant {
+        self.since
+    }
+
     /// Where the request stands in `model` at `now`.
     pub fn progress(&self, model: &Model, now: Instant) -> Progress {
         if model.message_seq != self.message_seq || (model.message.is_some() && model.message != self.message) {
