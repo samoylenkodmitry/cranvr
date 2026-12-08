@@ -8,7 +8,11 @@ use std::{
     collections::VecDeque,
     ffi::c_void,
     ptr,
-    sync::{mpsc::Sender, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Sender,
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -316,24 +320,113 @@ pub struct EncoderConfig {
 /// The key frame interval of the eye stream
 pub const KEY_EVERY: Duration = Duration::from_secs(10);
 
-/// Hard limits on the data that the encoder sends without strict rate control: for each window,
-/// the share of the average bitrate and the window's length in seconds.
+/// Hard limit share on the data that the encoder sends without strict rate control.
 /// VideoToolbox keeps ~30% safety headroom below `DataRateLimits`. A 1.35 share reaches ~93% of
 /// `AverageBitRate` on steady 120 Hz video while keeping down-shifts below the new target.
-const RATE_WINDOWS: [(f64, f64); 1] = [(1.35, 1.0)];
+const STEADY_RATE_SHARE: f64 = 1.35;
+const STEADY_RATE_WINDOW_S: f64 = 1.0;
+const CLAMP_WINDOW_MIN_S: f64 = 0.025;
+const CLAMP_WINDOW_MAX_S: f64 = 0.10;
+const CLAMP_WINDOW_PERIODS: f64 = 3.0;
+const QUIET_FRAMES_TO_CLAMP: u32 = 8;
+const ACTIVE_FRAMES_TO_RELEASE: u32 = 12;
+
+fn clamp_window_s(fps: f32) -> f64 {
+    (CLAMP_WINDOW_PERIODS / f64::from(fps.max(1.0))).clamp(CLAMP_WINDOW_MIN_S, CLAMP_WINDOW_MAX_S)
+}
+
+/// Tightens `DataRateLimits` from 1.0 s to 3 display periods while a real-time stream sits in a
+/// dark or static fade (< 25% of nominal frame bytes), preventing VideoToolbox from spending the
+/// entire unspent 1-second token bucket in a multi-frame burst when bright frames return.
+struct BurstGuard {
+    fps: f64,
+    quiet_run: u32,
+    active_run: u32,
+    clamped: bool,
+    recovering: bool,
+}
+
+impl BurstGuard {
+    fn new(fps: f32) -> Self {
+        Self {
+            fps: f64::from(fps.max(1.0)),
+            quiet_run: 0,
+            active_run: 0,
+            clamped: false,
+            recovering: false,
+        }
+    }
+
+    fn observe(&mut self, frame_bytes: usize, bitrate_bps: u64) -> bool {
+        let nominal = (bitrate_bps as f64 / 8.0 / self.fps) as u64;
+        if nominal == 0 {
+            return self.clamped;
+        }
+        let bytes = frame_bytes as u64;
+        let is_quiet = bytes.saturating_mul(4) < nominal;
+        let is_active = bytes.saturating_mul(20) >= nominal.saturating_mul(7);
+        if !self.clamped {
+            if is_quiet {
+                self.quiet_run += 1;
+                if self.quiet_run >= QUIET_FRAMES_TO_CLAMP {
+                    self.clamped = true;
+                    self.recovering = false;
+                    self.active_run = 0;
+                }
+            } else {
+                self.quiet_run = 0;
+            }
+        } else {
+            if is_active {
+                self.recovering = true;
+                self.quiet_run = 0;
+            } else if is_quiet {
+                self.quiet_run += 1;
+                if self.quiet_run >= QUIET_FRAMES_TO_CLAMP {
+                    self.recovering = false;
+                    self.active_run = 0;
+                }
+            } else {
+                self.quiet_run = 0;
+            }
+            if self.recovering {
+                self.active_run += 1;
+                if self.active_run >= ACTIVE_FRAMES_TO_RELEASE {
+                    self.clamped = false;
+                    self.recovering = false;
+                    self.quiet_run = 0;
+                    self.active_run = 0;
+                }
+            }
+        }
+        self.clamped
+    }
+}
+
+struct OutputState {
+    submitted: VecDeque<(u64, Instant, bool)>,
+    burst_guard: Option<BurstGuard>,
+}
 
 /// What the output callback needs: where frames go, and when each frame went in.
 struct Output {
     deliver: Box<dyn Fn(EncodedFrame) + Send + Sync>,
-    submitted: Mutex<VecDeque<(u64, Instant, bool)>>,
+    state: Mutex<OutputState>,
+    bitrate_bps: AtomicU64,
+    want_clamped: AtomicBool,
 }
 
 impl Output {
-    // The frame's submit time and whether an LTR refresh was requested for it
-    fn take_submitted(&self, timestamp_ns: u64) -> Option<(Instant, bool)> {
-        let mut submitted = self.submitted.lock().unwrap();
-        let index = submitted.iter().position(|(t, _, _)| *t == timestamp_ns)?;
-        submitted.remove(index).map(|(_, at, ltr_refresh)| (at, ltr_refresh))
+    // The frame's submit time and whether an LTR refresh was requested for it, optionally updating
+    // the fade burst guard in the same lock acquisition.
+    fn take_submitted(&self, timestamp_ns: u64, emitted_bytes: Option<usize>) -> Option<(Instant, bool)> {
+        let mut state = self.state.lock().unwrap();
+        if let (Some(bytes), Some(guard)) = (emitted_bytes, state.burst_guard.as_mut()) {
+            let clamped = guard.observe(bytes, self.bitrate_bps.load(Ordering::Relaxed));
+            self.want_clamped.store(clamped, Ordering::Relaxed);
+        }
+        let index = state.submitted.iter().position(|(t, _, _)| *t == timestamp_ns)?;
+        state.submitted.remove(index).map(|(_, at, ltr_refresh)| (at, ltr_refresh))
     }
 }
 
@@ -344,6 +437,8 @@ pub struct Encoder {
     strict_rate: bool,
     ltr_enabled: bool,
     chroma_location: ChromaLocation,
+    burst_clamp_window_s: Option<f64>,
+    applied_clamped: AtomicBool,
 }
 
 unsafe impl Send for Encoder {}
@@ -373,7 +468,16 @@ impl Encoder {
 
     fn create(config: &EncoderConfig, want_ltr: bool, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
         unsafe {
-            let output = Box::into_raw(Box::new(Output { deliver: Box::new(deliver), submitted: Mutex::new(VecDeque::new()) }));
+            let guard_enabled = config.real_time && !config.strict_rate && config.max_qp.is_none();
+            let output = Box::into_raw(Box::new(Output {
+                deliver: Box::new(deliver),
+                state: Mutex::new(OutputState {
+                    submitted: VecDeque::new(),
+                    burst_guard: guard_enabled.then(|| BurstGuard::new(config.fps)),
+                }),
+                bitrate_bps: AtomicU64::new(config.bitrate_bps),
+                want_clamped: AtomicBool::new(false),
+            }));
             let format = config.bit_depth.pixel_format(config.full_range);
             let format_num = number_i64(format as i64);
             let width_num = number_i64(config.width as i64);
@@ -420,6 +524,8 @@ impl Encoder {
                 strict_rate: config.strict_rate,
                 ltr_enabled: false,
                 chroma_location: config.chroma_location,
+                burst_clamp_window_s: guard_enabled.then(|| clamp_window_s(config.fps)),
+                applied_clamped: AtomicBool::new(false),
             };
             encoder.set(kVTCompressionPropertyKey_RealTime, if config.real_time { kCFBooleanTrue } else { kCFBooleanFalse })?;
             encoder.set(kVTCompressionPropertyKey_ProfileLevel, config.bit_depth.profile_level())?;
@@ -483,6 +589,7 @@ impl Encoder {
 
     pub fn set_bitrate(&self, bitrate_bps: u64) {
         unsafe {
+            (*self.output).bitrate_bps.store(bitrate_bps, Ordering::Relaxed);
             let n = number_i64(bitrate_bps as i64);
             VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AverageBitRate, n);
             CFRelease(n);
@@ -490,26 +597,32 @@ impl Encoder {
             // encoder sent 12 to 16 Mbps. A hard limit per window makes it follow the target,
             // which the host can lower when the network falls behind.
             if !self.strict_rate {
-                let limits: Vec<CFNumberRef> = RATE_WINDOWS
-                    .iter()
-                    .flat_map(|&(share, seconds)| {
-                        let bytes = bitrate_bps as f64 / 8.0 * seconds * share;
-                        [number_i64(bytes as i64), number_f64(seconds)]
-                    })
-                    .collect();
-                let array = CFArrayCreate(
-                    kCFAllocatorDefault,
-                    limits.as_ptr(),
-                    limits.len() as CFIndex,
-                    &kCFTypeArrayCallBacks,
-                );
-                VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, array);
-                CFRelease(array);
-                for number in limits {
-                    CFRelease(number);
-                }
+                let clamped = self.burst_clamp_window_s.is_some() && (*self.output).want_clamped.load(Ordering::Relaxed);
+                self.apply_rate_limits(bitrate_bps, clamped);
             }
         }
+    }
+
+    unsafe fn apply_rate_limits(&self, bitrate_bps: u64, clamped: bool) {
+        let seconds = if clamped {
+            self.burst_clamp_window_s.unwrap_or(STEADY_RATE_WINDOW_S)
+        } else {
+            STEADY_RATE_WINDOW_S
+        };
+        let bytes = ((bitrate_bps as f64 / 8.0 * seconds * STEADY_RATE_SHARE) as i64).max(1);
+        let limits = [number_i64(bytes), number_f64(seconds)];
+        let array = CFArrayCreate(
+            kCFAllocatorDefault,
+            limits.as_ptr(),
+            limits.len() as CFIndex,
+            &kCFTypeArrayCallBacks,
+        );
+        VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, array);
+        CFRelease(array);
+        for number in limits {
+            CFRelease(number);
+        }
+        self.applied_clamped.store(clamped, Ordering::Relaxed);
     }
 
     /// A free buffer from the encoder's pool (IOSurface backed, usable by Metal).
@@ -536,7 +649,7 @@ impl Encoder {
 
     /// Frames handed to the encoder whose output has not come yet.
     pub fn in_flight(&self) -> usize {
-        unsafe { (*self.output).submitted.lock().unwrap().len() }
+        unsafe { (*self.output).state.lock().unwrap().submitted.len() }
     }
 
     /// Queues one frame. `presentation` places the frame on the encoder's time line and must grow from
@@ -550,8 +663,15 @@ impl Encoder {
     /// Queues one frame with explicit keyframe and LTR refresh / acknowledgement options.
     pub fn encode_with(&self, buffer: &PixelBuffer, presentation: Duration, timestamp_ns: u64, options: EncodeOptions<'_>) -> Result<(), String> {
         unsafe {
+            if self.burst_clamp_window_s.is_some() {
+                let want = (*self.output).want_clamped.load(Ordering::Relaxed);
+                if want != self.applied_clamped.load(Ordering::Relaxed) {
+                    let bps = (*self.output).bitrate_bps.load(Ordering::Relaxed);
+                    self.apply_rate_limits(bps, want);
+                }
+            }
             let ltr_refresh = self.ltr_enabled && options.force_ltr_refresh && !options.force_idr;
-            (*self.output).submitted.lock().unwrap().push_back((timestamp_ns, Instant::now(), ltr_refresh));
+            (*self.output).state.lock().unwrap().submitted.push_back((timestamp_ns, Instant::now(), ltr_refresh));
             let mut pairs: [(CFStringRef, CFTypeRef); 3] = [(ptr::null(), ptr::null()); 3];
             let mut pair_len = 0usize;
             let mut ack_array: CFTypeRef = ptr::null();
@@ -616,7 +736,7 @@ impl Encoder {
             match status {
                 0 => Ok(()),
                 _ => {
-                    (*self.output).take_submitted(timestamp_ns);
+                    (*self.output).take_submitted(timestamp_ns, None);
                     Err(format!("VTCompressionSessionEncodeFrame failed: {status}"))
                 }
             }
@@ -644,16 +764,19 @@ extern "C" fn output_callback(
 ) {
     let output = unsafe { &*(output_refcon as *const Output) };
     let timestamp_ns = source_frame_refcon as u64;
-    // A dropped frame also leaves the frames in flight
-    let submitted = output.take_submitted(timestamp_ns);
+    let done = Instant::now();
     if status != 0 || sample.is_null() || info_flags & kVTEncodeInfo_FrameDropped != 0 {
+        output.take_submitted(timestamp_ns, None);
         return;
     }
     if let Some(mut frame) = unsafe { read_sample(sample, timestamp_ns) } {
-        let (encode_time, wanted_ltr_refresh) = submitted.map_or((Duration::ZERO, false), |(at, r)| (at.elapsed(), r));
+        let submitted = output.take_submitted(timestamp_ns, Some(frame.data.len()));
+        let (encode_time, wanted_ltr_refresh) = submitted.map_or((Duration::ZERO, false), |(at, r)| (done.saturating_duration_since(at), r));
         frame.encode_time = encode_time;
         frame.is_ltr_refresh = wanted_ltr_refresh && !frame.is_idr;
         (output.deliver)(frame);
+    } else {
+        output.take_submitted(timestamp_ns, None);
     }
 }
 
