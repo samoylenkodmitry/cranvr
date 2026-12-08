@@ -1,6 +1,6 @@
 //! What the host starts with and what it agreed on with the headset.
 
-use cranvr_common::foveation::{FoveationConfig, FoveationLevel};
+use cranvr_common::{codec::StreamCodec, foveation::{FoveationConfig, FoveationLevel}};
 use cranvr_proto::wire::Codec;
 
 pub struct Options {
@@ -40,6 +40,8 @@ pub struct Options {
     pub strict_rate: bool,
     /// Encode eye frames with 10-bit HEVC (`Main10`, `xf20` or `x420`) instead of 8-bit (`Main`).
     pub ten_bit: bool,
+    /// Eye-stream codec choice (`auto`, `hevc`, or `eac`).
+    pub codec: StreamCodec,
     /// The Mac's sound plays in the headset (see game_audio.rs)
     pub game_audio: bool,
     /// Keep the ring of the headset's microphone for games (`headset/native/microphone.rs`)

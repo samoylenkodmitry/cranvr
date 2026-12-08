@@ -27,6 +27,7 @@ fn caps(name: &str) -> ClientCaps {
         screen_capture: false,
         media_sync: false,
         flip_eye_y: false,
+        link_kbps: None,
     }
 }
 
@@ -59,6 +60,7 @@ fn config(port: u16) -> Config {
         audio: false,
         microphone: None,
         tcp_media: false,
+        codec: cranvr_common::codec::StreamCodec::Hevc,
         wishes: HostWishes {
             eye_width: 2064,
             eye_width_unfoveated: 0,

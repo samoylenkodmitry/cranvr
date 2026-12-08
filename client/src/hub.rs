@@ -18,8 +18,8 @@ use crate::{
 };
 use cranpose::{CropRect, DecodedFrames, ExternalSurface};
 use cranpose_xr::{
-    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, Sharpening, StreamStats, StreamedView, StreamedViews,
-    SuperResolution,
+    CompressedFrames, FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, Sharpening, StreamStats, StreamedView,
+    StreamedViews, SuperResolution,
 };
 use cranvr_common::controls::{Action as ControlAction, Control, Controls, Hand, MenuHand, ModelsInGame};
 use cranvr_common::foveation::{Foveation, FoveationConfig};
@@ -32,7 +32,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -218,11 +218,66 @@ pub enum MediaChoice {
     Tcp,
 }
 
-/// One combined stereo decoder stream or two parallel per-eye decoder streams (`[left, right]`).
+/// Lock-free unpack timing counters for direct GPU `EAC-NV12` streams, matching `DecoderStats`.
+#[derive(Clone, Default)]
+pub struct CompressedStats {
+    inner: Arc<CompressedCounters>,
+}
+
+#[derive(Default)]
+struct CompressedCounters {
+    submitted: AtomicU64,
+    decoded: AtomicU64,
+    dropped: AtomicU64,
+    last_ns: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl PartialEq for CompressedStats {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl CompressedStats {
+    pub(crate) fn record_decoded(&self, elapsed: Duration) {
+        let ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.inner.submitted.fetch_add(1, Ordering::Relaxed);
+        self.inner.decoded.fetch_add(1, Ordering::Relaxed);
+        self.inner.last_ns.store(ns, Ordering::Relaxed);
+        self.inner.total_ns.fetch_add(ns, Ordering::Relaxed);
+        self.inner.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dropped(&self) {
+        self.inner.submitted.fetch_add(1, Ordering::Relaxed);
+        self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> cranpose::DecoderStats {
+        let decoded = self.inner.decoded.load(Ordering::Relaxed);
+        let total = self.inner.total_ns.load(Ordering::Relaxed);
+        cranpose::DecoderStats {
+            submitted: self.inner.submitted.load(Ordering::Relaxed),
+            decoded,
+            dropped: self.inner.dropped.load(Ordering::Relaxed),
+            refused: 0,
+            late: 0,
+            last_decode: Duration::from_nanos(self.inner.last_ns.load(Ordering::Relaxed)),
+            mean_decode: Duration::from_nanos(total.checked_div(decoded).unwrap_or(0)),
+            max_decode: Duration::from_nanos(self.inner.max_ns.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// One combined stereo decoder stream, two parallel per-eye decoder streams (`[left, right]`),
+/// or a direct GPU `EAC-NV12` compressed frame stream.
 #[derive(Clone, PartialEq)]
 pub enum StreamFrames {
     Combined(DecodedFrames),
     Stereo([DecodedFrames; 2]),
+    Compressed { frames: CompressedFrames, stats: CompressedStats },
 }
 
 impl StreamFrames {
@@ -242,6 +297,7 @@ impl StreamFrames {
                     max_decode: l.max_decode.max(r.max_decode),
                 }
             }
+            StreamFrames::Compressed { stats, .. } => stats.snapshot(),
         }
     }
 }

@@ -19,6 +19,7 @@ use crate::{
     usb::{Connection, Download},
 };
 use cranvr_common::{
+    codec::StreamCodec,
     foveation::FoveationLevel,
     menu::{Button, Buttons, Choice, ChoiceShape, Field, Item, Opt, Page, Request, Style, Toggle, Tone, OFF, ON},
 };
@@ -180,6 +181,29 @@ const STREAM_SETTINGS: &[Setting] = &[
         restarts: true,
         hint: |_| "Encodes eye frames in 10-bit HEVC (Main10). Removes banding in dark fog and gradients at roughly 0.2 to 0.5 ms extra encode and decode time.",
         kind: Kind::Toggle { get: |s| s.ten_bit, set: |s, on| s.ten_bit = on },
+    },
+    Setting {
+        id: "stream_codec",
+        label: "Codec",
+        restarts: true,
+        hint: |_| "Auto chooses 11-bit direct GPU EAC textures on USB 3 links (2 Gbps or faster) and HEVC elsewhere. Direct GPU skips video encoding and decoding to reduce latency.",
+        kind: Kind::Choice {
+            options: |_, _| {
+                StreamCodec::ALL
+                    .iter()
+                    .map(|codec| {
+                        let label = match codec {
+                            StreamCodec::Auto => "Auto",
+                            StreamCodec::Hevc => "HEVC",
+                            StreamCodec::Eac => "Direct GPU (USB 3)",
+                        };
+                        Opt::new(codec.name(), label)
+                    })
+                    .collect()
+            },
+            get: |s| s.stream_codec.name().to_string(),
+            set: |s, _, v| s.stream_codec = StreamCodec::parse(v).unwrap_or(s.stream_codec),
+        },
     },
     Setting {
         id: "foveation_level",

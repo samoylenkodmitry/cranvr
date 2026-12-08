@@ -73,6 +73,11 @@ impl<T> SendQueue<T> {
         }
     }
 
+    /// Number of encoded frames currently waiting to be written to the socket.
+    pub fn len(&self) -> usize {
+        self.state.lock().unwrap().frames.len()
+    }
+
     /// Adds an encoded frame. It never waits for the send.
     pub fn push(&self, frame: T, key: bool) -> Push {
         let mut state = self.state.lock().unwrap();

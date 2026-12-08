@@ -34,11 +34,12 @@ use crate::{
     session::Negotiated,
     status,
 };
-use cranvr_common::foveation::FoveationConfig;
+use cranvr_common::{codec::StreamCodec, foveation::FoveationConfig};
 use cranvr_common::inputs::*;
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
     discovery::{self, clean_name},
+    eac::MIN_USB3_KBPS,
     fec::ParityController,
     identity::{fingerprint, format_code, from_hex, to_hex, Identity, KEY_LEN},
     link::{HostLink, HostListener, HostSide, Incoming, MediaMode, Pending},
@@ -46,7 +47,7 @@ use cranvr_proto::{
     message::{
         buttons, is_panel_stream, negotiate, ClientCaptureCommand, ClientDatagram, ClientMsg,
         Focus, FrameTiming, GameScreen, HostDatagram, HostMsg, HostWishes, Input, InputHold,
-        LossReport, Ping, Pong, Recording, RejectReason, Screenshot, Tracking, Views as ProtoViews,
+        LossReport, MediaPlan, Ping, Pong, Recording, RejectReason, Screenshot, Tracking, Views as ProtoViews,
         UPDATE_HEADSET, UPDATE_MAC,
     },
     motion::extrapolate,
@@ -95,6 +96,8 @@ pub struct Config {
     pub cable: Arc<AtomicBool>,
     /// Send the media over TCP, as a USB link needs it
     pub tcp_media: bool,
+    /// User choice for eye-stream codec (`auto`, `hevc`, or `eac`).
+    pub codec: StreamCodec,
     pub wishes: HostWishes,
     /// Plan the frames of the host's own scene for the headset's display grid
     pub display_lock: bool,
@@ -136,9 +139,9 @@ struct Shared {
     session: Mutex<Option<Arc<Session>>>,
     /// Notified when the active session clears its slot in `session`
     session_ended: Condvar,
-    /// The last decoder config. A new session gets it at once, because the encoder sends it only
-    /// when it changes.
-    decoder_config: Mutex<Option<Vec<u8>>>,
+    /// The last decoder config tagged with its codec. A new session gets it at once only when
+    /// it negotiated the same codec, because the encoder sends it only when it changes.
+    decoder_config: Mutex<Option<(Codec, Vec<u8>)>>,
     /// Held while a session starts, so two clients that were allowed together cannot both get one
     starting: Mutex<()>,
     /// The threads that hold a client for the user's answer
@@ -756,7 +759,14 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
         pending.reject(RejectReason::Busy);
         return;
     }
-    let mut stream = match negotiate(&config.wishes, &pending.caps) {
+    let mut wishes = config.wishes.clone();
+    let allow_eac = match config.codec {
+        StreamCodec::Hevc => false,
+        StreamCodec::Auto => pending.caps.cable && pending.caps.link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS),
+        StreamCodec::Eac => pending.caps.cable,
+    };
+    wishes.codecs = if allow_eac { vec![Codec::Eac, Codec::Hevc] } else { vec![Codec::Hevc] };
+    let mut stream = match negotiate(&wishes, &pending.caps) {
         Ok(stream) => stream,
         Err(reason) => {
             warn!("Native protocol: no stream for {name}: {reason:?}");
@@ -764,9 +774,15 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
             return;
         }
     };
+    // Android GLES external-texture and surface-swapchain paths sample Qualcomm hardware HEVC
+    // output with limited-range BT.709 coefficients even when full-range VUI and MediaFormat keys
+    // are set, clipping 0..15 shadows and 236..255 highlights. Keep full 11-bit range for EAC.
+    stream.full_range = stream.codec == Codec::Eac && wishes.full_range;
     stream.audio = config.audio.then_some(cranvr_proto::message::AudioFormat::HOST_CAPTURE);
     let (mode, shard_len) = if config.tcp_media || pending.caps.tcp_only {
         (MediaMode::Tcp, 60_000)
+    } else if stream.codec == Codec::Eac {
+        (MediaMode::Hybrid, 60_000)
     } else {
         (MediaMode::Udp, DEFAULT_SHARD_LEN)
     };
@@ -786,7 +802,12 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
             return;
         }
     };
-    info!("Native protocol: {name} at {peer} connected, {} media, sealed", if link.duplex.has_udp() { "UDP" } else { "TCP" });
+    let media_label = match link.media {
+        MediaPlan::Udp { .. } => "UDP",
+        MediaPlan::Hybrid { .. } => "TCP+UDP hybrid",
+        MediaPlan::Tcp => "TCP",
+    };
+    info!("Native protocol: {name} at {peer} connected, {media_label} media, sealed");
     let mut session = Session::new(link, client_key, &stream, config.display_lock, cable);
     session.microphone = can_record && config.microphone.is_some();
     session.screen_capture = can_screen_capture;
@@ -832,8 +853,10 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
         media_sync: session.media_sync,
     });
     shared.emit(Event::Views(views_config(&views)));
-    if let Some(config) = shared.decoder_config.lock().unwrap().clone() {
-        session.send_decoder_config(config);
+    if let Some((codec, config)) = shared.decoder_config.lock().unwrap().clone() {
+        if codec == session.link.stream.codec {
+            session.send_decoder_config(config);
+        }
     }
     let recording = shared.recording.lock().unwrap().clone();
     session.link.duplex.send_control(&HostMsg::Recording(recording)).ok();
@@ -1610,7 +1633,7 @@ struct Session {
 impl Session {
     fn new(link: HostLink, client_key: [u8; KEY_LEN], stream: &cranvr_proto::message::StreamParams, lock_on: bool, cable: bool) -> Self {
         let period = (1e9 / stream.refresh_hz.max(1.0) as f64) as Nanos;
-        let udp = link.duplex.has_udp();
+        let udp = matches!(link.media, MediaPlan::Udp { .. });
         Self {
             link,
             client_key,
@@ -1708,7 +1731,7 @@ impl Session {
     }
 
     fn send_decoder_config(&self, config: Vec<u8>) {
-        let message = HostMsg::DecoderConfig { stream: 0, codec: Codec::Hevc, config };
+        let message = HostMsg::DecoderConfig { stream: 0, codec: self.link.stream.codec, config };
         if let Err(e) = self.link.duplex.send_control(&message) {
             warn!("Native protocol: the decoder config did not go out: {e}");
         }
@@ -2054,8 +2077,8 @@ impl Headset for Native {
     }
 
     fn set_decoder_config(&self, config: Vec<u8>) {
-        *self.shared.decoder_config.lock().unwrap() = Some(config.clone());
         if let Some(session) = self.shared.session() {
+            *self.shared.decoder_config.lock().unwrap() = Some((session.link.stream.codec, config.clone()));
             session.send_decoder_config(config);
         }
     }
@@ -2264,6 +2287,10 @@ impl Headset for Native {
     }
 
     fn media_is_udp(&self) -> Option<bool> {
+        Some(matches!(self.shared.session()?.link.media, MediaPlan::Udp { .. }))
+    }
+
+    fn datagrams_are_udp(&self) -> Option<bool> {
         Some(self.shared.session()?.link.duplex.has_udp())
     }
 

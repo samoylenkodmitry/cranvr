@@ -115,6 +115,8 @@ pub struct ClientCaps {
     pub media_sync: bool,
     /// The client prefers vertically flipped unfoveated eye frames for zero-copy direct surfaces.
     pub flip_eye_y: bool,
+    /// Reported downstream link speed of the wired USB network in kbps, when known.
+    pub link_kbps: Option<u32>,
 }
 
 /// The two eyes' field of view and their place relative to the head.
@@ -173,6 +175,8 @@ pub enum MediaPlan {
     Udp { port: u16 },
     /// The TCP connection of the control messages, without parity
     Tcp,
+    /// Bulk media over the TCP connection without parity, and low-latency datagrams over UDP.
+    Hybrid { port: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1126,9 +1130,13 @@ pub fn negotiate(wishes: &HostWishes, caps: &ClientCaps) -> Result<StreamParams,
     } else {
         wishes.eye_width
     };
-    let width = if wished == 0 { native_w } else { wished };
+    let raw_width = if wished == 0 { native_w } else { wished };
+    // EAC-NV12 places both eyes side by side; align each eye width to 8 pixels so left and right
+    // eye edges land on both 4x4 Y and 4x4 half-resolution UV block boundaries.
+    let width = if codec == Codec::Eac { (raw_width & !7).max(8) } else { raw_width };
     // Keep the client's aspect ratio. Hardware encoders want even sizes.
     let height = ((width as u64 * native_h as u64 + native_w as u64 / 2) / native_w.max(1) as u64) as u32 & !1;
+    let is_eac = codec == Codec::Eac;
     Ok(StreamParams {
         stream: 0,
         eye_size: [width, height],
@@ -1137,8 +1145,8 @@ pub fn negotiate(wishes: &HostWishes, caps: &ClientCaps) -> Result<StreamParams,
         bitrate_bps: wishes.bitrate_bps,
         foveation,
         full_range: wishes.full_range,
-        slices: wishes.slices.max(1).min(caps.decoders.max(1)).min(2),
-        flip_y: caps.flip_eye_y && foveation.is_none(),
+        slices: if is_eac { 1 } else { wishes.slices.max(1).min(caps.decoders.max(1)).min(2) },
+        flip_y: !is_eac && caps.flip_eye_y && foveation.is_none(),
         audio: None,
     })
 }

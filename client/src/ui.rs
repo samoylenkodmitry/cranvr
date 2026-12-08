@@ -37,8 +37,8 @@ use crate::tracking::FrameReader;
 use cranpose::prelude::*;
 use cranpose::text::{FontWeight, TextUnit};
 use cranpose_xr::{
-    local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, ButtonShape, DirectStereoStreamedScene,
-    DirectStreamedScene, FollowMode, FollowTarget, FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel,
+    local_controller_models, local_haptics, local_headset_properties, local_pointer_settings, local_spatial_capabilities, local_spatial_environment, ButtonShape, CompressedStreamedScene,
+    DirectStereoStreamedScene, DirectStreamedScene, FollowMode, FollowTarget, FollowingSubspace, Hand as XrHand, HologramStage, InputSource, Pose, SpatialButton, SpatialFrameEffect, SpatialHologram, SpatialPanel,
     SpatialRibbon, StereoStreamedScene, StreamedScene, SubspaceModifier, TrackedDimensions,
 };
 use cranvr_common::controls::Action as ControlAction;
@@ -848,6 +848,10 @@ fn Stream(target: MutableState<Option<StreamTarget>>) {
         Some(StreamTarget::Buffered(StreamFrames::Stereo([left, right]))) => {
             let source = StreamFrames::Stereo([left.clone(), right.clone()]);
             StereoStreamedScene(left, right, move |metadata| hub().views_of(&source, metadata, false), hub().stream_stats.clone());
+        }
+        Some(StreamTarget::Buffered(StreamFrames::Compressed { frames, stats })) => {
+            let source = StreamFrames::Compressed { frames: frames.clone(), stats };
+            CompressedStreamedScene(frames, move |metadata| hub().views_of(&source, metadata, false), hub().stream_stats.clone());
         }
         Some(StreamTarget::Direct { size, slices, frames }) => {
             DisposableEffect((size, slices), move |_| {

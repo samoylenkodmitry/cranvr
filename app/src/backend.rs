@@ -4,7 +4,7 @@ use crate::{
     launch::{GameOptions, WineOptions},
     usb::Connection,
 };
-use cranvr_common::{controls::Controls, foveation::FoveationLevel, game_sizes};
+use cranvr_common::{codec::StreamCodec, controls::Controls, foveation::FoveationLevel, game_sizes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -110,6 +110,8 @@ pub struct Settings {
     pub mbps: u32,
     /// Encode eye frames in 10-bit HEVC (`Main10`) to remove dark gradient banding.
     pub ten_bit: bool,
+    /// Eye-stream codec choice (`auto`, `hevc`, or `eac`).
+    pub stream_codec: StreamCodec,
     /// How strongly the host foveates each eye. The key is new: an old file's `foveation`, which
     /// said yes or no, gives way to the standard level.
     pub foveation_level: FoveationLevel,
@@ -186,6 +188,7 @@ impl Default for Settings {
             fps: 120,
             mbps: 100,
             ten_bit: false,
+            stream_codec: StreamCodec::default(),
             foveation_level: FoveationLevel::default(),
             desktop: true,
             desktop_fps: 30,
@@ -1301,6 +1304,7 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: O
     if settings.ten_bit {
         args.push("--ten-bit".into());
     }
+    args.extend(["--codec", settings.stream_codec.name()].map(OsString::from));
     if !settings.game_audio {
         args.push("--no-game-audio".into());
     }
@@ -1876,8 +1880,10 @@ mod tests {
         let args = host_options(&Settings::default());
         assert_eq!(
             args,
-            ["--status", "--fps", "120", "--mbps", "100", "--config-dir", "/cfg", "--foveation", "medium", "--game-scale", "0.7", "--desktop", "--desktop-fps", "30"]
+            ["--status", "--fps", "120", "--mbps", "100", "--config-dir", "/cfg", "--foveation", "medium", "--codec", "auto", "--game-scale", "0.7", "--desktop", "--desktop-fps", "30"]
         );
+        let eac_args = host_options(&Settings { stream_codec: cranvr_common::codec::StreamCodec::Eac, ..Default::default() });
+        assert!(eac_args.windows(2).any(|w| w == ["--codec", "eac"]));
         // `--tcp` would force TCP media on every client: only a test asks for it
         assert!(!args.contains(&"--tcp".to_string()));
         let test = host_args(&Settings::default(), Path::new("/cfg"), true, None);

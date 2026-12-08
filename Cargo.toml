@@ -18,11 +18,11 @@ cranvr-proto = { path = "proto" }
 # Cranpose's wgpu forks at the revision that the app and the client pin. That Cranpose needs fork
 # versions that crates.io gets only with Cranpose's next release.
 [patch.crates-io]
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "aea7449fd3e8a00d96097282a0c900da52f25f1a" }
-cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "aea7449fd3e8a00d96097282a0c900da52f25f1a" }
-cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "aea7449fd3e8a00d96097282a0c900da52f25f1a" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "aea7449fd3e8a00d96097282a0c900da52f25f1a" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "aea7449fd3e8a00d96097282a0c900da52f25f1a" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c02802a5051193525b57e67b236527491f567d0b" }
+cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c02802a5051193525b57e67b236527491f567d0b" }
+cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c02802a5051193525b57e67b236527491f567d0b" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c02802a5051193525b57e67b236527491f567d0b" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c02802a5051193525b57e67b236527491f567d0b" }
 
 [profile.release]
 debug = 1
@@ -34,4 +34,7 @@ opt-level = 3
 
 # The cipher of the sealed packets stays fast in debug builds too.
 [profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.lz4_flex]
 opt-level = 3

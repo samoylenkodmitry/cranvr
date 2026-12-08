@@ -983,7 +983,7 @@ impl Inner {
         let (Some((surface, size)), Some(params)) = (wanted, self.params) else { return };
         let codec = match params.codec {
             Codec::H264 => VideoCodec::H264,
-            Codec::Hevc => VideoCodec::Hevc,
+            Codec::Hevc | Codec::Eac => VideoCodec::Hevc,
             Codec::Av1 => VideoCodec::Av1,
         };
         // This decoder has a thread of its own, so it may wait longer for an input buffer than the

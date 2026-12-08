@@ -35,6 +35,7 @@ pub fn quest_3_caps() -> ClientCaps {
         screen_capture: true,
         media_sync: true,
         flip_eye_y: false,
+        link_kbps: None,
     }
 }
 

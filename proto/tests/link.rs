@@ -42,7 +42,7 @@ fn session(mode: MediaMode, client_caps: ClientCaps) -> (HostLink, ClientLink) {
     let host = thread::spawn(move || {
         let pending = listener.accept().unwrap();
         let stream = negotiate(&wishes(), &pending.caps).unwrap();
-        let shard = if mode == MediaMode::Tcp { 60_000 } else { DEFAULT_SHARD_LEN };
+        let shard = if mode == MediaMode::Udp { DEFAULT_SHARD_LEN } else { 60_000 };
         pending.accept(stream, mode, shard).unwrap()
     });
     let client = ClientLink::connect(addr, &client_caps, &identity(), None, WAIT).unwrap();
@@ -199,6 +199,50 @@ fn a_unit_crosses_by_udp_with_parity() {
     assert_eq!(bytes, payload);
     assert_eq!(meta_back.frame, 12);
     assert_eq!(meta_back, m);
+    host.duplex.close();
+    client.duplex.close();
+}
+
+#[test]
+fn hybrid_mode_carries_bulk_media_over_tcp_and_datagrams_over_udp() {
+    let mut eac_caps = caps();
+    eac_caps.cable = true;
+    eac_caps.codecs = vec![Codec::Hevc, Codec::Eac];
+    eac_caps.link_kbps = Some(5_120_000);
+    let (host, client) = session(MediaMode::Hybrid, eac_caps);
+    assert!(matches!(client.welcome.media, MediaPlan::Hybrid { port } if port != 0));
+    assert!(host.duplex.has_udp() && client.duplex.has_udp());
+    let host = Arc::new(host);
+    let client = Arc::new(client);
+    let (media_tx, media_rx) = mpsc::channel();
+    let c_tcp = Arc::clone(&client);
+    thread::spawn(move || {
+        let mut receiver = FrameReceiver::new();
+        c_tcp.duplex.read_tcp(|m| {
+            if let Incoming::Media(packet) = m {
+                if let Some(r) = receiver.push(packet, 1).unwrap() {
+                    media_tx.send((r.meta.frame, r.payload().to_vec())).unwrap();
+                }
+            }
+        })
+    });
+    let (dgram_tx, dgram_rx) = mpsc::channel();
+    let c_udp = Arc::clone(&client);
+    thread::spawn(move || {
+        c_udp.duplex.read_udp(|m| {
+            if let Incoming::Datagram(d) = m {
+                dgram_tx.send(d).unwrap();
+            }
+        })
+    });
+    let payload = Rng(17).bytes(350_000);
+    let stats = host.send_unit(&meta(9), &payload, &ParityController::new(0.5, 0.5)).unwrap();
+    assert_eq!(stats.parity_packets, 0, "hybrid TCP bulk media must send zero parity");
+    host.duplex.send_datagram(&HostDatagram::Pong(Pong { id: 42, ping_sent: 1, received: 2, sent: 3 })).unwrap();
+    let (frame, got) = media_rx.recv_timeout(Duration::from_secs(5)).expect("media over TCP");
+    assert_eq!((frame, got), (9, payload));
+    let pong = dgram_rx.recv_timeout(Duration::from_secs(5)).expect("datagram over UDP");
+    assert_eq!(pong, HostDatagram::Pong(Pong { id: 42, ping_sent: 1, received: 2, sent: 3 }));
     host.duplex.close();
     client.duplex.close();
 }
