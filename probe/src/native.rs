@@ -326,6 +326,7 @@ fn caps(tcp: bool, quest_view: bool, microphone: bool) -> ClientCaps {
         microphone,
         screen_capture: false,
         media_sync: false,
+        flip_eye_y: false,
     }
 }
 

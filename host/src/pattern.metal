@@ -19,7 +19,8 @@ struct Params {
     uint full_range;
     uint scene;         // 0: test scene with eye badges; 1: dim room for the desktop
     uint eye_offset;    // 0: left or stereo, 1: right eye only
-    uint pad[2];
+    uint flip_y;        // non-zero writes row 0 at the bottom for direct surface swapchains
+    uint pad;
 };
 
 // The port of ALVR's CompressAxisAlignedPixelShader: a point of the encoded eye (mirrored for the right
@@ -192,7 +193,8 @@ kernel void pattern(texture2d<float, access::write> luma [[texture(0)]],
         float pixel = (f.y - f.x) / float(p.eye_w);
         float3 rgb = saturate(shade(origin, ray, p, eye, uv, pixel * squeeze, desk));
         float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), px);
+        uint2 dst_px = p.flip_y != 0 ? uint2(px.x, p.eye_h - 1 - px.y) : px;
+        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), dst_px);
         sum += rgb;
     }
     // BT.709 chroma from the average of the four samples
@@ -200,7 +202,8 @@ kernel void pattern(texture2d<float, access::write> luma [[texture(0)]],
     float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     float2 c = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
     c = p.full_range != 0 ? c + 0.5 : (c * 224.0 + 128.0) / 255.0;
-    chroma.write(float4(c, 0.0, 0.0), gid);
+    uint2 dst_c = p.flip_y != 0 ? uint2(gid.x, (p.eye_h >> 1) - 1 - gid.y) : gid;
+    chroma.write(float4(c, 0.0, 0.0), dst_c);
 }
 
 // Game frames: copy each eye of the game's swapchain images into the encoder's NV12 buffer,
@@ -216,7 +219,8 @@ struct ComposeParams {
     uint foveated;
     uint full_range;
     uint eye_offset;
-    uint pad[3];
+    uint flip_y;
+    uint pad[2];
 };
 
 // One tap of `compose`: the game's color at the point of the full view that the encoded eye
@@ -284,7 +288,9 @@ static void write_nv12_block(texture2d<half, access::write> luma,
                              half3 c10,
                              half3 c01,
                              half3 c11,
-                             bool full_range) {
+                             bool full_range,
+                             uint eye_h,
+                             bool flip_y) {
     // Adjust BT.709 weights by under 2e-4 in fp16 so their sum equals 1.0h.
     const half3 ky = half3(0.21264648h, 0.71533203h, 0.07202148h);
     half y00 = dot(c00, ky);
@@ -331,13 +337,16 @@ static void write_nv12_block(texture2d<half, access::write> luma,
         y01 = fma(y01, scale_y, bias_y);
         y11 = fma(y11, scale_y, bias_y);
     }
-    luma.write(half4(y00), base);
-    luma.write(half4(y10), base + uint2(1, 0));
-    luma.write(half4(y01), base + uint2(0, 1));
-    luma.write(half4(y11), base + uint2(1, 1));
+    uint y_top = flip_y ? (eye_h - 1 - base.y) : base.y;
+    uint y_bot = flip_y ? (eye_h - 2 - base.y) : (base.y + 1);
+    luma.write(half4(y00), uint2(base.x, y_top));
+    luma.write(half4(y10), uint2(base.x + 1, y_top));
+    luma.write(half4(y01), uint2(base.x, y_bot));
+    luma.write(half4(y11), uint2(base.x + 1, y_bot));
 
     c = full_range ? (c + 0.5h) : fma(c, half(224.0 / 255.0), half(128.0 / 255.0));
-    chroma.write(half4(saturate(c), 0.0h, 0.0h), gid);
+    uint cy = flip_y ? ((eye_h >> 1) - 1 - gid.y) : gid.y;
+    chroma.write(half4(saturate(c), 0.0h, 0.0h), uint2(gid.x, cy));
 }
 
 static half3 sample_linear_tap(texture2d<float, access::sample> eye_tex,
@@ -370,7 +379,7 @@ static void write_linear_block(texture2d<half, access::write> luma,
     half3 c10 = sample_linear_tap(eye_tex, s, src_base + float2(src_step.x, 0.0), rect);
     half3 c01 = sample_linear_tap(eye_tex, s, src_base + float2(0.0, src_step.y), rect);
     half3 c11 = sample_linear_tap(eye_tex, s, src_base + src_step, rect);
-    write_nv12_block(luma, chroma, gid * 2, gid, c00, c10, c01, c11, p.full_range != 0);
+    write_nv12_block(luma, chroma, gid * 2, gid, c00, c10, c01, c11, p.full_range != 0, p.eye_h, p.flip_y != 0);
 }
 
 // Fast 1:1 non-foveated game frame copy using direct integer texel reads.
@@ -399,7 +408,7 @@ kernel void compose_copy(texture2d<half, access::write> luma [[texture(0)]],
         c01 = right.read(src + uint2(0, 1)).rgb;
         c11 = right.read(src + uint2(1, 1)).rgb;
     }
-    write_nv12_block(luma, chroma, base, gid, c00, c10, c01, c11, p.full_range != 0);
+    write_nv12_block(luma, chroma, base, gid, c00, c10, c01, c11, p.full_range != 0, p.eye_h, p.flip_y != 0);
 }
 
 kernel void compose(texture2d<half, access::write> luma [[texture(0)]],
@@ -454,7 +463,7 @@ kernel void compose(texture2d<half, access::write> luma [[texture(0)]],
         }
         block[k] = half3(rgb);
     }
-    write_nv12_block(luma, chroma, base, gid, block[0], block[1], block[2], block[3], p.full_range != 0);
+    write_nv12_block(luma, chroma, base, gid, block[0], block[1], block[2], block[3], p.full_range != 0, p.eye_h, p.flip_y != 0);
 }
 
 // World-space eye ray and angular pixel size for a skybox override sample.
@@ -479,7 +488,8 @@ static void write_nv12_chroma(float3 sum, constant Params &p, texture2d<float, a
     float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     float2 c = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
     c = p.full_range != 0 ? c + 0.5 : (c * 224.0 + 128.0) / 255.0;
-    chroma.write(float4(c, 0.0, 0.0), gid);
+    uint2 dst_c = p.flip_y != 0 ? uint2(gid.x, (p.eye_h >> 1) - 1 - gid.y) : gid;
+    chroma.write(float4(c, 0.0, 0.0), dst_c);
 }
 
 // Six-face cubemap skybox override (OpenVR order Front/Back/Left/Right/Top/Bottom mapped into
@@ -504,7 +514,8 @@ kernel void skybox_cube(texture2d<float, access::write> luma [[texture(0)]],
         float texels = pixel_size * 0.5 * float(sky.get_width());
         float3 rgb = saturate(sky.sample(s, float3(d.x, d.y, -d.z), level(max(log2(texels), 0.0))).rgb);
         float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), px);
+        uint2 dst_px = p.flip_y != 0 ? uint2(px.x, p.eye_h - 1 - px.y) : px;
+        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), dst_px);
         sum += rgb;
     }
     write_nv12_chroma(sum, p, chroma, gid);
@@ -536,7 +547,8 @@ kernel void skybox_equirect(texture2d<float, access::write> luma [[texture(0)]],
         float texels = pixel_size * float(sky.get_height()) / 3.14159265;
         float3 rgb = saturate(sky.sample(s, uv, slice, level(max(log2(texels), 0.0))).rgb);
         float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), px);
+        uint2 dst_px = p.flip_y != 0 ? uint2(px.x, p.eye_h - 1 - px.y) : px;
+        luma.write(float4(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0), dst_px);
         sum += rgb;
     }
     write_nv12_chroma(sum, p, chroma, gid);

@@ -21,7 +21,7 @@
 //! [`message::DESKTOP_STREAM`] on (see [`message::display_stream`]). Their units share the media path
 //! with the eye stream and have their own frame numbers, key frames and decoder configuration.
 //!
-//! Every packet on either path is sealed after the handshake: ChaCha20-Poly1305 encrypts it and
+//! Every packet on either path is sealed after the handshake: AES-256-GCM encrypts it and
 //! authenticates it with a key that only the two sides hold. Its content starts with a kind byte
 //! (see [`wire`]). A TCP packet has a four byte length before it. A sealed UDP packet starts with
 //! the counter that makes its nonce, so the receiver can drop a replayed packet.
@@ -99,7 +99,11 @@ pub use wire::{Error, Nanos};
 /// Version 24 adds non-ADB client capture commands and file streaming
 /// ([`message::HostMsg::ClientCapture`], [`message::ClientMsg::ClientCapture`],
 /// `ClientCaps::screen_capture`, and `ClientCaps::media_sync`).
-pub const PROTOCOL_VERSION: u16 = 24;
+///
+/// Version 25 switches packet sealing from ChaCha20-Poly1305 to hardware-accelerated AES-256-GCM
+/// and negotiates vertical eye-buffer flipping (`ClientCaps::flip_eye_y`, `StreamParams::flip_y`)
+/// for zero-copy OpenXR Android surface swapchains.
+pub const PROTOCOL_VERSION: u16 = 25;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

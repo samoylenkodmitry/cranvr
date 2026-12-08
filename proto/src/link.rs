@@ -327,18 +327,33 @@ impl<S: Side> Duplex<S> {
     pub fn read_udp(&self, mut handler: impl FnMut(Incoming<'_, S>)) -> Error {
         let Some(udp) = &self.udp else { return Error::Unexpected("no UDP path") };
         let mut buf = vec![0u8; 2048];
+        let mut rx = self.udp_rx.lock().unwrap();
         let mut seen = 0u64;
+        let (mut batch_pkts, mut batch_bytes, mut batch_ns) = (0u64, 0u64, 0u64);
+        let flush = |pkts: &mut u64, bytes: &mut u64, ns: &mut u64| {
+            if *pkts > 0 {
+                self.crypto.opened_batch(*pkts, *bytes, *ns);
+                *pkts = 0;
+                *bytes = 0;
+                *ns = 0;
+            }
+        };
         while !self.closed.load(Ordering::Relaxed) {
             match udp.recv(&mut buf) {
                 Ok(n) => {
                     let timed = seen.is_multiple_of(CRYPTO_SAMPLE_STRIDE);
                     let started = timed.then(Instant::now);
-                    let opened = self.udp_rx.lock().unwrap().open(&mut buf[..n]);
-                    match opened {
+                    match rx.open(&mut buf[..n]) {
                         Ok(content) => {
                             seen += 1;
-                            let ns = started.map_or(0, |t| t.elapsed().as_nanos() as u64 * if seen == 1 { 1 } else { CRYPTO_SAMPLE_STRIDE });
-                            self.crypto.opened_batch(1, n as u64, ns);
+                            batch_pkts += 1;
+                            batch_bytes += n as u64;
+                            if let Some(t) = started {
+                                batch_ns += t.elapsed().as_nanos() as u64 * if seen == 1 { 1 } else { CRYPTO_SAMPLE_STRIDE };
+                            }
+                            if seen == 1 || batch_pkts >= CRYPTO_SAMPLE_STRIDE {
+                                flush(&mut batch_pkts, &mut batch_bytes, &mut batch_ns);
+                            }
                             Self::dispatch(content, true, &mut handler);
                         }
                         Err(_) => {
@@ -346,10 +361,16 @@ impl<S: Side> Duplex<S> {
                         }
                     }
                 }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused) => {}
-                Err(e) => return e.into(),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused) => {
+                    flush(&mut batch_pkts, &mut batch_bytes, &mut batch_ns);
+                }
+                Err(e) => {
+                    flush(&mut batch_pkts, &mut batch_bytes, &mut batch_ns);
+                    return e.into();
+                }
             }
         }
+        flush(&mut batch_pkts, &mut batch_bytes, &mut batch_ns);
         Error::Closed
     }
 

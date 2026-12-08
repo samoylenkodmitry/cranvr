@@ -69,6 +69,7 @@ pub fn caps() -> ClientCaps {
         microphone: false,
         screen_capture: false,
         media_sync: false,
+        flip_eye_y: false,
     }
 }
 

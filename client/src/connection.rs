@@ -141,7 +141,7 @@ fn eye_for(recommended: [u32; 2], refresh_rates: &[f32], foveation: bool) -> [u3
 /// pictures that its displays take and its refresh rates. A phone reports its screen. The picture
 /// has the screen's shape. The rate is the screen's. The phone takes no foveation, because the flat
 /// picture cannot unwarp it.
-fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneInfo>, views: Views) -> ClientCaps {
+fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneInfo>, views: Views, flip_eye_y: bool) -> ClientCaps {
     let Media { tcp_only, cable } = path;
     if let Some(phone) = phone {
         let refresh_rates = vec![phone.refresh_hz];
@@ -158,6 +158,7 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
             microphone: false,
             screen_capture: cranpose::screen_capture_supported(),
             media_sync: cranpose::media_captures_permission() != cranpose::MediaCapturePermission::Unsupported,
+            flip_eye_y: false,
         };
     }
     let (name, recommended, refresh_rates) = match headset {
@@ -187,6 +188,7 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
         microphone: headset.is_some() && cranpose_audio::has_device_backend(),
         screen_capture: cranpose::screen_capture_supported(),
         media_sync: cranpose::media_captures_permission() != cranpose::MediaCapturePermission::Unsupported,
+        flip_eye_y: headset.is_some() && flip_eye_y,
     }
 }
 
@@ -471,7 +473,13 @@ fn run(
             return;
         }
     };
-    let caps = device_caps(Media { tcp_only: tcp_media, cable: by_cable }, headset.as_ref(), phone_info, views);
+    let caps = device_caps(
+        Media { tcp_only: tcp_media, cable: by_cable },
+        headset.as_ref(),
+        phone_info,
+        views,
+        hub.wants_direct_surface_flip(),
+    );
     log::info!(
         "Hello: {} with {}x{} pixels an eye, refresh rates {:?}, fov {:?}, eyes at {:?}",
         caps.name,
@@ -1092,7 +1100,7 @@ impl Decode<'_, '_> {
         let layout = StreamLayout::new(stream.eye_size, stream.foveation);
         let count = usize::from(slice_count);
         let [width, height] = if count == 2 { layout.eye_picture() } else { layout.frame() };
-        let want_direct = s.hub.wants_direct_surface(stream.foveation.is_some());
+        let want_direct = stream.flip_y && s.hub.wants_direct_surface(stream.foveation.is_some());
 
         if want_direct {
             let live_surfaces = s.hub.direct_surfaces((width, height), slice_count);

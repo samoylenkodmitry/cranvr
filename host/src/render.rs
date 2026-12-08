@@ -110,7 +110,9 @@ pub struct Params {
     pub scene: u32,
     /// First eye rendered into the output buffer (0 = left/stereo, 1 = right eye only)
     pub eye_offset: u32,
-    pub pad: [u32; 2],
+    /// Non-zero encodes row 0 at the bottom for zero-copy OpenXR Android surface swapchains
+    pub flip_y: u32,
+    pub pad: u32,
 }
 
 /// Must match `ComposeParams` in pattern.metal.
@@ -131,7 +133,9 @@ pub struct ComposeParams {
     pub full_range: u32,
     /// First eye rendered into the output buffer (0 = left/stereo, 1 = right eye only)
     pub eye_offset: u32,
-    pub pad: [u32; 3],
+    /// Non-zero encodes row 0 at the bottom for zero-copy OpenXR Android surface swapchains
+    pub flip_y: u32,
+    pub pad: [u32; 2],
 }
 
 fn foveation_fields(f: Option<&Foveation>) -> (u32, [f32; 4], [f32; 4]) {

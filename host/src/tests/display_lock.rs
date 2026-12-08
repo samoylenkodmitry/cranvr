@@ -712,3 +712,25 @@ fn point_for_earliest_resets_unwedge_streak_when_headroom_is_tight() {
         assert!(target.abs_diff(expected) < 100, "frame {i}: got {target}, want {expected}");
     }
 }
+
+#[test]
+fn early_frame_replacement_does_not_charge_bitrate_control() {
+    let mut lock = lock_with_grid();
+    let origin = 1_000_000_000u64;
+    let slot = |k: u64| origin + k * PERIOD;
+    // Two frames target slots 2 and 3; frame 2 finishes early and shows at slot 2 instead of 3.
+    lock.sent(100, slot(2), origin);
+    lock.sent(200, slot(3), origin + PERIOD);
+    lock.on_report(&Report {
+        sample: 200,
+        decode_end: slot(2) - 18 * MS as u64,
+        picked: slot(2) - 15 * MS as u64,
+        display_time: slot(2),
+        network_ns: Some(MS as u64),
+        decode_ns: Some(4 * MS as u64),
+    });
+    assert_eq!(lock.take_counts(), Counts { frames: 2, late: 0, replaced: 0 });
+    let stats = lock.take_stats();
+    assert_eq!(stats.early, 1);
+    assert_eq!(stats.replaced, 1);
+}

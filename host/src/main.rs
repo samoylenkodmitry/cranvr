@@ -2267,16 +2267,19 @@ fn frame_loop(
                 RenderPlan::Game { left, right, params, .. } => {
                     let mut p = *params;
                     p.eye_offset = slice_idx as u32;
+                    p.flip_y = u32::from(stream.flip_y);
                     renderer.begin_compose(buffer, left, right, &p)
                 }
                 RenderPlan::Skybox(params) => {
                     let mut p = *params;
                     p.eye_offset = slice_idx as u32;
+                    p.flip_y = u32::from(stream.flip_y);
                     game.skybox.begin_draw(&mut renderer, buffer, &p)
                 }
                 RenderPlan::Scene(params) => {
                     let mut p = *params;
                     p.eye_offset = slice_idx as u32;
+                    p.flip_y = u32::from(stream.flip_y);
                     renderer.begin_render(buffer, &p)
                 }
             };
@@ -2309,7 +2312,7 @@ fn frame_loop(
                             game.skybox.after_draw(&buffer, &p, stream.full_range);
                         }
                         if slice_idx == 0 && game_frame.is_none() {
-                            mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range);
+                            mac_capture.on_rendered_eyes(&buffer, eye_w, eye_h, stream.full_range, stream.flip_y);
                         }
                         if let Some(line) = gpu_health.drew(
                             renderer.last_wall_s * 1000.0,

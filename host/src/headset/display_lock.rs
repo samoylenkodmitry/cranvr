@@ -512,7 +512,9 @@ impl DisplayLock {
         // this frame's earliness.
         let adapt = frame.planned;
         self.counts.frames += older as u32 + 1;
-        self.counts.replaced += older as u32;
+        if points >= 0.0 {
+            self.counts.replaced += older as u32;
+        }
         for _ in 0..older {
             self.stats.replaced += 1;
             if points >= 0.0 && adapt {

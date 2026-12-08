@@ -822,6 +822,7 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
             .map(FoveationConfig::from)
             .unwrap_or_default(),
         slices: stream.slices.max(1),
+        flip_y: stream.flip_y,
     };
     shared.emit(Event::Connected {
         stream: negotiated,
@@ -1618,7 +1619,7 @@ impl Session {
             history: Mutex::new(History::default()),
             input: Mutex::new(InputState::default()),
             display: Mutex::new(Display::new(period)),
-            parity: Mutex::new(ParityController::new(if udp { PARITY_MIN } else { 0.0 }, PARITY_MAX)),
+            parity: Mutex::new(ParityController::new(if udp && !cable { PARITY_MIN } else { 0.0 }, PARITY_MAX)),
             stats: Mutex::new(Stats::default()),
             window: Mutex::new(LinkWindow { first: true, ..LinkWindow::default() }),
             refused_seen: AtomicU64::new(0),

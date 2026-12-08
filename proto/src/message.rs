@@ -113,6 +113,8 @@ pub struct ClientCaps {
     pub screen_capture: bool,
     /// The client can read and sync native device screenshots and recordings over the cranvr link.
     pub media_sync: bool,
+    /// The client prefers vertically flipped unfoveated eye frames for zero-copy direct surfaces.
+    pub flip_eye_y: bool,
 }
 
 /// The two eyes' field of view and their place relative to the head.
@@ -159,6 +161,8 @@ pub struct StreamParams {
     pub full_range: bool,
     /// The slices in each frame. 1 means that a frame is one unit.
     pub slices: u8,
+    /// Eye frames are encoded vertically flipped (row 0 at bottom) for zero-copy direct surfaces.
+    pub flip_y: bool,
     pub audio: Option<AudioFormat>,
 }
 
@@ -1134,6 +1138,7 @@ pub fn negotiate(wishes: &HostWishes, caps: &ClientCaps) -> Result<StreamParams,
         foveation,
         full_range: wishes.full_range,
         slices: wishes.slices.max(1).min(caps.decoders.max(1)).min(2),
+        flip_y: caps.flip_eye_y && foveation.is_none(),
         audio: None,
     })
 }

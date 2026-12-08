@@ -26,6 +26,7 @@ fn caps(name: &str) -> ClientCaps {
         microphone: false,
         screen_capture: false,
         media_sync: false,
+        flip_eye_y: false,
     }
 }
 
@@ -1983,4 +1984,66 @@ fn joint_unplanned_span_avoids_double_counting_isolated_tails_and_adapts_to_unio
         display.note_span(s2d, lead);
     }
     assert_eq!(display.send_to_display_ns(), Some(36 * ms));
+}
+
+#[test]
+fn cable_udp_starts_with_zero_fec_and_negotiates_flip_y_only_when_unfoveated() {
+    for (cable, foveated) in [(true, false), (true, true), (false, false)] {
+        let port = free_port();
+        let mut cfg = config(port);
+        cfg.wishes.foveation = foveated.then(|| FoveationConfig::default().into());
+        let (headset, mut events) = start(cfg).unwrap();
+        let mut client_caps = caps("Quest 3");
+        client_caps.cable = cable;
+        client_caps.flip_eye_y = true;
+        client_caps.foveation = true;
+        let client = Arc::new(
+            ClientLink::connect(
+                ([127, 0, 0, 1], port).into(),
+                &client_caps,
+                &identity(),
+                None,
+                Duration::from_secs(10),
+            )
+            .unwrap(),
+        );
+        let expect_flip = !foveated;
+        assert_eq!(client.welcome.stream.flip_y, expect_flip, "cable={cable} foveated={foveated}");
+        wait_for(
+            &mut *events,
+            |e| matches!(e, Event::Connected { stream, .. } if stream.flip_y == expect_flip),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_client = Arc::clone(&client);
+        let reader = thread::spawn(move || {
+            reader_client.duplex.read_udp(|incoming| {
+                if let Incoming::Media(p) = incoming {
+                    if let Ok((hdr, _)) = cranvr_proto::media::MediaHeader::parse(p) {
+                        tx.send(hdr.parity_count).ok();
+                    }
+                }
+            });
+        });
+        headset.send_frame(OutFrame {
+            plan: None,
+            sample_ns: 1_000_000_000,
+            idr: true,
+            ltr_refresh: false,
+            ltr_token: None,
+            eye_poses: [RoomPose::default(); 2],
+            slices: vec![FrameSlice {
+                rect: [0, 0, 128, 128],
+                data: vec![0x5Au8; 12_000],
+            }],
+            wire_slice: None,
+        });
+        let parity_count = rx.recv_timeout(Duration::from_secs(5)).expect("media packet");
+        if cable {
+            assert_eq!(parity_count, 0, "wired UDP should start with zero FEC parity");
+        } else {
+            assert!(parity_count > 0, "wireless UDP should keep non-zero FEC parity floor");
+        }
+        client.duplex.close();
+        reader.join().ok();
+    }
 }
