@@ -160,6 +160,8 @@ pub enum Codec {
     H264,
     Hevc,
     Av1,
+    /// Direct GPU 11-bit Khronos `EAC-NV12` (`R11_EAC` + `RG11_EAC`) packed with strip-parallel LZ4 XOR deltas.
+    Eac,
 }
 
 /// Appends the postcard bytes of `value` to `out`. `out` keeps its capacity between calls.

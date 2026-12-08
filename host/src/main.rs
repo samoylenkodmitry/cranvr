@@ -9,6 +9,7 @@ mod cutout;
 mod desktop;
 mod desktop_layer;
 mod display_modes;
+mod eac;
 mod eye_check;
 mod game_audio;
 mod game_eye;
@@ -50,6 +51,7 @@ mod wav;
 mod window_list;
 
 use cranvr_common::{
+    codec::StreamCodec,
     foveation::{Foveation, FoveationLevel},
     game_sizes,
     inputs::{RIGHT_THUMBSTICK_CLICK_ID, RIGHT_THUMBSTICK_Y_ID, RIGHT_TRIGGER_VALUE_ID},
@@ -175,6 +177,7 @@ fn usage() -> ! {
          \n  --strict-rate-control  VideoToolbox's low-latency rate control: even frame sizes, one\
          \n                    frame at a time; slower per frame on an M5 (6.1 ms against 3.6 to 5.0)\
          \n  --ten-bit         encode eye frames in 10-bit HEVC (Main10) instead of 8-bit (Main)\
+         \n  --codec MODE      eye stream codec: auto, hevc, or eac (default auto)\
          \n  --no-game-audio   do not send this Mac's sound to the headset (it needs Screen Recording)\
          \n  --no-microphone   keep no ring of the headset's microphone for games (microphone.pcm in the\
          \n                    config dir), so the headset never records\
@@ -226,6 +229,7 @@ fn default_options() -> Options {
         auto_game_scale: true,
         strict_rate: false,
         ten_bit: false,
+        codec: StreamCodec::Auto,
         game_audio: true,
         microphone: true,
         unscale_displays: true,
@@ -288,6 +292,9 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
             "--no-auto-game-scale" => options.auto_game_scale = false,
             "--strict-rate-control" => options.strict_rate = true,
             "--ten-bit" => options.ten_bit = true,
+            "--codec" => {
+                options.codec = StreamCodec::parse(&value()).unwrap_or_else(|| usage());
+            }
             "--slices" => {
                 options.slices = value()
                     .parse::<u8>()
@@ -442,6 +449,7 @@ fn native_config(
         audio: options.game_audio,
         microphone: options.microphone.then(|| config_dir.join("microphone.pcm")),
         tcp_media: options.tcp,
+        codec: options.codec,
         wishes: wishes(options),
     }
 }
@@ -635,10 +643,10 @@ fn main() {
                     warn!("{}", problem["message"].as_str().unwrap_or_default());
                     status::emit(problem);
                 }
-                if negotiated.codec == Codec::Hevc {
+                if matches!(negotiated.codec, Codec::Hevc | Codec::Eac) {
                     info!("Headset connected: {negotiated:?}");
                 } else {
-                    error!("Headset connected with codec {:?}, but this host only encodes HEVC", negotiated.codec);
+                    error!("Headset connected with codec {:?}, which this host does not encode", negotiated.codec);
                 }
                 let n = &negotiated;
                 // `cable` tells the app which way the stream travels
@@ -657,7 +665,7 @@ fn main() {
                     status::emit(json!({"type": "game_eye", "kept": [kept.0, kept.1], "eye": [link.written().0 .0, link.written().0 .1], "message": message}));
                 }
                 status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable, "screen_capture": screen_capture, "media_sync": media_sync}));
-                *shared.stream.lock().unwrap() = Some(negotiated).filter(|n| n.codec == Codec::Hevc);
+                *shared.stream.lock().unwrap() = Some(negotiated).filter(|n| matches!(n.codec, Codec::Hevc | Codec::Eac));
                 headset.reset_ltr();
                 shared.force_ltr_refresh.store(false, Ordering::Relaxed);
                 shared.force_idr.store(true, Ordering::Relaxed);
@@ -1554,7 +1562,11 @@ fn frame_loop(
         tx
     });
 
-    let mut encoder: Option<(Vec<Arc<Encoder>>, Negotiated, Option<Foveation>)> = None;
+    enum ActiveEncoder {
+        Hevc(Vec<Arc<Encoder>>),
+        Eac(Box<eac::EacEncoder>),
+    }
+    let mut encoder: Option<(ActiveEncoder, Negotiated, Option<Foveation>)> = None;
     let mut time_line = TimeLine::new(120.0);
     let mut game = Game { unscale: unscale_displays, auto_scale: auto_game_scale, ..Game::default() };
     let mut last_sample = 0;
@@ -1798,79 +1810,103 @@ fn frame_loop(
                 eye_w,
                 eye_h,
             );
-            let slice_count = usize::from(stream.slices.clamp(1, 2));
-            let slice_size = if slice_count == 2 {
-                [eye_w, eye_h]
-            } else {
-                [eye_w * 2, eye_h]
-            };
-            let slice_bitrate = bitrate / slice_count as u64;
-            let mut config = eye_encoder_config(
-                slice_size,
-                stream.fps,
-                stream.full_range,
-                slice_bitrate,
-                effective_strict,
-            );
-            config.bit_depth = if ten_bit { cranvr_vt::BitDepth::Ten } else { cranvr_vt::BitDepth::Eight };
+            let slice_count = if stream.codec == Codec::Eac { 1 } else { usize::from(stream.slices.clamp(1, 2)) };
             time_line = TimeLine::new(stream.fps);
-            let mut created = Vec::with_capacity(slice_count);
-            let mut err = None;
-            for slice in 0..slice_count {
-                let deliver = Arc::clone(&output);
-                let slice_u8 = slice as u8;
-                let res = if want_ltr {
-                    Encoder::with_ltr_output(&config, move |frame| deliver(slice_u8, frame))
-                } else {
-                    Encoder::with_output(&config, move |frame| deliver(slice_u8, frame))
-                };
-                match res {
-                    Ok(e) => created.push(Arc::new(e)),
+            encoder = if stream.codec == Codec::Eac {
+                let hybrid_ncm = headset.datagrams_are_udp().unwrap_or(false);
+                match eac::EacEncoder::new(&renderer, eye_w * 2, eye_h, stream.full_range, hybrid_ncm) {
+                    Ok(eac_enc) => {
+                        let fov_tag = if foveation.is_some() { " (foveated)" } else { "" };
+                        let link_tag = if hybrid_ncm { "hybrid USB 3" } else { "TCP" };
+                        info!("Encoder: EAC-NV12 11-bit {}x{} at {} Hz ({link_tag}){fov_tag}", eye_w * 2, eye_h, stream.fps);
+                        pacer.set_fps(stream.fps);
+                        game_pacer.set_period(
+                            headset
+                                .display_period()
+                                .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(stream.fps.max(1.0)))),
+                        );
+                        game_pacer.reset();
+                        Some((ActiveEncoder::Eac(Box::new(eac_enc)), stream.clone(), foveation))
+                    }
                     Err(e) => {
-                        err = Some(e);
-                        break;
+                        error!("EAC encoder: {e}");
+                        thread::sleep(Duration::from_secs(1));
+                        None
                     }
                 }
-            }
-            encoder = match err {
-                None => {
-                    let mut flags = Vec::new();
-                    if foveation.is_some() {
-                        flags.push("foveated");
-                    }
-                    if slice_count > 1 {
-                        flags.push("2 slices");
-                    }
-                    if created.iter().all(|e| e.ltr_enabled()) {
-                        flags.push("LTR");
-                    }
-                    let suffix = if flags.is_empty() {
-                        String::new()
+            } else {
+                let slice_size = if slice_count == 2 {
+                    [eye_w, eye_h]
+                } else {
+                    [eye_w * 2, eye_h]
+                };
+                let slice_bitrate = bitrate / slice_count as u64;
+                let mut config = eye_encoder_config(
+                    slice_size,
+                    stream.fps,
+                    stream.full_range,
+                    slice_bitrate,
+                    effective_strict,
+                );
+                config.bit_depth = if ten_bit { cranvr_vt::BitDepth::Ten } else { cranvr_vt::BitDepth::Eight };
+                let mut created = Vec::with_capacity(slice_count);
+                let mut err = None;
+                for slice in 0..slice_count {
+                    let deliver = Arc::clone(&output);
+                    let slice_u8 = slice as u8;
+                    let res = if want_ltr {
+                        Encoder::with_ltr_output(&config, move |frame| deliver(slice_u8, frame))
                     } else {
-                        format!(" ({})", flags.join(", "))
+                        Encoder::with_output(&config, move |frame| deliver(slice_u8, frame))
                     };
-                    info!(
-                        "Encoder: HEVC {}x{}x{slice_count} at {} Hz{suffix}",
-                        config.width, config.height, config.fps
-                    );
-                    pacer.set_fps(stream.fps);
-                    game_pacer.set_period(
-                        headset
-                            .display_period()
-                            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(stream.fps.max(1.0)))),
-                    );
-                    game_pacer.reset();
-                    Some((created, stream.clone(), foveation))
+                    match res {
+                        Ok(e) => created.push(Arc::new(e)),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                Some(e) => {
-                    error!("Encoder: {e}");
-                    thread::sleep(Duration::from_secs(1));
-                    None
+                match err {
+                    None => {
+                        let mut flags = Vec::new();
+                        if foveation.is_some() {
+                            flags.push("foveated");
+                        }
+                        if slice_count > 1 {
+                            flags.push("2 slices");
+                        }
+                        if created.iter().all(|e| e.ltr_enabled()) {
+                            flags.push("LTR");
+                        }
+                        let suffix = if flags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", flags.join(", "))
+                        };
+                        info!(
+                            "Encoder: HEVC {}x{}x{slice_count} at {} Hz{suffix}",
+                            config.width, config.height, config.fps
+                        );
+                        pacer.set_fps(stream.fps);
+                        game_pacer.set_period(
+                            headset
+                                .display_period()
+                                .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(stream.fps.max(1.0)))),
+                        );
+                        game_pacer.reset();
+                        Some((ActiveEncoder::Hevc(created), stream.clone(), foveation))
+                    }
+                    Some(e) => {
+                        error!("Encoder: {e}");
+                        thread::sleep(Duration::from_secs(1));
+                        None
+                    }
                 }
             };
             shared.force_idr.store(true, Ordering::Relaxed);
         }
-        let Some((encs, _, foveation)) = &encoder else {
+        let Some((active_enc, _, foveation)) = &mut encoder else {
             give_back(&game_frame);
             continue;
         };
@@ -2002,27 +2038,44 @@ fn frame_loop(
             continue;
         }
         let sample_id = if repeat { sample + repeats + 1 } else { sample };
-        let slice_count = encs.len();
-        if encs.iter().any(|enc| enc.in_flight() >= MAX_IN_FLIGHT) {
-            give_back(&game_frame);
-            busy += 1;
-            retry_later();
-            continue;
-        }
+        let is_eac = matches!(active_enc, ActiveEncoder::Eac(_));
+        let slice_count = match &*active_enc {
+            ActiveEncoder::Hevc(encs) => encs.len(),
+            ActiveEncoder::Eac(_) => 1,
+        };
         let mut buffers: [Option<cranvr_vt::PixelBuffer>; 2] = [None, None];
-        let mut acquired = 0usize;
-        for (slot, enc) in buffers.iter_mut().zip(encs.iter()) {
-            let Some(buffer) = enc.pixel_buffer() else {
-                break;
-            };
-            *slot = Some(buffer);
-            acquired += 1;
-        }
-        if acquired != slice_count {
-            give_back(&game_frame);
-            no_buffer += 1;
-            retry_later();
-            continue;
+        match &*active_enc {
+            ActiveEncoder::Hevc(encs) => {
+                if encs.iter().any(|enc| enc.in_flight() >= MAX_IN_FLIGHT) {
+                    give_back(&game_frame);
+                    busy += 1;
+                    retry_later();
+                    continue;
+                }
+                let mut acquired = 0usize;
+                for (slot, enc) in buffers.iter_mut().zip(encs.iter()) {
+                    let Some(buffer) = enc.pixel_buffer() else {
+                        break;
+                    };
+                    *slot = Some(buffer);
+                    acquired += 1;
+                }
+                if acquired != slice_count {
+                    give_back(&game_frame);
+                    no_buffer += 1;
+                    retry_later();
+                    continue;
+                }
+            }
+            ActiveEncoder::Eac(_) => {
+                // Skip before touching the GPU XOR reference if the previous EAC frame still waits on TCP.
+                if queue.len() >= 1 {
+                    give_back(&game_frame);
+                    busy += 1;
+                    retry_later();
+                    continue;
+                }
+            }
         }
         // Spend the game cadence slot at admission (before GPU compose) so compose time cannot be
         // clipped against CAP and distort the inter-frame budget.
@@ -2204,7 +2257,7 @@ fn frame_loop(
             let sent = std::mem::take(&mut tick_sent);
             let queued = queue.take_counts();
             (send_dropped, send_most) = (send_dropped + queued.dropped, send_most.max(queued.most));
-            let change = window.filter(|_| fixed.is_none()).and_then(|w| {
+            let change = window.filter(|_| fixed.is_none() && !is_eac).and_then(|w| {
                 let network_ms = w.network_ms / f64::from(w.network_frames.max(1));
                 control.tick(Some(bitrate::Second { frames: w.frames, missed: w.missed(), sent, dropped: queued.dropped, network_ms }))
             });
@@ -2222,7 +2275,10 @@ fn frame_loop(
             }
         }
         let idr = shared.force_idr.swap(false, Ordering::Relaxed);
-        let ltr_enabled = encs.iter().all(|e| e.ltr_enabled());
+        let ltr_enabled = match &*active_enc {
+            ActiveEncoder::Hevc(encs) => encs.iter().all(|e| e.ltr_enabled()),
+            ActiveEncoder::Eac(_) => false,
+        };
         let ltr_refresh =
             !idr && ltr_enabled && shared.force_ltr_refresh.swap(false, Ordering::Relaxed);
         let eye_poses = if headset.wants_eye_poses() {
@@ -2258,9 +2314,63 @@ fn frame_loop(
 
         let mut submitted_slices = 0usize;
         let mut frame_gpu_s = 0.0f64;
+        let mut frame_wall_ms = None;
         let mut render_ok = true;
         // Commit all slice command buffers before waiting so two-slice GPUs run both eyes back to back.
         let mut pending: [Option<render::PendingDispatch>; 2] = [None, None];
+        match active_enc {
+            ActiveEncoder::Eac(eac_enc) => {
+                let source = match &render_plan {
+                    RenderPlan::Game { left, right, params, .. } => eac::EacSource::Game { left, right, params: *params },
+                    RenderPlan::Skybox(params) => eac::EacSource::Skybox(*params),
+                    RenderPlan::Scene(params) => eac::EacSource::Scene(*params),
+                };
+                match eac_enc.encode(&mut renderer, source, idr) {
+                    Ok(out) => {
+                        if let Some(line) = gpu_health.drew(out.wall_s * 1000.0, out.gpu_s * 1000.0, Instant::now()) {
+                            warn!("{line}");
+                        }
+                        frame_gpu_s = out.gpu_s;
+                        frame_wall_ms = Some(out.wall_s * 1000.0);
+                        let encoded = EncodedFrame {
+                            timestamp_ns: sample_id,
+                            is_idr: out.key,
+                            is_ltr_refresh: false,
+                            ltr_token: None,
+                            config_nals: out.key.then(|| vec![1]),
+                            data: out.bytes,
+                            encode_time: out.pack_time,
+                        };
+                        output(0, encoded);
+                        submitted_slices = 1;
+                    }
+                    Err(RenderError::Setup(e)) => {
+                        error!("EAC render: {e}");
+                        eac_enc.force_key();
+                        render_ok = false;
+                    }
+                    Err(RenderError::Gpu(e)) => {
+                        let (verdict, line) = gpu_health.failed(&e, Instant::now());
+                        if let Some(line) = line {
+                            error!("{line}");
+                        }
+                        match verdict {
+                            gpu_health::Verdict::Continue => {}
+                            gpu_health::Verdict::NewQueues => {
+                                warn!("Render: macOS ignores the GPU work of this host; the host tries new command queues");
+                                if let Err(e) = renderer.renew_queues() {
+                                    end_for_gpu(&format!("no new command queue: {e}"));
+                                }
+                                desktop_seq = 0;
+                            }
+                            gpu_health::Verdict::Exit(reason) => end_for_gpu(&reason),
+                        }
+                        eac_enc.force_key();
+                        render_ok = false;
+                    }
+                }
+            }
+            ActiveEncoder::Hevc(encs) => {
         for (slice_idx, slot) in pending.iter_mut().take(slice_count).enumerate() {
             let buffer = buffers[slice_idx].as_ref().expect("acquired slice buffer");
             let started = match &render_plan {
@@ -2384,6 +2494,8 @@ fn frame_loop(
                 }
             }
         }
+            }
+        }
         // Dropping any remaining dispatch waits for the GPU before releasing swapchain images.
         drop(pending);
         if let RenderPlan::Game { number, .. } = render_plan {
@@ -2399,7 +2511,7 @@ fn frame_loop(
             }
             continue;
         }
-        gpu_ms += gpu_start.elapsed().as_secs_f64() * 1000.0;
+        gpu_ms += frame_wall_ms.unwrap_or_else(|| gpu_start.elapsed().as_secs_f64() * 1000.0);
         gpu_exec_ms += frame_gpu_s * 1000.0;
         repeats = if repeat { repeats + 1 } else { 0 };
         last_sample = sample;

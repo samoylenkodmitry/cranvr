@@ -385,6 +385,7 @@ fn loopback() -> (ClientLink, mpsc::Receiver<Heard>) {
         screen_capture: false,
         media_sync: false,
         flip_eye_y: false,
+        link_kbps: None,
     };
     (ClientLink::connect(addr, &caps, &identity, None, Duration::from_secs(10)).unwrap(), inbox)
 }

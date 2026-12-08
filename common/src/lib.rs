@@ -1,3 +1,4 @@
+pub mod codec;
 pub mod controls;
 pub mod foveation;
 pub mod game_sizes;

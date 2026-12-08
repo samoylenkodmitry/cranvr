@@ -20,3 +20,4 @@ x25519-dalek = "3"
 hkdf = "0.13"
 zeroize = "1"
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["checked-decode"] }

@@ -13,19 +13,21 @@
 
 use crate::{
     hub::{
-        streamed_views_for_slices, DecoderView, Device, DirectSurfaces, HeadsetInfo, Hub, LinkState, MediaChoice, PhoneInfo, Sent, Snapshot, Stats,
-        StreamFrames, StreamInfo, StreamLayout, StreamTarget,
+        streamed_views_for_slices, CompressedStats, DecoderView, Device, DirectSurfaces, HeadsetInfo, Hub, LinkState, MediaChoice, PhoneInfo,
+        Sent, Snapshot, Stats, StreamFrames, StreamInfo, StreamLayout, StreamTarget,
     },
     phone, sizing, tracking,
     usb::{self, Aim, Path, UsbMac},
     usb_network::{self, NetworkRoute},
 };
 use cranpose::{
-    AccessUnit, DecoderCapabilities, DecoderConfig, DecoderError, DecoderOutput, VideoCodec, VideoDecoder,
+    AccessUnit, ColorPrimaries, ColorRange, DecoderCapabilities, DecoderConfig, DecoderError, DecoderOutput, VideoCodec,
+    VideoColorInfo, VideoDecoder,
 };
-use cranpose_xr::{Hand, StreamCounts, Vibration};
+use cranpose_xr::{CompressedFrames, Hand, StreamCounts, Vibration};
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
+    eac::{EacMirror, UnpackError},
     identity::format_code,
     link::{AnyRoute, ClientLink, ClientSide, ConnectObserver, Incoming, Route},
     media::{FrameReceiver, Received},
@@ -142,7 +144,7 @@ fn eye_for(recommended: [u32; 2], refresh_rates: &[f32], foveation: bool) -> [u3
 /// has the screen's shape. The rate is the screen's. The phone takes no foveation, because the flat
 /// picture cannot unwarp it.
 fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneInfo>, views: Views, flip_eye_y: bool) -> ClientCaps {
-    let Media { tcp_only, cable } = path;
+    let Media { tcp_only, cable, link_kbps } = path;
     if let Some(phone) = phone {
         let refresh_rates = vec![phone.refresh_hz];
         return ClientCaps {
@@ -159,6 +161,7 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
             screen_capture: cranpose::screen_capture_supported(),
             media_sync: cranpose::media_captures_permission() != cranpose::MediaCapturePermission::Unsupported,
             flip_eye_y: false,
+            link_kbps,
         };
     }
     let (name, recommended, refresh_rates) = match headset {
@@ -173,12 +176,16 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
         None => (None, EYE_SIZE, None),
     };
     let refresh_rates = refresh_rates.unwrap_or_else(|| REFRESH_RATES.to_vec());
+    let mut codecs = vec![Codec::Hevc];
+    if cfg!(target_os = "android") && headset.is_some() {
+        codecs.push(Codec::Eac);
+    }
     ClientCaps {
         name: name.unwrap_or_else(|| DEFAULT_NAME.into()),
         eye_size: eye_for(recommended, &refresh_rates, true),
         views,
         refresh_rates,
-        codecs: vec![Codec::Hevc],
+        codecs,
         decoders: if headset.is_some() { 2 } else { 1 },
         // The headset's streamed scene unwarps the foveated encoding in its shader
         foveation: true,
@@ -189,6 +196,7 @@ fn device_caps(path: Media, headset: Option<&HeadsetInfo>, phone: Option<PhoneIn
         screen_capture: cranpose::screen_capture_supported(),
         media_sync: cranpose::media_captures_permission() != cranpose::MediaCapturePermission::Unsupported,
         flip_eye_y: headset.is_some() && flip_eye_y,
+        link_kbps,
     }
 }
 
@@ -199,6 +207,8 @@ struct Media {
     tcp_only: bool,
     /// The link runs over the USB cable, so the host starts the eye stream at the user's bitrate
     cable: bool,
+    /// Reported downstream link speed of the wired USB network in kbps, when known
+    link_kbps: Option<u32>,
 }
 
 /// A running connection. `stop` ends it.
@@ -473,8 +483,9 @@ fn run(
             return;
         }
     };
+    let link_kbps = usb_network.as_ref().and_then(|net| net.link_speed.downstream_kbps);
     let caps = device_caps(
-        Media { tcp_only: tcp_media, cable: by_cable },
+        Media { tcp_only: tcp_media, cable: by_cable, link_kbps },
         headset.as_ref(),
         phone_info,
         views,
@@ -981,7 +992,7 @@ fn upkeep(s: &Shared<'_>, focus_now: &dyn Fn() -> cranvr_proto::message::Focus) 
 fn video_codec(codec: Codec) -> VideoCodec {
     match codec {
         Codec::H264 => VideoCodec::H264,
-        Codec::Hevc => VideoCodec::Hevc,
+        Codec::Hevc | Codec::Eac => VideoCodec::Hevc,
         Codec::Av1 => VideoCodec::Av1,
     }
 }
@@ -1004,6 +1015,8 @@ impl From<&Sent> for Arrival {
 struct Decode<'s, 'a> {
     s: &'s Shared<'a>,
     decoders: Vec<VideoDecoder>,
+    /// Direct GPU `EAC-NV12` unpacker and recycled frame queue when `stream.codec == Codec::Eac`.
+    eac: Option<(CompressedFrames, CompressedStats, EacMirror)>,
     /// Number of slices per frame the current decoder set was created for (1 or 2)
     slice_count: u8,
     /// The stream target published on the hub for the UI
@@ -1038,6 +1051,7 @@ fn decode_loop(s: &Shared<'_>, units: &mpsc::Receiver<Received>) {
     let mut d = Decode {
         s,
         decoders: Vec::new(),
+        eac: None,
         slice_count,
         target: None,
         direct_surfaces: None,
@@ -1066,6 +1080,7 @@ impl Decode<'_, '_> {
     /// Lets go of the decoder(s) and takes their target from the headset's streamed scene.
     fn release(&mut self) {
         self.decoders.clear();
+        self.eac = None;
         self.frame_meta.clear();
         self.direct_surfaces = None;
         self.direct_mode = false;
@@ -1091,11 +1106,42 @@ impl Decode<'_, '_> {
             }
             return;
         }
+        let stream = s.stream.lock().unwrap().clone();
+        if stream.codec == Codec::Eac {
+            let layout = StreamLayout::new(stream.eye_size, stream.foveation);
+            if self.eac.is_some() && self.layout.frame() == layout.frame() {
+                self.layout = layout;
+                self.built_for = Some(wanted);
+                return;
+            }
+            self.release();
+            self.slice_count = 1;
+            self.layout = layout;
+            self.built_for = Some(wanted);
+            let [width, height] = layout.frame();
+            let frames = CompressedFrames::new();
+            let stats = CompressedStats::default();
+            let handle = StreamFrames::Compressed { frames: frames.clone(), stats: stats.clone() };
+            *s.decoder_frames.lock().unwrap() = Some(handle.clone());
+            self.eac = Some((frames, stats, EacMirror::new()));
+            s.set_all_waiting_key();
+            s.request_key_frame(self.last_frame[0].unwrap_or(0));
+            self.last_pts_us = [0; 2];
+            self.last_frame = [None; 2];
+            self.set_view(DecoderView::Running);
+            let target = StreamTarget::Buffered(handle);
+            s.hub.set_stream(target.clone());
+            self.target = Some(target);
+            log::info!(
+                "EAC-NV12 direct GPU stream ready for {width}x{height}{}",
+                if stream.foveation.is_some() { " (foveated)" } else { "" }
+            );
+            return;
+        }
         if s.config.lock().unwrap().is_empty() {
             // The host sends the parameter sets before the first frame
             return;
         }
-        let stream = s.stream.lock().unwrap().clone();
         let slice_count = stream.slices.clamp(1, 2);
         let layout = StreamLayout::new(stream.eye_size, stream.foveation);
         let count = usize::from(slice_count);
@@ -1148,8 +1194,12 @@ impl Decode<'_, '_> {
             };
             let mut decoders = Vec::with_capacity(outputs.len());
             let mut failed = None;
+            let stream_color = VideoColorInfo::sdr(
+                ColorPrimaries::Bt709,
+                if stream.full_range { ColorRange::Full } else { ColorRange::Limited },
+            );
             for output in outputs {
-                let config = DecoderConfig::new(video_codec(stream.codec), width, height, output);
+                let config = DecoderConfig::new(video_codec(stream.codec), width, height, output).with_color(stream_color);
                 match VideoDecoder::new(config) {
                     Ok(decoder) => decoders.push(decoder),
                     Err(e) => {
@@ -1205,8 +1255,13 @@ impl Decode<'_, '_> {
         self.built_for = Some(wanted);
         let mut decoders = Vec::with_capacity(count);
         let mut failed = None;
+        let stream_color = VideoColorInfo::sdr(
+            ColorPrimaries::Bt709,
+            if stream.full_range { ColorRange::Full } else { ColorRange::Limited },
+        );
         for _ in 0..count {
-            let config = DecoderConfig::new(video_codec(stream.codec), width, height, DecoderOutput::Frames { depth: DECODER_DEPTH });
+            let config = DecoderConfig::new(video_codec(stream.codec), width, height, DecoderOutput::Frames { depth: DECODER_DEPTH })
+                .with_color(stream_color);
             match VideoDecoder::new(config) {
                 Ok(decoder) => decoders.push(decoder),
                 Err(e) => {
@@ -1293,7 +1348,9 @@ impl Decode<'_, '_> {
             }
         }
         *s.rendered.lock().unwrap() = Some(meta.eye_poses[0].orientation);
-        if !self.decoders.is_empty() {
+        if self.eac.is_some() {
+            self.submit_eac(unit);
+        } else if !self.decoders.is_empty() {
             if self.submit(unit, slice_idx) && slice_idx + 1 == expected_slices && s.device == Device::Phone {
                 self.send_phone_timing(unit);
             }
@@ -1341,6 +1398,52 @@ impl Decode<'_, '_> {
     /// The field of view that the host renders with
     fn host_fov(&self) -> [cranvr_proto::wire::Fov; 2] {
         self.s.hub.feed.host_views().unwrap_or_else(tracking::placeholder_views).fov
+    }
+
+    /// Unpacks one strip-parallel `EAC-NV12` payload into a recycled `CompressedFrame` and queues
+    /// it straight to `CompressedStreamedScene` with no hardware video decoder.
+    fn submit_eac(&mut self, unit: &Received) {
+        let s = self.s;
+        let meta = &unit.meta;
+        let [width, height] = self.layout.frame();
+        let metadata = self.metadata_for(meta.frame);
+        let views = streamed_views_for_slices(&meta.eye_poses, &self.host_fov(), &self.layout, 1);
+        let Some((frames, stats, mirror)) = self.eac.as_mut() else { return };
+        let submitted = now_ns();
+        let started = Instant::now();
+        let mut frame = frames.acquire(width, height);
+        let slot = frame.slot();
+        let result = {
+            let (dst_y, dst_uv) = frame.planes_mut();
+            mirror.apply(unit.payload(), slot, dst_y, dst_uv)
+        };
+        match result {
+            Ok(applied) => {
+                stats.record_decoded(started.elapsed());
+                frame.set_metadata(metadata);
+                frame.set_dirty_bands(applied.dirty_bands);
+                frame.set_full_range(applied.full_range);
+                s.hub.frame_sent(Sent {
+                    metadata,
+                    views,
+                    frame: meta.frame,
+                    tracking_sample: meta.tracking_sample,
+                    received: unit.completed,
+                    submitted,
+                    target_display: meta.target_display,
+                });
+                frames.push(frame);
+            }
+            Err(err) => {
+                frames.recycle(frame);
+                stats.record_dropped();
+                if let UnpackError::Malformed(why) = err {
+                    log::warn!("EAC frame {} rejected: {why}", meta.frame);
+                }
+                s.set_all_waiting_key();
+                s.request_key_frame(meta.frame);
+            }
+        }
     }
 
     /// Puts the slice into its decoder. Returns whether the decoder took it.

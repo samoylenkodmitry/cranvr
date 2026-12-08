@@ -243,7 +243,7 @@ impl Drop for Upload {
 }
 
 /// Releases the CoreVideo textures of one dispatch without heap allocation.
-struct CvTextures {
+pub(crate) struct CvTextures {
     items: [CVMetalTextureRef; 6],
     len: usize,
 }
@@ -419,6 +419,100 @@ impl Renderer {
 
     pub fn device_name(&self) -> String {
         self.device.name().to_string()
+    }
+
+    pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.device
+    }
+
+    /// Encodes the scene shader into caller-owned `(out_y, out_uv)` Metal textures on a fresh,
+    /// uncommitted command buffer so a follow-up pass (such as `EacEncoder`) can run in the same
+    /// GPU submission.
+    pub(crate) fn encode_render_into(
+        &mut self,
+        out_y: &ProtocolObject<dyn MTLTexture>,
+        out_uv: &ProtocolObject<dyn MTLTexture>,
+        params: &Params,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, CvTextures), RenderError> {
+        self.finish_upload();
+        let textures = [
+            out_y as *const ProtocolObject<dyn MTLTexture>,
+            out_uv as *const ProtocolObject<dyn MTLTexture>,
+            &*self.desktop as *const ProtocolObject<dyn MTLTexture>,
+        ];
+        let commands = encode_dispatch(&self.device, &self.queue, &mut self.stall_at, &self.pattern, &textures, bytes_of(params), [out_y.width(), out_y.height()])?;
+        Ok((commands, CvTextures::new()))
+    }
+
+    /// Encodes game frame composition into caller-owned `(out_y, out_uv)` Metal textures on a
+    /// fresh, uncommitted command buffer.
+    pub(crate) fn encode_compose_into(
+        &mut self,
+        out_y: &ProtocolObject<dyn MTLTexture>,
+        out_uv: &ProtocolObject<dyn MTLTexture>,
+        left: &PixelBuffer,
+        right: &PixelBuffer,
+        params: &ComposeParams,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, CvTextures), RenderError> {
+        let (w, h) = (out_y.width(), out_y.height());
+        let mut keep = CvTextures::new();
+        let (src_left, src_right) = if w <= params.eye_w as usize && params.eye_offset < 2 {
+            let src = if params.eye_offset == 0 { left } else { right };
+            let tex = cv_texture(self.texture_cache, src, 0, MTLPixelFormat::BGRA8Unorm, src.width(), src.height(), &mut keep)?;
+            (tex, tex)
+        } else if left.raw() == right.raw() {
+            let tex = cv_texture(self.texture_cache, left, 0, MTLPixelFormat::BGRA8Unorm, left.width(), left.height(), &mut keep)?;
+            (tex, tex)
+        } else {
+            let l = cv_texture(self.texture_cache, left, 0, MTLPixelFormat::BGRA8Unorm, left.width(), left.height(), &mut keep)?;
+            let r = cv_texture(self.texture_cache, right, 0, MTLPixelFormat::BGRA8Unorm, right.width(), right.height(), &mut keep)?;
+            (l, r)
+        };
+        let pipeline = if can_direct_copy_size(w, h, left, right, params) {
+            &self.compose_copy
+        } else {
+            &self.compose
+        };
+        let textures = [out_y as *const ProtocolObject<dyn MTLTexture>, out_uv as *const ProtocolObject<dyn MTLTexture>, src_left, src_right];
+        let commands = encode_dispatch(&self.device, &self.queue, &mut self.stall_at, pipeline, &textures, bytes_of(params), [w, h])?;
+        Ok((commands, keep))
+    }
+
+    /// Encodes the loaded skybox override into caller-owned `(out_y, out_uv)` Metal textures on a
+    /// fresh, uncommitted command buffer.
+    pub(crate) fn encode_skybox_into(
+        &mut self,
+        out_y: &ProtocolObject<dyn MTLTexture>,
+        out_uv: &ProtocolObject<dyn MTLTexture>,
+        params: &Params,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, CvTextures), RenderError> {
+        let (w, h) = (out_y.width(), out_y.height());
+        let commands = match &self.skybox {
+            Some(SkyboxTexture::Cube(sky)) => {
+                let textures = [out_y as *const ProtocolObject<dyn MTLTexture>, out_uv as *const ProtocolObject<dyn MTLTexture>, &**sky as *const ProtocolObject<dyn MTLTexture>];
+                encode_dispatch(&self.device, &self.queue, &mut self.stall_at, &self.skybox_cube, &textures, bytes_of(params), [w, h])?
+            }
+            Some(SkyboxTexture::Equirect { texture, stereo }) => {
+                let mut p = *params;
+                p.scene = u32::from(*stereo);
+                let textures = [out_y as *const ProtocolObject<dyn MTLTexture>, out_uv as *const ProtocolObject<dyn MTLTexture>, &**texture as *const ProtocolObject<dyn MTLTexture>];
+                encode_dispatch(&self.device, &self.queue, &mut self.stall_at, &self.skybox_equirect, &textures, bytes_of(&p), [w, h])?
+            }
+            None => return Err(RenderError::Setup("no skybox override loaded".into())),
+        };
+        Ok((commands, CvTextures::new()))
+    }
+
+    /// Commits `commands`, waits for completion, records wall/GPU timings, and keeps `keep` alive
+    /// until the GPU finishes.
+    pub(crate) fn commit_and_wait(
+        &mut self,
+        commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        keep: CvTextures,
+        committed: Instant,
+    ) -> Result<(), RenderError> {
+        commands.commit();
+        self.finish(PendingDispatch { commands, _textures: keep, committed, finished: false })
     }
 
     /// Commits drawing the scene into `out`. Call [`Self::finish`] before handing `out` to the encoder.
@@ -657,13 +751,16 @@ struct Dispatch<'a> {
     keep: CvTextures,
 }
 
-fn commit_dispatch(
+fn encode_dispatch(
     device: &ProtocolObject<dyn MTLDevice>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     stall_at: &mut Option<Instant>,
-    dispatch: Dispatch<'_>,
-) -> Result<PendingDispatch, RenderError> {
-    let [w, h] = dispatch.size;
+    pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+    textures: &[*const ProtocolObject<dyn MTLTexture>],
+    params: &[u8],
+    size: [usize; 2],
+) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, RenderError> {
+    let [w, h] = size;
     unsafe {
         let commands = queue.commandBuffer().ok_or("no command buffer")?;
         if stall_at.is_some_and(|at| Instant::now() >= at) {
@@ -673,22 +770,32 @@ fn commit_dispatch(
             commands.encodeWaitForEvent_value(ProtocolObject::from_ref(&*never), 1);
         }
         let encoder = commands.computeCommandEncoder().ok_or("no compute encoder")?;
-        encoder.setComputePipelineState(dispatch.pipeline);
-        for (i, t) in dispatch.textures.iter().enumerate() {
+        encoder.setComputePipelineState(pipeline);
+        for (i, t) in textures.iter().enumerate() {
             encoder.setTexture_atIndex(Some(&**t), i);
         }
         encoder.setBytes_length_atIndex(
-            NonNull::new(dispatch.params.as_ptr() as *mut c_void).unwrap(),
-            dispatch.params.len(),
+            NonNull::new(params.as_ptr() as *mut c_void).unwrap(),
+            params.len(),
             0,
         );
         let grid = MTLSize { width: w.div_ceil(2), height: h.div_ceil(2), depth: 1 };
         encoder.dispatchThreads_threadsPerThreadgroup(grid, MTLSize { width: 16, height: 16, depth: 1 });
         encoder.endEncoding();
-        let committed = Instant::now();
-        commands.commit();
-        Ok(PendingDispatch { commands, _textures: dispatch.keep, committed, finished: false })
+        Ok(commands)
     }
+}
+
+fn commit_dispatch(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    stall_at: &mut Option<Instant>,
+    dispatch: Dispatch<'_>,
+) -> Result<PendingDispatch, RenderError> {
+    let commands = encode_dispatch(device, queue, stall_at, dispatch.pipeline, dispatch.textures, dispatch.params, dispatch.size)?;
+    let committed = Instant::now();
+    commands.commit();
+    Ok(PendingDispatch { commands, _textures: dispatch.keep, committed, finished: false })
 }
 
 fn fov_matches(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -711,6 +818,10 @@ fn eye_is_identity(src: &PixelBuffer, eye: usize, params: &ComposeParams) -> boo
 }
 
 fn can_direct_copy(out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> bool {
+    can_direct_copy_size(out.width(), out.height(), left, right, params)
+}
+
+fn can_direct_copy_size(out_w: usize, out_h: usize, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> bool {
     let eye_w = params.eye_w as usize;
     let eye_h = params.eye_h as usize;
     if params.foveated != 0
@@ -718,13 +829,13 @@ fn can_direct_copy(out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, p
         || eye_h == 0
         || !eye_w.is_multiple_of(2)
         || !eye_h.is_multiple_of(2)
-        || !out.width().is_multiple_of(2)
-        || out.height() != eye_h
-        || out.width() > eye_w * 2
+        || !out_w.is_multiple_of(2)
+        || out_h != eye_h
+        || out_w > eye_w * 2
     {
         return false;
     }
-    if out.width() <= eye_w {
+    if out_w <= eye_w {
         match params.eye_offset {
             0 => eye_is_identity(left, 0, params),
             1 => eye_is_identity(right, 1, params),

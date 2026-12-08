@@ -1,0 +1,148 @@
+use crate::{
+    eac::{EacEncoder, EacSource},
+    render::{ComposeParams, Params, Renderer},
+};
+use cranvr_proto::eac::{decode_r11_eac_block, uv_byte_len, y_byte_len, y_tex_size, EacMirror, HEADER_LEN};
+use cranvr_vt::PixelBuffer;
+
+fn solid_bgra(w: usize, h: usize, r: u8, g: u8, b: u8) -> PixelBuffer {
+    let mut buf = PixelBuffer::new_bgra(w, h).expect("bgra buffer");
+    buf.with_bgra_mut(|data, stride| {
+        for y in 0..h {
+            let row = &mut data[y * stride..y * stride + w * 4];
+            for px in row.as_chunks_mut::<4>().0 {
+                *px = [b, g, r, 255];
+            }
+        }
+    });
+    buf
+}
+
+fn identity_compose(eye_w: u32, eye_h: u32) -> ComposeParams {
+    let fov = [-1.0, 1.0, 1.0, -1.0];
+    ComposeParams {
+        fov: [fov, fov],
+        src_fov: [fov, fov],
+        src_rect: [[0.0, 0.0, 1.0, 1.0]; 2],
+        eye_w,
+        eye_h,
+        full_range: 1,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn metal_eac_hits_exact_black_white_and_neutral_gray_chroma() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (64, 64);
+    let (w, h) = (eye_w * 2, eye_h);
+    let mut enc = EacEncoder::new(&renderer, w, h, true, true).expect("EacEncoder");
+    let mut mirror = EacMirror::new();
+    let mut dst_y = vec![0_u8; y_byte_len(w, h)];
+    let mut dst_uv = vec![0_u8; uv_byte_len(w, h)];
+
+    // Pure black left eye, pure white right eye.
+    let black = solid_bgra(eye_w as usize, eye_h as usize, 0, 0, 0);
+    let white = solid_bgra(eye_w as usize, eye_h as usize, 255, 255, 255);
+    let out = enc
+        .encode(&mut renderer, EacSource::Game { left: &black, right: &white, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("encode black/white");
+    assert!(out.key);
+    mirror.apply(&out.bytes, 0, &mut dst_y, &mut dst_uv).expect("unpack");
+
+    let (y_tw, _) = y_tex_size(w, h);
+    let y_row_blocks = (y_tw / 4) as usize;
+    let left_y = decode_r11_eac_block(dst_y[0..8].try_into().unwrap());
+    let right_off = (y_row_blocks / 2) * 8;
+    let right_y = decode_r11_eac_block(dst_y[right_off..right_off + 8].try_into().unwrap());
+    assert_eq!(left_y, [0; 16], "pure black must decode to exact 0/2047");
+    assert_eq!(right_y, [2047; 16], "pure white must decode to exact 2047/2047");
+
+    // Neutral gray (128, 128, 128) must hit exact 1024/2047 chroma with zero hue bias.
+    let gray = solid_bgra(eye_w as usize, eye_h as usize, 128, 128, 128);
+    let out_g = enc
+        .encode(&mut renderer, EacSource::Game { left: &gray, right: &gray, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("encode gray");
+    mirror.apply(&out_g.bytes, 0, &mut dst_y, &mut dst_uv).expect("unpack gray");
+    let u_blk = decode_r11_eac_block(dst_uv[0..8].try_into().unwrap());
+    let v_blk = decode_r11_eac_block(dst_uv[8..16].try_into().unwrap());
+    assert_eq!(u_blk, [1024; 16], "neutral Cb must hit exact 1024/2047");
+    assert_eq!(v_blk, [1024; 16], "neutral Cr must hit exact 1024/2047");
+}
+
+#[test]
+fn metal_eac_deadzone_silences_static_and_one_lsb_dither_then_tracks_single_band() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (128, 130); // unaligned height (130 % 4 = 2) exercises edge padding
+    let (w, h) = (eye_w * 2, eye_h);
+    let mut enc = EacEncoder::new(&renderer, w, h, true, true).expect("EacEncoder");
+    enc.set_fixed_tol(Some(8));
+
+    let base = solid_bgra(eye_w as usize, eye_h as usize, 64, 96, 160);
+    let k = enc
+        .encode(&mut renderer, EacSource::Game { left: &base, right: &base, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("keyframe");
+    assert!(k.key);
+
+    // Identical frame emits zero dirty bands (52-byte header only).
+    let same = enc
+        .encode(&mut renderer, EacSource::Game { left: &base, right: &base, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("same frame");
+    assert!(!same.key);
+    assert_eq!(same.dirty_bands, 0);
+    assert_eq!(same.bytes.len(), HEADER_LEN);
+
+    // 1-LSB flicker (+1 on alternating pixels) stays suppressed under tol = 8 (1.0 LSB).
+    let mut dither = solid_bgra(eye_w as usize, eye_h as usize, 64, 96, 160);
+    dither.with_bgra_mut(|data, stride| {
+        for y in 0..eye_h as usize {
+            let row = &mut data[y * stride..y * stride + eye_w as usize * 4];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if (x + y) % 2 == 0 {
+                    px[1] = 97;
+                }
+            }
+        }
+    });
+    let dith = enc
+        .encode(&mut renderer, EacSource::Game { left: &dither, right: &base, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("dither frame");
+    assert_eq!(dith.dirty_bands, 0, "1-LSB dither should remain clean under tol=8");
+
+    // Large edit inside band 2 (rows 64..96) dirties only band 2.
+    let mut edited = solid_bgra(eye_w as usize, eye_h as usize, 64, 96, 160);
+    edited.with_bgra_mut(|data, stride| {
+        for y in 70..80 {
+            let row = &mut data[y * stride..y * stride + eye_w as usize * 4];
+            for px in row.as_chunks_mut::<4>().0.iter_mut().take(16) {
+                *px = [20, 20, 240, 255];
+            }
+        }
+    });
+    let delta = enc
+        .encode(&mut renderer, EacSource::Game { left: &edited, right: &base, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("delta frame");
+    assert_eq!(delta.dirty_bands, 1_u64 << 2);
+
+    // Also verify scene kernel encodes full-precision 11-bit gradients cleanly.
+    let mut scene_params = Params {
+        fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+        head_q: [0.0, 0.0, 0.0, 1.0],
+        head_p: [0.0, 1.6, 0.0, 0.0],
+        eye_q: [[0.0, 0.0, 0.0, 1.0]; 2],
+        eye_p: [[-0.032, 0.0, 0.0, 0.0], [0.032, 0.0, 0.0, 0.0]],
+        eye_w,
+        eye_h,
+        full_range: 1,
+        ..Default::default()
+    };
+    let mut mirror = EacMirror::new();
+    let mut dy = vec![0; y_byte_len(w, h)];
+    let mut duv = vec![0; uv_byte_len(w, h)];
+    let scene_out = enc.encode(&mut renderer, EacSource::Scene(scene_params), true).expect("scene key");
+    mirror.apply(&scene_out.bytes, 0, &mut dy, &mut duv).expect("unpack scene key");
+    scene_params.head_p[0] = 0.05;
+    let scene_delta = enc.encode(&mut renderer, EacSource::Scene(scene_params), false).expect("scene delta");
+    assert!(!scene_delta.key);
+    mirror.apply(&scene_delta.bytes, 0, &mut dy, &mut duv).expect("unpack scene delta");
+}

@@ -174,6 +174,9 @@ fn is_transient(e: &io::Error) -> bool {
 impl<S: Side> Duplex<S> {
     fn new(tcp: TcpStream, udp: Option<UdpSocket>, channels: Channels) -> Result<Self, Error> {
         tcp.set_nodelay(true)?;
+        let tcp_ref = SockRef::from(&tcp);
+        tcp_ref.set_recv_buffer_size(SOCKET_BUFFER).ok();
+        tcp_ref.set_send_buffer_size(SOCKET_BUFFER).ok();
         tcp.set_read_timeout(None)?;
         tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let Channels { tcp_tx, tcp_rx, udp_tx, udp_rx } = channels;
@@ -477,6 +480,8 @@ pub struct HostListener {
 pub enum MediaMode {
     Udp,
     Tcp,
+    /// Large media units travel over TCP without parity while datagrams stay on UDP.
+    Hybrid,
 }
 
 /// A client that passed the version check and the key exchange and sent its capabilities. The
@@ -681,11 +686,17 @@ impl Pending {
                 local.set_port(0);
                 Some(udp_socket(&AnyRoute, local)?)
             }
+            MediaMode::Hybrid => {
+                let mut local = self.tcp.local_addr()?;
+                local.set_port(0);
+                Some(udp_socket(&AnyRoute, local)?)
+            }
             MediaMode::Tcp => None,
         };
-        let media = match &udp {
-            Some(udp) => MediaPlan::Udp { port: udp.local_addr()?.port() },
-            None => MediaPlan::Tcp,
+        let media = match (mode, &udp) {
+            (MediaMode::Udp, Some(udp)) => MediaPlan::Udp { port: udp.local_addr()?.port() },
+            (MediaMode::Hybrid, Some(udp)) => MediaPlan::Hybrid { port: udp.local_addr()?.port() },
+            _ => MediaPlan::Tcp,
         };
         let welcome = Welcome { session, stream: stream.clone(), media, shard_len: shard_len as u16 };
         write_control(&mut self.tcp, &mut self.channels.tcp_tx, &HostMsg::Welcome(welcome))?;
@@ -744,7 +755,7 @@ impl HostLink {
     /// Sends one slice with the parity that the controller asks for. Over TCP the parity is
     /// zero, because TCP loses nothing.
     pub fn send_unit(&self, meta: &FrameMeta, payload: &[u8], parity: &ParityController) -> Result<SendStats, Error> {
-        if let Some(udp) = &self.duplex.udp {
+        if let (MediaPlan::Udp { .. }, Some(udp)) = (self.media, &self.duplex.udp) {
             let (mut packets, mut bytes, mut sampled, mut sample_ns) = (0u64, 0u64, 0u64, 0u64);
             let result = self.sender.lock().unwrap().send_unit(
                 meta,
@@ -964,7 +975,7 @@ impl ClientLink {
             }
         };
         let udp = match welcome.media {
-            MediaPlan::Udp { port } => {
+            MediaPlan::Udp { port } | MediaPlan::Hybrid { port } => {
                 let bind: SocketAddr = if host.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
                 let udp = udp_socket(route, bind)?;
                 // The host's address keeps the scope of an IPv6 link-local one

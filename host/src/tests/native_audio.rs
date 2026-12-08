@@ -36,6 +36,7 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
         audio: true,
         microphone: None,
         tcp_media: false,
+        codec: cranvr_common::codec::StreamCodec::Hevc,
         wishes: HostWishes {
             eye_width: 2064,
             eye_width_unfoveated: 0,
@@ -62,6 +63,7 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
         screen_capture: false,
         media_sync: false,
         flip_eye_y: false,
+        link_kbps: None,
     };
     let client = Arc::new(ClientLink::connect(([127, 0, 0, 1], port).into(), &caps, &identity, None, Duration::from_secs(10)).unwrap());
     // The welcome tells the client that sound comes

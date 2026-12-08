@@ -45,6 +45,7 @@ fn the_host_records_the_headset_while_a_game_reads_the_ring() {
         audio: false,
         microphone: Some(dir.join("microphone.pcm")),
         tcp_media: false,
+        codec: cranvr_common::codec::StreamCodec::Hevc,
         wishes: HostWishes {
             eye_width: 2064,
             eye_width_unfoveated: 0,
@@ -76,6 +77,7 @@ fn the_host_records_the_headset_while_a_game_reads_the_ring() {
         screen_capture: false,
         media_sync: false,
         flip_eye_y: false,
+        link_kbps: None,
     };
     let identity = cranvr_proto::identity::Identity::from_seed([9; 32]);
     let client = Arc::new(ClientLink::connect(([127, 0, 0, 1], port).into(), &caps, &identity, None, Duration::from_secs(10)).unwrap());

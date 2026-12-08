@@ -40,6 +40,7 @@ fn loopback_pair() -> (HostLink, Arc<ClientLink>) {
         screen_capture: false,
         media_sync: false,
         flip_eye_y: false,
+        link_kbps: None,
     };
     let client = ClientLink::connect(addr, &caps, &Identity::from_seed([12; 32]), None, Duration::from_secs(5)).unwrap();
     let host = host_thread.join().unwrap();

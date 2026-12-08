@@ -274,6 +274,11 @@ pub trait Headset: Send + Sync {
         None
     }
 
+    /// Whether the active session sends low-latency datagrams over UDP (true for UDP and hybrid USB).
+    fn datagrams_are_udp(&self) -> Option<bool> {
+        None
+    }
+
     /// Drains newly confirmed VideoToolbox LTR tokens reported by the headset for `slice`.
     fn take_ltr_acks_for(&self, _slice: usize) -> Vec<i64> {
         Vec::new()

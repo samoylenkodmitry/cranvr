@@ -32,6 +32,7 @@
 
 pub mod clock;
 pub mod discovery;
+pub mod eac;
 pub mod fec;
 pub mod identity;
 pub mod link;
@@ -103,7 +104,10 @@ pub use wire::{Error, Nanos};
 /// Version 25 switches packet sealing from ChaCha20-Poly1305 to hardware-accelerated AES-256-GCM
 /// and negotiates vertical eye-buffer flipping (`ClientCaps::flip_eye_y`, `StreamParams::flip_y`)
 /// for zero-copy OpenXR Android surface swapchains.
-pub const PROTOCOL_VERSION: u16 = 25;
+///
+/// Version 26 adds 11-bit Khronos `EAC-NV12` direct GPU streaming (`Codec::Eac`), `ClientCaps::link_kbps`,
+/// and `MediaPlan::Hybrid` (TCP bulk media beside UDP datagrams on wired USB networks).
+pub const PROTOCOL_VERSION: u16 = 26;
 
 /// The largest datagram, in bytes, sealed: the counter and the tag are in it. A media packet and
 /// any datagram message fit in it. A typical path MTU of 1500 bytes minus the IP and UDP headers

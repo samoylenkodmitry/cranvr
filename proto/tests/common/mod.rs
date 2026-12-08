@@ -70,6 +70,7 @@ pub fn caps() -> ClientCaps {
         screen_capture: false,
         media_sync: false,
         flip_eye_y: false,
+        link_kbps: None,
     }
 }
 
