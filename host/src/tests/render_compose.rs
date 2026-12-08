@@ -18,6 +18,7 @@ fn test_encoder(width: u32, height: u32, full_range: bool) -> Encoder {
         max_qp: None,
         real_time: true,
         chroma_location: cranvr_vt::ChromaLocation::Center,
+        bit_depth: cranvr_vt::BitDepth::Eight,
     };
     Encoder::new(&config, tx).expect("encoder")
 }
@@ -344,6 +345,69 @@ fn direct_copy_sharp_yuv_improves_saturated_color_edges() {
         assert!(lin_s > lin_n + 1.0, "full_range={full_range} linRGB {lin_s:.2} vs {lin_n:.2}");
         assert!(srgb_s > srgb_n, "full_range={full_range} sRGB {srgb_s:.2} vs {srgb_n:.2}");
         assert!(lum_s > lum_n + 4.0, "full_range={full_range} linLum {lum_s:.2} vs {lum_n:.2}");
+    }
+}
+
+#[test]
+fn direct_copy_writes_10bit_main10_planes_and_encodes() {
+    let (eye_w, eye_h) = (128usize, 64usize);
+    let left = smooth_gradient_bgra(eye_w, eye_h, 23);
+    let right = smooth_gradient_bgra(eye_w, eye_h, 91);
+    let mut renderer = Renderer::new().expect("renderer");
+
+    for full_range in [true, false] {
+        let (tx, rx) = mpsc::channel();
+        let config = EncoderConfig {
+            width: (eye_w * 2) as u32,
+            height: eye_h as u32,
+            fps: 120.0,
+            bitrate_bps: 20_000_000,
+            full_range,
+            strict_rate: false,
+            key_every: Some(KEY_EVERY),
+            max_qp: None,
+            real_time: true,
+            chroma_location: cranvr_vt::ChromaLocation::Center,
+            bit_depth: cranvr_vt::BitDepth::Ten,
+        };
+        let encoder = Encoder::new(&config, tx).expect("10-bit encoder");
+        let out = encoder.pixel_buffer().expect("10-bit out");
+        assert!(out.is_10bit());
+        let params = ComposeParams {
+            fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+            src_fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+            src_rect: [[0.0, 0.0, 1.0, 1.0]; 2],
+            eye_w: eye_w as u32,
+            eye_h: eye_h as u32,
+            full_range: u32::from(full_range),
+            ..Default::default()
+        };
+        renderer.compose(&out, &left, &right, &params).expect("10-bit compose");
+
+        let max_y_err = out
+            .with_planes(|y_plane, ys, _, _| {
+                let mut worst = 0i32;
+                left.with_pixels(|data, stride| {
+                    for y in 0..eye_h {
+                        for x in 0..eye_w {
+                            let p = y * stride + x * 4;
+                            let rgb = [data[p + 2], data[p + 1], data[p]];
+                            let expected = i32::from(ref_bt709_y(rgb, full_range));
+                            let off = y * ys + x * 2;
+                            let actual = i32::from((u16::from_le_bytes([y_plane[off], y_plane[off + 1]]) as f32 / 65535.0 * 255.0).round() as u8);
+                            worst = worst.max((actual - expected).abs());
+                        }
+                    }
+                });
+                worst
+            })
+            .expect("readable 10-bit buffer");
+        assert!(max_y_err <= 1, "10-bit full_range={full_range} max_y_err={max_y_err}");
+
+        encoder.encode(&out, std::time::Duration::ZERO, 1, true).expect("10-bit encode");
+        drop(encoder);
+        let frame = rx.recv().expect("10-bit encoded frame");
+        assert!(frame.config_nals.is_some() && !frame.data.is_empty());
     }
 }
 

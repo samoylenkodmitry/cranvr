@@ -62,6 +62,8 @@ pub const kCFNumberFloat64Type: CFIndex = 6;
 
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = 0x3432_3076; // '420v'
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: u32 = 0x3432_3066; // '420f'
+pub const kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: u32 = 0x7834_3230; // 'x420'
+pub const kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: u32 = 0x7866_3230; // 'xf20'
 pub const kCMVideoCodecType_HEVC: u32 = 0x6876_6331; // 'hvc1'
 pub const kCMBlockBufferAssureMemoryNowFlag: u32 = 1;
 pub const kVTEncodeInfo_FrameDropped: u32 = 1 << 1;
@@ -300,6 +302,7 @@ extern "C" {
     pub static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     pub static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
     pub static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
+    pub static kVTProfileLevel_HEVC_Main10_AutoLevel: CFStringRef;
     pub static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
     pub static kVTCompressionPropertyKey_EnableLTR: CFStringRef;
     pub static kVTEncodeFrameOptionKey_AcknowledgedLTRTokens: CFStringRef;

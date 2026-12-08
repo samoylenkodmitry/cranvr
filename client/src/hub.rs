@@ -18,7 +18,8 @@ use crate::{
 };
 use cranpose::{CropRect, DecodedFrames, ExternalSurface};
 use cranpose_xr::{
-    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, StreamStats, StreamedView, StreamedViews, SuperResolution,
+    FieldOfView, FoveatedEncoding, Haptics, HeadsetProperties, Pose as XrPose, Sharpening, StreamStats, StreamedView, StreamedViews,
+    SuperResolution,
 };
 use cranvr_common::controls::{Action as ControlAction, Control, Controls, Hand, MenuHand, ModelsInGame};
 use cranvr_common::foveation::{Foveation, FoveationConfig};
@@ -480,7 +481,9 @@ pub struct Hub {
     super_resolution: AtomicU8,
     /// Recommended native eye resolution `(w << 32) | h` reported by OpenXR, read lock-free in `views_of`.
     native_eye: AtomicU64,
-    /// Whether unfoveated streams without SGSR may use zero-copy direct surface projection.
+    /// Whether the OpenXR runtime supports `XR_FB_composition_layer_settings` sharpening on projection layers.
+    layer_settings: AtomicBool,
+    /// Whether unfoveated streams may use zero-copy direct surface projection.
     direct_surface_enabled: AtomicBool,
     /// OpenXR direct projection surface(s) delivered by `DirectStreamedScene` / `DirectStereoStreamedScene`.
     direct_surfaces: Mutex<Option<((u32, u32), DirectSurfaces)>>,
@@ -566,6 +569,7 @@ impl Hub {
             usb_probed: AtomicBool::new(false),
             super_resolution: AtomicU8::new(SuperResolutionLevel::default() as u8),
             native_eye: AtomicU64::new(0),
+            layer_settings: AtomicBool::new(false),
             direct_surface_enabled: AtomicBool::new(false),
             direct_surfaces: Mutex::new(None),
         }
@@ -784,7 +788,9 @@ impl Hub {
             let [w, h] = props.eye_image_sizes[0].recommended;
             (u64::from(w) << 32) | u64::from(h)
         });
+        let layer_settings = properties.as_ref().is_some_and(|props| props.layer_settings);
         self.native_eye.store(packed_eye, Ordering::Relaxed);
+        self.layer_settings.store(layer_settings, Ordering::Relaxed);
         *self.headset.lock().unwrap() = properties.map(|properties| HeadsetInfo { properties, haptics });
     }
 
@@ -853,12 +859,14 @@ impl Hub {
     }
 
     /// True when the current stream should bypass `AImageReader`/GLES and decode straight into
-    /// OpenXR Android surface swapchain(s).
+    /// OpenXR Android surface swapchain(s). Keeps direct surface active with super-resolution
+    /// enabled when the runtime supports hardware compositor sharpening (`XR_FB_composition_layer_settings`).
     pub(crate) fn wants_direct_surface(&self, foveated: bool) -> bool {
         self.device() == Device::Headset
             && !foveated
             && self.direct_surface_enabled.load(Ordering::Relaxed)
-            && SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed)) == SuperResolutionLevel::Off
+            && (self.layer_settings.load(Ordering::Relaxed)
+                || SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed)) == SuperResolutionLevel::Off)
     }
 
     /// Stores the OpenXR direct surface swapchain created by `DirectStreamedScene`.
@@ -891,7 +899,7 @@ impl Hub {
 
     /// Views refused by the headset, used before any decoded frame matches the table.
     pub fn empty_views(&self) -> StreamedViews {
-        StreamedViews { left: NO_VIEW, right: NO_VIEW, target_display_time: None, space_warp: None }
+        StreamedViews { left: NO_VIEW, right: NO_VIEW, target_display_time: None, space_warp: None, sharpening: Sharpening::None }
     }
 
     /// A number for the next frame that goes into a decoder
@@ -930,9 +938,15 @@ impl Hub {
         };
         let mut views = sent.views;
         let level = SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed));
-        let packed = self.native_eye.load(Ordering::Relaxed);
-        let native_eye = (packed != 0).then_some([(packed >> 32) as u32, packed as u32]);
-        apply_super_resolution(&mut views, native_eye, level);
+        if self.wants_direct_surface(views.left.foveation.is_some()) && self.layer_settings.load(Ordering::Relaxed) {
+            views.left.super_resolution = None;
+            views.right.super_resolution = None;
+            views.sharpening = compositor_sharpening(level);
+        } else {
+            let packed = self.native_eye.load(Ordering::Relaxed);
+            let native_eye = (packed != 0).then_some([(packed >> 32) as u32, packed as u32]);
+            apply_super_resolution(&mut views, native_eye, level);
+        }
         // A phone's scene shows the newest frame, so it has no target. The connection reports the
         // phone's timing when the frame arrives (see `connection.rs`).
         if self.device() == Device::Phone {
@@ -1606,13 +1620,24 @@ pub fn streamed_views_for_slices(eye_poses: &[Pose; 2], fov: &[Fov; 2], layout: 
         }),
         super_resolution: None,
     };
-    StreamedViews { left: view(0), right: view(1), target_display_time: None, space_warp: None }
+    StreamedViews { left: view(0), right: view(1), target_display_time: None, space_warp: None, sharpening: Sharpening::None }
+}
+
+/// Maps `SuperResolutionLevel` to OpenXR compositor sharpening (`XR_FB_composition_layer_settings`)
+/// for zero-copy direct surface streams (`Low` = normal CAS, `Medium`/`High` = quality super resolution).
+pub fn compositor_sharpening(level: SuperResolutionLevel) -> Sharpening {
+    match level {
+        SuperResolutionLevel::Off => Sharpening::None,
+        SuperResolutionLevel::Low => Sharpening::Normal,
+        SuperResolutionLevel::Medium | SuperResolutionLevel::High => Sharpening::Quality,
+    }
 }
 
 /// Applies the live on-headset SGSR super-resolution setting to both eyes of a streamed frame.
 /// Targets at least the headset's recommended eye resolution when known so lower-resolution
 /// streams upscale directly into the native OpenXR swapchain in one GPU pass.
 pub fn apply_super_resolution(views: &mut StreamedViews, native_eye: Option<[u32; 2]>, level: SuperResolutionLevel) {
+    views.sharpening = Sharpening::None;
     let Some(sharpness) = level.sharpness() else {
         views.left.super_resolution = None;
         views.right.super_resolution = None;
@@ -1805,5 +1830,23 @@ mod tests {
     fn headset_defaults_keep_super_resolution_and_direct_surface_off() {
         assert_eq!(SuperResolutionLevel::default(), SuperResolutionLevel::Off);
         assert!(!settings::direct_surface());
+    }
+
+    #[test]
+    fn compositor_sharpening_maps_levels_and_keeps_direct_surface_when_supported() {
+        assert_eq!(compositor_sharpening(SuperResolutionLevel::Off), Sharpening::None);
+        assert_eq!(compositor_sharpening(SuperResolutionLevel::Low), Sharpening::Normal);
+        assert_eq!(compositor_sharpening(SuperResolutionLevel::Medium), Sharpening::Quality);
+        assert_eq!(compositor_sharpening(SuperResolutionLevel::High), Sharpening::Quality);
+
+        let hub = Hub::new();
+        hub.direct_surface_enabled.store(true, Ordering::Relaxed);
+        hub.super_resolution.store(SuperResolutionLevel::High as u8, Ordering::Relaxed);
+        hub.attach(Some(HeadsetProperties { layer_settings: false, ..Default::default() }), None);
+        assert!(!hub.wants_direct_surface(false));
+
+        hub.attach(Some(HeadsetProperties { layer_settings: true, ..Default::default() }), None);
+        assert!(hub.wants_direct_surface(false));
+        assert!(!hub.wants_direct_surface(true));
     }
 }

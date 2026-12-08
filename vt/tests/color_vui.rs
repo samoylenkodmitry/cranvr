@@ -1,4 +1,4 @@
-use cranvr_vt::{split_annex_b, ChromaLocation, Encoder, EncoderConfig, KEY_EVERY};
+use cranvr_vt::{split_annex_b, BitDepth, ChromaLocation, Decoder, Encoder, EncoderConfig, KEY_EVERY};
 use std::{ffi::c_void, ptr, sync::mpsc, time::Duration};
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -38,7 +38,7 @@ extern "C" {
     static kCVImageBufferChromaLocation_Center: *const c_void;
 }
 
-fn encode_config_nals(full_range: bool, chroma_location: ChromaLocation) -> Vec<u8> {
+fn encode_sample_frame(full_range: bool, chroma_location: ChromaLocation, bit_depth: BitDepth) -> (Vec<u8>, Vec<u8>) {
     let (tx, rx) = mpsc::channel();
     let config = EncoderConfig {
         width: 512,
@@ -51,16 +51,32 @@ fn encode_config_nals(full_range: bool, chroma_location: ChromaLocation) -> Vec<
         max_qp: None,
         real_time: true,
         chroma_location,
+        bit_depth,
     };
     let encoder = Encoder::new(&config, tx).expect("encoder");
     let mut buffer = encoder.pixel_buffer().expect("pixel buffer");
+    assert_eq!(buffer.is_10bit(), bit_depth == BitDepth::Ten);
     buffer.with_planes_mut(|y, _, uv, _| {
-        y.fill(128);
-        uv.fill(128);
+        if bit_depth == BitDepth::Ten {
+            let y10 = (512u16 << 6).to_le_bytes();
+            let cb10 = (320u16 << 6).to_le_bytes();
+            let cr10 = (768u16 << 6).to_le_bytes();
+            for chunk in y.as_chunks_mut::<2>().0 {
+                *chunk = y10;
+            }
+            for chunk in uv.as_chunks_mut::<4>().0 {
+                chunk[0..2].copy_from_slice(&cb10);
+                chunk[2..4].copy_from_slice(&cr10);
+            }
+        } else {
+            y.fill(128);
+            uv.fill(128);
+        }
     });
     encoder.encode(&buffer, Duration::ZERO, 1, true).expect("encode");
     drop(encoder);
-    rx.recv().expect("frame").config_nals.expect("parameter sets on IDR")
+    let frame = rx.recv().expect("frame");
+    (frame.config_nals.expect("parameter sets on IDR"), frame.data)
 }
 
 fn assert_bt709_vui(config_nals: &[u8], expected_full_range: bool, expected_chroma: ChromaLocation) {
@@ -107,9 +123,22 @@ fn assert_bt709_vui(config_nals: &[u8], expected_full_range: bool, expected_chro
 
 #[test]
 fn hevc_sps_vui_carries_bt709_range_and_chroma_location() {
-    for full_range in [true, false] {
-        for chroma in [ChromaLocation::Left, ChromaLocation::Center] {
-            assert_bt709_vui(&encode_config_nals(full_range, chroma), full_range, chroma);
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        for full_range in [true, false] {
+            for chroma in [ChromaLocation::Left, ChromaLocation::Center] {
+                let (config_nals, data) = encode_sample_frame(full_range, chroma, bit_depth);
+                assert_bt709_vui(&config_nals, full_range, chroma);
+                if bit_depth == BitDepth::Ten && full_range && chroma == ChromaLocation::Center {
+                    let (dtx, drx) = mpsc::channel();
+                    let mut dec = Decoder::new(&config_nals, vec![(0.5, 0.5)], dtx).expect("10-bit decoder");
+                    dec.decode(1, &data).expect("decode 10-bit IDR");
+                    let decoded = drx.recv_timeout(Duration::from_secs(2)).expect("decoded 10-bit frame");
+                    let s = decoded.samples[0];
+                    assert!((i32::from(s.y) - 128).abs() <= 4, "y={}", s.y);
+                    assert!((i32::from(s.cb) - 80).abs() <= 4, "cb={}", s.cb);
+                    assert!((i32::from(s.cr) - 192).abs() <= 4, "cr={}", s.cr);
+                }
+            }
         }
     }
 }

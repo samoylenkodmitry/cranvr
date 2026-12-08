@@ -51,10 +51,12 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     let games = [lab()];
     let model = model_with(games.to_vec());
     let stream = page(&pages(&settings, &model), STREAM).clone();
-    for (id, value) in [("fps", "120"), ("mbps", "100"), ("foveation_level", "medium"), ("game_scale", "70"), ("auto_game_scale", "on"), ("game_msaa_limit", "2"), ("hand_controllers", "on"), ("autostart", "on")] {
+    for (id, value) in [("fps", "120"), ("mbps", "100"), ("ten_bit", "off"), ("foveation_level", "medium"), ("game_scale", "70"), ("auto_game_scale", "on"), ("game_msaa_limit", "2"), ("hand_controllers", "on"), ("autostart", "on")] {
         assert_eq!(stream.find(id, None).and_then(Item::value), Some(value), "{id}");
     }
     // A change that the host reads at its start restarts it
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("ten_bit", "on"));
+    assert_eq!((out.changed, out.restart, settings.ten_bit), (true, true, true));
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("foveation_level", "high"));
     assert_eq!((out.changed, out.restart), (true, true));
     assert_eq!(settings.foveation_level, FoveationLevel::High);

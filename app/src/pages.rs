@@ -115,7 +115,7 @@ fn numbers<T: ToString>(values: &[T], unit: &str) -> Vec<Opt> {
 }
 
 const FPS_CHOICES: [u32; 3] = [72, 90, 120];
-const MBPS_CHOICES: [u32; 4] = [50, 100, 150, 200];
+const MBPS_CHOICES: [u32; 6] = [50, 100, 150, 200, 250, 300];
 const GAME_SCALE_CHOICES: [f32; 5] = [0.5, 0.6, 0.7, 0.85, 1.0];
 const GAME_RENDER_SCALE_CHOICES: [u8; 6] = [40, 50, 60, 70, 85, 100];
 const AUTO_SCALE: &str = "auto";
@@ -173,6 +173,13 @@ const STREAM_SETTINGS: &[Setting] = &[
             get: |s| s.mbps.to_string(),
             set: |s, _, v| s.mbps = v.parse().unwrap_or(s.mbps),
         },
+    },
+    Setting {
+        id: "ten_bit",
+        label: "10-bit color",
+        restarts: true,
+        hint: |_| "Encodes eye frames in 10-bit HEVC (Main10). Removes banding in dark fog and gradients at roughly 0.2 to 0.5 ms extra encode and decode time.",
+        kind: Kind::Toggle { get: |s| s.ten_bit, set: |s, on| s.ten_bit = on },
     },
     Setting {
         id: "foveation_level",

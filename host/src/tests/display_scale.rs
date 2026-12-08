@@ -14,7 +14,7 @@ const STREAM: [u32; 2] = [2560, 1440];
 
 /// The capture: lines two pixels wide across its left half, mid grey on its right half
 fn capture() -> PixelBuffer {
-    let config = EncoderConfig { width: SOURCE[0], height: SOURCE[1], fps: 30.0, bitrate_bps: 20_000_000, full_range: true, strict_rate: false, key_every: None, max_qp: None, real_time: false, chroma_location: cranvr_vt::ChromaLocation::Left };
+    let config = EncoderConfig { width: SOURCE[0], height: SOURCE[1], fps: 30.0, bitrate_bps: 20_000_000, full_range: true, strict_rate: false, key_every: None, max_qp: None, real_time: false, chroma_location: cranvr_vt::ChromaLocation::Left, bit_depth: cranvr_vt::BitDepth::Eight };
     let (sender, _frames) = mpsc::channel();
     let source = Encoder::new(&config, sender).expect("an encoder of the capture's size");
     let mut buffer = source.pixel_buffer().expect("a buffer of the capture's size");
