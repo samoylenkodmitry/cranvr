@@ -14,6 +14,7 @@ fn nv12_buffer(width: u32, height: u32) -> PixelBuffer {
         key_every: None,
         max_qp: None,
         real_time: false,
+        chroma_location: cranvr_vt::ChromaLocation::Left,
     };
     let encoder = Encoder::new(&config, tx).expect("encoder");
     encoder.pixel_buffer().expect("nv12 pixel buffer")

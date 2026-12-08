@@ -125,6 +125,10 @@ extern "C" {
     pub static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
     pub static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
     pub static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
+    pub static kCVImageBufferChromaLocationTopFieldKey: CFStringRef;
+    pub static kCVImageBufferChromaLocationBottomFieldKey: CFStringRef;
+    pub static kCVImageBufferChromaLocation_Left: CFStringRef;
+    pub static kCVImageBufferChromaLocation_Center: CFStringRef;
     pub fn CVBufferSetAttachment(
         buffer: *mut c_void,
         key: CFStringRef,
@@ -283,6 +287,8 @@ extern "C" {
     pub static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
     pub static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
     pub static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
+    pub static kVTCompressionPropertyKey_ChromaLocationTopField: CFStringRef;
+    pub static kVTCompressionPropertyKey_ChromaLocationBottomField: CFStringRef;
     pub static kVTCompressionPropertyKey_RealTime: CFStringRef;
     pub static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     pub static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;

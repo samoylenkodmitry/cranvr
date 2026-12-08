@@ -240,6 +240,42 @@ static float3 compose_tap(float2 pe, uint eye, constant ComposeParams &p, textur
     return any(src < 0.0) || any(src > 1.0) ? float3(0.0) : rgb;
 }
 
+// Cubic approximation of IEC 61966-2-1 sRGB-to-linear. Weights sum to 1.0 in fp16.
+static inline half3 srgb_to_linear_h(half3 c) {
+    return c * fma(c, fma(c, 0.305176h, 0.682129h), 0.012695h);
+}
+
+static inline float3 srgb_to_linear_f(float3 c) {
+    return c * fma(c, fma(c, 0.305306, 0.682171), 0.012523);
+}
+
+// Fast root polynomial inverse of sRGB transfer. Error stays under 0.0008 across [0, 1].
+static inline float3 linear_to_srgb_f(float3 l) {
+    float3 x = saturate(l);
+    float3 s1 = sqrt(x);
+    float3 s2 = sqrt(s1);
+    float3 s3 = sqrt(s2);
+    return saturate(fma(0.662002687, s1, fma(0.684122060, s2, fma(-0.323583601, s3, -0.022541147 * x))));
+}
+
+static inline half2 bt709_chroma_h(half3 rgb, half y) {
+    return half2((rgb.b - y) * half(1.0 / 1.8556), (rgb.r - y) * half(1.0 / 1.5748));
+}
+
+static inline half3 bt709_ycbcr_to_srgb_h(half y, half2 c) {
+    half r = fma(1.5748h, c.y, y);
+    half b = fma(1.8556h, c.x, y);
+    half g = fma(-0.187324h, c.x, fma(-0.468124h, c.y, y));
+    return saturate(half3(r, g, b));
+}
+
+static inline half restore_luma_h(half y, half2 c, half target_lin_y, half3 ky) {
+    half3 rec = bt709_ycbcr_to_srgb_h(y, c);
+    half cur_lin_y = dot(srgb_to_linear_h(rec), ky);
+    half denom = 2.2h * dot(max(rec, 0.08h), ky);
+    return saturate(y + (target_lin_y - cur_lin_y) / denom);
+}
+
 static void write_nv12_block(texture2d<half, access::write> luma,
                              texture2d<half, access::write> chroma,
                              uint2 base,
@@ -255,6 +291,38 @@ static void write_nv12_block(texture2d<half, access::write> luma,
     half y10 = dot(c10, ky);
     half y01 = dot(c01, ky);
     half y11 = dot(c11, ky);
+    half2 ch00 = bt709_chroma_h(c00, y00);
+    half2 ch10 = bt709_chroma_h(c10, y10);
+    half2 ch01 = bt709_chroma_h(c01, y01);
+    half2 ch11 = bt709_chroma_h(c11, y11);
+    half2 c = (ch00 + ch10 + ch01 + ch11) * 0.25h;
+
+    // Smooth and neutral-gray blocks exit here with standard BT.709 values.
+    // Saturated color edges run a 3-step SharpYUV update. Each step restores linear luminance on Y.
+    // The first two steps adjust shared Cb and Cr from the sRGB error so dark edges do not flare.
+    half2 c_range = max(max(ch00, ch10), max(ch01, ch11)) - min(min(ch00, ch10), min(ch01, ch11));
+    if (max(c_range.x, c_range.y) > 0.03h) {
+        half tl00 = dot(srgb_to_linear_h(c00), ky);
+        half tl10 = dot(srgb_to_linear_h(c10), ky);
+        half tl01 = dot(srgb_to_linear_h(c01), ky);
+        half tl11 = dot(srgb_to_linear_h(c11), ky);
+        for (uint it = 0; it < 3; it++) {
+            y00 = restore_luma_h(y00, c, tl00, ky);
+            y10 = restore_luma_h(y10, c, tl10, ky);
+            y01 = restore_luma_h(y01, c, tl01, ky);
+            y11 = restore_luma_h(y11, c, tl11, ky);
+            if (it < 2) {
+                half3 err = (c00 - bt709_ycbcr_to_srgb_h(y00, c))
+                          + (c10 - bt709_ycbcr_to_srgb_h(y10, c))
+                          + (c01 - bt709_ycbcr_to_srgb_h(y01, c))
+                          + (c11 - bt709_ycbcr_to_srgb_h(y11, c));
+                half3 avg_err = err * 0.25h;
+                half ey = dot(avg_err, ky);
+                c = clamp(c + 0.55h * bt709_chroma_h(avg_err, ey), half2(-0.5h), half2(0.5h));
+            }
+        }
+    }
+
     if (!full_range) {
         const half scale_y = half(219.0 / 255.0);
         const half bias_y = half(16.0 / 255.0);
@@ -268,11 +336,8 @@ static void write_nv12_block(texture2d<half, access::write> luma,
     luma.write(half4(y01), base + uint2(0, 1));
     luma.write(half4(y11), base + uint2(1, 1));
 
-    half3 avg = (c00 + c10 + c01 + c11) * 0.25h;
-    half y = dot(avg, ky);
-    half2 c = half2((avg.b - y) * half(1.0 / 1.8556), (avg.r - y) * half(1.0 / 1.5748));
     c = full_range ? (c + 0.5h) : fma(c, half(224.0 / 255.0), half(128.0 / 255.0));
-    chroma.write(half4(c, 0.0h, 0.0h), gid);
+    chroma.write(half4(saturate(c), 0.0h, 0.0h), gid);
 }
 
 static half3 sample_linear_tap(texture2d<float, access::sample> eye_tex,
@@ -360,38 +425,36 @@ kernel void compose(texture2d<half, access::write> luma [[texture(0)]],
         }
         return;
     }
-    float3 sum = float3(0.0);
+    half3 block[4];
     for (uint k = 0; k < 4; k++) {
         uint2 px = base + uint2(k & 1, k >> 1);
         uint right_half = px.x >= p.eye_w ? 1 : 0;
         uint eye = right_half + p.eye_offset;
         float2 pe = float2(float(px.x - right_half * p.eye_w), float(px.y));
-        // An edge pixel stands for several pixels of the game's image. Averaging taps over the
-        // pixel, laid out in the encoded picture, keeps a thin line that the compression squeezes
-        // below one pixel. One tap would show the line in some pixels and miss it in others, and
-        // the headset would unwarp that into a row of dots.
+        // An edge pixel stands for several pixels of the game's image. Averaging taps in linear
+        // light keeps a thin bright line visible instead of darkening it under gamma averaging.
         uint2 taps = uint2(1, 1);
         if (p.foveated != 0) {
             float2 uv = (pe + 0.5) / float2(p.eye_w, p.eye_h);
             float2 e = float2(eye == 1 ? 1.0 - uv.x : uv.x, uv.y) / p.fov_edge.zw;
             taps = uint2(clamp(ceil(0.5 * compression(e, p.fov_center, p.fov_edge)), 1.0, float(MAX_TAPS)));
         }
-        float3 rgb = float3(0.0);
-        for (uint ty = 0; ty < taps.y; ty++) {
-            for (uint tx = 0; tx < taps.x; tx++) {
-                rgb += compose_tap(pe + (float2(tx, ty) + 0.5) / float2(taps), eye, p, left, right, s);
+        uint tap_count = taps.x * taps.y;
+        float3 rgb;
+        if (tap_count == 1) {
+            rgb = compose_tap(pe + 0.5, eye, p, left, right, s);
+        } else {
+            float3 lin_sum = float3(0.0);
+            for (uint ty = 0; ty < taps.y; ty++) {
+                for (uint tx = 0; tx < taps.x; tx++) {
+                    lin_sum += srgb_to_linear_f(compose_tap(pe + (float2(tx, ty) + 0.5) / float2(taps), eye, p, left, right, s));
+                }
             }
+            rgb = linear_to_srgb_f(lin_sum / float(tap_count));
         }
-        rgb /= float(taps.x * taps.y);
-        float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        luma.write(half4(half(p.full_range != 0 ? y : (16.0 + 219.0 * y) / 255.0)), px);
-        sum += rgb;
+        block[k] = half3(rgb);
     }
-    float3 rgb = sum * 0.25;
-    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float2 c = float2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
-    c = p.full_range != 0 ? c + 0.5 : (c * 224.0 + 128.0) / 255.0;
-    chroma.write(half4(half2(c), 0.0h, 0.0h), gid);
+    write_nv12_block(luma, chroma, base, gid, block[0], block[1], block[2], block[3], p.full_range != 0);
 }
 
 // World-space eye ray and angular pixel size for a skybox override sample.

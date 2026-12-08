@@ -225,6 +225,29 @@ pub struct EncodeOptions<'a> {
     pub acknowledged_ltr_tokens: &'a [i64],
 }
 
+/// Position of each 4:2:0 chroma sample inside its 2x2 luma block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChromaLocation {
+    /// Cosited horizontally on even luma columns and centered vertically (HEVC type 0).
+    /// ScreenCaptureKit and `VTPixelTransferSession` produce this layout.
+    #[default]
+    Left,
+    /// Centered between both horizontal and vertical luma samples (HEVC type 1).
+    /// The Metal eye shaders produce this layout.
+    Center,
+}
+
+impl ChromaLocation {
+    fn as_cf(self) -> CFStringRef {
+        unsafe {
+            match self {
+                Self::Left => kCVImageBufferChromaLocation_Left,
+                Self::Center => kCVImageBufferChromaLocation_Center,
+            }
+        }
+    }
+}
+
 pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
@@ -248,6 +271,8 @@ pub struct EncoderConfig {
     /// second, the eye frames that took longer than 8.33 ms fell from 8 to 11 percent to under
     /// 0.5 percent (`encoder_sharing.rs` in the host).
     pub real_time: bool,
+    /// Position of 4:2:0 chroma samples written into the HEVC SPS VUI and pooled buffers.
+    pub chroma_location: ChromaLocation,
 }
 
 /// The key frame interval of the eye stream
@@ -280,6 +305,7 @@ pub struct Encoder {
     full_range: bool,
     strict_rate: bool,
     ltr_enabled: bool,
+    chroma_location: ChromaLocation,
 }
 
 unsafe impl Send for Encoder {}
@@ -353,16 +379,26 @@ impl Encoder {
                 return Err(format!("VTCompressionSessionCreate failed: {status}"));
             }
 
-            let mut encoder = Self { session, output, full_range: config.full_range, strict_rate: config.strict_rate, ltr_enabled: false };
+            let mut encoder = Self {
+                session,
+                output,
+                full_range: config.full_range,
+                strict_rate: config.strict_rate,
+                ltr_enabled: false,
+                chroma_location: config.chroma_location,
+            };
             encoder.set(kVTCompressionPropertyKey_RealTime, if config.real_time { kCFBooleanTrue } else { kCFBooleanFalse })?;
             encoder.set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)?;
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
             encoder.set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue).ok();
             encoder.set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse).ok();
-            // Tag BT.709 color metadata in the HEVC SPS VUI so hardware decoders match `pattern.metal`.
+            // Tag BT.709 color and chroma sample siting in the HEVC SPS VUI so decoders match the producer.
             encoder.set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2).ok();
             encoder.set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2).ok();
             encoder.set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2).ok();
+            let chroma_loc = config.chroma_location.as_cf();
+            encoder.set(kVTCompressionPropertyKey_ChromaLocationTopField, chroma_loc).ok();
+            encoder.set(kVTCompressionPropertyKey_ChromaLocationBottomField, chroma_loc).ok();
             encoder.set_number(kVTCompressionPropertyKey_ExpectedFrameRate, config.fps as f64)?;
             // The host asks for an IDR frame when a client needs one; a long interval avoids bitrate spikes.
             // 0 means no interval: key frames come only when the host asks.
@@ -457,6 +493,9 @@ impl Encoder {
             CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
             CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, 1);
             CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, 1);
+            let chroma_loc = self.chroma_location.as_cf();
+            CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, chroma_loc, 1);
+            CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationBottomFieldKey, chroma_loc, 1);
             Some(PixelBuffer(buffer))
         }
     }
@@ -1002,8 +1041,18 @@ mod tests {
     #[test]
     fn encode_then_decode_keeps_left_and_right_colors() {
         let (tx, rx) = mpsc::channel();
-        let config =
-            EncoderConfig { width: 1024, height: 512, fps: 90.0, bitrate_bps: 30_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true };
+        let config = EncoderConfig {
+            width: 1024,
+            height: 512,
+            fps: 90.0,
+            bitrate_bps: 30_000_000,
+            full_range: true,
+            strict_rate: false,
+            key_every: Some(KEY_EVERY),
+            max_qp: None,
+            real_time: true,
+            chroma_location: ChromaLocation::Left,
+        };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         for i in 0..5 {
             let mut buffer = encoder.pixel_buffer().expect("pixel buffer");
