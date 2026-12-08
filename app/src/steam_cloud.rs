@@ -290,7 +290,7 @@ impl Look {
             let lines = self.log_lines();
             match Cache::find(&self.steam, self.account, &self.app_id) {
                 // Steam deletes the cache of a game whose cloud holds no file when it looks
-                Found::Nothing if !self.had_cache || lines.iter().any(|line| line == "Eval complete") => return Ok(()),
+                Found::Nothing if (!self.had_cache || lines.iter().any(|line| line == "Eval complete")) && steam_runs() => return Ok(()),
                 Found::Cache(cache) if cache.written >= self.since && cache.files.conflict > 0 => return Err(Refusal::Conflict { files: cache.files.conflict }),
                 Found::Cache(cache) if cache.written >= self.since && cache.files.waiting() == 0 => return Ok(()),
                 Found::Cache(cache) => waiting = cache.files.waiting(),

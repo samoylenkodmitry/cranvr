@@ -9,22 +9,44 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 /// Prevents concurrent game launches or restarts from racing and spawning duplicate Wine copies.
 static LAUNCHING: AtomicBool = AtomicBool::new(false);
+static LAUNCH_STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+static STOP_GUARD: Mutex<()> = Mutex::new(());
 
-struct LaunchGuard;
+struct LaunchGuard {
+    stop_epoch: u64,
+}
 
 impl LaunchGuard {
-    fn try_acquire() -> Result<Self, String> {
-        LAUNCHING
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self)
-            .map_err(|_| "A game is already starting. Wait for it or press Stop first.".into())
+    fn acquire() -> Result<Self, String> {
+        // Wait for an active stop_all to finish so it cannot kill the next launch's Steam.
+        drop(STOP_GUARD.lock().unwrap_or_else(|e| e.into_inner()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let epoch = STOP_EPOCH.load(Ordering::Acquire);
+            if LAUNCHING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                LAUNCH_STOP_EPOCH.store(epoch, Ordering::Release);
+                return Ok(Self { stop_epoch: epoch });
+            }
+            if LAUNCH_STOP_EPOCH.load(Ordering::Acquire) == epoch || Instant::now() >= deadline {
+                return Err("A game is already starting. Wait for it or press Stop first.".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        STOP_EPOCH.load(Ordering::Acquire) != self.stop_epoch
     }
 }
 
@@ -627,11 +649,11 @@ pub fn start() -> Result<(), String> {
 /// has a Steam check, so Steam starts first, with the game's cloud files ([`steam_for`]). A game with
 /// none (a program that the user added from a folder, with no ID in its options) starts without Steam.
 pub fn play(game: &Game) -> Result<(), String> {
-    let _guard = LaunchGuard::try_acquire()?;
-    play_locked(game)
+    let guard = LaunchGuard::acquire()?;
+    play_locked(game, &guard)
 }
 
-fn play_locked(game: &Game) -> Result<(), String> {
+fn play_locked(game: &Game, guard: &LaunchGuard) -> Result<(), String> {
     require_current_game_support()?;
     let exe = game.exe.clone().ok_or(format!("No program found for {}", game.name))?;
     if let Some(name) = exe.file_name().and_then(|name| name.to_str()) {
@@ -642,9 +664,13 @@ fn play_locked(game: &Game) -> Result<(), String> {
     let program = mac_to_windows(&exe);
     let app_id = steam_id(&program, Some(&game.app_id));
     match &app_id {
-        Some(id) => steam_for(id)?,
+        Some(id) if steam_for(id, || guard.cancelled())? == SteamStart::Cancelled => return Ok(()),
+        Some(_) => {}
         None if !wine_ready() => return Err("Set up game support first".into()),
         None => {}
+    }
+    if guard.cancelled() {
+        return Ok(());
     }
     let (mut command, run) = game_wine(&program, &game.args, game.engine);
     if let Some(id) = &app_id {
@@ -657,11 +683,11 @@ fn play_locked(game: &Game) -> Result<(), String> {
 
 /// Starts any Windows program (a Mac path) with cranvr's environment.
 pub fn run_program(path: &Path) -> Result<(), String> {
-    let _guard = LaunchGuard::try_acquire()?;
-    run_program_locked(path)
+    let guard = LaunchGuard::acquire()?;
+    run_program_locked(path, &guard)
 }
 
-fn run_program_locked(path: &Path) -> Result<(), String> {
+fn run_program_locked(path: &Path, guard: &LaunchGuard) -> Result<(), String> {
     if !wine_ready() {
         return Err("Set up game support first".into());
     }
@@ -674,7 +700,12 @@ fn run_program_locked(path: &Path) -> Result<(), String> {
     let program = mac_to_windows(path);
     let app_id = steam_id(&program, backend::steam_app_id(path.parent().unwrap_or(path)).as_deref());
     if let Some(id) = &app_id {
-        steam_for(id)?;
+        if steam_for(id, || guard.cancelled())? == SteamStart::Cancelled {
+            return Ok(());
+        }
+    }
+    if guard.cancelled() {
+        return Ok(());
     }
     let (mut command, run) = game_wine(&program, &[], launch::engine(path));
     if let Some(id) = &app_id {
@@ -684,12 +715,13 @@ fn run_program_locked(path: &Path) -> Result<(), String> {
     spawn_game(command, run)
 }
 
-/// Makes Steam run with the cloud files of the game `app_id` on this Mac, before the game starts. Steam downloads
-/// a game's cloud files only at its own start (steam_cloud.rs). So a Steam that runs starts again when the game's
-/// cache lists files that are not in sync. After a start of Steam the game waits for Steam's look at its files.
-/// A game whose files do not come does not start: the error and the game's row say why. A conflict needs the
-/// user's choice in Steam, and a Steam in offline mode looks at no file, so neither waits for a new start of Steam.
-fn steam_for(app_id: &str) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamStart {
+    Proceed,
+    Cancelled,
+}
+
+fn steam_for(app_id: &str, cancelled: impl Fn() -> bool) -> Result<SteamStart, String> {
     let steam = steam_dir();
     let login = steam_cloud::login(&steam);
     let cache = login.and_then(|login| steam_cloud::Cache::of(&steam, login.account, app_id));
@@ -710,15 +742,21 @@ fn steam_for(app_id: &str) -> Result<(), String> {
     }
     if running() {
         if waiting == 0 {
-            return Ok(());
+            return Ok(SteamStart::Proceed);
         }
         if game_run::active() {
             return Err(refuse(steam_cloud::Refusal::GameRuns { waiting }));
         }
         backend::log(format!("Steam has {waiting} cloud files of app {app_id} that are not on this Mac. cranvr starts Steam again, which downloads them at its start."));
-        if !stop_steam() {
+        if !stop_steam_within(Duration::from_secs(30), &cancelled) {
+            if cancelled() {
+                return Ok(SteamStart::Cancelled);
+            }
             return Err(refuse(steam_cloud::Refusal::SteamStays));
         }
+    }
+    if cancelled() {
+        return Ok(SteamStart::Cancelled);
     }
     // Steam in offline mode writes no line about a game's files: the game starts with the files of Steam's last look
     let look = login.filter(|login| !login.offline).map(|login| steam_cloud::Look::before_start(&steam, login.account, app_id));
@@ -727,28 +765,54 @@ fn steam_for(app_id: &str) -> Result<(), String> {
     }
     let since = Instant::now();
     // Steam needs an active user session before the game calls SteamAPI_Init. On a cold Wine
-    // start its web helper can stall at logon; stopping and starting Steam once recovers it.
-    start_steam_session(
+    // start its web helper can stall before starting its message loop; stopping and starting Steam once recovers it.
+    let session = start_steam_session(
         || {
-            let log_from = fs::metadata(steam.join(STEAM_CONNECTION_LOG)).map_or(0, |meta| meta.len());
+            let offsets = SteamLogOffsets {
+                connection: fs::metadata(steam.join(STEAM_CONNECTION_LOG)).map_or(0, |meta| meta.len()),
+                webhelper: fs::metadata(steam.join(STEAM_WEBHELPER_LOG)).map_or(0, |meta| meta.len()),
+            };
             start()?;
-            Ok(log_from)
+            Ok(offsets)
         },
-        |log_from| {
+        |offsets, detect_webhelper_stall| {
             let spawn_wait = Instant::now();
-            while !running() && spawn_wait.elapsed() < Duration::from_secs(20) {
-                thread::sleep(Duration::from_millis(500));
+            while !cancelled() && !running() && spawn_wait.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(200));
             }
-            if !running() {
+            if cancelled() || !running() {
                 return SteamSession::Ended;
             }
-            wait_for_steam_user(&steam, log_from, login, STEAM_READY_TIME, running)
+            let wait = SteamWait {
+                offsets,
+                login,
+                timeout: STEAM_READY_TIME,
+                webhelper_timeout: detect_webhelper_stall.then_some(WEBHELPER_READY_TIME),
+            };
+            wait_for_steam_user(&steam, wait, running, &cancelled)
         },
-        force_stop_steam,
+        |reason| force_stop_steam(reason, &cancelled),
+        &cancelled,
         backend::log,
     )?;
+    if cancelled() {
+        steam_cloud::set_note(app_id, None);
+        backend::log("Stopped Steam before the game started.".into());
+        return Ok(SteamStart::Cancelled);
+    }
+    if session == SteamSession::Ended {
+        steam_cloud::set_note(app_id, None);
+        return Err("Steam ended before the game started. Press Play to try again.".into());
+    }
     if let Some(look) = look {
-        look.wait(steam_cloud::SYNC_TIME, running).map_err(refuse)?;
+        if let Err(refusal) = look.wait(steam_cloud::SYNC_TIME, || !cancelled() && running()) {
+            if cancelled() {
+                steam_cloud::set_note(app_id, None);
+                backend::log("Stopped Steam before the game started.".into());
+                return Ok(SteamStart::Cancelled);
+            }
+            return Err(refuse(refusal));
+        }
     }
     if offline && cache.is_some() {
         backend::log(format!("Steam runs in offline mode: app {app_id} starts with the cloud files of Steam's last look."));
@@ -756,20 +820,67 @@ fn steam_for(app_id: &str) -> Result<(), String> {
         backend::log(format!("The cloud files of app {app_id} are on this Mac, {:.1} s after cranvr started Steam.", since.elapsed().as_secs_f32()));
     }
     steam_cloud::set_note(app_id, None);
-    Ok(())
+    Ok(SteamStart::Proceed)
 }
 
-/// Steam's connection log inside the Steam folder.
 const STEAM_CONNECTION_LOG: &str = "logs/connection_log.txt";
-/// Maximum time cranvr waits for Steam to establish a user session after spawning `steam.exe`.
-const STEAM_READY_TIME: Duration = Duration::from_secs(20);
+const STEAM_WEBHELPER_LOG: &str = "logs/webhelper.txt";
+const STEAM_READY_TIME: Duration = Duration::from_secs(30);
+// Healthy starts reach the message loop in under 1 s across recorded runs; stalled cold boots stop right after launch.
+const WEBHELPER_READY_TIME: Duration = Duration::from_secs(5);
+const WEBHELPER_START_MARKER: &str = "Startup - webhelper launched pid:";
+const WEBHELPER_PROGRESS_MARKERS: [&str; 3] = [
+    "Starting message loop",
+    "Browser - launching child process",
+    "CreateBrowser ",
+];
+const STEAM_PROCESS_NAMES: [&str; 3] = [
+    "steam.exe",
+    "steamwebhelper.exe",
+    "steamwebhelper.basalt-original.exe",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SteamLogOffsets {
+    connection: u64,
+    webhelper: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SteamWait {
+    offsets: SteamLogOffsets,
+    login: Option<steam_cloud::Login>,
+    timeout: Duration,
+    webhelper_timeout: Option<Duration>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SteamSession {
     Ready,
     Failed,
     Ended,
+    WebHelperStalled,
     TimedOut,
+}
+
+impl SteamSession {
+    fn needs_restart(self) -> bool {
+        matches!(self, Self::WebHelperStalled | Self::TimedOut)
+    }
+}
+
+fn parse_webhelper_state(tail: &str) -> (usize, bool) {
+    let mut starts = 0usize;
+    let mut ready = false;
+    for line in tail.lines() {
+        if line.contains(WEBHELPER_START_MARKER) {
+            starts += 1;
+            ready = false;
+        } else if starts > 0 && WEBHELPER_PROGRESS_MARKERS.iter().any(|marker| line.contains(marker)) {
+            ready = true;
+        }
+    }
+    (starts, ready)
 }
 
 fn parse_steam_session(tail: &str, login: Option<steam_cloud::Login>) -> Option<SteamSession> {
@@ -798,43 +909,90 @@ fn parse_steam_session(tail: &str, login: Option<steam_cloud::Login>) -> Option<
     failed.then_some(SteamSession::Failed)
 }
 
-fn wait_for_steam_user(steam: &Path, log_from: u64, login: Option<steam_cloud::Login>, timeout: Duration, steam_runs: impl Fn() -> bool) -> SteamSession {
-    let path = steam.join(STEAM_CONNECTION_LOG);
+fn wait_for_steam_user(
+    steam: &Path,
+    wait: SteamWait,
+    steam_runs: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool,
+) -> SteamSession {
+    let conn_path = steam.join(STEAM_CONNECTION_LOG);
+    let helper_path = steam.join(STEAM_WEBHELPER_LOG);
     let begun = Instant::now();
+    let mut last_helper_starts = 0usize;
+    let mut helper_stalled_since: Option<Instant> = None;
     loop {
-        let tail = steam_cloud::read_log_tail(&path, log_from);
-        if let Some(state) = parse_steam_session(&tail, login) {
+        if cancelled() {
+            return SteamSession::Ended;
+        }
+        let tail = steam_cloud::read_log_tail(&conn_path, wait.offsets.connection);
+        if let Some(state) = parse_steam_session(&tail, wait.login) {
             return state;
         }
         if !steam_runs() {
             return SteamSession::Ended;
         }
-        if begun.elapsed() >= timeout {
+        if let Some(helper_timeout) = wait.webhelper_timeout {
+            let helper_tail = steam_cloud::read_log_tail(&helper_path, wait.offsets.webhelper);
+            let (starts, helper_ready) = parse_webhelper_state(&helper_tail);
+            if starts > 0 && !helper_ready {
+                if starts != last_helper_starts {
+                    last_helper_starts = starts;
+                    helper_stalled_since = Some(Instant::now());
+                }
+                if helper_stalled_since.is_some_and(|since| since.elapsed() >= helper_timeout) {
+                    return SteamSession::WebHelperStalled;
+                }
+            } else {
+                last_helper_starts = starts;
+                helper_stalled_since = None;
+            }
+        }
+        if begun.elapsed() >= wait.timeout {
             return SteamSession::TimedOut;
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(150));
     }
 }
 
 fn start_steam_session<T>(
     mut start_once: impl FnMut() -> Result<T, String>,
-    mut wait_ready: impl FnMut(T) -> SteamSession,
-    mut stop_once: impl FnMut(),
+    mut wait_ready: impl FnMut(T, bool) -> SteamSession,
+    mut stop_once: impl FnMut(SteamSession),
+    cancelled: impl Fn() -> bool,
     mut on_log: impl FnMut(String),
 ) -> Result<SteamSession, String> {
+    if cancelled() {
+        return Ok(SteamSession::Ended);
+    }
     let first_token = start_once()?;
-    let first = wait_ready(first_token);
-    if first != SteamSession::TimedOut {
+    let first = wait_ready(first_token, true);
+    if cancelled() {
+        return Ok(SteamSession::Ended);
+    }
+    if !first.needs_restart() {
         return Ok(first);
     }
-    on_log(format!(
-        "Steam did not finish signing in within {} s. cranvr restarts Steam once.",
-        STEAM_READY_TIME.as_secs()
-    ));
-    stop_once();
+    on_log(match first {
+        SteamSession::WebHelperStalled => format!(
+            "Steam's web helper stalled during startup for {} s. cranvr restarts Steam once.",
+            WEBHELPER_READY_TIME.as_secs()
+        ),
+        _ => format!(
+            "Steam did not finish signing in within {} s. cranvr restarts Steam once.",
+            STEAM_READY_TIME.as_secs()
+        ),
+    });
+    stop_once(first);
+    if cancelled() {
+        return Ok(SteamSession::Ended);
+    }
     let second_token = start_once()?;
-    let second = wait_ready(second_token);
-    if second == SteamSession::TimedOut {
+    // Wait the full session timeout on retry so a renamed web helper log line cannot cut off a live sign-in.
+    let second = wait_ready(second_token, false);
+    if cancelled() {
+        return Ok(SteamSession::Ended);
+    }
+    if second.needs_restart() {
         on_log(format!(
             "Steam did not finish signing in after restart within {} s. cranvr starts the game now.",
             STEAM_READY_TIME.as_secs()
@@ -843,32 +1001,44 @@ fn start_steam_session<T>(
     Ok(second)
 }
 
-/// Ends Steam as the Exit of its menu does, so Steam finishes its own work, and waits until it is gone. Returns
-/// whether it ended within 30 s.
-fn stop_steam() -> bool {
-    stop_steam_within(Duration::from_secs(30))
-}
-
-fn stop_steam_within(timeout: Duration) -> bool {
+fn stop_steam_within(timeout: Duration, cancelled: impl Fn() -> bool) -> bool {
     wine("steam.exe").arg("-shutdown").current_dir(steam_dir()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
     let since = Instant::now();
     while running() {
-        if since.elapsed() > timeout {
+        if cancelled() || since.elapsed() > timeout {
             return false;
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(150));
     }
     true
 }
 
-/// Stops a stalled Steam instance with a short graceful wait before terminating leftover helpers.
-fn force_stop_steam() {
-    if !stop_steam_within(Duration::from_secs(10)) {
-        terminate_program("steam.exe");
+fn force_stop_steam(reason: SteamSession, cancelled: impl Fn() -> bool) {
+    if reason != SteamSession::WebHelperStalled && stop_steam_within(Duration::from_secs(3), &cancelled) {
+        return;
     }
-    for helper in ["steamwebhelper.exe", "steamwebhelper.basalt-original.exe"] {
-        if !prefix_program_pids(helper).is_empty() {
-            terminate_program(helper);
+    terminate_prefix_programs(&STEAM_PROCESS_NAMES, cancelled);
+}
+
+fn terminate_prefix_programs(names: &[&str], cancelled: impl Fn() -> bool) {
+    let pids = prefix_programs_pids(names);
+    if pids.is_empty() || cancelled() {
+        return;
+    }
+    signal_pids("-TERM", &pids);
+    let since = Instant::now();
+    while !cancelled() && !prefix_programs_pids(names).is_empty() && since.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if cancelled() {
+        return;
+    }
+    let stubborn = prefix_programs_pids(names);
+    if !stubborn.is_empty() {
+        signal_pids("-KILL", &stubborn);
+        let since = Instant::now();
+        while !cancelled() && !prefix_programs_pids(names).is_empty() && since.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -877,7 +1047,7 @@ fn force_stop_steam() {
 /// program is a Windows path, as the host reports it. Steam keeps running, so the game needs no
 /// new start of Steam.
 pub fn restart(program: &str) -> Result<(), String> {
-    let _guard = LaunchGuard::try_acquire()?;
+    let guard = LaunchGuard::acquire()?;
     let name = program.rsplit('\\').next().unwrap_or(program);
     end_program(name);
     let settings = backend::Settings::load();
@@ -885,10 +1055,13 @@ pub fn restart(program: &str) -> Result<(), String> {
     if launch::openvr(&settings.wine, &options) == launch::OpenVr::SteamVr {
         end_steamvr();
     }
+    if guard.cancelled() {
+        return Ok(());
+    }
     let path = windows_to_mac(program).ok_or(format!("cranvr cannot start {program} again"))?;
     match games().into_iter().find(|game| self::program(game).is_some_and(|own| own.eq_ignore_ascii_case(program))) {
-        Some(game) => play_locked(&game),
-        None => run_program_locked(&path),
+        Some(game) => play_locked(&game, &guard),
+        None => run_program_locked(&path, &guard),
     }
 }
 
@@ -1071,6 +1244,8 @@ pub fn install_steamvr() -> Result<(), String> {
 /// Ends Steam and every game in the prefix. If `wineserver` does not answer or leaves Wine
 /// processes behind, terminates processes running or mapping this stack's Wine binaries.
 pub fn stop_all() {
+    STOP_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let _stop = STOP_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     game_run::stopping();
     let status = Command::new(config_dir().join("wine/engine/bin/wineserver"))
         .arg("-k")
@@ -1123,15 +1298,24 @@ fn wine_pids() -> Vec<u32> {
     parse_pids(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// PIDs inside cranvr's Wine stack whose command line matches the Windows program `name`.
-fn prefix_program_pids(name: &str) -> Vec<u32> {
-    let Ok(output) = Command::new("pgrep").args(["-if", &regex_escaped(name)]).output() else { return Vec::new() };
+/// PIDs inside cranvr's Wine stack whose command line matches any Windows program in `names`.
+fn prefix_programs_pids(names: &[&str]) -> Vec<u32> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let pattern = names.iter().map(|name| regex_escaped(name)).collect::<Vec<_>>().join("|");
+    let Ok(output) = Command::new("pgrep").args(["-if", &pattern]).output() else { return Vec::new() };
     let named = parse_pids(&String::from_utf8_lossy(&output.stdout));
     if named.is_empty() {
         return Vec::new();
     }
     let wine = wine_pids();
     named.into_iter().filter(|pid| wine.binary_search(pid).is_ok()).collect()
+}
+
+/// PIDs inside cranvr's Wine stack whose command line matches the Windows program `name`.
+fn prefix_program_pids(name: &str) -> Vec<u32> {
+    prefix_programs_pids(&[name])
 }
 
 fn parse_pids(text: &str) -> Vec<u32> {

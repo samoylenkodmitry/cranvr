@@ -111,6 +111,9 @@ fn a_start_stops_waiting_when_steam_ends() {
     write_cache(&steam, "100", &["2"]);
     let look = Look::before_start(&steam, ACCOUNT, "100");
     assert_eq!(look.wait(Duration::from_secs(5), || false), Err(Refusal::SteamEnded { waiting: 1 }));
+    let uncached = Look::before_start(&steam, ACCOUNT, "300");
+    assert_eq!(uncached.wait(Duration::from_secs(5), || false), Err(Refusal::SteamEnded { waiting: 0 }));
+    assert_eq!(uncached.wait(Duration::from_secs(5), || true), Ok(()));
     fs::remove_dir_all(steam).ok();
 }
 
