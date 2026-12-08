@@ -18,7 +18,7 @@
 //! packet and tolerate loss and reordering (see [`ReplayWindow`]).
 //!
 //! A sealed packet is a counter (eight bytes, little-endian), the content encrypted with
-//! ChaCha20-Poly1305 and a tag of 16 bytes. The nonce is four zero bytes and the counter. A key
+//! AES-256-GCM and a tag of 16 bytes. The nonce is four zero bytes and the counter. A key
 //! never seals two packets with one counter: each direction has its own key and its own counter,
 //! and both start at 0 with the session's fresh key. The packet's content is the kind byte and the
 //! body. FEC runs before sealing, so each packet is sealed on its own and a lost packet costs
@@ -29,7 +29,7 @@ use crate::{
     wire::{Error, PacketBuf},
 };
 use hkdf::Hkdf;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
@@ -62,7 +62,7 @@ pub struct Cipher(LessSafeKey);
 
 impl Cipher {
     pub fn new(key: &[u8; KEY_LEN]) -> Self {
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key).expect("32-byte ChaCha20-Poly1305 key");
+        let unbound = UnboundKey::new(&AES_256_GCM, key).expect("32-byte AES-256-GCM key");
         Self(LessSafeKey::new(unbound))
     }
 

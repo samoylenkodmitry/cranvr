@@ -858,6 +858,14 @@ impl Hub {
         (slot.generation, slot.target.clone())
     }
 
+    /// True when the client should ask the host for vertically flipped unfoveated eye frames so
+    /// every sharpening level stays on zero-copy `XR_KHR_android_surface_swapchain`.
+    pub(crate) fn wants_direct_surface_flip(&self) -> bool {
+        self.device() == Device::Headset
+            && self.direct_surface_enabled.load(Ordering::Relaxed)
+            && self.layer_settings.load(Ordering::Relaxed)
+    }
+
     /// True when the current stream should bypass `AImageReader`/GLES and decode straight into
     /// OpenXR Android surface swapchain(s). Keeps direct surface active with super-resolution
     /// enabled when the runtime supports hardware compositor sharpening (`XR_FB_composition_layer_settings`).
@@ -930,7 +938,7 @@ impl Hub {
     /// The views carry the host's target display time on the runtime's clock, so the scene shows
     /// the frame at its point. The call also gives the frame's timing: the frame loop took the
     /// frame now. The headset frame that does so reaches the display `lead` after this moment.
-    pub fn views_of(&self, frames: &StreamFrames, metadata: u64) -> StreamedViews {
+    pub fn views_of(&self, frames: &StreamFrames, metadata: u64, direct: bool) -> StreamedViews {
         let mut table = self.table.lock().unwrap();
         let Some(sent) = table.sent.iter().rev().find(|sent| sent.metadata == metadata).copied() else {
             // A frame that the table lost has views that the headset refuses and logs
@@ -938,7 +946,7 @@ impl Hub {
         };
         let mut views = sent.views;
         let level = SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed));
-        if self.wants_direct_surface(views.left.foveation.is_some()) && self.layer_settings.load(Ordering::Relaxed) {
+        if direct && self.layer_settings.load(Ordering::Relaxed) {
             views.left.super_resolution = None;
             views.right.super_resolution = None;
             views.sharpening = compositor_sharpening(level);
@@ -953,11 +961,11 @@ impl Hub {
             return views;
         }
         let Some(display) = self.feed.display() else { return views };
-        if sent.target_display != 0 {
+        if !direct && sent.target_display != 0 {
             views.target_display_time = self.feed.to_runtime_time(sent.target_display);
         }
         let intake = now_ns();
-        let timing = intake_timing(display, intake, sent.target_display);
+        let timing = intake_timing(display, intake, sent.target_display, direct);
         if table.shown.len() >= TABLE_LEN {
             table.shown.pop_front();
         }
@@ -1542,7 +1550,7 @@ struct IntakeTiming {
     late: bool,
 }
 
-fn intake_timing(display: Display, intake: Nanos, target: Nanos) -> IntakeTiming {
+fn intake_timing(display: Display, intake: Nanos, target: Nanos, direct: bool) -> IntakeTiming {
     // The headset frame reaches the display this long after the take
     let lead = display.time.saturating_sub(intake);
     let period = display.period.max(1);
@@ -1552,9 +1560,9 @@ fn intake_timing(display: Display, intake: Nanos, target: Nanos) -> IntakeTiming
         // The display time closest to the target, on the grid of the headset's display times
         let steps = ((target as f64 - display.time as f64) / period as f64).round();
         let point = (display.time as f64 + steps * period as f64).max(0.0) as Nanos;
-        // A frame whose point lies before this headset frame is late. It shows in this frame or
-        // later.
-        (point.max(display.time), point < display.time)
+        // Direct surface swapchains have no client frame queue and present at `display.time`.
+        let shown = if direct { display.time } else { point.max(display.time) };
+        (shown, point < display.time)
     };
     IntakeTiming { display_time, picked: display_time.saturating_sub(lead), late }
 }
@@ -1777,23 +1785,28 @@ mod tests {
     fn a_frame_taken_for_its_own_point_has_the_lead_of_the_headset_frame() {
         // The headset frame reaches the display 16 ms after the take. The frame's target is that display time.
         let d = display(1_000_000_000);
-        let t = intake_timing(d, 984_000_000, 1_000_000_000);
+        let t = intake_timing(d, 984_000_000, 1_000_000_000, false);
         assert_eq!(t, IntakeTiming { display_time: 1_000_000_000, picked: 984_000_000, late: false });
         // A target with a little jitter still means this point
-        assert_eq!(intake_timing(d, 984_000_000, 1_001_500_000).display_time, 1_000_000_000);
+        assert_eq!(intake_timing(d, 984_000_000, 1_001_500_000, false).display_time, 1_000_000_000);
         // A frame with no target shows at the headset frame's display time
-        assert_eq!(intake_timing(d, 984_000_000, 0), IntakeTiming { display_time: 1_000_000_000, picked: 984_000_000, late: false });
+        assert_eq!(intake_timing(d, 984_000_000, 0, false), IntakeTiming { display_time: 1_000_000_000, picked: 984_000_000, late: false });
     }
 
     #[test]
     fn an_early_frame_waits_for_its_point_and_a_late_frame_shows_at_once() {
         let d = display(1_000_000_000);
-        // Two points early: the point lies two periods later. The pick moves with it
-        let early = intake_timing(d, 984_000_000, 1_016_666_666);
+        // Two points early: buffered mode waits for the later grid point
+        let early = intake_timing(d, 984_000_000, 1_016_666_666, false);
         assert_eq!((early.display_time, early.picked, early.late), (1_016_666_666, 1_000_666_666, false));
-        // One point late: the frame shows in this headset frame, as it is the next chance
-        let late = intake_timing(d, 984_000_000, 991_666_667);
+        // Direct surface mode has no client frame queue and presents immediately at `display.time`
+        let direct_early = intake_timing(d, 984_000_000, 1_016_666_666, true);
+        assert_eq!((direct_early.display_time, direct_early.picked, direct_early.late), (1_000_000_000, 984_000_000, false));
+        // One point late: both modes show immediately and flag `late`
+        let late = intake_timing(d, 984_000_000, 991_666_667, false);
         assert_eq!((late.display_time, late.picked, late.late), (1_000_000_000, 984_000_000, true));
+        let direct_late = intake_timing(d, 984_000_000, 991_666_667, true);
+        assert_eq!((direct_late.display_time, direct_late.picked, direct_late.late), (1_000_000_000, 984_000_000, true));
     }
 
     #[test]
@@ -1844,9 +1857,11 @@ mod tests {
         hub.super_resolution.store(SuperResolutionLevel::High as u8, Ordering::Relaxed);
         hub.attach(Some(HeadsetProperties { layer_settings: false, ..Default::default() }), None);
         assert!(!hub.wants_direct_surface(false));
+        assert!(!hub.wants_direct_surface_flip());
 
         hub.attach(Some(HeadsetProperties { layer_settings: true, ..Default::default() }), None);
         assert!(hub.wants_direct_surface(false));
+        assert!(hub.wants_direct_surface_flip());
         assert!(!hub.wants_direct_surface(true));
     }
 }

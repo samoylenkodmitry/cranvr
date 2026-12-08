@@ -75,6 +75,7 @@ fn the_host_records_the_headset_while_a_game_reads_the_ring() {
         microphone: true,
         screen_capture: false,
         media_sync: false,
+        flip_eye_y: false,
     };
     let identity = cranvr_proto::identity::Identity::from_seed([9; 32]);
     let client = Arc::new(ClientLink::connect(([127, 0, 0, 1], port).into(), &caps, &identity, None, Duration::from_secs(10)).unwrap());

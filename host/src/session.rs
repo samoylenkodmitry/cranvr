@@ -66,4 +66,6 @@ pub struct Negotiated {
     pub foveation: FoveationConfig,
     /// Slices per frame agreed with the client (1 = combined stereo, 2 = one slice per eye)
     pub slices: u8,
+    /// Eye frames are encoded vertically flipped for zero-copy direct surface projection.
+    pub flip_y: bool,
 }

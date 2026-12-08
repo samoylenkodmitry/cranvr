@@ -843,11 +843,11 @@ fn Stream(target: MutableState<Option<StreamTarget>>) {
     match target.get() {
         Some(StreamTarget::Buffered(StreamFrames::Combined(frames))) => {
             let source = StreamFrames::Combined(frames.clone());
-            StreamedScene(frames, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
+            StreamedScene(frames, move |metadata| hub().views_of(&source, metadata, false), hub().stream_stats.clone());
         }
         Some(StreamTarget::Buffered(StreamFrames::Stereo([left, right]))) => {
             let source = StreamFrames::Stereo([left.clone(), right.clone()]);
-            StereoStreamedScene(left, right, move |metadata| hub().views_of(&source, metadata), hub().stream_stats.clone());
+            StereoStreamedScene(left, right, move |metadata| hub().views_of(&source, metadata, false), hub().stream_stats.clone());
         }
         Some(StreamTarget::Direct { size, slices, frames }) => {
             DisposableEffect((size, slices), move |_| {
@@ -864,7 +864,7 @@ fn Stream(target: MutableState<Option<StreamTarget>>) {
                     move |surfaces| hub().set_direct_surfaces(size, surfaces),
                     stereo,
                     move |metadata| match &source {
-                        Some(source) => hub().views_of(source, metadata),
+                        Some(source) => hub().views_of(source, metadata, true),
                         None => hub().empty_views(),
                     },
                     hub().stream_stats.clone(),
@@ -880,7 +880,7 @@ fn Stream(target: MutableState<Option<StreamTarget>>) {
                     move |surface| hub().set_direct_surface(size, surface),
                     combined,
                     move |metadata| match &source {
-                        Some(source) => hub().views_of(source, metadata),
+                        Some(source) => hub().views_of(source, metadata, true),
                         None => hub().empty_views(),
                     },
                     hub().stream_stats.clone(),

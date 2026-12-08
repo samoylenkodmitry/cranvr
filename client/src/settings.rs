@@ -164,10 +164,13 @@ pub fn remember_super_resolution(level: SuperResolutionLevel) {
     }
 }
 
-/// Whether unfoveated headset streams without sharpening decode directly into
-/// `XR_KHR_android_surface_swapchain`. Disabled by default because OpenGL ES projection layers on
-/// Meta Quest ignore `XR_FB_composition_layer_image_layout` (`VERTICAL_FLIP`), rendering top-down
-/// MediaCodec output upside down; pass `--ez direct_surface true` to opt in for runtime testing.
+/// Whether unfoveated headset streams decode directly into `XR_KHR_android_surface_swapchain`
+/// when the runtime supports hardware compositor sharpening (`XR_FB_composition_layer_settings`).
+/// The host encodes eye frames vertically flipped (`StreamParams::flip_y`) because OpenGL ES
+/// projection layers on Meta Quest ignore `XR_FB_composition_layer_image_layout` (`VERTICAL_FLIP`).
+/// Disabled by default because Horizon OS's projection Timewarp shows a visible circular luminance
+/// step on YUV Android surface swapchains and adds frame judder without a client queue; pass
+/// `--ez direct_surface true` to opt in for runtime testing.
 pub fn direct_surface() -> bool {
     launch::args().boolean("direct_surface").unwrap_or(false)
 }

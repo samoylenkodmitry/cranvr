@@ -495,3 +495,73 @@ fn reusing_texture_cache_keeps_encoder_pixel_buffer_pool_bounded() {
         seen_surfaces.len()
     );
 }
+
+fn assert_nv12_vertical_mirror(normal: &cranvr_vt::PixelBuffer, flipped: &cranvr_vt::PixelBuffer, w: usize, h: usize) {
+    normal.with_planes(|ny, nys, nuv, nuvs| {
+        flipped.with_planes(|fy, fys, fuv, fuvs| {
+            for r in 0..h {
+                assert_eq!(
+                    &fy[r * fys..r * fys + w],
+                    &ny[(h - 1 - r) * nys..(h - 1 - r) * nys + w],
+                    "luma row {r} mismatch"
+                );
+            }
+            for r in 0..h / 2 {
+                assert_eq!(
+                    &fuv[r * fuvs..r * fuvs + w],
+                    &nuv[(h / 2 - 1 - r) * nuvs..(h / 2 - 1 - r) * nuvs + w],
+                    "chroma row {r} mismatch"
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn compose_and_pattern_flip_y_mirror_nv12_rows() {
+    let (eye_w, eye_h) = (128usize, 96usize);
+    let left = gradient_bgra(eye_w, eye_h, 3);
+    let right = gradient_bgra(eye_w, eye_h, 7);
+    let encoder = test_encoder((eye_w * 2) as u32, eye_h as u32, true);
+    let mut renderer = Renderer::new().expect("renderer");
+
+    // 1:1 compose_copy path
+    let copy_base = ComposeParams {
+        fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+        src_fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+        src_rect: [[0.0, 0.0, 1.0, 1.0]; 2],
+        eye_w: eye_w as u32,
+        eye_h: eye_h as u32,
+        full_range: 1,
+        ..Default::default()
+    };
+    let a = encoder.pixel_buffer().expect("a");
+    let b = encoder.pixel_buffer().expect("b");
+    renderer.compose(&a, &left, &right, &copy_base).expect("compose copy");
+    renderer.compose(&b, &left, &right, &ComposeParams { flip_y: 1, ..copy_base }).expect("compose copy flip");
+    assert_nv12_vertical_mirror(&a, &b, eye_w * 2, eye_h);
+
+    // Linear sampled compose path (different FOV)
+    let lin_base = ComposeParams {
+        fov: [[-0.8, 0.8, 0.8, -0.8]; 2],
+        ..copy_base
+    };
+    renderer.compose(&a, &left, &right, &lin_base).expect("compose linear");
+    renderer.compose(&b, &left, &right, &ComposeParams { flip_y: 1, ..lin_base }).expect("compose linear flip");
+    assert_nv12_vertical_mirror(&a, &b, eye_w * 2, eye_h);
+
+    // Pattern scene kernel
+    let pat_base = Params {
+        fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+        head_q: [0.0, 0.0, 0.0, 1.0],
+        head_p: [0.0, 1.5, 0.0, 0.0],
+        eye_q: [[0.0, 0.0, 0.0, 1.0]; 2],
+        eye_w: eye_w as u32,
+        eye_h: eye_h as u32,
+        full_range: 1,
+        ..Default::default()
+    };
+    renderer.render(&a, &pat_base).expect("pattern");
+    renderer.render(&b, &Params { flip_y: 1, ..pat_base }).expect("pattern flip");
+    assert_nv12_vertical_mirror(&a, &b, eye_w * 2, eye_h);
+}

@@ -65,7 +65,7 @@ enum CaptureFrame {
     /// Retained display or rendered-eye `PixelBuffer` cropped by the worker thread.
     Buffer { buffer: PixelBuffer, crop_uv: [f32; 4], time_ns: u64 },
     /// Side-by-side NV12 rendered eye frame (left half = left eye).
-    RenderedLeftEye { buffer: PixelBuffer, eye_w: u32, eye_h: u32, full_range: bool, time_ns: u64 },
+    RenderedLeftEye { buffer: PixelBuffer, eye_w: u32, eye_h: u32, full_range: bool, flip_y: bool, time_ns: u64 },
 }
 
 /// Pending one-shot screenshot waiting for the next game/rendered eye frame.
@@ -452,7 +452,7 @@ impl MacCapture {
 
     /// Hot-path hook called from `frame_loop` for non-game rendered frames (skybox / VR scene).
     /// Only used if a game recording switches to a skybox/loading screen mid-recording.
-    pub fn on_rendered_eyes(&self, buffer: &PixelBuffer, eye_w: u32, eye_h: u32, full_range: bool) {
+    pub fn on_rendered_eyes(&self, buffer: &PixelBuffer, eye_w: u32, eye_h: u32, full_range: bool, flip_y: bool) {
         if !self.is_active() {
             return;
         }
@@ -472,6 +472,7 @@ impl MacCapture {
                 eye_w,
                 eye_h,
                 full_range,
+                flip_y,
                 time_ns: now,
             })
             .is_ok()
@@ -640,8 +641,8 @@ fn write_one_frame(
         (PixelKind::Bgra, CaptureFrame::Buffer { buffer, crop_uv, .. }) => {
             blit_pixel_buffer_into_bgra(buffer, *crop_uv, &mut dst)
         }
-        (PixelKind::Bgra, CaptureFrame::RenderedLeftEye { buffer, eye_w, eye_h, full_range, .. }) => {
-            blit_nv12_left_eye_into_bgra(buffer, *eye_w, *eye_h, *full_range, &mut dst)
+        (PixelKind::Bgra, CaptureFrame::RenderedLeftEye { buffer, eye_w, eye_h, full_range, flip_y, .. }) => {
+            blit_nv12_left_eye_into_bgra(buffer, *eye_w, *eye_h, *full_range, *flip_y, &mut dst)
         }
         (PixelKind::Nv12Full, CaptureFrame::Buffer { buffer, crop_uv, .. }) => {
             blit_pixel_buffer_into_nv12(buffer, *crop_uv, &mut dst)
@@ -649,8 +650,8 @@ fn write_one_frame(
         (PixelKind::Nv12Full, CaptureFrame::OwnedBgra { width, height, pixels, .. }) => {
             blit_bgra_slice_into_nv12(*width, *height, pixels, &mut dst)
         }
-        (PixelKind::Nv12Full, CaptureFrame::RenderedLeftEye { buffer, eye_w, eye_h, .. }) => {
-            blit_nv12_rect_into_nv12(buffer, [0, 0, *eye_w, *eye_h], &mut dst)
+        (PixelKind::Nv12Full, CaptureFrame::RenderedLeftEye { buffer, eye_w, eye_h, flip_y, .. }) => {
+            blit_nv12_rect_into_nv12(buffer, [0, 0, *eye_w, *eye_h], *flip_y, &mut dst)
         }
     };
     if !filled {
@@ -832,6 +833,7 @@ fn blit_nv12_left_eye_into_bgra(
     eye_w: u32,
     eye_h: u32,
     full_range: bool,
+    flip_y: bool,
     dst: &mut PixelBuffer,
 ) -> bool {
     let dst_w = dst.width();
@@ -852,7 +854,8 @@ fn blit_nv12_left_eye_into_bgra(
     src.with_planes(|y_plane, y_stride, uv_plane, uv_stride| {
         dst.with_bgra_mut(|out, d_stride| {
             for dy in 0..dst_h {
-                let sy = (dy * eh / dst_h).min(eh - 1);
+                let raw_sy = (dy * eh / dst_h).min(eh - 1);
+                let sy = if flip_y { eh - 1 - raw_sy } else { raw_sy };
                 let y_row = sy * y_stride;
                 let uv_row = (sy / 2) * uv_stride;
                 let d_row = dy * d_stride;
@@ -882,7 +885,7 @@ fn blit_pixel_buffer_into_nv12(src: &PixelBuffer, crop_uv: [f32; 4], dst: &mut P
     let sh = src.height() as u32;
     let rect = crop_pixels(sw, sh, crop_uv);
     match src.pixel_format() {
-        K_CV_PIXEL_FORMAT_420_FULL => blit_nv12_rect_into_nv12(src, rect, dst),
+        K_CV_PIXEL_FORMAT_420_FULL => blit_nv12_rect_into_nv12(src, rect, false, dst),
         K_CV_PIXEL_FORMAT_32BGRA => {
             let [cx, cy, cw, ch] = rect;
             src.with_pixels(|data, stride| {
@@ -900,7 +903,7 @@ fn blit_pixel_buffer_into_nv12(src: &PixelBuffer, crop_uv: [f32; 4], dst: &mut P
     }
 }
 
-fn blit_nv12_rect_into_nv12(src: &PixelBuffer, rect: [u32; 4], dst: &mut PixelBuffer) -> bool {
+fn blit_nv12_rect_into_nv12(src: &PixelBuffer, rect: [u32; 4], flip_y: bool, dst: &mut PixelBuffer) -> bool {
     let [cx, cy, cw, ch] = rect;
     let dst_w = dst.width();
     let dst_h = dst.height();
@@ -912,7 +915,8 @@ fn blit_nv12_rect_into_nv12(src: &PixelBuffer, rect: [u32; 4], dst: &mut PixelBu
         dst.with_planes_mut(|dy, dy_stride, duv, duv_stride| {
             if cw == dst_w && ch == dst_h {
                 for row in 0..dst_h {
-                    let s = (cy + row) * sy_stride + cx;
+                    let srow = if flip_y { dst_h - 1 - row } else { row };
+                    let s = (cy + srow) * sy_stride + cx;
                     let d = row * dy_stride;
                     dy[d..d + dst_w].copy_from_slice(&sy[s..s + dst_w]);
                 }
@@ -920,13 +924,15 @@ fn blit_nv12_rect_into_nv12(src: &PixelBuffer, rect: [u32; 4], dst: &mut PixelBu
                 let uv_cy = cy / 2;
                 let uv_cx = cx & !1;
                 for row in 0..uv_h {
-                    let s = (uv_cy + row) * suv_stride + uv_cx;
+                    let srow = if flip_y { uv_h - 1 - row } else { row };
+                    let s = (uv_cy + srow) * suv_stride + uv_cx;
                     let d = row * duv_stride;
                     duv[d..d + dst_w].copy_from_slice(&suv[s..s + dst_w]);
                 }
             } else {
                 for y in 0..dst_h {
-                    let sy_row = (cy + (y * ch / dst_h).min(ch - 1)) * sy_stride;
+                    let raw = (y * ch / dst_h).min(ch - 1);
+                    let sy_row = (cy + if flip_y { ch - 1 - raw } else { raw }) * sy_stride;
                     let dy_row = y * dy_stride;
                     for x in 0..dst_w {
                         let sx = cx + (x * cw / dst_w).min(cw - 1);
@@ -938,7 +944,8 @@ fn blit_nv12_rect_into_nv12(src: &PixelBuffer, rect: [u32; 4], dst: &mut PixelBu
                 let uv_ch = (ch / 2).max(1);
                 let uv_cw = (cw / 2).max(1);
                 for y in 0..uv_h {
-                    let suv_row = (cy / 2 + (y * uv_ch / uv_h).min(uv_ch - 1)) * suv_stride;
+                    let raw = (y * uv_ch / uv_h).min(uv_ch - 1);
+                    let suv_row = (cy / 2 + if flip_y { uv_ch - 1 - raw } else { raw }) * suv_stride;
                     let duv_row = y * duv_stride;
                     for x in 0..uv_w {
                         let sx = (cx / 2 + (x * uv_cw / uv_w).min(uv_cw - 1)) * 2;
