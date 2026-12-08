@@ -840,6 +840,15 @@ fn blit_nv12_left_eye_into_bgra(
     if ew == 0 || eh == 0 {
         return false;
     }
+    let ten_bit = src.is_10bit();
+    let sample_u8 = |plane: &[u8], row: usize, idx: usize| -> u8 {
+        if ten_bit {
+            let off = row + idx * 2;
+            (u16::from_le_bytes([plane[off], plane[off + 1]]) >> 8) as u8
+        } else {
+            plane[row + idx]
+        }
+    };
     src.with_planes(|y_plane, y_stride, uv_plane, uv_stride| {
         dst.with_bgra_mut(|out, d_stride| {
             for dy in 0..dst_h {
@@ -850,9 +859,9 @@ fn blit_nv12_left_eye_into_bgra(
                 for dx in 0..dst_w {
                     let sx = (dx * ew / dst_w).min(ew - 1);
                     let [r, g, b] = nv12_pixel_rgb(
-                        y_plane[y_row + sx],
-                        uv_plane[uv_row + (sx / 2) * 2],
-                        uv_plane[uv_row + (sx / 2) * 2 + 1],
+                        sample_u8(y_plane, y_row, sx),
+                        sample_u8(uv_plane, uv_row, (sx / 2) * 2),
+                        sample_u8(uv_plane, uv_row, (sx / 2) * 2 + 1),
                         full_range,
                     );
                     let d = d_row + dx * 4;

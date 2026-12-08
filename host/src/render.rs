@@ -157,6 +157,14 @@ impl ComposeParams {
     }
 }
 
+fn output_plane_formats(out: &PixelBuffer) -> (MTLPixelFormat, MTLPixelFormat) {
+    if out.is_10bit() {
+        (MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm)
+    } else {
+        (MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm)
+    }
+}
+
 /// OpenVR `SetSkyboxOverride` face order (Front, Back, Left, Right, Top, Bottom) mapped into
 /// Metal's left-handed cube slices (+X, -X, +Y, -Y, +Z, -Z) when sampled at `(d.x, d.y, -d.z)`.
 const CUBE_SLICES: [usize; 6] = [4, 5, 1, 0, 2, 3];
@@ -413,10 +421,11 @@ impl Renderer {
     pub fn begin_render(&mut self, out: &PixelBuffer, params: &Params) -> Result<PendingDispatch, RenderError> {
         self.finish_upload();
         let (w, h) = (out.width(), out.height());
+        let (y_fmt, uv_fmt) = output_plane_formats(out);
         let mut keep = CvTextures::new();
         let textures = [
-            cv_texture(self.texture_cache, out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?,
-            cv_texture(self.texture_cache, out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?,
+            cv_texture(self.texture_cache, out, 0, y_fmt, w, h, &mut keep)?,
+            cv_texture(self.texture_cache, out, 1, uv_fmt, w / 2, h / 2, &mut keep)?,
             &*self.desktop as *const ProtocolObject<dyn MTLTexture>,
         ];
         commit_dispatch(&self.device, &self.queue, &mut self.stall_at, Dispatch {
@@ -440,9 +449,10 @@ impl Renderer {
     /// returning the game's swapchain images.
     pub fn begin_compose(&mut self, out: &PixelBuffer, left: &PixelBuffer, right: &PixelBuffer, params: &ComposeParams) -> Result<PendingDispatch, RenderError> {
         let (w, h) = (out.width(), out.height());
+        let (y_fmt, uv_fmt) = output_plane_formats(out);
         let mut keep = CvTextures::new();
-        let out_y = cv_texture(self.texture_cache, out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?;
-        let out_uv = cv_texture(self.texture_cache, out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?;
+        let out_y = cv_texture(self.texture_cache, out, 0, y_fmt, w, h, &mut keep)?;
+        let out_uv = cv_texture(self.texture_cache, out, 1, uv_fmt, w / 2, h / 2, &mut keep)?;
         // BGRA8Unorm, not the sRGB format: the shader wants the stored display values.
         let (src_left, src_right) = if w <= params.eye_w as usize && params.eye_offset < 2 {
             let src = if params.eye_offset == 0 { left } else { right };
@@ -556,9 +566,10 @@ impl Renderer {
     /// Commits drawing the loaded skybox override around the head into `out`.
     pub fn begin_render_skybox(&mut self, out: &PixelBuffer, params: &Params) -> Result<PendingDispatch, RenderError> {
         let (w, h) = (out.width(), out.height());
+        let (y_fmt, uv_fmt) = output_plane_formats(out);
         let mut keep = CvTextures::new();
-        let out_y = cv_texture(self.texture_cache, out, 0, MTLPixelFormat::R8Unorm, w, h, &mut keep)?;
-        let out_uv = cv_texture(self.texture_cache, out, 1, MTLPixelFormat::RG8Unorm, w / 2, h / 2, &mut keep)?;
+        let out_y = cv_texture(self.texture_cache, out, 0, y_fmt, w, h, &mut keep)?;
+        let out_uv = cv_texture(self.texture_cache, out, 1, uv_fmt, w / 2, h / 2, &mut keep)?;
         match &self.skybox {
             Some(SkyboxTexture::Cube(sky)) => {
                 let textures = [out_y, out_uv, &**sky as *const ProtocolObject<dyn MTLTexture>];
@@ -810,7 +821,7 @@ mod tests {
         let f = Foveation::new([1024, 1088], &FoveationConfig::default());
         let (eye_w, eye_h) = (f.optimized[0], f.optimized[1]);
         let (tx, _rx) = mpsc::channel();
-        let config = EncoderConfig { width: eye_w * 2, height: eye_h, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center };
+        let config = EncoderConfig { width: eye_w * 2, height: eye_h, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center, bit_depth: cranvr_vt::BitDepth::Eight };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         let mut buffer = encoder.pixel_buffer().expect("buffer");
         let mut params = identity_params(eye_w, eye_h);
@@ -862,7 +873,7 @@ mod tests {
         paint(&mut left);
         paint(&mut right);
         let (tx, _rx) = mpsc::channel();
-        let config = EncoderConfig { width: ow as u32 * 2, height: oh as u32, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center };
+        let config = EncoderConfig { width: ow as u32 * 2, height: oh as u32, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center, bit_depth: cranvr_vt::BitDepth::Eight };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         let mut buffer = encoder.pixel_buffer().expect("buffer");
         let mut params = ComposeParams {
@@ -906,7 +917,7 @@ mod tests {
     fn renders_badges_and_floor() {
         let (eye_w, eye_h) = (256u32, 256u32);
         let (tx, _rx) = mpsc::channel();
-        let config = EncoderConfig { width: eye_w * 2, height: eye_h, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center };
+        let config = EncoderConfig { width: eye_w * 2, height: eye_h, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center, bit_depth: cranvr_vt::BitDepth::Eight };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         let mut buffer = encoder.pixel_buffer().expect("buffer");
         let mut renderer = Renderer::new().expect("renderer");
@@ -932,7 +943,7 @@ mod tests {
     fn renders_desktop_screen() {
         let (eye_w, eye_h) = (256u32, 256u32);
         let (tx, _rx) = mpsc::channel();
-        let config = EncoderConfig { width: eye_w * 2, height: eye_h, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center };
+        let config = EncoderConfig { width: eye_w * 2, height: eye_h, fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center, bit_depth: cranvr_vt::BitDepth::Eight };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         let mut buffer = encoder.pixel_buffer().expect("buffer");
         let mut desktop = PixelBuffer::new_bgra(64, 40).expect("desktop");
@@ -989,7 +1000,7 @@ mod compose_tests {
     fn composes_game_eyes_with_foveation_and_fov_remap() {
         let f = Foveation::new([1024, 1088], &FoveationConfig::default());
         let (tx, _rx) = mpsc::channel();
-        let config = EncoderConfig { width: f.optimized[0] * 2, height: f.optimized[1], fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center };
+        let config = EncoderConfig { width: f.optimized[0] * 2, height: f.optimized[1], fps: 90.0, bitrate_bps: 10_000_000, full_range: true, strict_rate: false, key_every: Some(KEY_EVERY), max_qp: None, real_time: true, chroma_location: cranvr_vt::ChromaLocation::Center, bit_depth: cranvr_vt::BitDepth::Eight };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         let mut out = encoder.pixel_buffer().expect("out");
         // left eye: red with a green right half, so the test can see where the remap samples

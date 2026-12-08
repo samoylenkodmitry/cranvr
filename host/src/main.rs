@@ -144,7 +144,7 @@ impl Default for Views {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cranvr-host [--native-port PORT] [--fps 72|80|90|120, default 120] [--eye-width PIXELS] [--mbps N] [--trust-all] [--approve-loopback] [--no-cable] [--discovery-port N] [--loopback] [--no-display-lock] [--tcp] [--foveation off|low|medium|high] [--game-scale F] [--no-auto-game-scale] [--strict-rate-control] [--no-game-audio] [--no-microphone] [--no-hand-controllers] [--desktop] [--desktop-fps N] [--virtual-display WxH] [--vr-main-display] [--pointer-pitch DEG] [--screen-in-view] [--no-desktop-layer] [--config-dir DIR] [--status]\n\
+        "usage: cranvr-host [--native-port PORT] [--fps 72|80|90|120, default 120] [--eye-width PIXELS] [--mbps N] [--trust-all] [--approve-loopback] [--no-cable] [--discovery-port N] [--loopback] [--no-display-lock] [--tcp] [--foveation off|low|medium|high] [--game-scale F] [--no-auto-game-scale] [--strict-rate-control] [--ten-bit] [--no-game-audio] [--no-microphone] [--no-hand-controllers] [--desktop] [--desktop-fps N] [--virtual-display WxH] [--vr-main-display] [--pointer-pitch DEG] [--screen-in-view] [--no-desktop-layer] [--config-dir DIR] [--status]\n\
          \n  --native-port N   the TCP port to listen on (default 9950)\
          \n  --trust-all       accept any client on the network without a pairing (for tests)\
          \n  --approve-loopback  ask for approval for unknown clients on 127.0.0.1 too (for pairing tests)\
@@ -174,6 +174,7 @@ fn usage() -> ! {
          \n  --no-auto-game-scale  do not auto-lower a game's per-game render size after slow runs\
          \n  --strict-rate-control  VideoToolbox's low-latency rate control: even frame sizes, one\
          \n                    frame at a time; slower per frame on an M5 (6.1 ms against 3.6 to 5.0)\
+         \n  --ten-bit         encode eye frames in 10-bit HEVC (Main10) instead of 8-bit (Main)\
          \n  --no-game-audio   do not send this Mac's sound to the headset (it needs Screen Recording)\
          \n  --no-microphone   keep no ring of the headset's microphone for games (microphone.pcm in the\
          \n                    config dir), so the headset never records\
@@ -224,6 +225,7 @@ fn default_options() -> Options {
         game_scale: 0.7,
         auto_game_scale: true,
         strict_rate: false,
+        ten_bit: false,
         game_audio: true,
         microphone: true,
         unscale_displays: true,
@@ -285,6 +287,7 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
             }
             "--no-auto-game-scale" => options.auto_game_scale = false,
             "--strict-rate-control" => options.strict_rate = true,
+            "--ten-bit" => options.ten_bit = true,
             "--slices" => {
                 options.slices = value()
                     .parse::<u8>()
@@ -604,7 +607,7 @@ fn main() {
         let mac_capture = Arc::clone(&mac_capture);
         thread::Builder::new()
             .name("frames".into())
-            .spawn(move || frame_loop(headset, shared, link, game_events, FrameConfig { mbps: options.mbps, strict_rate: options.strict_rate, unscale_displays: options.unscale_displays, auto_game_scale: options.auto_game_scale }, desktop, mac_capture))
+            .spawn(move || frame_loop(headset, shared, link, game_events, FrameConfig { mbps: options.mbps, strict_rate: options.strict_rate, ten_bit: options.ten_bit, unscale_displays: options.unscale_displays, auto_game_scale: options.auto_game_scale }, desktop, mac_capture))
             .unwrap();
     }
 
@@ -916,6 +919,7 @@ fn eye_encoder_config([width, height]: [u32; 2], fps: f32, full_range: bool, bit
         max_qp: None,
         real_time: true,
         chroma_location: cranvr_vt::ChromaLocation::Center,
+        bit_depth: cranvr_vt::BitDepth::Eight,
     }
 }
 
@@ -1453,6 +1457,7 @@ fn watch_gpu_waits(wait: render::GpuWait) {
 struct FrameConfig {
     mbps: u64,
     strict_rate: bool,
+    ten_bit: bool,
     unscale_displays: bool,
     auto_game_scale: bool,
 }
@@ -1468,7 +1473,7 @@ fn frame_loop(
     desktop_options: DesktopOptions,
     mac_capture: Arc<mac_capture::MacCapture>,
 ) {
-    let FrameConfig { mbps, strict_rate, unscale_displays, auto_game_scale } = frame_cfg;
+    let FrameConfig { mbps, strict_rate, ten_bit, unscale_displays, auto_game_scale } = frame_cfg;
     realtime_thread();
     let mut renderer = match Renderer::new() {
         Ok(r) => r,
@@ -1800,13 +1805,14 @@ fn frame_loop(
                 [eye_w * 2, eye_h]
             };
             let slice_bitrate = bitrate / slice_count as u64;
-            let config = eye_encoder_config(
+            let mut config = eye_encoder_config(
                 slice_size,
                 stream.fps,
                 stream.full_range,
                 slice_bitrate,
                 effective_strict,
             );
+            config.bit_depth = if ten_bit { cranvr_vt::BitDepth::Ten } else { cranvr_vt::BitDepth::Eight };
             time_line = TimeLine::new(stream.fps);
             let mut created = Vec::with_capacity(slice_count);
             let mut err = None;

@@ -401,6 +401,7 @@ impl DisplayEncoder {
             max_qp,
             real_time: false,
             chroma_location: cranvr_vt::ChromaLocation::Left,
+            bit_depth: cranvr_vt::BitDepth::Eight,
         };
         Encoder::new(&config, sender.clone())
     }

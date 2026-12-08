@@ -116,6 +116,12 @@ impl PixelBuffer {
         unsafe { CVPixelBufferGetPixelFormatType(self.0) }
     }
 
+    /// True when the buffer holds 10-bit bi-planar 4:2:0 samples (`x420` or `xf20`, upper 10 bits of `u16`).
+    pub fn is_10bit(&self) -> bool {
+        let fmt = self.pixel_format();
+        fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+    }
+
     pub fn width(&self) -> usize {
         unsafe { CVPixelBufferGetWidth(self.0) }
     }
@@ -225,6 +231,36 @@ pub struct EncodeOptions<'a> {
     pub acknowledged_ltr_tokens: &'a [i64],
 }
 
+/// Sample bit depth of an HEVC encoder session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitDepth {
+    /// 8-bit 4:2:0 (`HEVC Main`, `420f` or `420v`).
+    #[default]
+    Eight,
+    /// 10-bit 4:2:0 (`HEVC Main10`, `xf20` or `x420`, upper 10 bits of `u16`).
+    Ten,
+}
+
+impl BitDepth {
+    fn pixel_format(self, full_range: bool) -> u32 {
+        match (self, full_range) {
+            (Self::Eight, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            (Self::Eight, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            (Self::Ten, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            (Self::Ten, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        }
+    }
+
+    fn profile_level(self) -> CFStringRef {
+        unsafe {
+            match self {
+                Self::Eight => kVTProfileLevel_HEVC_Main_AutoLevel,
+                Self::Ten => kVTProfileLevel_HEVC_Main10_AutoLevel,
+            }
+        }
+    }
+}
+
 /// Position of each 4:2:0 chroma sample inside its 2x2 luma block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChromaLocation {
@@ -273,6 +309,8 @@ pub struct EncoderConfig {
     pub real_time: bool,
     /// Position of 4:2:0 chroma samples written into the HEVC SPS VUI and pooled buffers.
     pub chroma_location: ChromaLocation,
+    /// Sample bit depth (`HEVC Main` 8-bit or `HEVC Main10` 10-bit).
+    pub bit_depth: BitDepth,
 }
 
 /// The key frame interval of the eye stream
@@ -336,11 +374,7 @@ impl Encoder {
     fn create(config: &EncoderConfig, want_ltr: bool, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
         unsafe {
             let output = Box::into_raw(Box::new(Output { deliver: Box::new(deliver), submitted: Mutex::new(VecDeque::new()) }));
-            let format = if config.full_range {
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            } else {
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            };
+            let format = config.bit_depth.pixel_format(config.full_range);
             let format_num = number_i64(format as i64);
             let width_num = number_i64(config.width as i64);
             let height_num = number_i64(config.height as i64);
@@ -388,7 +422,7 @@ impl Encoder {
                 chroma_location: config.chroma_location,
             };
             encoder.set(kVTCompressionPropertyKey_RealTime, if config.real_time { kCFBooleanTrue } else { kCFBooleanFalse })?;
-            encoder.set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)?;
+            encoder.set(kVTCompressionPropertyKey_ProfileLevel, config.bit_depth.profile_level())?;
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
             encoder.set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue).ok();
             encoder.set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse).ok();
@@ -1052,6 +1086,7 @@ mod tests {
             max_qp: None,
             real_time: true,
             chroma_location: ChromaLocation::Left,
+            bit_depth: BitDepth::Eight,
         };
         let encoder = Encoder::new(&config, tx).expect("encoder");
         for i in 0..5 {

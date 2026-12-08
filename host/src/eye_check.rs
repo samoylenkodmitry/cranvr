@@ -105,9 +105,10 @@ fn skybox_dump_queue() -> Option<&'static SyncSender<SkyboxDump>> {
             let (queue, dumps) = sync_channel::<SkyboxDump>(1);
             let spawned = std::thread::Builder::new().name("cranvr-skybox-dump".into()).spawn(move || {
                 for (buffer, eye_w, eye_h, full_range) in dumps {
+                    let ten_bit = buffer.is_10bit();
                     for (eye, name) in ["left", "right"].into_iter().enumerate() {
                         let Some(png) = buffer
-                            .with_planes(|y, ys, uv, uvs| nv12_eye_png((y, ys), (uv, uvs), eye, (eye_w, eye_h), full_range))
+                            .with_planes(|y, ys, uv, uvs| nv12_eye_png((y, ys), (uv, uvs), eye, (eye_w, eye_h), full_range, ten_bit))
                             .flatten()
                         else {
                             continue;
@@ -149,14 +150,25 @@ fn nv12_eye_png(
     eye: usize,
     (eye_w, eye_h): (usize, usize),
     full_range: bool,
+    ten_bit: bool,
 ) -> Option<Vec<u8>> {
+    let sample_bytes = if ten_bit { 2 } else { 1 };
     let total_w = eye_w.checked_mul(2)?;
-    if eye > 1 || eye_w == 0 || eye_h == 0 || y_stride < total_w || uv_stride < total_w {
+    let row_bytes = total_w.checked_mul(sample_bytes)?;
+    if eye > 1 || eye_w == 0 || eye_h == 0 || y_stride < row_bytes || uv_stride < row_bytes {
         return None;
     }
-    if y_plane.len() < y_stride * (eye_h - 1) + total_w || uv_plane.len() < uv_stride * (eye_h.div_ceil(2) - 1) + total_w {
+    if y_plane.len() < y_stride * (eye_h - 1) + row_bytes || uv_plane.len() < uv_stride * (eye_h.div_ceil(2) - 1) + row_bytes {
         return None;
     }
+    let sample_u8 = |plane: &[u8], row: usize, idx: usize| -> f32 {
+        if ten_bit {
+            let off = row + idx * 2;
+            f32::from(u16::from_le_bytes([plane[off], plane[off + 1]]) >> 8)
+        } else {
+            f32::from(plane[row + idx])
+        }
+    };
     let x0 = eye * eye_w;
     let step = eye_w.div_ceil(dump_width());
     let (out_w, out_h) = (eye_w / step, eye_h / step);
@@ -167,9 +179,9 @@ fn nv12_eye_png(
         let uv_row = (sy / 2) * uv_stride;
         for ox in 0..out_w {
             let sx = x0 + ox * step;
-            let y_raw = f32::from(y_plane[y_row + sx]);
-            let cb_raw = f32::from(uv_plane[uv_row + (sx / 2) * 2]);
-            let cr_raw = f32::from(uv_plane[uv_row + (sx / 2) * 2 + 1]);
+            let y_raw = sample_u8(y_plane, y_row, sx);
+            let cb_raw = sample_u8(uv_plane, uv_row, (sx / 2) * 2);
+            let cr_raw = sample_u8(uv_plane, uv_row, (sx / 2) * 2 + 1);
             let (y, cb, cr) = if full_range {
                 (y_raw / 255.0, cb_raw / 255.0 - 0.5, cr_raw / 255.0 - 0.5)
             } else {

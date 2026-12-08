@@ -108,6 +108,8 @@ pub struct AddedGame {
 pub struct Settings {
     pub fps: u32,
     pub mbps: u32,
+    /// Encode eye frames in 10-bit HEVC (`Main10`) to remove dark gradient banding.
+    pub ten_bit: bool,
     /// How strongly the host foveates each eye. The key is new: an old file's `foveation`, which
     /// said yes or no, gives way to the standard level.
     pub foveation_level: FoveationLevel,
@@ -183,6 +185,7 @@ impl Default for Settings {
         Self {
             fps: 120,
             mbps: 100,
+            ten_bit: false,
             foveation_level: FoveationLevel::default(),
             desktop: true,
             desktop_fps: 30,
@@ -1295,6 +1298,9 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: O
         args.push("--no-cable".into());
     }
     args.extend(["--foveation", settings.foveation_level.name()].map(OsString::from));
+    if settings.ten_bit {
+        args.push("--ten-bit".into());
+    }
     if !settings.game_audio {
         args.push("--no-game-audio".into());
     }
