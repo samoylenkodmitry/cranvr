@@ -17,6 +17,7 @@ fn test_encoder(width: u32, height: u32, full_range: bool) -> Encoder {
         key_every: Some(KEY_EVERY),
         max_qp: None,
         real_time: true,
+        chroma_location: cranvr_vt::ChromaLocation::Center,
     };
     Encoder::new(&config, tx).expect("encoder")
 }
@@ -97,11 +98,83 @@ fn dump_nv12(buf: &PixelBuffer) -> (Vec<u8>, Vec<u8>) {
     .expect("readable NV12 buffer")
 }
 
+fn smooth_gradient_bgra(w: usize, h: usize, seed: u8) -> PixelBuffer {
+    let mut buf = PixelBuffer::new_bgra(w, h).expect("bgra buffer");
+    buf.with_bgra_mut(|data, stride| {
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 200 / w.max(1)) + usize::from(seed) / 5).min(255) as u8;
+                let g = ((y * 200 / h.max(1)) + usize::from(seed) / 6).min(255) as u8;
+                let b = (((x + y) * 180 / (w + h).max(1)) + 20).min(255) as u8;
+                let base = y * stride + x * 4;
+                data[base..base + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+    });
+    buf
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn decode_bt709_bilinear_psnr(src: &[[u8; 3]], y_out: &[u8], uv_out: &[u8], w: usize, h: usize, full_range: bool) -> (f64, f64, f64) {
+    let (cw, ch) = (w / 2, h / 2);
+    let unpack_y = |b: u8| {
+        let v = f64::from(b) / 255.0;
+        if full_range { v } else { ((f64::from(b) - 16.0) / 219.0).clamp(0.0, 1.0) }
+    };
+    let unpack_c = |b: u8| {
+        if full_range { f64::from(b) / 255.0 - 0.5 } else { (f64::from(b) - 128.0) / 224.0 }
+    };
+    let (mut lin_err, mut srgb_err, mut lum_err) = (0.0, 0.0, 0.0);
+    for y in 0..h {
+        let fcy = (y as f64 - 0.5) * 0.5;
+        let cy0 = fcy.floor().max(0.0) as usize;
+        let wy = if fcy < 0.0 { 0.0 } else { fcy - cy0 as f64 };
+        let cy1 = (cy0 + 1).min(ch - 1);
+        for x in 0..w {
+            let fcx = (x as f64 - 0.5) * 0.5;
+            let cx0 = fcx.floor().max(0.0) as usize;
+            let wx = if fcx < 0.0 { 0.0 } else { fcx - cx0 as f64 };
+            let cx1 = (cx0 + 1).min(cw - 1);
+            let sample_c = |off: usize| {
+                let c00 = unpack_c(uv_out[(cy0 * cw + cx0) * 2 + off]);
+                let c10 = unpack_c(uv_out[(cy0 * cw + cx1) * 2 + off]);
+                let c01 = unpack_c(uv_out[(cy1 * cw + cx0) * 2 + off]);
+                let c11 = unpack_c(uv_out[(cy1 * cw + cx1) * 2 + off]);
+                (1.0 - wy) * ((1.0 - wx) * c00 + wx * c10) + wy * ((1.0 - wx) * c01 + wx * c11)
+            };
+            let yv = unpack_y(y_out[y * w + x]);
+            let cb = sample_c(0);
+            let cr = sample_c(1);
+            let r = (yv + 1.5748 * cr).clamp(0.0, 1.0);
+            let b = (yv + 1.8556 * cb).clamp(0.0, 1.0);
+            let g = (yv - 0.187324 * cb - 0.468124 * cr).clamp(0.0, 1.0);
+            let gt = src[y * w + x];
+            let (gr, gg, gb) = (f64::from(gt[0]) / 255.0, f64::from(gt[1]) / 255.0, f64::from(gt[2]) / 255.0);
+            srgb_err += (r - gr).powi(2) + (g - gg).powi(2) + (b - gb).powi(2);
+            let (lr, lg, lb) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
+            let (glr, glg, glb) = (srgb_to_linear(gr), srgb_to_linear(gg), srgb_to_linear(gb));
+            lin_err += (lr - glr).powi(2) + (lg - glg).powi(2) + (lb - glb).powi(2);
+            let dl = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb) - (0.2126 * glr + 0.7152 * glg + 0.0722 * glb);
+            lum_err += dl * dl;
+        }
+    }
+    let n = (w * h) as f64;
+    let psnr = |m: f64| -10.0 * m.max(1e-12).log10();
+    (psnr(lin_err / (3.0 * n)), psnr(srgb_err / (3.0 * n)), psnr(lum_err / n))
+}
+
 #[test]
 fn direct_copy_compose_matches_bt709_reference_for_full_and_video_range() {
     let (eye_w, eye_h) = (128usize, 64usize);
-    let left = gradient_bgra(eye_w, eye_h, 17);
-    let right = gradient_bgra(eye_w, eye_h, 113);
+    let left = smooth_gradient_bgra(eye_w, eye_h, 17);
+    let right = smooth_gradient_bgra(eye_w, eye_h, 113);
     let mut renderer = Renderer::new().expect("renderer");
 
     for full_range in [true, false] {
@@ -180,6 +253,97 @@ fn direct_copy_keeps_all_neutral_gray_levels_centered() {
     let (_, uv_out) = dump_nv12(&out);
     for (i, &c) in uv_out.iter().enumerate() {
         assert!((i32::from(c) - 128).abs() <= 1, "neutral gray chroma byte {i} drifted to {c}");
+    }
+
+    // High-contrast black and white checkerboard also stays strictly neutral.
+    let mut checker = PixelBuffer::new_bgra(eye_w, eye_h).expect("checker");
+    checker.with_bgra_mut(|data, stride| {
+        for y in 0..eye_h {
+            for x in 0..eye_w {
+                let v = if (x ^ y) & 1 == 0 { 0 } else { 255 };
+                let base = y * stride + x * 4;
+                data[base..base + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+    });
+    renderer.compose(&out, &checker, &checker, &params).expect("compose checker");
+    let (_, checker_uv) = dump_nv12(&out);
+    for (i, &c) in checker_uv.iter().enumerate() {
+        assert!((i32::from(c) - 128).abs() <= 1, "checkerboard chroma byte {i} drifted to {c}");
+    }
+}
+
+#[test]
+fn direct_copy_sharp_yuv_improves_saturated_color_edges() {
+    let (eye_w, eye_h) = (128usize, 64usize);
+    let mut eye = PixelBuffer::new_bgra(eye_w, eye_h).expect("eye");
+    let mut stereo_rgb = vec![[0u8; 3]; eye_w * 2 * eye_h];
+    eye.with_bgra_mut(|data, stride| {
+        for y in 0..eye_h {
+            for x in 0..eye_w {
+                let rgb = if y < 22 {
+                    // Thin saturated red and blue vertical bars on dark background.
+                    match x % 8 {
+                        1 => [250, 12, 14],
+                        5 => [10, 48, 252],
+                        _ => [6, 6, 10],
+                    }
+                } else if y < 44 {
+                    // Red strokes on bright green background.
+                    if x % 4 == 0 { [248, 8, 8] } else { [8, 210, 12] }
+                } else {
+                    // Bright cyan glow stripes on dark purple.
+                    if (x + y) % 6 < 2 { [8, 245, 252] } else { [48, 4, 76] }
+                };
+                let p = y * stride + x * 4;
+                data[p..p + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+                stereo_rgb[y * (eye_w * 2) + x] = rgb;
+                stereo_rgb[y * (eye_w * 2) + eye_w + x] = rgb;
+            }
+        }
+    });
+    let mut renderer = Renderer::new().expect("renderer");
+    for full_range in [true, false] {
+        let encoder = test_encoder((eye_w * 2) as u32, eye_h as u32, full_range);
+        let out = encoder.pixel_buffer().expect("out");
+        let params = ComposeParams {
+            fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+            src_fov: [[-1.0, 1.0, 1.0, -1.0]; 2],
+            src_rect: [[0.0, 0.0, 1.0, 1.0]; 2],
+            eye_w: eye_w as u32,
+            eye_h: eye_h as u32,
+            full_range: u32::from(full_range),
+            ..Default::default()
+        };
+        renderer.compose(&out, &eye, &eye, &params).expect("compose");
+        let (y_sharp, uv_sharp) = dump_nv12(&out);
+
+        let w = eye_w * 2;
+        let mut y_naive = vec![0u8; w * eye_h];
+        let mut uv_naive = vec![0u8; w * (eye_h / 2)];
+        for by in (0..eye_h).step_by(2) {
+            for bx in (0..w).step_by(2) {
+                let block = [
+                    stereo_rgb[by * w + bx],
+                    stereo_rgb[by * w + bx + 1],
+                    stereo_rgb[(by + 1) * w + bx],
+                    stereo_rgb[(by + 1) * w + bx + 1],
+                ];
+                y_naive[by * w + bx] = ref_bt709_y(block[0], full_range);
+                y_naive[by * w + bx + 1] = ref_bt709_y(block[1], full_range);
+                y_naive[(by + 1) * w + bx] = ref_bt709_y(block[2], full_range);
+                y_naive[(by + 1) * w + bx + 1] = ref_bt709_y(block[3], full_range);
+                let uv = ref_bt709_uv(block, full_range);
+                uv_naive[(by / 2) * w + bx] = uv[0];
+                uv_naive[(by / 2) * w + bx + 1] = uv[1];
+            }
+        }
+
+        let (lin_s, srgb_s, lum_s) = decode_bt709_bilinear_psnr(&stereo_rgb, &y_sharp, &uv_sharp, w, eye_h, full_range);
+        let (lin_n, srgb_n, lum_n) = decode_bt709_bilinear_psnr(&stereo_rgb, &y_naive, &uv_naive, w, eye_h, full_range);
+        assert!(lin_s > lin_n + 1.0, "full_range={full_range} linRGB {lin_s:.2} vs {lin_n:.2}");
+        assert!(srgb_s > srgb_n, "full_range={full_range} sRGB {srgb_s:.2} vs {srgb_n:.2}");
+        assert!(lum_s > lum_n + 4.0, "full_range={full_range} linLum {lum_s:.2} vs {lum_n:.2}");
     }
 }
 

@@ -73,6 +73,7 @@ fn cubemap_skybox_renders_each_openvr_face_in_its_world_direction() {
         key_every: Some(KEY_EVERY),
         max_qp: None,
         real_time: true,
+        chroma_location: cranvr_vt::ChromaLocation::Center,
     };
     let encoder = Encoder::new(&config, tx).expect("encoder");
     let buffer = encoder.pixel_buffer().expect("buffer");
@@ -149,6 +150,7 @@ fn equirect_mono_and_stereo_skyboxes_render_distinct_eyes() {
         key_every: Some(KEY_EVERY),
         max_qp: None,
         real_time: true,
+        chroma_location: cranvr_vt::ChromaLocation::Center,
     };
     let encoder = Encoder::new(&config, tx).expect("encoder");
     let buffer = encoder.pixel_buffer().expect("buffer");

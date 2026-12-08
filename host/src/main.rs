@@ -905,7 +905,18 @@ fn encode_loop(jobs: mpsc::Receiver<EncodeJob>) {
 /// The encoder of the eye stream: frames of `width` x `height` at `fps` and `bitrate_bps` on average,
 /// a key frame at least every 10 s.
 fn eye_encoder_config([width, height]: [u32; 2], fps: f32, full_range: bool, bitrate_bps: u64, strict_rate: bool) -> EncoderConfig {
-    EncoderConfig { width, height, fps, bitrate_bps, full_range, strict_rate, key_every: Some(cranvr_vt::KEY_EVERY), max_qp: None, real_time: true }
+    EncoderConfig {
+        width,
+        height,
+        fps,
+        bitrate_bps,
+        full_range,
+        strict_rate,
+        key_every: Some(cranvr_vt::KEY_EVERY),
+        max_qp: None,
+        real_time: true,
+        chroma_location: cranvr_vt::ChromaLocation::Center,
+    }
 }
 
 /// Where the eye stream's frames stand on the encoder's time line: each frame stands after the one

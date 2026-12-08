@@ -1,4 +1,4 @@
-use cranvr_vt::{Decoder, EncodeOptions, Encoder, EncoderConfig, KEY_EVERY};
+use cranvr_vt::{ChromaLocation, Decoder, EncodeOptions, Encoder, EncoderConfig, KEY_EVERY};
 use std::{sync::mpsc, time::{Duration, Instant}};
 
 fn fill_textured(buffer: &mut cranvr_vt::PixelBuffer, shift: usize, tint_cr: u8) {
@@ -36,6 +36,7 @@ fn ltr_refresh_recovers_after_dropped_frames_without_idr_spike() {
         key_every: Some(KEY_EVERY),
         max_qp: None,
         real_time: true,
+        chroma_location: ChromaLocation::Left,
     };
     let encoder = Encoder::with_ltr_output(&config, move |f| {
         tx.send(f).ok();
@@ -124,6 +125,7 @@ fn measure_ltr_encode_speed_at_quest3_foveated_size() {
                 key_every: Some(KEY_EVERY),
                 max_qp: None,
                 real_time: true,
+                chroma_location: ChromaLocation::Left,
             };
             let encoder = if ltr {
                 Encoder::with_ltr_output(&config, move |f| { tx.send(f).ok(); }).unwrap()
