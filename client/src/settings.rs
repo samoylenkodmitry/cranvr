@@ -35,8 +35,12 @@ pub fn initial_host() -> String {
     preferences().get(HOST_KEY).filter(|host| !host.trim().is_empty()).unwrap_or_else(|| DEFAULT_HOST.to_owned())
 }
 
-/// Keeps the address for the next launch.
+/// Keeps the address for the next launch. A launch with a `host` argument or `save_choices=false`
+/// leaves the saved address alone so test launches on another port do not replace the user's Mac.
 pub fn remember_host(host: &str) {
+    if !saves_choices() || launch::args().string("host").is_some() {
+        return;
+    }
     if let Err(e) = preferences().set(HOST_KEY, host.trim()) {
         log::warn!("the host address was not saved: {e}");
     }
