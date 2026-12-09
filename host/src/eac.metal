@@ -79,7 +79,7 @@ static inline uint prev_block_reject(ulong prev_le, thread const float v[16], fl
     if (abs_sum > tol * (16.0f * 0.90f)) {
         return 5u;
     }
-    if (max_e > tol * 2.50f) {
+    if (max_e > min(tol * 2.50f, 80.0f)) {
         return 6u;
     }
     return 0u;
@@ -104,7 +104,7 @@ static inline void record_y_reject(device atomic_uint *dirty_words, uint reject_
 
 // High-quality 11-bit R11_EAC encoder over row-major 4x4 values in [0, 2047].
 // Hits exact 0, 1024 (neutral chroma), and 2047, uses sub-LSB `mult == 0` 11-bit gradients on
-// smooth blocks (including table 13 step-1 for dark fog), and searches 2 tables on sharp edges.
+// smooth blocks (including table 13 step-1 for dark fog), and searches 4 tables on sharp edges.
 static inline ulong encode_eac_r11(thread const float v[16]) {
     float lo = v[0], hi = v[0];
     for (int i = 1; i < 16; i++) {
@@ -156,13 +156,13 @@ static inline ulong encode_eac_r11(thread const float v[16]) {
         return bswap64(out);
     }
 
-    // Standard range: search 2 complementary tables {0, 15} (wide tail + near-uniform) for lowest SSE.
-    const uint cands[2] = {0u, 15u};
-    const float max_pos[2] = {14.0f, 8.0f};
-    const float max_neg[2] = {15.0f, 9.0f};
+    // Standard range: search 4 complementary tables {0, 4, 13, 15} for lowest SSE on crisp edges.
+    const uint cands[4] = {0u, 4u, 13u, 15u};
+    const float max_pos[4] = {14.0f, 11.0f, 9.0f, 8.0f};
+    const float max_neg[4] = {15.0f, 12.0f, 10.0f, 9.0f};
     float best_sse = 1e30f;
     ulong best_out = 0ul;
-    for (int ci = 0; ci < 2; ci++) {
+    for (int ci = 0; ci < 4; ci++) {
         uint tbl = cands[ci];
         float m_pos = (hi - bc) / (max_pos[ci] * 8.0f);
         float m_neg = (bc - lo) / (max_neg[ci] * 8.0f);

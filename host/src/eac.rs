@@ -41,6 +41,10 @@ const TARGET_BYTES_NCM: usize = 850_000;
 const TARGET_BYTES_ADB: usize = 700_000;
 /// Consecutive under-budget frames required before stepping tolerance down by one.
 const RELAX_HOLD_FRAMES: u32 = 60;
+/// Consecutive quiet frames below 35% of wire budget before stepping tolerance down faster.
+const QUIET_RELAX_HOLD_FRAMES: u32 = 15;
+/// Tolerance decrement applied per quiet interval so still screens clear promptly after spikes.
+const QUIET_RELAX_STEP: u8 = 2;
 /// Interval between periodic EAC encoder telemetry lines.
 const STATS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -396,12 +400,17 @@ impl EacEncoder {
         } else if wire_bytes * 100 > self.target_bytes * 75 {
             self.relax_hold = 0;
         } else {
-            let floor = if wire_bytes * 100 < self.target_bytes * 35 { MIN_TOL } else { DEFAULT_TOL };
+            let quiet = wire_bytes * 100 < self.target_bytes * 35;
+            let (floor, hold, step) = if quiet {
+                (MIN_TOL, QUIET_RELAX_HOLD_FRAMES, QUIET_RELAX_STEP)
+            } else {
+                (DEFAULT_TOL, RELAX_HOLD_FRAMES, 1)
+            };
             if self.tol > floor {
                 self.relax_hold += 1;
-                if self.relax_hold >= RELAX_HOLD_FRAMES {
+                if self.relax_hold >= hold {
                     self.relax_hold = 0;
-                    self.tol -= 1;
+                    self.tol = self.tol.saturating_sub(step).max(floor);
                 }
             } else {
                 self.relax_hold = 0;
