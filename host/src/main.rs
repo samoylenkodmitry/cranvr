@@ -528,9 +528,11 @@ fn main() {
     let desktop_panel = desktop.enabled && desktop.layer;
     let layer: Arc<desktop_layer::LayerState> = Arc::default();
     info!(
-        "cranvr-host: {} Hz, {} px per eye, {} Mbps, foveation {}, config in {}",
+        "cranvr-host: {} Hz, {} px per eye, codec {}, {}-bit, {} Mbps, foveation {}, config in {}",
         options.fps,
         options.eye_width,
+        options.codec.name(),
+        if options.ten_bit { 10 } else { 8 },
         options.mbps,
         options.foveation.name(),
         config_dir.display()
@@ -1801,7 +1803,6 @@ fn frame_loop(
             let start = bitrate::start_for(ceiling, headset.link_is_cable().unwrap_or(false), stream.fps);
             control = bitrate::Control::new(ceiling, start, stream.fps);
             bitrate = test_bitrate::fixed_mbps().map_or(control.target(), |m| m * 1_000_000);
-            info!("Eye stream: {} Mbps of the {mbps} Mbps set", bitrate / 1_000_000);
             new_bitrate = None;
             tick_at = Instant::now();
             let (effective_strict, want_ltr) = ltr::eye_stream_ltr_mode(
@@ -1835,6 +1836,7 @@ fn frame_loop(
                     }
                 }
             } else {
+                info!("Eye stream: {} Mbps of the {mbps} Mbps set", bitrate / 1_000_000);
                 let slice_size = if slice_count == 2 {
                     [eye_w, eye_h]
                 } else {

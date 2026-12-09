@@ -203,4 +203,97 @@ fn metal_eac_suppresses_zero_mean_temporal_dither_while_tracking_fades_and_edges
         .encode(&mut renderer, EacSource::Game { left: &edge, right: &base, params: identity_compose(eye_w, eye_h) }, false)
         .expect("edge frame");
     assert_eq!(edge_out.dirty_bands, 1_u64 << 3, "single-pixel edge jump should update on frame 0");
+
+    // At tol = 48 the peak ceiling stays capped at 80/2047 (10 LSBs), so a +12-LSB spike refreshes.
+    enc.set_fixed_tol(Some(48));
+    enc.encode(&mut renderer, EacSource::Game { left: &base, right: &base, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("reset keyframe tol=48");
+    let mut spike = solid_bgra(eye_w as usize, eye_h as usize, 96, 96, 96);
+    spike.with_bgra_mut(|data, stride| {
+        let off = 100 * stride + 10 * 4;
+        data[off..off + 4].copy_from_slice(&[108, 108, 108, 255]);
+    });
+    let spike_out = enc
+        .encode(&mut renderer, EacSource::Game { left: &spike, right: &base, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("spike frame");
+    assert_eq!(spike_out.dirty_bands, 1_u64 << 3, "+12-LSB spike should bypass tol=48 deadzone");
+}
+
+#[test]
+fn metal_eac_preserves_midtone_antialiased_edge_with_four_table_search() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (64, 64);
+    let (w, h) = (eye_w * 2, eye_h);
+    let mut enc = EacEncoder::new(&renderer, w, h, true, true).expect("EacEncoder");
+    let mut mirror = EacMirror::new();
+    let mut dst_y = vec![0_u8; y_byte_len(w, h)];
+    let mut dst_uv = vec![0_u8; uv_byte_len(w, h)];
+
+    let cols: [u8; 4] = [0, 110, 128, 255];
+    let mut stripe = PixelBuffer::new_bgra(eye_w as usize, eye_h as usize).expect("bgra buffer");
+    stripe.with_bgra_mut(|data, stride| {
+        for y in 0..eye_h as usize {
+            let row = &mut data[y * stride..y * stride + eye_w as usize * 4];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v = cols[x & 3];
+                *px = [v, v, v, 255];
+            }
+        }
+    });
+    let out = enc
+        .encode(&mut renderer, EacSource::Game { left: &stripe, right: &stripe, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("encode stripe");
+    mirror.apply(&out.bytes, 0, &mut dst_y, &mut dst_uv).expect("unpack stripe");
+    let blk = decode_r11_eac_block(dst_y[0..8].try_into().unwrap());
+    // decode_r11_eac_block returns row-major 4x4 values; column 2 holds 128 (~1028/2047).
+    let mid_110 = i32::from(blk[1]);
+    let mid_128 = i32::from(blk[2]);
+    assert!((mid_128 - 1028).abs() <= 40, "expected midtone 128 near 1028 with table 13, got {mid_128}");
+    assert!((mid_110 - 883).abs() <= 48, "expected midtone 110 near 883 with table 13, got {mid_110}");
+}
+
+fn pseudo_noise_bgra(w: usize, h: usize, mut seed: u32) -> PixelBuffer {
+    let mut buf = PixelBuffer::new_bgra(w, h).expect("bgra buffer");
+    buf.with_bgra_mut(|data, stride| {
+        for y in 0..h {
+            let row = &mut data[y * stride..y * stride + w * 4];
+            for px in row.as_chunks_mut::<4>().0 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let v = (seed >> 24) as u8;
+                *px = [v, v.wrapping_mul(3), v.wrapping_mul(7), 255];
+            }
+        }
+    });
+    buf
+}
+
+#[test]
+fn metal_eac_relaxes_deadzone_quickly_on_quiet_frames() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (1248, 1306);
+    let mut enc = EacEncoder::new(&renderer, eye_w * 2, eye_h, true, false).expect("EacEncoder");
+    let noise_a = pseudo_noise_bgra(eye_w as usize, eye_h as usize, 0x1234_5678);
+    let noise_b = pseudo_noise_bgra(eye_w as usize, eye_h as usize, 0x9E37_79B9);
+    let params = identity_compose(eye_w, eye_h);
+    enc.encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, true)
+        .expect("noise keyframe");
+    for i in 0..8 {
+        let (l, r) = if i % 2 == 0 { (&noise_b, &noise_a) } else { (&noise_a, &noise_b) };
+        enc.encode(&mut renderer, EacSource::Game { left: l, right: r, params }, false).expect("noise delta");
+    }
+    let peak_tol = enc
+        .encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, false)
+        .expect("first quiet delta")
+        .bytes[5];
+    assert!(peak_tol >= 24, "expected noisy deltas above budget to raise deadzone, got {peak_tol}");
+    let mut final_tol = peak_tol;
+    for _ in 0..15 {
+        let out = enc
+            .encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, false)
+            .expect("quiet delta");
+        final_tol = out.bytes[5];
+    }
+    assert!(final_tol <= peak_tol - 2, "expected 15 quiet frames to relax tol from {peak_tol} by at least 2, got {final_tol}");
 }

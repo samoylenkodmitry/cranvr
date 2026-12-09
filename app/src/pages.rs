@@ -130,10 +130,26 @@ fn scale_value(scale: f32) -> String {
 
 fn foveation_hint(settings: &Settings) -> &'static str {
     match settings.foveation_level {
-        FoveationLevel::Off => "Every pixel at the same detail. At 120 Hz the eye is smaller, so the center is less sharp.",
+        FoveationLevel::Off => "Every pixel keeps the same detail. Each eye renders at 1248 px wide at 120 Hz instead of 2064 px in the center. Low or Medium foveation keeps full center sharpness.",
         FoveationLevel::Low => "The center is sharp and the edges lose a little detail. Each frame takes about 2 ms longer to encode and decode than at Medium.",
         FoveationLevel::Medium => "The center is sharp and the edges lose detail. This is the standard level.",
         FoveationLevel::High => "The center gets the most bits and the edges lose the most detail. The sharp region around straight ahead is smaller.",
+    }
+}
+
+fn mbps_hint(settings: &Settings) -> &'static str {
+    match settings.stream_codec {
+        StreamCodec::Hevc => "This sets the top HEVC bitrate. The host adjusts the rate for the link. Lower caps reduce latency. Higher caps keep more detail.",
+        StreamCodec::Auto => "This sets the top HEVC bitrate. Auto picks direct GPU EAC textures on USB 3 links of 2 Gbps or faster. EAC ignores this bitrate cap.",
+        StreamCodec::Eac => "This applies to HEVC only. Direct GPU EAC ignores this bitrate cap.",
+    }
+}
+
+fn ten_bit_hint(settings: &Settings) -> &'static str {
+    match settings.stream_codec {
+        StreamCodec::Hevc => "This encodes eye frames in 10-bit HEVC (Main10). It removes banding in dark fog at roughly 0.2 to 0.5 ms extra encode and decode time.",
+        StreamCodec::Auto => "This applies to HEVC only. Auto picks 11-bit direct GPU EAC textures on USB 3 links of 2 Gbps or faster.",
+        StreamCodec::Eac => "This applies to HEVC only. Direct GPU EAC always sends 11-bit textures.",
     }
 }
 
@@ -168,7 +184,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "mbps",
         label: "Bitrate",
         restarts: true,
-        hint: |_| "This sets the top bitrate. The host adjusts the rate for the link. Lower caps reduce latency and higher caps keep more detail.",
+        hint: mbps_hint,
         kind: Kind::Choice {
             options: |_, _| numbers(&MBPS_CHOICES, " Mbps"),
             get: |s| s.mbps.to_string(),
@@ -179,7 +195,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "ten_bit",
         label: "10-bit color",
         restarts: true,
-        hint: |_| "Encodes eye frames in 10-bit HEVC (Main10). Removes banding in dark fog and gradients at roughly 0.2 to 0.5 ms extra encode and decode time.",
+        hint: ten_bit_hint,
         kind: Kind::Toggle { get: |s| s.ten_bit, set: |s, on| s.ten_bit = on },
     },
     Setting {
