@@ -32,9 +32,9 @@ const DEFAULT_TOL: u8 = 8;
 /// Lowest adaptive tolerance on quiet scenes (`4 / 2047` ~= 0.5 8-bit LSB).
 const MIN_TOL: u8 = 4;
 /// Highest adaptive luma tolerance when temporal noise pushes frame bytes past budget.
-const MAX_TOL: u8 = 40;
+const MAX_TOL: u8 = 48;
 /// Highest adaptive chroma tolerance.
-const MAX_UV_TOL: u8 = 48;
+const MAX_UV_TOL: u8 = 56;
 /// Target compressed frame budget over USB 3.0 NCM (`326 MB/s`: `850 KB` ~= 2.6 ms on wire).
 const TARGET_BYTES_NCM: usize = 850_000;
 /// Target compressed frame budget over `adb reverse` (`269 MB/s`: `700 KB` ~= 2.6 ms on wire).
@@ -62,6 +62,7 @@ struct EacStats {
     bytes: u64,
     y_dirty_blocks: u64,
     uv_dirty_blocks: u64,
+    y_rejects: [u64; 3],
     dirty_bands: u64,
     total_y: u64,
     total_uv: u64,
@@ -78,6 +79,7 @@ impl EacStats {
             bytes: 0,
             y_dirty_blocks: 0,
             uv_dirty_blocks: 0,
+            y_rejects: [0; 3],
             dirty_bands: 0,
             total_y: u64::from(y_tw / 4) * u64::from(y_th / 4),
             total_uv: u64::from(uv_tw / 4) * u64::from(uv_th / 4),
@@ -85,20 +87,33 @@ impl EacStats {
         }
     }
 
-    fn record(&mut self, tol: u8, uv_tol: u8, bytes: usize, y_dirty: u32, uv_dirty: u32, bands: u32) {
+    fn record(
+        &mut self,
+        tol: u8,
+        uv_tol: u8,
+        bytes: usize,
+        dirty: [u32; 2],
+        rejects: [u32; 3],
+        bands: u32,
+    ) {
         self.frames += 1;
         self.bytes += bytes as u64;
-        self.y_dirty_blocks += u64::from(y_dirty);
-        self.uv_dirty_blocks += u64::from(uv_dirty);
+        self.y_dirty_blocks += u64::from(dirty[0]);
+        self.uv_dirty_blocks += u64::from(dirty[1]);
+        for (acc, v) in self.y_rejects.iter_mut().zip(rejects) {
+            *acc += u64::from(v);
+        }
         self.dirty_bands += u64::from(bands);
         if self.since.elapsed() >= STATS_INTERVAL {
             let n = f64::from(self.frames);
-            let y_pct = (self.y_dirty_blocks as f64) * 100.0 / (n * self.total_y.max(1) as f64);
+            let y_denom = n * self.total_y.max(1) as f64;
+            let y_pct = (self.y_dirty_blocks as f64) * 100.0 / y_denom;
             let uv_pct = (self.uv_dirty_blocks as f64) * 100.0 / (n * self.total_uv.max(1) as f64);
+            let [r_mean, r_mae, r_max] = self.y_rejects.map(|c| (c as f64) * 100.0 / y_denom);
             let avg_kb = (self.bytes as f64) / (n * 1000.0);
             let avg_bands = (self.dirty_bands as f64) / n;
             info!(
-                "EAC: tol={tol} uv_tol={uv_tol} dirty_y={y_pct:.1}% dirty_uv={uv_pct:.1}% frame_kb={avg_kb:.0} bands={avg_bands:.1}/{}",
+                "EAC: tol={tol} uv_tol={uv_tol} dirty_y={y_pct:.1}% dirty_uv={uv_pct:.1}% frame_kb={avg_kb:.0} bands={avg_bands:.1}/{} rej={r_mean:.1}/{r_mae:.1}/{r_max:.1}%",
                 self.total_bands
             );
             self.since = Instant::now();
@@ -106,6 +121,7 @@ impl EacStats {
             self.bytes = 0;
             self.y_dirty_blocks = 0;
             self.uv_dirty_blocks = 0;
+            self.y_rejects = [0; 3];
             self.dirty_bands = 0;
         }
     }
@@ -200,7 +216,7 @@ impl EacEncoder {
             .newBufferWithLength_options(uv_bytes, MTLResourceOptions::StorageModeShared)
             .ok_or("no EAC out_uv buffer")?;
         let dirty_words = device
-            .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(28, MTLResourceOptions::StorageModeShared)
             .ok_or("no EAC dirty_words buffer")?;
 
         Ok(Self {
@@ -266,7 +282,7 @@ impl EacEncoder {
 
         // Zero shared dirty mask and dirty-block counts before GPU dispatch (synchronized below).
         unsafe {
-            let words = slice::from_raw_parts_mut(self.dirty_words.contents().as_ptr().cast::<u32>(), 4);
+            let words = slice::from_raw_parts_mut(self.dirty_words.contents().as_ptr().cast::<u32>(), 7);
             words.fill(0);
         }
 
@@ -319,15 +335,15 @@ impl EacEncoder {
         let wall_s = renderer.last_wall_s;
         let gpu_s = renderer.last_gpu_s;
 
-        let (dirty_bands, y_dirty_blocks, uv_dirty_blocks, y_slice, uv_slice) = unsafe {
-            let words = slice::from_raw_parts(self.dirty_words.contents().as_ptr().cast::<u32>(), 4);
+        let (dirty_bands, dirty_blocks, y_rejects, y_slice, uv_slice) = unsafe {
+            let words = slice::from_raw_parts(self.dirty_words.contents().as_ptr().cast::<u32>(), 7);
             let mask = u64::from(words[0]) | (u64::from(words[1]) << 32);
             let y_len = y_byte_len(self.width, self.height);
             let uv_len = uv_byte_len(self.width, self.height);
             (
                 if key { all_bands(self.height) } else { mask & all_bands(self.height) },
-                words[2],
-                words[3],
+                [words[2], words[3]],
+                [words[4], words[5], words[6]],
                 slice::from_raw_parts(self.out_y.contents().as_ptr().cast::<u8>(), y_len),
                 slice::from_raw_parts(self.out_uv.contents().as_ptr().cast::<u8>(), uv_len),
             )
@@ -356,7 +372,7 @@ impl EacEncoder {
 
         self.seq = self.seq.wrapping_add(1);
         self.need_key = false;
-        self.stats.record(tol, uv_tol, bytes.len(), y_dirty_blocks, uv_dirty_blocks, dirty_bands.count_ones());
+        self.stats.record(tol, uv_tol, bytes.len(), dirty_blocks, y_rejects, dirty_bands.count_ones());
         if !key && self.fixed_tol.is_none() {
             self.adapt_tol(bytes.len());
         }

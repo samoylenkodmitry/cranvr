@@ -45,10 +45,11 @@ static inline ulong bswap64(ulong x) {
            ((x & 0xFF00000000000000ul) >> 56);
 }
 
-// Keeps the encoded block when every sample stays inside the tight error floor, or when the delta
-// matches zero-mean high-pass temporal dithering (small block mean shift, bounded MAE, no sharp
-// single-pixel edge jump).
-static inline bool prev_block_keep(ulong prev_le, thread const float v[16], float tol) {
+// Returns `0` to keep the encoded block when every sample stays inside the tight error floor, or
+// when the delta matches zero-mean high-pass temporal dithering (capped coherent mean shift,
+// bounded MAE, no sharp single-pixel edge jump). Otherwise returns the `dirty_words` counter slot
+// identifying the rejecting check: `4` mean shift, `5` MAE, `6` peak pixel delta.
+static inline uint prev_block_reject(ulong prev_le, thread const float v[16], float tol) {
     ulong word = bswap64(prev_le);
     int base = int((word >> 56) & 0xFFul);
     int mult = int((word >> 52) & 0xFul);
@@ -70,11 +71,35 @@ static inline bool prev_block_keep(ulong prev_le, thread const float v[16], floa
         }
     }
     if (max_e <= min(tol, 12.0f)) {
-        return true;
+        return 0u;
     }
-    return fabs(signed_sum) <= tol * (16.0f * 0.35f) &&
-           abs_sum <= tol * (16.0f * 0.80f) &&
-           max_e <= tol * 2.25f;
+    if (fabs(signed_sum) > min(tol * 0.35f, 16.0f) * 16.0f) {
+        return 4u;
+    }
+    if (abs_sum > tol * (16.0f * 0.90f)) {
+        return 5u;
+    }
+    if (max_e > tol * 2.50f) {
+        return 6u;
+    }
+    return 0u;
+}
+
+static inline void record_y_reject(device atomic_uint *dirty_words, uint reject_slot) {
+    uint c_mean = simd_sum(uint(reject_slot == 4u));
+    uint c_mae = simd_sum(uint(reject_slot == 5u));
+    uint c_max = simd_sum(uint(reject_slot == 6u));
+    if (simd_is_first()) {
+        if (c_mean != 0u) {
+            atomic_fetch_add_explicit(&dirty_words[4], c_mean, memory_order_relaxed);
+        }
+        if (c_mae != 0u) {
+            atomic_fetch_add_explicit(&dirty_words[5], c_mae, memory_order_relaxed);
+        }
+        if (c_max != 0u) {
+            atomic_fetch_add_explicit(&dirty_words[6], c_max, memory_order_relaxed);
+        }
+    }
 }
 
 // High-quality 11-bit R11_EAC encoder over row-major 4x4 values in [0, 2047].
@@ -209,6 +234,7 @@ kernel void encode_eac11_y_delta(
     uint bwy = (p.height + 3u) >> 2;
     bool in_bounds = gid.x < bwx && gid.y < bwy;
     bool dirty = false;
+    uint reject_slot = 0u;
     uint band = (gid.y * 4u) / p.band_rows;
     if (in_bounds) {
         float yv[16];
@@ -227,7 +253,8 @@ kernel void encode_eac11_y_delta(
             dirty = true;
         } else {
             ulong prev = prev_y[idx];
-            if (p.tol > 0u && prev_block_keep(prev, yv, float(p.tol))) {
+            reject_slot = p.tol > 0u ? prev_block_reject(prev, yv, float(p.tol)) : 0u;
+            if (p.tol > 0u && reject_slot == 0u) {
                 out_y[idx] = 0ul;
             } else {
                 ulong cur = encode_eac_r11(yv);
@@ -239,6 +266,7 @@ kernel void encode_eac11_y_delta(
         }
     }
     mark_band_dirty(dirty_words, band, dirty, 2u);
+    record_y_reject(dirty_words, reject_slot);
 }
 
 kernel void encode_eac11_uv_delta(
@@ -276,8 +304,8 @@ kernel void encode_eac11_uv_delta(
             dirty = true;
         } else {
             ulong2 prev = prev_uv[idx];
-            bool keep_u = p.uv_tol > 0u && prev_block_keep(prev.x, u, float(p.uv_tol));
-            bool keep_v = p.uv_tol > 0u && prev_block_keep(prev.y, v, float(p.uv_tol));
+            bool keep_u = p.uv_tol > 0u && prev_block_reject(prev.x, u, float(p.uv_tol)) == 0u;
+            bool keep_v = p.uv_tol > 0u && prev_block_reject(prev.y, v, float(p.uv_tol)) == 0u;
             ulong cur_u = keep_u ? prev.x : encode_eac_r11(u);
             ulong cur_v = keep_v ? prev.y : encode_eac_r11(v);
             ulong2 cur = ulong2(cur_u, cur_v);

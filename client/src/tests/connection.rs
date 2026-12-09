@@ -49,13 +49,18 @@ fn loopback_pair() -> (HostLink, Arc<ClientLink>) {
 
 #[test]
 fn a_pulse_becomes_a_vibration_of_the_same_hand() {
-    let (hand, vibration) = pulse_vibration(&Pulse { hand: 1, duration_ns: 40_000_000, frequency: 160.0, amplitude: 0.5 });
+    let (hand, vibration) = pulse_command(&Pulse { hand: 1, duration_ns: 40_000_000, frequency: 160.0, amplitude: 0.5 });
+    let vibration = vibration.expect("positive pulse vibrates");
     assert_eq!(hand, Hand::Right);
     assert_eq!((vibration.amplitude(), vibration.frequency(), vibration.duration()), (0.5, Some(160.0), Duration::from_millis(40)));
-    let (hand, vibration) = pulse_vibration(&Pulse { hand: 0, duration_ns: 0, frequency: 0.0, amplitude: 3.0 });
+    let (hand, vibration) = pulse_command(&Pulse { hand: 0, duration_ns: 0, frequency: 0.0, amplitude: 3.0 });
+    let vibration = vibration.expect("clamped positive pulse vibrates");
     // A pulse with no length is a click, a frequency of 0 leaves the choice to the controller,
     // and a strength beyond 1 is the strongest
-    assert_eq!((hand, vibration.duration(), vibration.frequency(), vibration.amplitude()), (Hand::Left, MIN_PULSE, None, 1.0));
+    assert_eq!((vibration.duration(), vibration.frequency(), vibration.amplitude()), (MIN_PULSE, None, 1.0));
+    assert_eq!(hand, Hand::Left);
+    assert_eq!(pulse_command(&Pulse { hand: 1, duration_ns: 10_000_000, frequency: 0.0, amplitude: 0.0 }), (Hand::Right, None));
+    assert_eq!(pulse_command(&Pulse { hand: 0, duration_ns: 10_000_000, frequency: 0.0, amplitude: f32::NAN }), (Hand::Left, None));
 }
 
 #[test]
