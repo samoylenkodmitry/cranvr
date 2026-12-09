@@ -32,8 +32,8 @@ use cranvr_proto::{
     link::{AnyRoute, ClientLink, ClientSide, ConnectObserver, Incoming, Route},
     media::{FrameReceiver, Received},
     message::{
-        is_panel_stream, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, HostDatagram, HostMsg, LossReport, Ping, Pong, RejectReason,
-        StreamParams, Views, UPDATE_HEADSET, UPDATE_MAC,
+        is_panel_stream, ClientCaps, ClientDatagram, ClientMsg, FrameTiming, HostDatagram, HostMsg, LossReport, MediaPlan, Ping, Pong,
+        RejectReason, StreamParams, Views, UPDATE_HEADSET, UPDATE_MAC,
     },
     media::LostUnit,
     wire::{Codec, Error, Nanos},
@@ -704,7 +704,11 @@ fn session_with(
         stream.eye_size[1],
         stream.refresh_hz,
         stream.codec,
-        if link.duplex.has_udp() { "UDP" } else { "TCP" },
+        match link.welcome.media {
+            MediaPlan::Udp { .. } => "UDP",
+            MediaPlan::Hybrid { .. } => "TCP+UDP hybrid",
+            MediaPlan::Tcp => "TCP",
+        },
         if stream.foveation.is_some() { "foveated, " } else { "" },
         picture[0],
         picture[1]
