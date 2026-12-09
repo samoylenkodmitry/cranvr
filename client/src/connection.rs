@@ -70,11 +70,14 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(250);
 /// How often the stats thread publishes, and how often it writes a line to the log
 const STATS_EVERY: Duration = Duration::from_millis(500);
 const LOG_EVERY: Duration = Duration::from_secs(2);
-/// The hand and the vibration that a pulse of the host asks for
-fn pulse_vibration(pulse: &cranvr_proto::message::Haptics) -> (Hand, Vibration) {
+/// The hand and haptic command (or `None` to stop) that a host pulse asks for.
+fn pulse_command(pulse: &cranvr_proto::message::Haptics) -> (Hand, Option<Vibration>) {
     let hand = if pulse.hand == 0 { Hand::Left } else { Hand::Right };
+    if pulse.amplitude.is_nan() || pulse.amplitude <= 0.0 {
+        return (hand, None);
+    }
     let duration = Duration::from_nanos(pulse.duration_ns).max(MIN_PULSE);
-    (hand, Vibration::new(pulse.amplitude, duration).with_frequency(pulse.frequency))
+    (hand, Some(Vibration::new(pulse.amplitude, duration).with_frequency(pulse.frequency)))
 }
 
 /// The shortest vibration that the client plays. A host that asks for none means a click.
@@ -833,8 +836,10 @@ fn read_loop(s: &Shared<'_>, units: mpsc::Sender<Received>, udp: bool) -> Error 
             // An app without the input focus drives no controller (Meta's rule)
             if crate::focus::current().is_focused() {
                 if let Some(haptics) = s.hub.headset().and_then(|headset| headset.haptics) {
-                    let (hand, vibration) = pulse_vibration(&pulse);
-                    haptics.vibrate(hand, vibration);
+                    match pulse_command(&pulse) {
+                        (hand, Some(vibration)) => haptics.vibrate(hand, vibration),
+                        (hand, None) => haptics.stop(hand),
+                    }
                 }
             }
         }
