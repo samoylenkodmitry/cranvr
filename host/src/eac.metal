@@ -29,8 +29,9 @@ struct EacParams {
     uint height;     // visible luma height
     uint band_rows;  // luma rows per dirty band (multiple of 8)
     uint key;        // non-zero writes absolute blocks instead of XOR deltas
-    uint tol;        // 11-bit temporal deadzone tolerance (8 ~= 1.0 8-bit LSB)
-    uint pad[3];
+    uint tol;        // 11-bit luma temporal deadzone tolerance (8 ~= 1.0 8-bit LSB)
+    uint uv_tol;     // 11-bit chroma temporal deadzone tolerance
+    uint pad[2];
 };
 
 static inline ulong bswap64(ulong x) {
@@ -44,8 +45,10 @@ static inline ulong bswap64(ulong x) {
            ((x & 0xFF00000000000000ul) >> 56);
 }
 
-// Maximum absolute error (in 11-bit [0, 2047] units) between `v` and an already-encoded block.
-static inline float prev_block_max_err(ulong prev_le, thread const float v[16]) {
+// Keeps the encoded block when every sample stays inside the tight error floor, or when the delta
+// matches zero-mean high-pass temporal dithering (small block mean shift, bounded MAE, no sharp
+// single-pixel edge jump).
+static inline bool prev_block_keep(ulong prev_le, thread const float v[16], float tol) {
     ulong word = bswap64(prev_le);
     int base = int((word >> 56) & 0xFFul);
     int mult = int((word >> 52) & 0xFul);
@@ -53,19 +56,30 @@ static inline float prev_block_max_err(ulong prev_le, thread const float v[16]) 
     int center = base * 8 + 4;
     int scale = mult == 0 ? 1 : mult * 8;
     float max_e = 0.0f;
+    float abs_sum = 0.0f;
+    float signed_sum = 0.0f;
     for (int x = 0; x < 4; x++) {
         for (int y = 0; y < 4; y++) {
             uint idx = uint((word >> (45 - (x * 4 + y) * 3)) & 0x7ul);
             float pv = float(clamp(center + kEacMod[tbl][idx] * scale, 0, 2047));
-            max_e = max(max_e, fabs(v[y * 4 + x] - pv));
+            float d = v[y * 4 + x] - pv;
+            float ad = fabs(d);
+            max_e = max(max_e, ad);
+            abs_sum += ad;
+            signed_sum += d;
         }
     }
-    return max_e;
+    if (max_e <= min(tol, 12.0f)) {
+        return true;
+    }
+    return fabs(signed_sum) <= tol * (16.0f * 0.35f) &&
+           abs_sum <= tol * (16.0f * 0.80f) &&
+           max_e <= tol * 2.25f;
 }
 
 // High-quality 11-bit R11_EAC encoder over row-major 4x4 values in [0, 2047].
 // Hits exact 0, 1024 (neutral chroma), and 2047, uses sub-LSB `mult == 0` 11-bit gradients on
-// smooth blocks (including table 13 step-1 for dark fog), and searches 4 tables on sharp edges.
+// smooth blocks (including table 13 step-1 for dark fog), and searches 2 tables on sharp edges.
 static inline ulong encode_eac_r11(thread const float v[16]) {
     float lo = v[0], hi = v[0];
     for (int i = 1; i < 16; i++) {
@@ -117,13 +131,13 @@ static inline ulong encode_eac_r11(thread const float v[16]) {
         return bswap64(out);
     }
 
-    // Standard range: search 4 complementary tables {0, 4, 13, 15} for lowest SSE.
-    const uint cands[4] = {0u, 4u, 13u, 15u};
-    const float max_pos[4] = {14.0f, 11.0f, 9.0f, 8.0f};
-    const float max_neg[4] = {15.0f, 12.0f, 10.0f, 9.0f};
+    // Standard range: search 2 complementary tables {0, 15} (wide tail + near-uniform) for lowest SSE.
+    const uint cands[2] = {0u, 15u};
+    const float max_pos[2] = {14.0f, 8.0f};
+    const float max_neg[2] = {15.0f, 9.0f};
     float best_sse = 1e30f;
     ulong best_out = 0ul;
-    for (int ci = 0; ci < 4; ci++) {
+    for (int ci = 0; ci < 2; ci++) {
         uint tbl = cands[ci];
         float m_pos = (hi - bc) / (max_pos[ci] * 8.0f);
         float m_neg = (bc - lo) / (max_neg[ci] * 8.0f);
@@ -159,9 +173,15 @@ static inline ulong encode_eac_r11(thread const float v[16]) {
     return bswap64(best_out);
 }
 
-static inline void mark_band_dirty(device atomic_uint *dirty_words, uint band, bool is_dirty) {
+static inline void mark_band_dirty(
+    device atomic_uint *dirty_words,
+    uint band,
+    bool is_dirty,
+    uint count_slot
+) {
     uint lo = (is_dirty && band < 32u) ? (1u << band) : 0u;
     uint hi = (is_dirty && band >= 32u && band < 64u) ? (1u << (band - 32u)) : 0u;
+    uint count = simd_sum(uint(is_dirty));
     lo = simd_or(lo);
     hi = simd_or(hi);
     if (simd_is_first()) {
@@ -170,6 +190,9 @@ static inline void mark_band_dirty(device atomic_uint *dirty_words, uint band, b
         }
         if (hi != 0u) {
             atomic_fetch_or_explicit(&dirty_words[1], hi, memory_order_relaxed);
+        }
+        if (count != 0u) {
+            atomic_fetch_add_explicit(&dirty_words[count_slot], count, memory_order_relaxed);
         }
     }
 }
@@ -204,7 +227,7 @@ kernel void encode_eac11_y_delta(
             dirty = true;
         } else {
             ulong prev = prev_y[idx];
-            if (p.tol > 0u && prev_block_max_err(prev, yv) <= float(p.tol)) {
+            if (p.tol > 0u && prev_block_keep(prev, yv, float(p.tol))) {
                 out_y[idx] = 0ul;
             } else {
                 ulong cur = encode_eac_r11(yv);
@@ -215,7 +238,7 @@ kernel void encode_eac11_y_delta(
             }
         }
     }
-    mark_band_dirty(dirty_words, band, dirty);
+    mark_band_dirty(dirty_words, band, dirty, 2u);
 }
 
 kernel void encode_eac11_uv_delta(
@@ -253,8 +276,8 @@ kernel void encode_eac11_uv_delta(
             dirty = true;
         } else {
             ulong2 prev = prev_uv[idx];
-            bool keep_u = p.tol > 0u && prev_block_max_err(prev.x, u) <= float(p.tol);
-            bool keep_v = p.tol > 0u && prev_block_max_err(prev.y, v) <= float(p.tol);
+            bool keep_u = p.uv_tol > 0u && prev_block_keep(prev.x, u, float(p.uv_tol));
+            bool keep_v = p.uv_tol > 0u && prev_block_keep(prev.y, v, float(p.uv_tol));
             ulong cur_u = keep_u ? prev.x : encode_eac_r11(u);
             ulong cur_v = keep_v ? prev.y : encode_eac_r11(v);
             ulong2 cur = ulong2(cur_u, cur_v);
@@ -264,5 +287,5 @@ kernel void encode_eac11_uv_delta(
             dirty = (diff.x | diff.y) != 0ul;
         }
     }
-    mark_band_dirty(dirty_words, band, dirty);
+    mark_band_dirty(dirty_words, band, dirty, 3u);
 }

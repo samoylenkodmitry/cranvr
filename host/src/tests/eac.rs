@@ -146,3 +146,61 @@ fn metal_eac_deadzone_silences_static_and_one_lsb_dither_then_tracks_single_band
     assert!(!scene_delta.key);
     mirror.apply(&scene_delta.bytes, 0, &mut dy, &mut duv).expect("unpack scene delta");
 }
+
+#[test]
+fn metal_eac_suppresses_zero_mean_temporal_dither_while_tracking_fades_and_edges() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (128, 128);
+    let (w, h) = (eye_w * 2, eye_h);
+    let mut enc = EacEncoder::new(&renderer, w, h, true, true).expect("EacEncoder");
+    enc.set_fixed_tol(Some(32));
+
+    let base = solid_bgra(eye_w as usize, eye_h as usize, 96, 96, 96);
+    enc.encode(&mut renderer, EacSource::Game { left: &base, right: &base, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("keyframe");
+
+    // Zero-mean monochrome dither peaking at +-5 8-bit LSBs (~40 / 2047 > tol = 32) stays suppressed.
+    let pattern: [i16; 4] = [5, -5, 1, -1];
+    let mut dithered = solid_bgra(eye_w as usize, eye_h as usize, 96, 96, 96);
+    dithered.with_bgra_mut(|data, stride| {
+        for y in 0..eye_h as usize {
+            let row = &mut data[y * stride..y * stride + eye_w as usize * 4];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v = (96 + pattern[(x + y) & 3]) as u8;
+                *px = [v, v, v, 255];
+            }
+        }
+    });
+    let dith = enc
+        .encode(&mut renderer, EacSource::Game { left: &dithered, right: &dithered, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("dither frame");
+    assert_eq!(dith.dirty_bands, 0, "zero-mean temporal dither peaking past tol should stay clean");
+
+    // Coherent +2-LSB brightness lift across band 1 (rows 32..64) updates immediately despite tol = 32.
+    let mut fade = solid_bgra(eye_w as usize, eye_h as usize, 96, 96, 96);
+    fade.with_bgra_mut(|data, stride| {
+        for y in 32..64 {
+            let row = &mut data[y * stride..y * stride + eye_w as usize * 4];
+            for px in row.as_chunks_mut::<4>().0 {
+                *px = [98, 98, 98, 255];
+            }
+        }
+    });
+    let fade_out = enc
+        .encode(&mut renderer, EacSource::Game { left: &fade, right: &base, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("fade frame");
+    assert_eq!(fade_out.dirty_bands, 1_u64 << 1, "coherent +2-LSB fade should update on frame 0");
+
+    // Single-pixel sharp jump (+16 LSBs) inside band 3 (rows 96..128) updates despite small block mean.
+    enc.encode(&mut renderer, EacSource::Game { left: &base, right: &base, params: identity_compose(eye_w, eye_h) }, true)
+        .expect("reset keyframe");
+    let mut edge = solid_bgra(eye_w as usize, eye_h as usize, 96, 96, 96);
+    edge.with_bgra_mut(|data, stride| {
+        let off = 100 * stride + 10 * 4;
+        data[off..off + 4].copy_from_slice(&[112, 112, 112, 255]);
+    });
+    let edge_out = enc
+        .encode(&mut renderer, EacSource::Game { left: &edge, right: &base, params: identity_compose(eye_w, eye_h) }, false)
+        .expect("edge frame");
+    assert_eq!(edge_out.dirty_bands, 1_u64 << 3, "single-pixel edge jump should update on frame 0");
+}

@@ -10,6 +10,7 @@ use cranvr_proto::eac::{
     all_bands, band_rows, uv_byte_len, uv_tex_size, y_byte_len, y_tex_size, PackInput, StripPacker,
 };
 use cranvr_vt::PixelBuffer;
+use log::info;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
@@ -26,16 +27,22 @@ use std::{
 
 const SOURCE: &str = include_str!("eac.metal");
 
-/// Default 11-bit temporal deadzone tolerance (`8 / 2047` ~= 1.0 8-bit LSB; suppresses 1-LSB dither).
+/// Default 11-bit temporal deadzone tolerance (`8 / 2047` ~= 1.0 8-bit LSB).
 const DEFAULT_TOL: u8 = 8;
 /// Lowest adaptive tolerance on quiet scenes (`4 / 2047` ~= 0.5 8-bit LSB).
 const MIN_TOL: u8 = 4;
-/// Highest adaptive tolerance when complex fast motion pushes frame bytes past budget.
-const MAX_TOL: u8 = 24;
-/// Target compressed frame budget over USB 3.0 NCM (`322 MB/s`: `1.45 MB` ~= 4.5 ms on wire).
-const TARGET_BYTES_NCM: usize = 1_450_000;
-/// Target compressed frame budget over `adb reverse` (`269 MB/s`: `1.15 MB` ~= 4.3 ms on wire).
-const TARGET_BYTES_ADB: usize = 1_150_000;
+/// Highest adaptive luma tolerance when temporal noise pushes frame bytes past budget.
+const MAX_TOL: u8 = 40;
+/// Highest adaptive chroma tolerance.
+const MAX_UV_TOL: u8 = 48;
+/// Target compressed frame budget over USB 3.0 NCM (`326 MB/s`: `850 KB` ~= 2.6 ms on wire).
+const TARGET_BYTES_NCM: usize = 850_000;
+/// Target compressed frame budget over `adb reverse` (`269 MB/s`: `700 KB` ~= 2.6 ms on wire).
+const TARGET_BYTES_ADB: usize = 700_000;
+/// Consecutive under-budget frames required before stepping tolerance down by one.
+const RELAX_HOLD_FRAMES: u32 = 60;
+/// Interval between periodic EAC encoder telemetry lines.
+const STATS_INTERVAL: Duration = Duration::from_secs(5);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -45,7 +52,63 @@ struct EacParams {
     band_rows: u32,
     key: u32,
     tol: u32,
-    pad: [u32; 3],
+    uv_tol: u32,
+    pad: [u32; 2],
+}
+
+struct EacStats {
+    since: Instant,
+    frames: u32,
+    bytes: u64,
+    y_dirty_blocks: u64,
+    uv_dirty_blocks: u64,
+    dirty_bands: u64,
+    total_y: u64,
+    total_uv: u64,
+    total_bands: u32,
+}
+
+impl EacStats {
+    fn new(width: u32, height: u32) -> Self {
+        let (y_tw, y_th) = y_tex_size(width, height);
+        let (uv_tw, uv_th) = uv_tex_size(width, height);
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            bytes: 0,
+            y_dirty_blocks: 0,
+            uv_dirty_blocks: 0,
+            dirty_bands: 0,
+            total_y: u64::from(y_tw / 4) * u64::from(y_th / 4),
+            total_uv: u64::from(uv_tw / 4) * u64::from(uv_th / 4),
+            total_bands: all_bands(height).count_ones(),
+        }
+    }
+
+    fn record(&mut self, tol: u8, uv_tol: u8, bytes: usize, y_dirty: u32, uv_dirty: u32, bands: u32) {
+        self.frames += 1;
+        self.bytes += bytes as u64;
+        self.y_dirty_blocks += u64::from(y_dirty);
+        self.uv_dirty_blocks += u64::from(uv_dirty);
+        self.dirty_bands += u64::from(bands);
+        if self.since.elapsed() >= STATS_INTERVAL {
+            let n = f64::from(self.frames);
+            let y_pct = (self.y_dirty_blocks as f64) * 100.0 / (n * self.total_y.max(1) as f64);
+            let uv_pct = (self.uv_dirty_blocks as f64) * 100.0 / (n * self.total_uv.max(1) as f64);
+            let avg_kb = (self.bytes as f64) / (n * 1000.0);
+            let avg_bands = (self.dirty_bands as f64) / n;
+            info!(
+                "EAC: tol={tol} uv_tol={uv_tol} dirty_y={y_pct:.1}% dirty_uv={uv_pct:.1}% frame_kb={avg_kb:.0} bands={avg_bands:.1}/{}",
+                self.total_bands
+            );
+            self.since = Instant::now();
+            self.frames = 0;
+            self.bytes = 0;
+            self.y_dirty_blocks = 0;
+            self.uv_dirty_blocks = 0;
+            self.dirty_bands = 0;
+        }
+    }
 }
 
 /// Source dispatched into the private 16-bit NV12 planes before running the EAC compute kernels.
@@ -73,9 +136,11 @@ pub struct EacEncoder {
     full_range: bool,
     target_bytes: usize,
     tol: u8,
+    relax_hold: u32,
     fixed_tol: Option<u8>,
     seq: u32,
     need_key: bool,
+    stats: EacStats,
     y_pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     uv_pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     y_plane: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -135,7 +200,7 @@ impl EacEncoder {
             .newBufferWithLength_options(uv_bytes, MTLResourceOptions::StorageModeShared)
             .ok_or("no EAC out_uv buffer")?;
         let dirty_words = device
-            .newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
             .ok_or("no EAC dirty_words buffer")?;
 
         Ok(Self {
@@ -144,9 +209,11 @@ impl EacEncoder {
             full_range,
             target_bytes: if hybrid_ncm { TARGET_BYTES_NCM } else { TARGET_BYTES_ADB },
             tol: DEFAULT_TOL,
+            relax_hold: 0,
             fixed_tol: None,
             seq: 0,
             need_key: true,
+            stats: EacStats::new(width, height),
             y_pipeline,
             uv_pipeline,
             y_plane,
@@ -185,6 +252,7 @@ impl EacEncoder {
     ) -> Result<EacOutput, RenderError> {
         let key = force_key || self.need_key;
         let tol = if key { 0 } else { self.fixed_tol.unwrap_or(self.tol) };
+        let uv_tol = if key { 0 } else { tol.saturating_add(tol / 2).min(MAX_UV_TOL) };
         let b_rows = band_rows(self.height);
         let params = EacParams {
             width: self.width,
@@ -192,14 +260,14 @@ impl EacEncoder {
             band_rows: b_rows,
             key: u32::from(key),
             tol: u32::from(tol),
-            pad: [0; 3],
+            uv_tol: u32::from(uv_tol),
+            pad: [0; 2],
         };
 
-        // Zero shared dirty mask before GPU dispatch (synchronized by waitUntilCompleted below).
+        // Zero shared dirty mask and dirty-block counts before GPU dispatch (synchronized below).
         unsafe {
-            let words = slice::from_raw_parts_mut(self.dirty_words.contents().as_ptr().cast::<u32>(), 2);
-            words[0] = 0;
-            words[1] = 0;
+            let words = slice::from_raw_parts_mut(self.dirty_words.contents().as_ptr().cast::<u32>(), 4);
+            words.fill(0);
         }
 
         let (commands, keep) = match source {
@@ -251,13 +319,15 @@ impl EacEncoder {
         let wall_s = renderer.last_wall_s;
         let gpu_s = renderer.last_gpu_s;
 
-        let (dirty_bands, y_slice, uv_slice) = unsafe {
-            let words = slice::from_raw_parts(self.dirty_words.contents().as_ptr().cast::<u32>(), 2);
+        let (dirty_bands, y_dirty_blocks, uv_dirty_blocks, y_slice, uv_slice) = unsafe {
+            let words = slice::from_raw_parts(self.dirty_words.contents().as_ptr().cast::<u32>(), 4);
             let mask = u64::from(words[0]) | (u64::from(words[1]) << 32);
             let y_len = y_byte_len(self.width, self.height);
             let uv_len = uv_byte_len(self.width, self.height);
             (
                 if key { all_bands(self.height) } else { mask & all_bands(self.height) },
+                words[2],
+                words[3],
                 slice::from_raw_parts(self.out_y.contents().as_ptr().cast::<u8>(), y_len),
                 slice::from_raw_parts(self.out_uv.contents().as_ptr().cast::<u8>(), uv_len),
             )
@@ -286,6 +356,7 @@ impl EacEncoder {
 
         self.seq = self.seq.wrapping_add(1);
         self.need_key = false;
+        self.stats.record(tol, uv_tol, bytes.len(), y_dirty_blocks, uv_dirty_blocks, dirty_bands.count_ones());
         if !key && self.fixed_tol.is_none() {
             self.adapt_tol(bytes.len());
         }
@@ -300,17 +371,28 @@ impl EacEncoder {
         })
     }
 
-    /// Gently raises temporal deadzone when compressed deltas exceed the USB wire budget and
-    /// relaxes back down to full 11-bit smoothness when frames fit comfortably.
+    /// Raises temporal deadzone when compressed deltas exceed the USB wire budget and holds steady
+    /// across `RELAX_HOLD_FRAMES` quiet frames before stepping back down to avoid ping-pong.
     fn adapt_tol(&mut self, wire_bytes: usize) {
         if wire_bytes > self.target_bytes {
+            self.relax_hold = 0;
             self.tol = self.tol.saturating_add(4).min(MAX_TOL);
-        } else if wire_bytes * 100 < self.target_bytes * 75 && self.tol > DEFAULT_TOL {
-            self.tol = self.tol.saturating_sub(2).max(DEFAULT_TOL);
-        } else if wire_bytes * 100 < self.target_bytes * 35 && self.tol > MIN_TOL {
-            self.tol = self.tol.saturating_sub(1).max(MIN_TOL);
-        } else if wire_bytes * 100 > self.target_bytes * 55 && self.tol < DEFAULT_TOL {
-            self.tol = self.tol.saturating_add(1).min(DEFAULT_TOL);
+        } else if wire_bytes * 100 > self.target_bytes * 75 {
+            self.relax_hold = 0;
+        } else {
+            let floor = if wire_bytes * 100 < self.target_bytes * 35 { MIN_TOL } else { DEFAULT_TOL };
+            if self.tol > floor {
+                self.relax_hold += 1;
+                if self.relax_hold >= RELAX_HOLD_FRAMES {
+                    self.relax_hold = 0;
+                    self.tol -= 1;
+                }
+            } else {
+                self.relax_hold = 0;
+                if wire_bytes * 100 > self.target_bytes * 55 && self.tol < DEFAULT_TOL {
+                    self.tol += 1;
+                }
+            }
         }
     }
 }
