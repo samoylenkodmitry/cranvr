@@ -247,7 +247,7 @@ fn RowView3d(row: MenuRow, state: HandState, pending: MenuPending, (colors, word
                         SpatialButton(
                             move || perform(action, state, Some(pending)),
                             modifier,
-                            true,
+                            button.enabled,
                             ButtonShape::Key,
                             color,
                             move || {

@@ -477,10 +477,10 @@ fn run_fire(
                 // The connection panel shows for the address field, for this run only
                 next.set_shown(PanelId::Connection, true);
                 layout.set(next);
-                typing.set(!typing.get());
+                typing.set(!typing.get_non_reactive());
             }
         }
-        ControlAction::Recenter => recenters.set(recenters.get().wrapping_add(1)),
+        ControlAction::Recenter => recenters.set(recenters.get_non_reactive().wrapping_add(1)),
         _ => {}
     }
 }
@@ -979,6 +979,8 @@ fn ConnectHologramBody(snapshot: MutableState<Snapshot>, address: TextFieldState
     let colors = style.colors();
     let words = style.words();
     let auto_connect = rememberMutableStateOf(settings::auto_connect_enabled);
+    let forget_note = rememberMutableStateOf(|| None::<(&'static str, Color)>);
+    LaunchedEffect(state.clone(), async move |_| forget_note.set(None));
     Column(
         modifier.padding(CONNECT_PADDING),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(CONNECT_GAP)),
@@ -995,10 +997,13 @@ fn ConnectHologramBody(snapshot: MutableState<Snapshot>, address: TextFieldState
                         move || {
                             GlassButton("Enter an address".into(), Modifier::empty().weight(1.0).fill_max_height(), colors.glass, 21.0, move || typing.set(true));
                             GlassButton("Forget host key".into(), Modifier::empty().weight(1.0).fill_max_height(), colors.glass, 21.0, move || {
-                                settings::forget_host_key(&crate::connection::host_name(&address.text()));
+                                forget_note.set(Some(forget_host_feedback(&address.text(), true)));
                             });
                         },
                     );
+                    if let Some((text, tone)) = forget_note.get() {
+                        Label(words, text.into(), text_style(20.0, tone, None));
+                    }
                     let auto_on = auto_connect.get();
                     GlassButton(
                         auto_connect_label(auto_on).into(),
@@ -1236,6 +1241,8 @@ fn WaitingBody(code: String, host: String) {
 fn AddressButtons(typing: MutableState<bool>, address: TextFieldState) {
     let shown = typing.get();
     let auto_connect = rememberMutableStateOf(settings::auto_connect_enabled);
+    let forget_note = rememberMutableStateOf(|| None::<(&'static str, Color)>);
+    LaunchedEffect((shown, address.text()), async move |_| forget_note.set(None));
     Row(
         Modifier::empty(),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(12.0)),
@@ -1248,9 +1255,12 @@ fn AddressButtons(typing: MutableState<bool>, address: TextFieldState) {
                     Text(if shown { "Show the Macs" } else { "Enter an address" }, Modifier::empty(), text_style(22.0, MUTED_COLOR, None));
                 },
             );
-            ForgetHostButton(address);
+            ForgetHostButton(address, !shown, forget_note);
         },
     );
+    if let Some((text, tone)) = forget_note.get() {
+        Text(text, Modifier::empty(), text_style(20.0, tone, None));
+    }
     if !shown {
         let auto_on = auto_connect.get();
         Button(
@@ -1382,15 +1392,21 @@ fn StopButton(state: LinkState) {
     );
 }
 
-/// Makes this headset forget the key of the host at the typed address. The headset then trusts the
-/// key that the host shows at the next connection. The user needs it after a new install of the
-/// host, which makes a new key.
+fn forget_host_feedback(address: &str, include_usb: bool) -> (&'static str, Color) {
+    if hub().forget_host_key(address, include_usb) {
+        ("Forgot saved host key.", GOOD_COLOR)
+    } else {
+        ("No saved host key found.", MUTED_COLOR)
+    }
+}
+
+/// Makes this headset forget the saved key of the typed, last attempted, or USB host.
 #[composable]
-fn ForgetHostButton(address: TextFieldState) {
+fn ForgetHostButton(address: TextFieldState, include_usb: bool, feedback: MutableState<Option<(&'static str, Color)>>) {
     Button(
         Modifier::empty().background(KEY_COLOR).rounded_corners(12.0).padding_symmetric(26.0, 12.0),
         ButtonSpec::default(),
-        move || settings::forget_host_key(&crate::connection::host_name(&address.text())),
+        move || feedback.set(Some(forget_host_feedback(&address.text(), include_usb))),
         move || {
             Text("Forget host key", Modifier::empty(), text_style(22.0, MUTED_COLOR, None));
         },
@@ -1528,17 +1544,22 @@ fn stat_lines(snap: &Snapshot) -> Vec<(&'static str, String, Color)> {
         lines.push((label, value, level_color(level)));
     }
     if let Some(stream) = &snap.stream {
+        let is_eac = stream.codec.eq_ignore_ascii_case("eac");
+        let media = match (is_eac, stream.udp) {
+            (true, true) => "hybrid USB",
+            (false, true) => "UDP",
+            (_, false) => "TCP",
+        };
+        let target = if is_eac { String::new() } else { format!(", {:.0} Mbps target", stream.target_mbps) };
         lines.push((
             "Stream",
             format!(
-                "{}x{} per eye{}, {} at {} Hz, {} media, {:.0} Mbps target",
+                "{}x{} per eye{}, {} at {} Hz, {media} media{target}",
                 stream.eye[0],
                 stream.eye[1],
                 if stream.foveated { format!(", foveated into frames of {}x{}", stream.picture[0], stream.picture[1]) } else { String::new() },
                 stream.codec,
-                stream.refresh_hz,
-                if stream.udp { "UDP" } else { "TCP" },
-                stream.target_mbps
+                stream.refresh_hz
             ),
             TEXT_COLOR,
         ));

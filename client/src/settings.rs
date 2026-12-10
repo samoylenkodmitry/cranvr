@@ -317,17 +317,38 @@ pub fn remember_host_key(name: &str, key: &[u8; 32]) {
     }
 }
 
-/// Forgets the key of the host at `name`, under its address and under its fingerprint. The next
-/// connection trusts the key that the host shows and remembers it.
-pub fn forget_host_key(name: &str) {
-    if let Some(key) = host_key(name) {
-        if let Err(e) = preferences().remove(&host_fingerprint_entry(&fingerprint(&key))) {
-            log::warn!("the host's fingerprint was not forgotten: {e}");
+/// Forgets the key of the host at `name`, under its address and under its fingerprint. Returns
+/// true when a stored entry existed and was requested for removal.
+pub fn forget_host_key(name: &str) -> bool {
+    let mut had_any = false;
+    if !name.is_empty() {
+        if let Some(key) = host_key(name) {
+            had_any = true;
+            if let Err(e) = preferences().remove(&host_fingerprint_entry(&fingerprint(&key))) {
+                log::warn!("the host's fingerprint was not forgotten: {e}");
+            }
+        }
+        let entry = host_key_entry(name);
+        if preferences().get(&entry).is_some() {
+            had_any = true;
+            if let Err(e) = preferences().remove(&entry) {
+                log::warn!("the host's key was not forgotten: {e}");
+            }
         }
     }
-    if let Err(e) = preferences().remove(&host_key_entry(name)) {
-        log::warn!("the host's key was not forgotten: {e}");
+    had_any
+}
+
+/// Forgets the saved host key stored under `fingerprint_of_host`, returning true when one existed.
+pub fn forget_host_key_by_fingerprint(fingerprint_of_host: &[u8; FINGERPRINT_LEN]) -> bool {
+    let entry = host_fingerprint_entry(fingerprint_of_host);
+    if preferences().get(&entry).is_none() {
+        return false;
     }
+    if let Err(e) = preferences().remove(&entry) {
+        log::warn!("the host's fingerprint was not forgotten: {e}");
+    }
+    true
 }
 
 /// The key of this headset, for pairing with a host. The first call that succeeds reads it from

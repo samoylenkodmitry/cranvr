@@ -506,6 +506,8 @@ fn entry_name(path: &[String]) -> String {
 pub struct Headset {
     pub eye: (u32, u32),
     pub fps: f64,
+    /// Active eye-stream codec reported by the host (`Hevc` or `Eac`).
+    pub codec: Option<cranvr_common::codec::StreamCodec>,
     /// The level of a foveated stream; `None` when the stream has every pixel
     pub foveation: Option<FoveationLevel>,
     /// Which way the stream travels, once the host says
@@ -766,6 +768,7 @@ impl Model {
                 self.headset = connected.then(|| Headset {
                     eye: (v["eye"][0].as_u64().unwrap_or(0) as u32, v["eye"][1].as_u64().unwrap_or(0) as u32),
                     fps: v["fps"].as_f64().unwrap_or(0.0),
+                    codec: v["codec"].as_str().and_then(cranvr_common::codec::StreamCodec::parse),
                     foveation: v["foveation"].as_str().and_then(FoveationLevel::parse).filter(|level| *level != FoveationLevel::Off),
                     path: v["cable"].as_bool().map(StreamPath::of),
                 });

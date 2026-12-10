@@ -666,7 +666,12 @@ fn main() {
                     warn!("{message}");
                     status::emit(json!({"type": "game_eye", "kept": [kept.0, kept.1], "eye": [link.written().0 .0, link.written().0 .1], "message": message}));
                 }
-                status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable, "screen_capture": screen_capture, "media_sync": media_sync}));
+                let codec = match n.codec {
+                    Codec::Eac => "eac",
+                    Codec::Hevc => "hevc",
+                    _ => "other",
+                };
+                status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "codec": codec, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable, "screen_capture": screen_capture, "media_sync": media_sync}));
                 *shared.stream.lock().unwrap() = Some(negotiated).filter(|n| matches!(n.codec, Codec::Hevc | Codec::Eac));
                 headset.reset_ltr();
                 shared.force_ltr_refresh.store(false, Ordering::Relaxed);
@@ -1779,9 +1784,10 @@ fn frame_loop(
             info!(
                 "The stream sent {count} frames in {secs:.0} s and none in its last second; skipped: {no_sample} no new pose, {no_buffer} no buffer, {busy} encoder busy, {missing} unknown images"
             );
+            let hevc = !matches!(encoder.as_ref(), Some((ActiveEncoder::Eac(_), ..)));
             status::emit(json!({
                 "type": "stats", "fps": count as f64 / secs, "game_frames": game_count, "render_ms": 0.0, "render_gpu_ms": 0.0, "encode_ms": 0.0,
-                "mbps": bitrate / 1_000_000, "mbps_set": mbps, "audio_s": 0.0, "latency": null, "stopped": true,
+                "mbps": hevc.then_some(bitrate / 1_000_000), "mbps_set": hevc.then_some(mbps), "audio_s": 0.0, "latency": null, "stopped": true,
                 "waits_for_pose": waits_for_pose(no_sample, no_buffer, busy, missing),
             }));
             (count, game_count, gpu_ms, gpu_exec_ms, since) = (0, 0, 0.0, 0.0, Instant::now());
@@ -1980,9 +1986,10 @@ fn frame_loop(
             // numbers that it heard, so a pause says so: no frames, nothing sent.
             if since.elapsed() >= Duration::from_secs(5) {
                 info!("Headset focus: the stream is paused. No frame went out in {:.0} s", since.elapsed().as_secs_f64());
+                let hevc = !matches!(encoder.as_ref(), Some((ActiveEncoder::Eac(_), ..)));
                 status::emit(json!({
                     "type": "stats", "fps": 0.0, "game_frames": 0, "render_ms": 0.0, "render_gpu_ms": 0.0, "encode_ms": 0.0,
-                    "mbps": bitrate / 1_000_000, "mbps_set": mbps, "audio_s": 0.0, "latency": null, "paused": true,
+                    "mbps": hevc.then_some(bitrate / 1_000_000), "mbps_set": hevc.then_some(mbps), "audio_s": 0.0, "latency": null, "paused": true,
                 }));
                 (count, game_count, gpu_ms, gpu_exec_ms, since) = (0, 0, 0.0, 0.0, Instant::now());
                 encoded_frames.store(0, Ordering::Relaxed);
@@ -2590,8 +2597,8 @@ fn frame_loop(
                 "render_gpu_ms": gpu_exec_ms / n,
                 "encode_ms": encode_ms,
                 "encode_p95_ms": encode_p95_ms,
-                "mbps": bitrate / 1_000_000,
-                "mbps_set": mbps,
+                "mbps": (!is_eac).then_some(bitrate / 1_000_000),
+                "mbps_set": (!is_eac).then_some(mbps),
                 "sent_mbps": sent_mbps,
                 "send_dropped": send_dropped,
                 "send_waited_most": send_most,
@@ -2599,13 +2606,17 @@ fn frame_loop(
                 "latency": latency,
             }));
             let idle_note = if control.is_unseen() && !game.connected { ", unseen idle" } else { "" };
+            let rate_note = if is_eac {
+                format!("{sent_mbps:.1} Mbps (EAC)")
+            } else {
+                format!("{sent_mbps:.1} Mbps of {} Mbps target ({mbps} set)", bitrate / 1_000_000)
+            };
             info!(
-                "{:.1} fps ({game_count} game frames{idle_note}), render {:.2} ms (GPU {:.2} ms), encode {:.2} ms (p95 {encode_p95_ms:.2} ms), {sent_mbps:.1} Mbps of {} Mbps target ({mbps} set), skipped: {no_sample} no new pose, {paused_frames} loop turns while the headset's app had no focus, {no_buffer} no buffer, {busy} encoder busy, {dropped} game frames replaced ({paced} paced), {missing} unknown images; send queue: up to {send_most} frames waited, {send_dropped} dropped; desktop layer {layer_fps:.1} fps; poses {poses}",
+                "{:.1} fps ({game_count} game frames{idle_note}), render {:.2} ms (GPU {:.2} ms), encode {:.2} ms (p95 {encode_p95_ms:.2} ms), {rate_note}, skipped: {no_sample} no new pose, {paused_frames} loop turns while the headset's app had no focus, {no_buffer} no buffer, {busy} encoder busy, {dropped} game frames replaced ({paced} paced), {missing} unknown images; send queue: up to {send_most} frames waited, {send_dropped} dropped; desktop layer {layer_fps:.1} fps; poses {poses}",
                 count as f64 / secs,
                 gpu_ms / n,
                 gpu_exec_ms / n,
-                encode_ms,
-                bitrate / 1_000_000
+                encode_ms
             );
             // A game below the headset's rate cost 10 to 18 ms in tests: the headset waits for frames and
             // its own loop slows down. The count starts 20 s after the game connects, past its

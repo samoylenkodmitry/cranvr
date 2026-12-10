@@ -28,8 +28,9 @@ fn drawn(pages: Vec<Page>, settings: Settings, model: Model) -> Vec<String> {
         let (settings, model) = (settings.clone(), model.clone());
         let settings = rememberMutableStateOf(move || settings.clone());
         let model = rememberMutableStateOf(move || model.clone());
+        let tab = rememberMutableStateOf(|| super::Tab::Play);
         for page in pages.clone() {
-            PageItems(page.items, settings, model);
+            PageItems(page.items, settings, model, tab);
         }
     });
     robot.get_all_text()
@@ -93,7 +94,8 @@ fn the_settings_tab_holds_the_connection_the_stream_the_sound_the_headset_and_th
             let (settings, model) = (settings.clone(), model.clone());
             let settings = rememberMutableStateOf(move || settings.clone());
             let model = rememberMutableStateOf(move || model.clone());
-            super::GeneralSettings(settings, model);
+            let tab = rememberMutableStateOf(|| super::Tab::Settings);
+            super::GeneralSettings(settings, model, tab);
         }
     });
     let texts = robot.get_all_text();
@@ -128,7 +130,7 @@ fn the_headset_card_draws_the_headsets_own_counters() {
         ..Default::default()
     };
     let model = Model {
-        headset: Some(Headset { eye: (2064, 2208), fps: 120.0, foveation: None, path: Some(StreamPath::Usb) }),
+        headset: Some(Headset { eye: (2064, 2208), fps: 120.0, codec: None, foveation: None, path: Some(StreamPath::Usb) }),
         headset_stats: Some(stats_page),
         ..Default::default()
     };
@@ -137,7 +139,8 @@ fn the_headset_card_draws_the_headsets_own_counters() {
         let (settings, model) = (settings.clone(), model.clone());
         let settings = rememberMutableStateOf(move || settings.clone());
         let model = rememberMutableStateOf(move || model.clone());
-        super::HeadsetCard(settings, model);
+        let tab = rememberMutableStateOf(|| super::Tab::Play);
+        super::HeadsetCard(settings, model, tab);
     });
     let texts = robot.get_all_text();
     for want in [

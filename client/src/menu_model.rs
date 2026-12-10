@@ -71,6 +71,19 @@ pub struct MenuButton {
     pub label: String,
     pub action: MenuAction,
     pub kind: ButtonKind,
+    /// False while an action is already in flight so duplicate taps are ignored.
+    pub enabled: bool,
+}
+
+impl MenuButton {
+    fn new(label: impl Into<String>, action: MenuAction, kind: ButtonKind) -> Self {
+        Self { label: label.into(), action, kind, enabled: true }
+    }
+
+    fn disabled(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,7 +145,7 @@ pub mod size {
 }
 
 fn toggle(shown: bool, id: PanelId) -> MenuButton {
-    MenuButton { label: if shown { "Hide" } else { "Show" }.into(), action: MenuAction::TogglePanel(id), kind: if shown { ButtonKind::On } else { ButtonKind::Normal } }
+    MenuButton::new(if shown { "Hide" } else { "Show" }, MenuAction::TogglePanel(id), if shown { ButtonKind::On } else { ButtonKind::Normal })
 }
 
 /// The rows of the menu.
@@ -151,10 +164,11 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         } else {
             ("Turn on", "Desktop view is off on the Mac.", ButtonKind::Normal)
         };
+        let button = MenuButton::new(label, MenuAction::EnableDesktop, kind);
         rows.push(MenuRow {
             title: "Mac display".into(),
             details: vec![detail.into()],
-            buttons: vec![MenuButton { label: label.into(), action: MenuAction::EnableDesktop, kind }],
+            buttons: vec![if input.enabling_desktop { button.disabled() } else { button }],
         });
     }
     for display in &input.displays.displays {
@@ -166,10 +180,10 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         let wish = input.wishes.get(index).copied().flatten();
         let mut buttons = vec![
             toggle(shown, id),
-            MenuButton { label: if on_hand { "Room" } else { "Hand" }.into(), action: MenuAction::ToggleHand(stream), kind: if on_hand { ButtonKind::On } else { ButtonKind::Normal } },
+            MenuButton::new(if on_hand { "Room" } else { "Hand" }, MenuAction::ToggleHand(stream), if on_hand { ButtonKind::On } else { ButtonKind::Normal }),
         ];
         if display.info.removable {
-            buttons.push(MenuButton { label: "Remove".into(), action: MenuAction::RemoveDisplay(stream), kind: ButtonKind::Danger });
+            buttons.push(MenuButton::new("Remove", MenuAction::RemoveDisplay(stream), ButtonKind::Danger));
         }
         let place = if on_hand { with_menu(input.place) } else { "In the room".to_string() };
         let details = if input.costs {
@@ -190,21 +204,9 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
                 title: String::new(),
                 details: Vec::new(),
                 buttons: vec![
-                    MenuButton {
-                        label: "Curve".into(),
-                        action: MenuAction::ToggleCurve(stream),
-                        kind: if shape.curved { ButtonKind::On } else { ButtonKind::Normal },
-                    },
-                    MenuButton {
-                        label: format!("Size {:.1} m", shape.width),
-                        action: MenuAction::StepDisplaySize(stream),
-                        kind: ButtonKind::Normal,
-                    },
-                    MenuButton {
-                        label: "Cut out".into(),
-                        action: MenuAction::StartCutout(stream),
-                        kind: ButtonKind::Normal,
-                    },
+                    MenuButton::new("Curve", MenuAction::ToggleCurve(stream), if shape.curved { ButtonKind::On } else { ButtonKind::Normal }),
+                    MenuButton::new(format!("Size {:.1} m", shape.width), MenuAction::StepDisplaySize(stream), ButtonKind::Normal),
+                    MenuButton::new("Cut out", MenuAction::StartCutout(stream), ButtonKind::Normal),
                 ],
             });
         }
@@ -212,11 +214,7 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
     if !input.cutouts.is_empty() || input.cutout_notice.is_some() {
         let mut header_buttons = Vec::new();
         if input.cutouts.len() >= 2 {
-            header_buttons.push(MenuButton {
-                label: "Clear all".into(),
-                action: MenuAction::ClearCutouts,
-                kind: ButtonKind::Danger,
-            });
+            header_buttons.push(MenuButton::new("Clear all", MenuAction::ClearCutouts, ButtonKind::Danger));
         }
         if !header_buttons.is_empty() || input.cutout_notice.is_some() {
             rows.push(MenuRow {
@@ -234,16 +232,8 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
                 title: format!("Cutout {}", idx + 1),
                 details,
                 buttons: vec![
-                    MenuButton {
-                        label: if piece.visible { "Hide" } else { "Show" }.into(),
-                        action: MenuAction::ToggleCutout(piece.id),
-                        kind: if piece.visible { ButtonKind::On } else { ButtonKind::Normal },
-                    },
-                    MenuButton {
-                        label: "Remove".into(),
-                        action: MenuAction::RemoveCutout(piece.id),
-                        kind: ButtonKind::Danger,
-                    },
+                    MenuButton::new(if piece.visible { "Hide" } else { "Show" }, MenuAction::ToggleCutout(piece.id), if piece.visible { ButtonKind::On } else { ButtonKind::Normal }),
+                    MenuButton::new("Remove", MenuAction::RemoveCutout(piece.id), ButtonKind::Danger),
                 ],
             });
         }
@@ -253,10 +243,7 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         let id = PanelId::Window(wid);
         let shown = layout.shown(id);
         let parent_shown = layout.shown(PanelId::Display(window.info.parent_stream));
-        let buttons = vec![
-            toggle(shown, id),
-            MenuButton { label: "Drop".into(), action: MenuAction::DropWindow(wid), kind: ButtonKind::Danger },
-        ];
+        let buttons = vec![toggle(shown, id), MenuButton::new("Drop", MenuAction::DropWindow(wid), ButtonKind::Danger)];
         let details = if !input.costs {
             vec![if shown { "Lifted window. Shown".into() } else { "Lifted window. Hidden".into() }]
         } else if !shown {
@@ -272,28 +259,39 @@ pub fn rows(input: &MenuInput<'_>) -> Vec<MenuRow> {
         .pages
         .iter()
         .enumerate()
-        .map(|(index, (_, short))| MenuButton { label: short.clone(), action: MenuAction::OpenPage(index as u8), kind: ButtonKind::Normal })
+        .map(|(index, (_, short))| MenuButton::new(short.clone(), MenuAction::OpenPage(index as u8), ButtonKind::Normal))
         .collect();
     for chunk in listed.chunks(PAGES_IN_ROW) {
         rows.push(MenuRow { title: String::new(), details: Vec::new(), buttons: chunk.to_vec() });
     }
     if let Some(state) = input.recording {
-        let (label, kind) = if state.running { ("Stop", ButtonKind::On) } else { ("Record", ButtonKind::Normal) };
-        let details = if state.running { vec!["Recording what you see on the Mac".to_string()] } else { state.blocked.iter().cloned().collect() };
-        rows.push(MenuRow { title: "Record what I see".into(), details, buttons: vec![MenuButton { label: label.into(), action: MenuAction::ToggleRecording, kind }] });
+        let (buttons, details) = if state.running {
+            (vec![MenuButton::new("Stop", MenuAction::ToggleRecording, ButtonKind::On)], vec!["Recording what you see on the Mac".to_string()])
+        } else if let Some(why) = &state.blocked {
+            (Vec::new(), vec![why.clone()])
+        } else {
+            (vec![MenuButton::new("Record", MenuAction::ToggleRecording, ButtonKind::Normal)], Vec::new())
+        };
+        rows.push(MenuRow { title: "Record what I see".into(), details, buttons });
     }
     if let Some(state) = input.screenshot {
-        let (label, kind) = if state.capturing { ("Saving...", ButtonKind::On) } else { ("Take", ButtonKind::Normal) };
-        let details = if state.capturing { vec!["Saving a headset screenshot on the Mac".to_string()] } else { state.blocked.iter().cloned().collect() };
-        rows.push(MenuRow { title: "Headset screenshot".into(), details, buttons: vec![MenuButton { label: label.into(), action: MenuAction::TakeScreenshot, kind }] });
+        let (buttons, details) = if state.capturing {
+            (vec![MenuButton::new("Saving...", MenuAction::TakeScreenshot, ButtonKind::On).disabled()], vec!["Saving a headset screenshot on the Mac".to_string()])
+        } else if let Some(why) = &state.blocked {
+            (Vec::new(), vec![why.clone()])
+        } else {
+            (vec![MenuButton::new("Take", MenuAction::TakeScreenshot, ButtonKind::Normal)], Vec::new())
+        };
+        rows.push(MenuRow { title: "Headset screenshot".into(), details, buttons });
     }
     let mut actions = Vec::new();
     if input.displays.can_add {
         let label = if input.adding { "Adding..." } else { "Add display" };
-        actions.push(MenuButton { label: label.into(), action: MenuAction::AddDisplay, kind: ButtonKind::Normal });
+        let button = MenuButton::new(label, MenuAction::AddDisplay, ButtonKind::Normal);
+        actions.push(if input.adding { button.disabled() } else { button });
     }
-    actions.push(MenuButton { label: "Recenter".into(), action: MenuAction::Recenter, kind: ButtonKind::Normal });
-    actions.push(MenuButton { label: "Controls".into(), action: MenuAction::OpenControls, kind: ButtonKind::Normal });
+    actions.push(MenuButton::new("Recenter", MenuAction::Recenter, ButtonKind::Normal));
+    actions.push(MenuButton::new("Controls", MenuAction::OpenControls, ButtonKind::Normal));
     rows.push(MenuRow { title: String::new(), details: input.displays.notice.iter().cloned().collect(), buttons: actions });
     rows
 }
@@ -408,23 +406,25 @@ mod tests {
         let displays = view(Vec::new(), false);
         let record_row = |state: Option<&Recording>| {
             let found = rows(&MenuInput { recording: state, ..input(&layout, &displays) }).into_iter().find(|row| row.title == "Record what I see");
-            found.map(|row| (row.buttons[0].label.clone(), row.buttons[0].kind, row.details))
+            found.map(|row| (row.buttons.first().map(|b| (b.label.clone(), b.kind, b.enabled)), row.details))
         };
         assert_eq!(record_row(None), None, "no link, no row");
-        assert_eq!(record_row(Some(&Recording::default())), Some(("Record".into(), ButtonKind::Normal, vec![])));
+        assert_eq!(record_row(Some(&Recording::default())), Some((Some(("Record".into(), ButtonKind::Normal, true)), vec![])));
         let running = Recording { running: true, ..Default::default() };
-        assert_eq!(record_row(Some(&running)).map(|(label, kind, _)| (label, kind)), Some(("Stop".into(), ButtonKind::On)));
+        assert_eq!(record_row(Some(&running)).and_then(|(btn, _)| btn), Some(("Stop".into(), ButtonKind::On, true)));
         let cable = Recording { blocked: Some("Recording needs the USB cable".into()), ..Default::default() };
-        assert_eq!(record_row(Some(&cable)).map(|(_, _, details)| details), Some(vec!["Recording needs the USB cable".to_string()]));
+        assert_eq!(record_row(Some(&cable)), Some((None, vec!["Recording needs the USB cable".to_string()])));
 
         let shot_row = |state: Option<&Screenshot>| {
             let found = rows(&MenuInput { screenshot: state, ..input(&layout, &displays) }).into_iter().find(|row| row.title == "Headset screenshot");
-            found.map(|row| (row.buttons[0].label.clone(), row.buttons[0].action, row.buttons[0].kind, row.details))
+            found.map(|row| (row.buttons.first().map(|b| (b.label.clone(), b.action, b.kind, b.enabled)), row.details))
         };
         assert_eq!(shot_row(None), None);
-        assert_eq!(shot_row(Some(&Screenshot::default())), Some(("Take".into(), MenuAction::TakeScreenshot, ButtonKind::Normal, vec![])));
+        assert_eq!(shot_row(Some(&Screenshot::default())), Some((Some(("Take".into(), MenuAction::TakeScreenshot, ButtonKind::Normal, true)), vec![])));
         let capturing = Screenshot { capturing: true, ..Default::default() };
-        assert_eq!(shot_row(Some(&capturing)).map(|(label, _, kind, _)| (label, kind)), Some(("Saving...".into(), ButtonKind::On)));
+        assert_eq!(shot_row(Some(&capturing)).and_then(|(btn, _)| btn), Some(("Saving...".into(), MenuAction::TakeScreenshot, ButtonKind::On, false)));
+        let shot_blocked = Screenshot { blocked: Some("Screenshots need space".into()), ..Default::default() };
+        assert_eq!(shot_row(Some(&shot_blocked)), Some((None, vec!["Screenshots need space".to_string()])));
     }
 
     #[test]

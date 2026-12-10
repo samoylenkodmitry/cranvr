@@ -664,8 +664,12 @@ pub(crate) fn FieldEditorBody(field_key: (String, Option<String>), label: String
 /// The hand that carries the hand menu while both controllers are tracked. The Mac keeps the choice
 /// with the controls.
 #[composable]
-fn MenuHandSetting(current: MenuHand) {
+fn MenuHandSetting(current: MenuHand, editable: bool) {
     Text("Hand menu with two controllers", Modifier::empty().height(size::TEXT), text_style(22.0, TEXT_COLOR, None));
+    if !editable {
+        Text(current.label(), Modifier::empty().height(size::BUTTON).padding_symmetric(0.0, 8.0), bold(20.0));
+        return;
+    }
     Row(
         Modifier::empty().fill_max_width(),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(size::GAP)),
@@ -688,8 +692,12 @@ fn MenuHandSetting(current: MenuHand) {
 /// When the controllers' models show in a game. The Mac keeps the choice with the controls. The
 /// long middle choice takes the most room.
 #[composable]
-fn ModelsSetting(current: ModelsInGame) {
+fn ModelsSetting(current: ModelsInGame, editable: bool) {
     Text("Controller models during a game", Modifier::empty().height(size::TEXT), text_style(22.0, TEXT_COLOR, None));
+    if !editable {
+        Text(current.label(), Modifier::empty().height(size::BUTTON).padding_symmetric(0.0, 8.0), bold(20.0));
+        return;
+    }
     Row(
         Modifier::empty().fill_max_width(),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(size::GAP)),
@@ -747,8 +755,8 @@ fn ControlsPage(page: MutableState<Shown>, hand: ControlHand, controls: Controls
     for control in Control::ALL {
         ControlRow(hand, control, controls, editable);
     }
-    MenuHandSetting(controls.menu_hand);
-    ModelsSetting(controls.models_in_game);
+    MenuHandSetting(controls.menu_hand, editable);
+    ModelsSetting(controls.models_in_game, editable);
     let (first, second) = if editable {
         ("A game still gets every button.", "A mouse action works on the Mac's desktop.")
     } else {

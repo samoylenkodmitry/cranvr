@@ -204,12 +204,24 @@ fn press(settings: MutableState<Settings>, model: MutableState<Model>, request: 
     }
 }
 
-/// Opens a page that a button of the model links to. The window shows the pages in its tabs, so only
-/// a game's page has to open: its options show under its row.
-fn open_page(model: MutableState<Model>, page: &str) {
+/// Opens a page named by a button of the model, switching tabs for top-level pages or toggling a
+/// game's inline options row.
+fn open_page(model: MutableState<Model>, tab: MutableState<Tab>, page: &str) {
     if let Some(program) = page.strip_prefix(pages::GAME_PAGE) {
         let program = program.to_string();
         model.update(move |m| m.open_options = if m.open_options.as_ref() == Some(&program) { None } else { Some(program) });
+        tab.set(Tab::Play);
+        return;
+    }
+    let target = match page {
+        pages::PLAY | pages::STEAM | pages::WINE | pages::PROGRAMS => Some(Tab::Play),
+        pages::DESKTOP => Some(Tab::Desktop),
+        pages::STREAM | pages::CONNECTION | pages::RECORDING | pages::SOUND | pages::HEADSET | pages::MAC => Some(Tab::Settings),
+        pages::LOG => Some(Tab::Log),
+        _ => None,
+    };
+    if let Some(target) = target {
+        tab.set(target);
     }
 }
 
@@ -231,14 +243,14 @@ fn tone_style(tone: Tone) -> TextStyle {
 /// The items of a page of the model (see pages.rs), as the window draws them. The headset's console
 /// draws the same items from `vr-menu.json`.
 #[composable]
-fn PageItems(items: Vec<Item>, settings: MutableState<Settings>, model: MutableState<Model>) {
+fn PageItems(items: Vec<Item>, settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     for item in items {
-        ItemView(item, settings, model);
+        ItemView(item, settings, model, tab);
     }
 }
 
 #[composable]
-fn ItemView(item: Item, settings: MutableState<Settings>, model: MutableState<Model>) {
+fn ItemView(item: Item, settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     match item {
         Item::Heading { text } => Heading(text),
         Item::Text { text, tone } => {
@@ -331,7 +343,7 @@ fn ItemView(item: Item, settings: MutableState<Settings>, model: MutableState<Mo
                                     press(settings, model, request);
                                 }
                             }
-                            Press::Open { page } => open_page(model, page),
+                            Press::Open { page } => open_page(model, tab, page),
                         }
                     });
                 }
@@ -421,7 +433,7 @@ fn Window() {
             UpdateCard(model);
             PermissionCard(model);
             PairingCard(model);
-            HeadsetCard(settings, model);
+            HeadsetCard(settings, model, tab);
             if let Some(problem) = model.with(|m| m.settings_problem.clone()) {
                 Text(problem, Modifier::empty(), colored(240, 170, 90));
                 if model.with(|m| m.settings_broken) {
@@ -442,9 +454,9 @@ fn Window() {
                 }
             });
             match current {
-                Tab::Play => PlayTab(settings, model),
-                Tab::Desktop => DesktopTab(settings, model),
-                Tab::Settings => SettingsTab(settings, model),
+                Tab::Play => PlayTab(settings, model, tab),
+                Tab::Desktop => DesktopTab(settings, model, tab),
+                Tab::Settings => SettingsTab(settings, model, tab),
                 Tab::Log => LogTab(model),
             }
         },
@@ -604,13 +616,18 @@ fn PairingCard(model: MutableState<Model>) {
 }
 
 #[composable]
-fn HeadsetCard(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn HeadsetCard(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     Card(move || {
         match model.with(|m| m.headset.clone()) {
             Some(h) => {
+                let codec = match h.codec {
+                    Some(cranvr_common::codec::StreamCodec::Eac) => ", Direct GPU EAC",
+                    Some(cranvr_common::codec::StreamCodec::Hevc) => ", HEVC",
+                    _ => "",
+                };
                 Text(
                     format!(
-                        "Headset connected: {}x{} per eye at {:.0} Hz{}",
+                        "Headset connected: {}x{} per eye at {:.0} Hz{codec}{}",
                         h.eye.0,
                         h.eye.1,
                         h.fps,
@@ -646,11 +663,11 @@ fn HeadsetCard(settings: MutableState<Settings>, model: MutableState<Model>) {
                 RecordingNotes(model);
                 // The headset's own page: its panels, its displays and its actions, as it sends them
                 if let Some(page) = model.with(|m| m.headset_page.clone()) {
-                    PageItems(page.items, settings, model);
+                    PageItems(page.items, settings, model, tab);
                 }
                 // The headset's own stream counters: sent only while this window shows the card
                 if let Some(stats) = model.with(|m| m.headset_stats.clone()) {
-                    PageItems(stats.items, settings, model);
+                    PageItems(stats.items, settings, model, tab);
                 }
             }
             None => {
@@ -676,7 +693,7 @@ fn RecordButton(settings: MutableState<Settings>, model: MutableState<Model>) {
         Styled(format!("Stop recording ({}:{:02})", seconds / 60, seconds % 60), DANGER, toggle);
     } else if recording.saving {
         Hint("Saving the recording...".into());
-    } else {
+    } else if recording.blocked.is_none() {
         Action("Record what I see".into(), toggle);
     }
 }
@@ -684,10 +701,10 @@ fn RecordButton(settings: MutableState<Settings>, model: MutableState<Model>) {
 /// Takes a headset screenshot on the Mac (see recorder.rs).
 #[composable]
 fn ScreenshotButton(model: MutableState<Model>) {
-    let capturing = model.with(|m| m.screenshot.capturing);
-    if capturing {
+    let screenshot = model.with(|m| m.screenshot.clone());
+    if screenshot.capturing {
         Hint("Taking screenshot...".into());
-    } else {
+    } else if screenshot.blocked.is_none() {
         Action("Screenshot".into(), crate::recorder::take_screenshot);
     }
 }
@@ -789,7 +806,7 @@ fn UsbNote(settings: MutableState<Settings>, model: MutableState<Model>) {
 }
 
 #[composable]
-fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     let (state, setup) = model.with(|m| (m.steam, m.setup.clone()));
     let open_program = rememberMutableStateOf(|| false);
     let running = setup.as_ref().is_some_and(Setup::running);
@@ -799,12 +816,12 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
     // The Steam games show while Steam can start them. An outdated game support starts nothing.
     let library = model.with(|m| m.rosetta && m.steam == SteamState::Ready && !m.game_support_outdated) && !running;
     Card(move || {
-        PageItems(steam_page.clone(), settings, model);
+        PageItems(steam_page.clone(), settings, model, tab);
         if let Some(status) = model.with(|m| pages::game_startup_status(m, Instant::now())) {
             Text(status, Modifier::empty(), colored(230, 195, 110));
         }
         if library {
-            SteamGames(settings, model);
+            SteamGames(settings, model, tab);
         }
     });
     // Before the game support step there is no Wine to start a program with or to set up. While a
@@ -818,7 +835,7 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
         // The games that the user added from a folder: each has Play and Options like a Steam game
         let added: Vec<steam::Game> = model.with(|m| m.games.iter().filter(|game| game.app_id.is_empty()).cloned().collect());
         for game in added {
-            GameRow(settings, model, game);
+            GameRow(settings, model, tab, game);
         }
         FlowRow(Modifier::empty(), flow(), move || {
             Primary("Add a game from a folder".into(), move || {
@@ -834,7 +851,7 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
         Hint("Add a game: choose the program of a game that Steam does not list, such as a copy of a game with mods. cranvr reads the game's folder and fills in what the game needs. Options shows each value with its reason. Choose a program starts a program once.".into());
         // The programs that the Mac found, which the headset adds from in place of a file chooser
         let found = page_of(settings, model, pages::PROGRAMS).map(|page| page.items).unwrap_or_default();
-        PageItems(found, settings, model);
+        PageItems(found, settings, model, tab);
         // The options of the program chosen last, which the button above starts
         let last = settings.with(|s| s.game.clone());
         if last.starts_with('/') {
@@ -846,7 +863,7 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
                 Choice(format!("Options of {name}{}", if own { " (own)" } else { "" }), shown, move || open_program.set(!shown));
             });
             if shown {
-                LaunchOptions(settings, model, program);
+                LaunchOptions(settings, model, tab, program);
             }
         }
         let startup = model.with(|m| pages::game_startup_status(m, Instant::now()));
@@ -862,13 +879,13 @@ fn PlayTab(settings: MutableState<Settings>, model: MutableState<Model>) {
             }
         }
     });
-    WineCard(settings, model);
+    WineCard(settings, model, tab);
 }
 
 /// The games of the Steam libraries, each with its row of the Play page. A game that the user added
 /// stands in the card of other programs.
 #[composable]
-fn SteamGames(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn SteamGames(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     let (signed_in, games) = model.with(|m| (m.steam_signed_in, m.games.iter().filter(|game| !game.app_id.is_empty()).cloned().collect::<Vec<_>>()));
     if games.is_empty() {
         Hint(if signed_in { "No games installed yet. Install them in the Steam window; they show up here.".into() } else { "Your installed games show up here.".into() });
@@ -877,14 +894,14 @@ fn SteamGames(settings: MutableState<Settings>, model: MutableState<Model>) {
     Heading("Games".into());
     Hint("Play starts Steam if needed, then the game. Put on the headset first. Options sets what the game starts with.".into());
     for game in games {
-        GameRow(settings, model, game);
+        GameRow(settings, model, tab, game);
     }
 }
 
 /// One game of a list: its row of the Play page (see pages.rs) with Play, Options and Stop. The
 /// model holds the program whose launch options are open.
 #[composable]
-fn GameRow(settings: MutableState<Settings>, model: MutableState<Model>, game: steam::Game) {
+fn GameRow(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>, game: steam::Game) {
     let Some(program) = steam::program(&game) else {
         FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
             Text(game.name.clone(), Modifier::empty().padding(8.0), TextStyle::default());
@@ -895,10 +912,10 @@ fn GameRow(settings: MutableState<Settings>, model: MutableState<Model>, game: s
     let shown = model.with(|m| m.open_options.as_ref() == Some(&program));
     let row = page_of(settings, model, pages::PLAY).and_then(|page| page.items.into_iter().find(|item| item.names("game.play", Some(&program)) || matches!(item, Item::Buttons(row) if row.title == game.name)));
     if let Some(row) = row {
-        ItemView(row, settings, model);
+        ItemView(row, settings, model, tab);
     }
     if shown {
-        LaunchOptions(settings, model, program);
+        LaunchOptions(settings, model, tab, program);
     }
 }
 
@@ -907,7 +924,7 @@ fn GameRow(settings: MutableState<Settings>, model: MutableState<Model>, game: s
 /// The typed fields sit behind "Advanced", which starts open for a program that already has values
 /// in them.
 #[composable]
-fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, program: String) {
+fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>, program: String) {
     let options = settings.with(|s| s.launch.get(&program).cloned().unwrap_or_default());
     let raw_fields_set = !(options.dll_overrides.is_empty()
         && options.env.is_empty()
@@ -952,13 +969,13 @@ fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, p
         Modifier::empty().fill_max_width().padding_symmetric(16.0, 0.0),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::SpacedBy(6.0)),
         move || {
-            PageItems(basic.clone(), settings, model);
+            PageItems(basic.clone(), settings, model, tab);
             let shown = advanced.get();
             FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
                 Choice("Advanced".into(), shown, move || advanced.set(!shown));
             });
             if shown {
-                PageItems(advanced_items.clone(), settings, model);
+                PageItems(advanced_items.clone(), settings, model, tab);
             }
         },
     );
@@ -968,7 +985,7 @@ fn LaunchOptions(settings: MutableState<Settings>, model: MutableState<Model>, p
 /// page (see pages.rs), which the headset shows too, with the typed fields behind "Advanced", which
 /// starts open when they hold values.
 #[composable]
-fn WineCard(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn WineCard(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     let wine = settings.with(|s| s.wine.clone());
     let raw_fields_set = !(wine.dll_overrides.is_empty() && wine.env.is_empty());
     let advanced = rememberMutableStateOf(move || raw_fields_set);
@@ -978,14 +995,14 @@ fn WineCard(settings: MutableState<Settings>, model: MutableState<Model>) {
         .into_iter()
         .partition(|item| matches!(item, Item::Field(_)));
     Card(move || {
-        PageItems(basic.clone(), settings, model);
+        PageItems(basic.clone(), settings, model, tab);
         Hint("The game support step installs this Wine with DXMT and cranvr's OpenXR runtime into this prefix. Another Wine or prefix lacks them, so cranvr uses these.".into());
         let shown = advanced.get();
         FlowRow(Modifier::empty().fill_max_width(), flow(), move || {
             Choice("Advanced".into(), shown, move || advanced.set(!shown));
         });
         if shown {
-            PageItems(fields.clone(), settings, model);
+            PageItems(fields.clone(), settings, model, tab);
             Hint(format!(
                 "cranvr also always sets WINEPREFIX, WINEARCH=win64, WINEDEBUG=-all, DXMT_BASALT_IOSURFACE=1 and BASALT_CONTROL, which its runtime needs, and DXMT_MAX_SAMPLE_COUNT from the anti-aliasing setting. Steam starts with {}.",
                 steam::STEAM_FLAGS.join(" ")
@@ -997,10 +1014,10 @@ fn WineCard(settings: MutableState<Settings>, model: MutableState<Model>) {
 /// The Mac's desktop in the headset and the permissions that it needs: the model's page (see
 /// pages.rs), which the headset shows too.
 #[composable]
-fn DesktopTab(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn DesktopTab(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     let items = page_of(settings, model, pages::DESKTOP).map(|page| page.items).unwrap_or_default();
     Card(move || {
-        PageItems(items.clone(), settings, model);
+        PageItems(items.clone(), settings, model, tab);
         if !system::in_app_bundle() {
             Hint("Start cranvr from /Applications/cranvr.app: macOS then gives these permissions to cranvr. From a terminal they go to the terminal app.".into());
         }
@@ -1015,7 +1032,7 @@ enum SettingsPage {
 }
 
 #[composable]
-fn SettingsTab(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn SettingsTab(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     let page = rememberMutableStateOf(|| {
         if std::env::var("CRANVR_TAB").is_ok_and(|tab| tab == "controls") {
             SettingsPage::Controls
@@ -1030,7 +1047,7 @@ fn SettingsTab(settings: MutableState<Settings>, model: MutableState<Model>) {
         }
     });
     match current {
-        SettingsPage::General => GeneralSettings(settings, model),
+        SettingsPage::General => GeneralSettings(settings, model, tab),
         SettingsPage::Controls => ControlsPage(settings),
     }
 }
@@ -1132,12 +1149,12 @@ fn ControlsPage(settings: MutableState<Settings>) {
 /// The connection, the stream, the sound, the headset's room and volume, and the Mac: the model's
 /// pages (see pages.rs), which the headset shows too.
 #[composable]
-fn GeneralSettings(settings: MutableState<Settings>, model: MutableState<Model>) {
+fn GeneralSettings(settings: MutableState<Settings>, model: MutableState<Model>, tab: MutableState<Tab>) {
     // The way of the stream comes first: the cable is the choice that a user looks for
     for id in [pages::CONNECTION, pages::STREAM, pages::RECORDING, pages::SOUND, pages::HEADSET, pages::MAC] {
         let items = page_of(settings, model, id).map(|page| page.items).unwrap_or_default();
         Card(move || {
-            PageItems(items.clone(), settings, model);
+            PageItems(items.clone(), settings, model, tab);
         });
     }
     let update = model.with(|m| m.update.clone());
@@ -1218,7 +1235,9 @@ fn LogTab(model: MutableState<Model>) {
 /// while the headset shows no stream: while the target lies under the user's setting, the text names
 /// both.
 fn bitrate_text(stats: &backend::Stats) -> String {
-    if stats.mbps_set > stats.mbps {
+    if stats.mbps == 0 && stats.mbps_set == 0 {
+        format!("{:.0} Mbps sent", stats.sent_mbps)
+    } else if stats.mbps_set > stats.mbps {
         format!("{:.0} Mbps sent of {} now, {} set", stats.sent_mbps, stats.mbps, stats.mbps_set)
     } else {
         format!("{:.0} Mbps sent of {}", stats.sent_mbps, stats.mbps)
@@ -1234,6 +1253,7 @@ mod bitrate_tests {
         let stats = |mbps, mbps_set| backend::Stats { mbps, mbps_set, sent_mbps: 27.6, ..Default::default() };
         assert_eq!(bitrate_text(&stats(40, 100)), "28 Mbps sent of 40 now, 100 set");
         assert_eq!(bitrate_text(&stats(50, 50)), "28 Mbps sent of 50");
+        assert_eq!(bitrate_text(&stats(0, 0)), "28 Mbps sent");
     }
 }
 
