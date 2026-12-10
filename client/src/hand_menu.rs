@@ -680,10 +680,15 @@ fn RowView(row: MenuRow, state: HandState, pending: MenuPending) {
                     };
                     // Each button of a row without a title shares the row's width
                     let modifier = if title.is_empty() { Modifier::empty().weight(1.0) } else { Modifier::empty().width(BUTTON) };
+                    let enabled = button.enabled;
                     Button(
                         modifier.height(ROW).background(fill).rounded_corners(12.0),
                         ButtonSpec::default(),
-                        move || perform(action, state, Some(pending)),
+                        move || {
+                            if enabled {
+                                perform(action, state, Some(pending));
+                            }
+                        },
                         move || {
                             Text(button.label.clone(), Modifier::empty(), text_style(22.0, TEXT_COLOR, Some(FontWeight::BOLD)));
                         },
@@ -736,13 +741,21 @@ pub(crate) fn perform(action: MenuAction, state: HandState, pending: Option<Menu
             state.layout.set(layout);
         }
         MenuAction::AddDisplay => {
+            let view = displays().menu_view();
             if let Some(pending) = pending {
-                pending.adding.set(Some(Adding::new(&displays().menu_view())));
+                if pending.adding.get_non_reactive().is_some_and(|add| add.runs(&view)) {
+                    return;
+                }
+                pending.adding.set(Some(Adding::new(&view)));
             }
             displays().request_add();
         }
         MenuAction::EnableDesktop => {
+            let view = displays().menu_view();
             if let Some(pending) = pending {
+                if is_enabling_desktop(pending.enabling_desktop.get_non_reactive(), hub().desktop_off(), &view) {
+                    return;
+                }
                 pending.enabling_desktop.set(Some(Instant::now()));
             }
             layout.set_shown(PanelId::Display(cranvr_proto::message::DESKTOP_STREAM), true);
@@ -763,13 +776,19 @@ pub(crate) fn perform(action: MenuAction, state: HandState, pending: Option<Menu
                 hub().toggle_recording();
             }
         },
-        MenuAction::TakeScreenshot => match crate::record_gem::screenshot_blocked(hub().screenshot().as_ref()) {
-            Some(why) => log::info!("the hand menu cannot take a screenshot: {why}"),
-            None => {
-                log::info!("the hand menu takes a headset screenshot");
-                hub().take_screenshot();
+        MenuAction::TakeScreenshot => {
+            let current = hub().screenshot();
+            if current.as_ref().is_some_and(|state| state.capturing) {
+                return;
             }
-        },
+            match crate::record_gem::screenshot_blocked(current.as_ref()) {
+                Some(why) => log::info!("the hand menu cannot take a screenshot: {why}"),
+                None => {
+                    log::info!("the hand menu takes a headset screenshot");
+                    hub().take_screenshot();
+                }
+            }
+        }
         MenuAction::OpenPage(index) => {
             // The console takes the place of the menu, which closes
             if let Some((id, short)) = hub().listed_pages().into_iter().nth(usize::from(index)) {

@@ -47,6 +47,7 @@ fn the_record_button_toggles_the_recording_and_shows_its_state() {
     let blocked = View { blocked: Some("Recording needs the headset on the USB cable with USB debugging".into()), ..Default::default() };
     let texts = window(Model { recording: blocked, ..Default::default() }).get_all_text();
     assert!(texts.iter().any(|text| text == "Recording needs the headset on the USB cable with USB debugging"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Record what I see"), "blocked recording must omit the dead button: {texts:?}");
 
     let saved = Model { saved: Some((PathBuf::from("/Users/x/Movies/cranvr/cranvr-2026-11-27-140000.mp4"), Instant::now())), ..Default::default() };
     let texts = window(saved).get_all_text();

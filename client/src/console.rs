@@ -565,6 +565,8 @@ pub struct Console {
     controls: Controls,
     /// A change that the user made here and that the Mac has not repeated in a menu yet
     pending_controls: Option<(Controls, Instant)>,
+    /// An interface switch picked locally that the Mac has not echoed back in a menu yet
+    pending_interface: Option<(Interface, Instant)>,
     /// The console stays open when the link ends. A launch option sets it, for a run without a
     /// controller that could open the console.
     keep_open: bool,
@@ -676,6 +678,26 @@ impl Console {
         self.interface = interface;
     }
 
+    /// Switches the interface immediately and ignores older in-flight menu snapshots until the Mac
+    /// echoes `interface` or `ECHO_WAIT` passes.
+    pub fn pick_interface(&mut self, interface: Interface, now: Instant) {
+        self.interface = interface;
+        self.pending_interface = Some((interface, now));
+    }
+
+    /// Returns true when the Mac's reported `chosen` interface may replace the local one.
+    pub fn should_apply_interface(&mut self, chosen: Interface, now: Instant) -> bool {
+        let waiting = match self.pending_interface {
+            Some((asked, since)) if chosen == asked || now.saturating_duration_since(since) > ECHO_WAIT => {
+                self.pending_interface = None;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        !waiting && chosen != self.interface
+    }
+
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
     }
@@ -777,6 +799,7 @@ impl Console {
         self.status = Status::default();
         self.open = self.keep_open;
         self.pending_controls = None;
+        self.pending_interface = None;
     }
 
     /// Shows the console, or hides it: the action of a button, such as the menu button.

@@ -672,6 +672,32 @@ impl Hub {
         self.start(host, fingerprint, media, false);
     }
 
+    /// Forgets the saved host key for `typed_address`, the last attempted host (covering USB cable
+    /// links whose address is not placed in the text field), and optionally the detected USB Mac.
+    /// Returns true when at least one stored key existed.
+    pub fn forget_host_key(&self, typed_address: &str, include_usb: bool) -> bool {
+        let mut removed = false;
+        let typed = crate::connection::host_name(typed_address);
+        if !typed.is_empty() {
+            removed |= settings::forget_host_key(&typed);
+        }
+        if let Some(wanted) = self.wanted.lock().unwrap().as_ref() {
+            removed |= settings::forget_host_key(&crate::connection::host_name(&wanted.host));
+            if let Some(fp) = wanted.fingerprint {
+                removed |= settings::forget_host_key_by_fingerprint(&fp);
+            }
+        }
+        if include_usb {
+            if let Some(mac) = self.usb.lock().unwrap().as_ref() {
+                removed |= settings::forget_host_key(&crate::connection::host_name(&mac.address.to_string()));
+                if let Some(fp) = mac.fingerprint() {
+                    removed |= settings::forget_host_key_by_fingerprint(&fp);
+                }
+            }
+        }
+        removed
+    }
+
     /// Marks that the USB probe thread has completed at least one check on this launch.
     pub fn note_usb_probed(&self) {
         self.usb_probed.store(true, Ordering::Release);
@@ -1122,9 +1148,12 @@ impl Hub {
             settings::remember_theme(chosen);
         }
         // A launch that fixes the interface keeps it for the test
-        if let Some(chosen) = choices.interface.filter(|chosen| *chosen != interface && !settings::interface_fixed()) {
-            log::info!("the Mac sets the interface to {}", chosen.key());
-            self.choose_interface(chosen);
+        let _ = interface;
+        if let Some(chosen) = choices.interface.filter(|_| !settings::interface_fixed()) {
+            if self.console.lock().unwrap().should_apply_interface(chosen, Instant::now()) {
+                log::info!("the Mac sets the interface to {}", chosen.key());
+                self.choose_interface(chosen);
+            }
         }
         if let Some(chosen) = choices.room.filter(|chosen| *chosen != room) {
             self.choose_room(chosen);
@@ -1549,7 +1578,8 @@ impl Hub {
     /// The user picks the interface in the headset: it applies at once, and the Mac keeps it.
     pub fn pick_interface(&self, interface: Interface) {
         log::info!("the user picks the {} interface", interface.key());
-        self.choose_interface(interface);
+        self.console.lock().unwrap().pick_interface(interface, Instant::now());
+        settings::remember_interface(interface);
         self.send_request(&cranvr_common::menu::Request::set("headset_interface", interface.key()));
     }
 

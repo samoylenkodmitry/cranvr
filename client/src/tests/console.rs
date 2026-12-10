@@ -440,3 +440,18 @@ fn the_mac_keeps_the_room_and_the_volume_and_says_null_until_the_headset_told_it
     let odd = Menu::parse(r#"{"pages":[],"controls":{},"headset":{"room":"sky","volume":175,"super_resolution":"ultra"}}"#).unwrap();
     assert_eq!(odd.headset, HeadsetChoices::default());
 }
+
+#[test]
+fn pending_interface_ignores_stale_menu_until_echo_or_timeout() {
+    let mut console = Console::default();
+    let now = Instant::now();
+    console.pick_interface(Interface::Flat, now);
+    assert_eq!(console.view().interface, Interface::Flat);
+    assert!(!console.should_apply_interface(Interface::ThreeD, now + Duration::from_millis(500)));
+    // Echo of the picked interface clears pending so a later Mac change applies immediately.
+    assert!(!console.should_apply_interface(Interface::Flat, now + Duration::from_millis(600)));
+    assert!(console.should_apply_interface(Interface::ThreeD, now + Duration::from_millis(700)));
+    // Without an echo, a stale switch expires after ECHO_WAIT.
+    console.pick_interface(Interface::Flat, now);
+    assert!(console.should_apply_interface(Interface::ThreeD, now + ECHO_WAIT + Duration::from_millis(1)));
+}

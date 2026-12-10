@@ -33,14 +33,15 @@ pub(crate) fn menu_status() -> String {
     let headset = status::latest("headset").filter(|h| h["connected"] == true);
     let stats = status::latest("stats");
     let game = status::latest("game").filter(|g| g["connected"] == true);
+    let is_eac = headset.as_ref().and_then(|h| h["codec"].as_str()) == Some("eac");
     let round = |v: &Value| v.as_f64().map(|n| (n * 10.0).round() / 10.0);
     json!({
         "refresh": headset.as_ref().and_then(|h| round(&h["fps"])),
         "fps": stats.as_ref().and_then(|s| round(&s["fps"])),
         "game_fps": stats.as_ref().and_then(|s| s["game_frames"].as_f64()).map(|f| f / 5.0),
         "latency_ms": stats.as_ref().and_then(|s| round(&s["latency"]["total_ms"])),
-        "mbps": stats.as_ref().and_then(|s| s["mbps"].as_u64()),
-        "mbps_set": stats.as_ref().and_then(|s| s["mbps_set"].as_u64()),
+        "mbps": (!is_eac).then(|| stats.as_ref().and_then(|s| s["mbps"].as_u64())).flatten(),
+        "mbps_set": (!is_eac).then(|| stats.as_ref().and_then(|s| s["mbps_set"].as_u64())).flatten(),
         // The game's program file, by which the console finds its name
         "game": game.as_ref().map(|g| match g["program"].as_str() {
             Some(path) => path.rsplit(['\\', '/']).next().unwrap_or(path),

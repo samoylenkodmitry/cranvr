@@ -992,3 +992,47 @@ fn recording_page_exposes_capture_source_sync_and_crop_request() {
     assert_eq!(crop.effects, vec![Effect::StartCropRecording { stream: 1, bounds_uv: [0.1, 0.2, 0.8, 0.9] }]);
     assert!(apply(&mut settings, &model, &Request::run("recording.crop").of("bad")).refused.is_some());
 }
+
+#[test]
+fn stream_page_hides_hevc_only_controls_and_skips_restart_while_eac_is_active() {
+    let mut settings = Settings { stream_codec: cranvr_common::codec::StreamCodec::Eac, ..Settings::default() };
+    let disconnected = Model::default();
+    let stream = page(&pages(&settings, &disconnected), STREAM).clone();
+    assert!(stream.find("stream_codec", None).is_some());
+    assert!(stream.find("mbps", None).is_none());
+    assert!(stream.find("ten_bit", None).is_none());
+    let out = apply(&mut settings, &disconnected, &Request::set("mbps", "250"));
+    assert_eq!((out.changed, out.restart), (true, false));
+    let out = apply(&mut settings, &disconnected, &Request::set("ten_bit", "on"));
+    assert_eq!((out.changed, out.restart), (true, false));
+
+    // Auto linked over USB 3 with negotiated EAC hides HEVC-only controls too.
+    let auto = Settings::default();
+    let eac_link = Model {
+        headset: Some(crate::backend::Headset { codec: Some(cranvr_common::codec::StreamCodec::Eac), ..Default::default() }),
+        ..Default::default()
+    };
+    let stream_auto_eac = page(&pages(&auto, &eac_link), STREAM).clone();
+    assert!(stream_auto_eac.find("mbps", None).is_none());
+    assert!(stream_auto_eac.find("ten_bit", None).is_none());
+
+    // Wi-Fi fallback to HEVC exposes bitrate and 10-bit controls again even when codec is Eac.
+    let hevc_link = Model {
+        headset: Some(crate::backend::Headset { codec: Some(cranvr_common::codec::StreamCodec::Hevc), ..Default::default() }),
+        ..Default::default()
+    };
+    let stream_hevc = page(&pages(&settings, &hevc_link), STREAM).clone();
+    assert!(stream_hevc.find("mbps", None).is_some());
+    assert!(stream_hevc.find("ten_bit", None).is_some());
+    assert!(apply(&mut settings, &hevc_link, &Request::set("mbps", "300")).restart);
+}
+
+#[test]
+fn desktop_page_hides_desktop_fps_and_skips_restart_while_desktop_is_off() {
+    let model = Model::default();
+    let mut settings = Settings { desktop: false, ..Settings::default() };
+    let desktop = page(&pages(&settings, &model), DESKTOP).clone();
+    assert!(desktop.find("desktop_fps", None).is_none());
+    let out = apply(&mut settings, &model, &Request::set("desktop_fps", "60"));
+    assert_eq!((out.changed, out.restart), (true, false));
+}

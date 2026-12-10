@@ -181,28 +181,10 @@ const STREAM_SETTINGS: &[Setting] = &[
         },
     },
     Setting {
-        id: "mbps",
-        label: "Bitrate",
-        restarts: true,
-        hint: mbps_hint,
-        kind: Kind::Choice {
-            options: |_, _| numbers(&MBPS_CHOICES, " Mbps"),
-            get: |s| s.mbps.to_string(),
-            set: |s, _, v| s.mbps = v.parse().unwrap_or(s.mbps),
-        },
-    },
-    Setting {
-        id: "ten_bit",
-        label: "10-bit color",
-        restarts: true,
-        hint: ten_bit_hint,
-        kind: Kind::Toggle { get: |s| s.ten_bit, set: |s, on| s.ten_bit = on },
-    },
-    Setting {
         id: "stream_codec",
         label: "Codec",
         restarts: true,
-        hint: |_| "Auto chooses 11-bit direct GPU EAC textures on USB 3 links (2 Gbps or faster) and HEVC elsewhere. Direct GPU skips video encoding and decoding to reduce latency.",
+        hint: |_| "Auto picks 11-bit direct GPU EAC textures on USB 3 links of 2 Gbps or faster. Auto picks HEVC on other links. Direct GPU skips video encoding and decoding to reduce latency.",
         kind: Kind::Choice {
             options: |_, _| {
                 StreamCodec::ALL
@@ -220,6 +202,24 @@ const STREAM_SETTINGS: &[Setting] = &[
             get: |s| s.stream_codec.name().to_string(),
             set: |s, _, v| s.stream_codec = StreamCodec::parse(v).unwrap_or(s.stream_codec),
         },
+    },
+    Setting {
+        id: "mbps",
+        label: "Bitrate",
+        restarts: true,
+        hint: mbps_hint,
+        kind: Kind::Choice {
+            options: |_, _| numbers(&MBPS_CHOICES, " Mbps"),
+            get: |s| s.mbps.to_string(),
+            set: |s, _, v| s.mbps = v.parse().unwrap_or(s.mbps),
+        },
+    },
+    Setting {
+        id: "ten_bit",
+        label: "10-bit color",
+        restarts: true,
+        hint: ten_bit_hint,
+        kind: Kind::Toggle { get: |s| s.ten_bit, set: |s, on| s.ten_bit = on },
     },
     Setting {
         id: "foveation_level",
@@ -568,7 +568,7 @@ const HEADSET_SETTINGS: &[Setting] = &[
         id: "headset_theme",
         label: "Theme",
         restarts: false,
-        hint: |_| "The colors of the 3D interface: cyan glass, or violet glass with gold for the chosen options.",
+        hint: |_| "The colors of the 3D interface and hand gems. Cyan uses cyan glass. Amber uses violet glass with gold for chosen options.",
         kind: Kind::Choice {
             options: |_, _| vec![Opt::new("cyan", "Cyan"), Opt::new("amber", "Amber")],
             get: |s| s.headset_theme.clone().unwrap_or_default(),
@@ -1185,9 +1185,29 @@ fn render_scale_line(global_scale: f32, manual: Option<u8>, learned: Option<f32>
     }
 }
 
+fn eac_active(settings: &Settings, model: &Model) -> bool {
+    match model.headset.as_ref().and_then(|headset| headset.codec) {
+        Some(codec) => codec == StreamCodec::Eac,
+        None => settings.stream_codec == StreamCodec::Eac,
+    }
+}
+
 fn stream_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Stream".into() }];
-    items.extend(STREAM_SETTINGS.iter().map(|setting| setting.item(settings, model)));
+    let using_eac = eac_active(settings, model);
+    for setting in STREAM_SETTINGS {
+        // Direct GPU EAC ignores HEVC bitrate caps and 10-bit toggles.
+        if using_eac && matches!(setting.id, "mbps" | "ten_bit") {
+            continue;
+        }
+        items.push(setting.item(settings, model));
+        if using_eac && setting.id == "stream_codec" {
+            items.push(Item::Text {
+                text: "Direct GPU EAC sends fixed 11-bit textures. Choose HEVC to set bitrate or 10-bit color.".into(),
+                tone: Tone::Muted,
+            });
+        }
+    }
     // The sizes that the host learned for games that stayed below the refresh rate
     let sizes = model.learned_sizes.iter().map(|entry| format!("{} {:.0}%", entry.name(), entry.share * 100.0)).collect::<Vec<_>>();
     items.push(Item::Buttons(Buttons {
@@ -1248,6 +1268,10 @@ fn desktop_page(settings: &Settings, model: &Model) -> Page {
     for setting in DESKTOP_SETTINGS {
         // Moving the cranvr window into VR applies only while Desktop view runs with an added display
         if setting.id == "window_in_vr" && (!settings.desktop || settings.virtual_display.is_none()) {
+            continue;
+        }
+        // Screen update rate is passed to the host only while Desktop view is enabled.
+        if setting.id == "desktop_fps" && !settings.desktop {
             continue;
         }
         items.push(setting.item(settings, model));
@@ -1671,7 +1695,12 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
             } else {
                 Vec::new()
             };
-            Outcome { changed, restart: changed && setting.restarts, effects, ..Default::default() }
+            let live_setting = match setting.id {
+                "mbps" | "ten_bit" => !eac_active(settings, model),
+                "desktop_fps" => settings.desktop,
+                _ => true,
+            };
+            Outcome { changed, restart: changed && setting.restarts && live_setting, effects, ..Default::default() }
         }
         Request::Set { id, subject: Some(program), value } => {
             let Some(setting) = GAME_SETTINGS.iter().find(|setting| setting.id == id) else {
