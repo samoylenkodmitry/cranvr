@@ -130,7 +130,10 @@ fn scale_value(scale: f32) -> String {
 
 fn foveation_hint(settings: &Settings) -> &'static str {
     match settings.foveation_level {
-        FoveationLevel::Off => "Every pixel keeps the same detail. Each eye renders at 1248 px wide at 120 Hz instead of 2064 px in the center. Low or Medium foveation keeps full center sharpness.",
+        FoveationLevel::Off => match settings.stream_codec {
+            StreamCodec::Hevc => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Low or Medium foveation keeps full sharpness in the center.",
+            StreamCodec::Auto | StreamCodec::Eac => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Direct GPU textures hit the USB 3 byte budget faster with foveation off.",
+        },
         FoveationLevel::Low => "The center is sharp and the edges lose a little detail. Each frame takes about 2 ms longer to encode and decode than at Medium.",
         FoveationLevel::Medium => "The center is sharp and the edges lose detail. This is the standard level.",
         FoveationLevel::High => "The center gets the most bits and the edges lose the most detail. The sharp region around straight ahead is smaller.",

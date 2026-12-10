@@ -454,13 +454,17 @@ fn native_config(
     }
 }
 
+fn wished_eye_width(options: &Options) -> u32 {
+    if options.eye_width_given || options.foveation == FoveationLevel::Off { options.eye_width } else { 0 }
+}
+
 /// What the host wants from a headset's stream. The link negotiates with these, and so does the
 /// size for a game that starts before any link (game_eye.rs).
 fn wishes(options: &Options) -> HostWishes {
     HostWishes {
         // A foveated eye takes the size that the headset asks for: its recommended size, within
         // its decoder's limits.
-        eye_width: if options.eye_width_given || options.foveation == FoveationLevel::Off { options.eye_width } else { 0 },
+        eye_width: wished_eye_width(options),
         eye_width_unfoveated: options.eye_width_unfoveated,
         refresh_hz: options.fps,
         bitrate_bps: options.mbps * 1_000_000,
@@ -527,10 +531,13 @@ fn main() {
     // The headset shows the desktop as a panel (headset/native/desktop.rs)
     let desktop_panel = desktop.enabled && desktop.layer;
     let layer: Arc<desktop_layer::LayerState> = Arc::default();
+    let eye_width_label = match wished_eye_width(&options) {
+        0 => "recommended eye width".to_string(),
+        width => format!("{width} px per eye"),
+    };
     info!(
-        "cranvr-host: {} Hz, {} px per eye, codec {}, {}-bit, {} Mbps, foveation {}, config in {}",
+        "cranvr-host: {} Hz, {eye_width_label}, codec {}, {}-bit, {} Mbps, foveation {}, config in {}",
         options.fps,
-        options.eye_width,
         options.codec.name(),
         if options.ten_bit { 10 } else { 8 },
         options.mbps,

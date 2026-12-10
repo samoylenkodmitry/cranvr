@@ -1,5 +1,5 @@
 use crate::{
-    eac::{EacEncoder, EacSource},
+    eac::{EacEncoder, EacSource, DEFAULT_TOL, TARGET_BYTES_ADB},
     render::{ComposeParams, Params, Renderer},
 };
 use cranvr_proto::eac::{decode_r11_eac_block, uv_byte_len, y_byte_len, y_tex_size, EacMirror, HEADER_LEN};
@@ -252,21 +252,30 @@ fn metal_eac_preserves_midtone_antialiased_edge_with_four_table_search() {
     assert!((mid_110 - 883).abs() <= 48, "expected midtone 110 near 883 with table 13, got {mid_110}");
 }
 
-fn pseudo_noise_bgra(w: usize, h: usize, mut seed: u32) -> PixelBuffer {
+fn mixed_noise_bgra(w: usize, h: usize, mut base_seed: u32, mut alt_seed: u32, alt_rows: usize) -> PixelBuffer {
+    let step = |s: &mut u32| {
+        *s ^= *s << 13;
+        *s ^= *s >> 17;
+        *s ^= *s << 5;
+        (*s >> 24) as u8
+    };
     let mut buf = PixelBuffer::new_bgra(w, h).expect("bgra buffer");
     buf.with_bgra_mut(|data, stride| {
         for y in 0..h {
             let row = &mut data[y * stride..y * stride + w * 4];
             for px in row.as_chunks_mut::<4>().0 {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                let v = (seed >> 24) as u8;
+                let base_v = step(&mut base_seed);
+                let alt_v = step(&mut alt_seed);
+                let v = if y < alt_rows { alt_v } else { base_v };
                 *px = [v, v.wrapping_mul(3), v.wrapping_mul(7), 255];
             }
         }
     });
     buf
+}
+
+fn pseudo_noise_bgra(w: usize, h: usize, seed: u32) -> PixelBuffer {
+    mixed_noise_bgra(w, h, seed, seed, 0)
 }
 
 #[test]
@@ -296,4 +305,103 @@ fn metal_eac_relaxes_deadzone_quickly_on_quiet_frames() {
         final_tol = out.bytes[5];
     }
     assert!(final_tol <= peak_tol - 2, "expected 15 quiet frames to relax tol from {peak_tol} by at least 2, got {final_tol}");
+}
+
+#[test]
+fn metal_eac_keeps_default_deadzone_across_full_high_foveated_usb3_frames() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (800, 736);
+    let mut enc = EacEncoder::new(&renderer, eye_w * 2, eye_h, true, true).expect("EacEncoder");
+    let noise_a = pseudo_noise_bgra(eye_w as usize, eye_h as usize, 0x1234_5678);
+    let noise_b = pseudo_noise_bgra(eye_w as usize, eye_h as usize, 0x9E37_79B9);
+    let params = identity_compose(eye_w, eye_h);
+    enc.encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, true)
+        .expect("noise keyframe");
+    for i in 0..8 {
+        let (l, r) = if i % 2 == 0 { (&noise_b, &noise_a) } else { (&noise_a, &noise_b) };
+        let out = enc.encode(&mut renderer, EacSource::Game { left: l, right: r, params }, false).expect("noise delta");
+        assert_eq!(out.bytes[5], DEFAULT_TOL, "delta {i} raised deadzone on full 1600x736 USB 3 frame ({} bytes)", out.bytes.len());
+    }
+}
+
+#[test]
+fn metal_eac_ignores_brief_over_budget_bursts_and_raises_on_sustained_load() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (1248, 1306);
+    let mut enc = EacEncoder::new(&renderer, eye_w * 2, eye_h, true, false).expect("EacEncoder");
+    let noise_a = pseudo_noise_bgra(eye_w as usize, eye_h as usize, 0x1234_5678);
+    let noise_b = pseudo_noise_bgra(eye_w as usize, eye_h as usize, 0x9E37_79B9);
+    let params = identity_compose(eye_w, eye_h);
+    enc.encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, true)
+        .expect("noise keyframe");
+    // Two over-budget frames must not raise deadzone tolerance.
+    enc.encode(&mut renderer, EacSource::Game { left: &noise_b, right: &noise_a, params }, false).expect("burst 1");
+    enc.encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, false).expect("burst 2");
+    let after_two = enc.encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, false).expect("quiet reset");
+    assert_eq!(after_two.bytes[5], DEFAULT_TOL, "two-frame burst must keep default deadzone");
+    // Three consecutive over-budget frames after the quiet reset must step tolerance up.
+    for i in 0..3 {
+        let (l, r) = if i % 2 == 0 { (&noise_b, &noise_a) } else { (&noise_a, &noise_b) };
+        enc.encode(&mut renderer, EacSource::Game { left: l, right: r, params }, false).expect("sustained burst");
+    }
+    let after_three = enc.encode(&mut renderer, EacSource::Game { left: &noise_b, right: &noise_a, params }, false).expect("post-burst");
+    assert_eq!(after_three.bytes[5], DEFAULT_TOL + 4, "three consecutive over-budget frames must raise deadzone");
+}
+
+#[test]
+fn metal_eac_relaxes_deadzone_during_active_sub_budget_frames_with_cushion_spikes() {
+    let mut renderer = Renderer::new().expect("Metal renderer");
+    let (eye_w, eye_h) = (1248, 1306);
+    let mut enc = EacEncoder::new(&renderer, eye_w * 2, eye_h, true, false).expect("EacEncoder");
+    let (seed_a, seed_b) = (0x1234_5678, 0x9E37_79B9);
+    let noise_a = pseudo_noise_bgra(eye_w as usize, eye_h as usize, seed_a);
+    let noise_b = pseudo_noise_bgra(eye_w as usize, eye_h as usize, seed_b);
+    // 13 dirty 32-row bands stay inside 35%..=75% of the 700 KB budget; 18 bands land inside the
+    // 75%..=100% cushion band once deadzone tolerance is raised.
+    let active_l = mixed_noise_bgra(eye_w as usize, eye_h as usize, seed_a, seed_b, 416);
+    let active_r = mixed_noise_bgra(eye_w as usize, eye_h as usize, seed_b, seed_a, 416);
+    let cushion_l = mixed_noise_bgra(eye_w as usize, eye_h as usize, seed_a, seed_b, 576);
+    let cushion_r = mixed_noise_bgra(eye_w as usize, eye_h as usize, seed_b, seed_a, 576);
+    let params = identity_compose(eye_w, eye_h);
+    enc.encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, true)
+        .expect("noise keyframe");
+    for i in 0..8 {
+        let (l, r) = if i % 2 == 0 { (&noise_b, &noise_a) } else { (&noise_a, &noise_b) };
+        enc.encode(&mut renderer, EacSource::Game { left: l, right: r, params }, false).expect("noise delta");
+    }
+    let peak_tol = enc
+        .encode(&mut renderer, EacSource::Game { left: &noise_a, right: &noise_b, params }, false)
+        .expect("baseline frame")
+        .bytes[5];
+    assert!(peak_tol >= 24, "expected sustained overload to raise deadzone, got {peak_tol}");
+    let mut saw_active = 0usize;
+    let mut saw_cushion = 0usize;
+    let mut final_tol = peak_tol;
+    let mut sample_active_len = 0usize;
+    let mut sample_cushion_len = 0usize;
+    for i in 0..28 {
+        let (l, r) = if i == 10 {
+            (&cushion_l, &cushion_r)
+        } else if i % 2 == 0 {
+            (&active_l, &active_r)
+        } else {
+            (&noise_a, &noise_b)
+        };
+        let out = enc.encode(&mut renderer, EacSource::Game { left: l, right: r, params }, false).expect("active delta");
+        let len = out.bytes.len();
+        if i == 10 {
+            sample_cushion_len = len;
+        } else if i == 2 {
+            sample_active_len = len;
+        }
+        if len * 100 >= TARGET_BYTES_ADB * 35 && len * 100 <= TARGET_BYTES_ADB * 75 {
+            saw_active += 1;
+        } else if len * 100 > TARGET_BYTES_ADB * 75 && len <= TARGET_BYTES_ADB {
+            saw_cushion += 1;
+        }
+        final_tol = out.bytes[5];
+    }
+    assert!(saw_active >= 20, "expected >= 20 active frames, saw {saw_active} (active={sample_active_len}, cushion={sample_cushion_len})");
+    assert!(saw_cushion >= 1, "expected >= 1 cushion frame, saw {saw_cushion} (active={sample_active_len}, cushion={sample_cushion_len})");
+    assert!(final_tol < peak_tol, "expected active frames with one cushion frame to relax tol from {peak_tol}, got {final_tol}");
 }

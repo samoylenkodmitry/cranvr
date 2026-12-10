@@ -35,12 +35,15 @@ const MIN_TOL: u8 = 4;
 const MAX_TOL: u8 = 48;
 /// Highest adaptive chroma tolerance.
 const MAX_UV_TOL: u8 = 56;
-/// Target compressed frame budget over USB 3.0 NCM (`326 MB/s`: `850 KB` ~= 2.6 ms on wire).
-const TARGET_BYTES_NCM: usize = 850_000;
+/// Target compressed frame budget over USB 3.0 NCM (`900 KB` clears a full uncompressed `1600x736`
+/// frame of `883 KB` so strobe flashes leave deadzone untouched).
+const TARGET_BYTES_NCM: usize = 900_000;
 /// Target compressed frame budget over `adb reverse` (`269 MB/s`: `700 KB` ~= 2.6 ms on wire).
 const TARGET_BYTES_ADB: usize = 700_000;
-/// Consecutive under-budget frames required before stepping tolerance down by one.
-const RELAX_HOLD_FRAMES: u32 = 60;
+/// Consecutive over-budget frames required before raising temporal deadzone tolerance.
+const OVER_BUDGET_HOLD_FRAMES: u8 = 3;
+/// Consecutive frames at or below 75% of wire budget required before stepping tolerance down by one.
+const RELAX_HOLD_FRAMES: u32 = 20;
 /// Consecutive quiet frames below 35% of wire budget before stepping tolerance down faster.
 const QUIET_RELAX_HOLD_FRAMES: u32 = 15;
 /// Tolerance decrement applied per quiet interval so still screens clear promptly after spikes.
@@ -156,6 +159,7 @@ pub struct EacEncoder {
     full_range: bool,
     target_bytes: usize,
     tol: u8,
+    over_budget_streak: u8,
     relax_hold: u32,
     fixed_tol: Option<u8>,
     seq: u32,
@@ -229,6 +233,7 @@ impl EacEncoder {
             full_range,
             target_bytes: if hybrid_ncm { TARGET_BYTES_NCM } else { TARGET_BYTES_ADB },
             tol: DEFAULT_TOL,
+            over_budget_streak: 0,
             relax_hold: 0,
             fixed_tol: None,
             seq: 0,
@@ -391,15 +396,21 @@ impl EacEncoder {
         })
     }
 
-    /// Raises temporal deadzone when compressed deltas exceed the USB wire budget and holds steady
-    /// across `RELAX_HOLD_FRAMES` quiet frames before stepping back down to avoid ping-pong.
+    /// Raises temporal deadzone only after `OVER_BUDGET_HOLD_FRAMES` consecutive frames exceed the
+    /// USB wire budget, decays the relaxation timer gradually in the 75%..=100% cushion band, and
+    /// steps back down after sustained headroom to avoid ping-pong without sticking on flashes.
     fn adapt_tol(&mut self, wire_bytes: usize) {
         if wire_bytes > self.target_bytes {
             self.relax_hold = 0;
-            self.tol = self.tol.saturating_add(4).min(MAX_TOL);
+            self.over_budget_streak = self.over_budget_streak.saturating_add(1);
+            if self.over_budget_streak >= OVER_BUDGET_HOLD_FRAMES {
+                self.tol = self.tol.saturating_add(4).min(MAX_TOL);
+            }
         } else if wire_bytes * 100 > self.target_bytes * 75 {
-            self.relax_hold = 0;
+            self.over_budget_streak = 0;
+            self.relax_hold = self.relax_hold.saturating_sub(1);
         } else {
+            self.over_budget_streak = 0;
             let quiet = wire_bytes * 100 < self.target_bytes * 35;
             let (floor, hold, step) = if quiet {
                 (MIN_TOL, QUIET_RELAX_HOLD_FRAMES, QUIET_RELAX_STEP)
