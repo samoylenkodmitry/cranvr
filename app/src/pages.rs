@@ -131,8 +131,8 @@ fn scale_value(scale: f32) -> String {
 fn foveation_hint(settings: &Settings) -> &'static str {
     match settings.foveation_level {
         FoveationLevel::Off => match settings.stream_codec {
-            StreamCodec::Hevc => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Low or Medium foveation keeps full sharpness in the center.",
-            StreamCodec::Auto | StreamCodec::Eac => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Direct GPU textures hit the USB 3 byte budget faster with foveation off.",
+            StreamCodec::Hevc | StreamCodec::Auto => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Low or Medium foveation keeps full sharpness in the center.",
+            StreamCodec::Eac => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Direct GPU textures exceed the USB 3 byte budget during motion with foveation off.",
         },
         FoveationLevel::Low => "The center is sharp and the edges lose a little detail. Each frame takes about 2 ms longer to encode and decode than at Medium.",
         FoveationLevel::Medium => "The center is sharp and the edges lose detail. This is the standard level.",
@@ -143,7 +143,7 @@ fn foveation_hint(settings: &Settings) -> &'static str {
 fn mbps_hint(settings: &Settings) -> &'static str {
     match settings.stream_codec {
         StreamCodec::Hevc => "This sets the top HEVC bitrate. The host adjusts the rate for the link. Lower caps reduce latency. Higher caps keep more detail.",
-        StreamCodec::Auto => "This sets the top HEVC bitrate. Auto picks direct GPU EAC textures on USB 3 links of 2 Gbps or faster. EAC ignores this bitrate cap.",
+        StreamCodec::Auto => "This sets the top HEVC bitrate. Auto picks direct GPU EAC textures on foveated USB 3 links of 2 Gbps or faster. EAC ignores this bitrate cap.",
         StreamCodec::Eac => "This applies to HEVC only. Direct GPU EAC ignores this bitrate cap.",
     }
 }
@@ -151,7 +151,7 @@ fn mbps_hint(settings: &Settings) -> &'static str {
 fn ten_bit_hint(settings: &Settings) -> &'static str {
     match settings.stream_codec {
         StreamCodec::Hevc => "This encodes eye frames in 10-bit HEVC (Main10). It removes banding in dark fog at roughly 0.2 to 0.5 ms extra encode and decode time.",
-        StreamCodec::Auto => "This applies to HEVC only. Auto picks 11-bit direct GPU EAC textures on USB 3 links of 2 Gbps or faster.",
+        StreamCodec::Auto => "This applies to HEVC only. Auto picks 11-bit direct GPU EAC textures on foveated USB 3 links of 2 Gbps or faster.",
         StreamCodec::Eac => "This applies to HEVC only. Direct GPU EAC always sends 11-bit textures.",
     }
 }
@@ -187,7 +187,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "stream_codec",
         label: "Codec",
         restarts: true,
-        hint: |_| "Auto picks 11-bit direct GPU EAC textures on USB 3 links of 2 Gbps or faster. Auto picks HEVC on other links. Direct GPU skips video encoding and decoding to reduce latency.",
+        hint: |_| "Auto picks 11-bit direct GPU EAC textures on foveated USB 3 links of 2 Gbps or faster. Auto picks HEVC on other links and when foveation is off. Direct GPU skips video encoding and decoding to reduce latency.",
         kind: Kind::Choice {
             options: |_, _| {
                 StreamCodec::ALL

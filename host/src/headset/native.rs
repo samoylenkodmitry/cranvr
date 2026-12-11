@@ -762,7 +762,12 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
     let mut wishes = config.wishes.clone();
     let allow_eac = match config.codec {
         StreamCodec::Hevc => false,
-        StreamCodec::Auto => pending.caps.cable && pending.caps.link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS),
+        StreamCodec::Auto => {
+            pending.caps.cable
+                && pending.caps.link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS)
+                && wishes.foveation.is_some()
+                && pending.caps.foveation
+        }
         StreamCodec::Eac => pending.caps.cable,
     };
     wishes.codecs = if allow_eac { vec![Codec::Eac, Codec::Hevc] } else { vec![Codec::Hevc] };
