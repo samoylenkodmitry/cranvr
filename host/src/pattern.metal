@@ -244,22 +244,25 @@ static float3 compose_tap(float2 pe, uint eye, constant ComposeParams &p, textur
     return any(src < 0.0) || any(src > 1.0) ? float3(0.0) : rgb;
 }
 
-// Cubic approximation of IEC 61966-2-1 sRGB-to-linear. Weights sum to 1.0 in fp16.
+// Exact piecewise IEC 61966-2-1 sRGB transfer functions. Clamping the pow bases avoids NaN in the
+// unselected lane under fast-math, and keeping the linear toe exact removes dark-level steps across
+// the single-tap to multi-tap foveation boundary.
 static inline half3 srgb_to_linear_h(half3 c) {
-    return c * fma(c, fma(c, 0.305176h, 0.682129h), 0.012695h);
+    half3 x = saturate(c);
+    half3 hi = pow(max((x + 0.055h) * (1.0h / 1.055h), half3(1e-4h)), half3(2.4h));
+    return select(hi, x * (1.0h / 12.92h), x <= 0.04045h);
 }
 
 static inline float3 srgb_to_linear_f(float3 c) {
-    return c * fma(c, fma(c, 0.305306, 0.682171), 0.012523);
+    float3 x = saturate(c);
+    float3 hi = pow(max((x + 0.055) / 1.055, float3(1e-7)), float3(2.4));
+    return select(hi, x * (1.0 / 12.92), x <= 0.04045);
 }
 
-// Fast root polynomial inverse of sRGB transfer. Error stays under 0.0008 across [0, 1].
 static inline float3 linear_to_srgb_f(float3 l) {
     float3 x = saturate(l);
-    float3 s1 = sqrt(x);
-    float3 s2 = sqrt(s1);
-    float3 s3 = sqrt(s2);
-    return saturate(fma(0.662002687, s1, fma(0.684122060, s2, fma(-0.323583601, s3, -0.022541147 * x))));
+    float3 hi = fma(1.055, pow(max(x, float3(1e-7)), float3(1.0 / 2.4)), -0.055);
+    return select(hi, x * 12.92, x <= 0.0031308);
 }
 
 static inline half2 bt709_chroma_h(half3 rgb, half y) {

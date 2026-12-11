@@ -565,3 +565,65 @@ fn compose_and_pattern_flip_y_mirror_nv12_rows() {
     renderer.render(&b, &Params { flip_y: 1, ..pat_base }).expect("pattern flip");
     assert_nv12_vertical_mirror(&a, &b, eye_w * 2, eye_h);
 }
+
+#[test]
+fn foveated_compose_keeps_uniform_dark_field_seamless() {
+    use cranvr_common::foveation::{Foveation, FoveationLevel};
+    let (src_w, src_h) = (256usize, 256usize);
+    let fill = |r: u8, g: u8, b: u8| {
+        let mut buf = PixelBuffer::new_bgra(src_w, src_h).expect("src buffer");
+        buf.with_bgra_mut(|data, stride| {
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    data[y * stride + x * 4..y * stride + x * 4 + 4].copy_from_slice(&[b, g, r, 255]);
+                }
+            }
+        });
+        buf
+    };
+    let eye = [1680u32, 1760];
+    let fov_l = [-54f32.to_radians().tan(), 40f32.to_radians().tan(), 44f32.to_radians().tan(), -55f32.to_radians().tan()];
+    let fov_r = [-fov_l[1], -fov_l[0], fov_l[2], fov_l[3]];
+    let config = FoveationLevel::High.config().unwrap().centered(fov_l);
+    let foveation = Foveation::new(eye, &config);
+    let [enc_w, enc_h] = foveation.optimized;
+    let left = fill(4, 13, 21);
+    let right = fill(4, 13, 21);
+    let encoder = test_encoder(enc_w * 2, enc_h, true);
+    let mut renderer = Renderer::new().expect("renderer");
+    let mut params = ComposeParams {
+        fov: [fov_l, fov_r],
+        src_fov: [fov_l, fov_r],
+        src_rect: [[0.0, 0.0, 1.0, 1.0]; 2],
+        eye_w: enc_w,
+        eye_h: enc_h,
+        full_range: 1,
+        ..Default::default()
+    };
+    params.set_foveation(Some(&foveation));
+    let out = encoder.pixel_buffer().expect("nv12 buffer");
+    renderer.compose(&out, &left, &right, &params).expect("foveated compose");
+    out.with_planes(|y_plane, y_stride, uv_plane, uv_stride| {
+        let (cx, cy) = (enc_w as usize / 2, enc_h as usize / 2);
+        let ref_y = y_plane[cy * y_stride + cx];
+        let ref_u = uv_plane[(cy / 2) * uv_stride + (cx / 2) * 2];
+        let ref_v = uv_plane[(cy / 2) * uv_stride + (cx / 2) * 2 + 1];
+        // Sample safely inside the active (unpadded) encoded eye rect so center (1-tap) and
+        // compressed edge (multi-tap linear average) regions are both checked.
+        let active_w = (foveation.eye_size_ratio[0] * enc_w as f32).floor() as usize - 4;
+        let active_h = (foveation.eye_size_ratio[1] * enc_h as f32).floor() as usize - 4;
+        for y in 4..active_h {
+            for x in 4..active_w {
+                let got_y = y_plane[y * y_stride + x];
+                assert_eq!(got_y, ref_y, "dark luma step at ({x},{y}): {got_y} vs center {ref_y}");
+            }
+        }
+        for y in 2..(active_h / 2) {
+            for x in 2..(active_w / 2) {
+                let got_u = uv_plane[y * uv_stride + x * 2];
+                let got_v = uv_plane[y * uv_stride + x * 2 + 1];
+                assert!(got_u.abs_diff(ref_u) <= 1 && got_v.abs_diff(ref_v) <= 1, "dark chroma step at ({x},{y}): ({got_u},{got_v}) vs ({ref_u},{ref_v})");
+            }
+        }
+    });
+}

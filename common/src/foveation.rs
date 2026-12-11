@@ -22,16 +22,14 @@ impl Default for FoveationConfig {
 }
 
 impl FoveationConfig {
-    /// The same layout with its full-density region centered on the direction straight ahead of
-    /// the eye. `tangents` are the left eye's view: the tangents of its left, right, up and down
-    /// angles, left and down negative. The right eye is the left one's mirror, as the layout
-    /// stores it. A Quest 3's eye sees 54 degrees out and 40 degrees in, 44 degrees up and 55
-    /// down, so straight ahead lies at 62 percent of the width from the outer edge and at 40
-    /// percent of the height from the top. ALVR's shift puts the region's middle at 53 percent of
-    /// the height, which leaves straight ahead near the top of a small region.
+    /// Centers the full-density region horizontally on straight ahead (0 degrees yaw) for stereo
+    /// overlap and vertically on the angular midpoint of the headset's field of view so upper and
+    /// lower compressed margins stay balanced. `tangents` are the left eye's view tangents
+    /// `[left, right, up, down]` with left and down negative.
     pub fn centered(self, tangents: [f32; 4]) -> Self {
         let [left, right, up, down] = tangents;
-        let ahead = [-left / (right - left), up / (up - down)];
+        let mid_y = (0.5 * (up.atan() + down.atan())).tan();
+        let ahead = [-left / (right - left), (up - mid_y) / (up - down)];
         let mut out = self;
         for i in 0..2 {
             // The region's middle lies at 0.5 + c0 * shift, where c0 is half the room that the
@@ -265,15 +263,18 @@ mod tests {
     /// A Quest 3's left eye: the tangents of 54 degrees out, 40 in, 44 up and 55 down
     const QUEST_3: [f32; 4] = [-1.3764, 0.8391, 0.9657, -1.4281];
 
-    /// Each level, centered on a Quest 3's view, keeps the full density within 15 degrees of
-    /// straight ahead on both axes. ALVR's shift left straight ahead near the top of the region.
+    /// Each level, centered on a Quest 3's view, keeps straight ahead sharp, keeps full density
+    /// within 15 degrees of the vertical FOV midpoint on both axes, and balances top and bottom
+    /// blurred angular margins.
     #[test]
     fn a_centered_level_keeps_full_density_around_straight_ahead() {
         let eye = [1680u32, 1760];
         let [left, right, up, down] = QUEST_3;
-        // A tangent of the view to its place: x from the outer edge, y from the top
+        let mid_angle = 0.5 * (up.atan() + down.atan());
         let at = |tx: f32, ty: f32| [(tx - left) / (right - left), (up - ty) / (up - down)];
-        let reach = 15f32.to_radians().tan();
+        let reach_x = 15f32.to_radians().tan();
+        let reach_up = (mid_angle + 15f32.to_radians()).tan();
+        let reach_down = (mid_angle - 15f32.to_radians()).tan();
         for level in FoveationLevel::ALL {
             let Some(config) = level.config() else { continue };
             let f = Foveation::new(eye, &config.centered(QUEST_3));
@@ -282,11 +283,25 @@ mod tests {
                 let b = f.view_to_encoded([view[0] + 0.001, view[1] + 0.001]);
                 [(b[0] - a[0]) / 0.001 * f.optimized[0] as f32 / eye[0] as f32, (b[1] - a[1]) / 0.001 * f.optimized[1] as f32 / eye[1] as f32]
             };
-            for (tx, ty) in [(0.0, 0.0), (-reach, -reach), (reach, reach), (-reach, reach), (reach, -reach)] {
+            for (tx, ty) in [
+                (0.0, 0.0),
+                (0.0, mid_angle.tan()),
+                (-reach_x, reach_down),
+                (reach_x, reach_up),
+                (-reach_x, reach_up),
+                (reach_x, reach_down),
+            ] {
                 let d = density(at(tx, ty));
                 assert!((d[0] - 1.0).abs() < 0.05 && (d[1] - 1.0).abs() < 0.05, "{level:?} at {tx}, {ty}: {d:?}");
             }
-            assert!(f.center_shift[1] < 0.0, "{level:?}: the region moves up, toward straight ahead");
+            let c0_y = (1.0 - f.center_size[1]) * 0.5;
+            let v_top = c0_y * (f.center_shift[1] + 1.0);
+            let v_bot = c0_y * (f.center_shift[1] - 1.0) + 1.0;
+            let top_blur = (up.atan() - (up - v_top * (up - down)).atan()).to_degrees();
+            let bot_blur = ((up - v_bot * (up - down)).atan() - down.atan()).to_degrees();
+            assert!((top_blur - bot_blur).abs() < 4.0, "{level:?}: top_blur={top_blur:.1} bot_blur={bot_blur:.1}");
+            assert!(f.center_shift[0] > 0.0, "{level:?}: horizontal stays centered straight ahead");
+            assert!(f.center_shift[1] < 0.0, "{level:?}: vertical moves above UV midpoint toward angular center");
             // The client's unwarp undoes the host's warp across the whole view, both edges included
             for i in 0..=20 {
                 for j in 0..=20 {
@@ -298,9 +313,9 @@ mod tests {
         }
         // ALVR's own shift: High's region ends right above straight ahead
         let alvr = Foveation::new(eye, &FoveationLevel::High.config().unwrap());
-        let a = alvr.view_to_encoded(at(0.0, reach));
+        let a = alvr.view_to_encoded(at(0.0, reach_x));
         let b = alvr.view_to_encoded({
-            let v = at(0.0, reach);
+            let v = at(0.0, reach_x);
             [v[0], v[1] + 0.001]
         });
         assert!((b[1] - a[1]) / 0.001 * alvr.optimized[1] as f32 / (eye[1] as f32) < 0.9, "the old shift is squeezed 15 degrees up");
