@@ -512,6 +512,14 @@ pub struct Headset {
     pub foveation: Option<FoveationLevel>,
     /// Which way the stream travels, once the host says
     pub path: Option<StreamPath>,
+    /// Reported wired USB downstream link speed in kbps, when known.
+    pub link_kbps: Option<u32>,
+    /// True when the headset advertises 11-bit direct GPU EAC decoding.
+    pub supports_eac: bool,
+    /// True when the headset can unwarp foveated frames.
+    pub supports_foveation: bool,
+    /// Refresh rates the headset display supports, in Hz.
+    pub refresh_rates: Vec<u32>,
 }
 
 /// The way that the stream of a connected headset travels.
@@ -548,6 +556,14 @@ pub struct Stats {
     pub sent_mbps: f64,
     /// From the pose to the display, as the headset reports it
     pub latency_ms: Option<f64>,
+    /// Measured link round-trip time in ms, when reported.
+    pub rtt_ms: Option<f64>,
+    /// Measured frame network delivery time in ms, when reported.
+    pub network_ms: Option<f64>,
+    /// Measured headset decode time in ms, when reported.
+    pub decode_ms: Option<f64>,
+    /// Measured packet loss percentage, when reported.
+    pub loss_pct: Option<f64>,
 }
 
 /// What the host's `native` status line says (see host/src/status.rs).
@@ -693,6 +709,8 @@ pub struct Model {
     pub update: crate::update::Status,
     /// Active per-game refresh rate applied when starting a game from Play; cleared after exit.
     pub game_refresh_override: Option<GameRefreshOverride>,
+    /// Hardware and link benchmark state for the Stream page recommendation controls.
+    pub recommend: crate::recommend::State,
 }
 
 impl Model {
@@ -771,6 +789,15 @@ impl Model {
                     codec: v["codec"].as_str().and_then(cranvr_common::codec::StreamCodec::parse),
                     foveation: v["foveation"].as_str().and_then(FoveationLevel::parse).filter(|level| *level != FoveationLevel::Off),
                     path: v["cable"].as_bool().map(StreamPath::of),
+                    link_kbps: v["link_kbps"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                    supports_eac: v["supports_eac"].as_bool().unwrap_or(false),
+                    supports_foveation: v["supports_foveation"].as_bool().unwrap_or(true),
+                    refresh_rates: v["refresh_rates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r.as_f64().map(|hz| hz.round() as u32))
+                        .collect(),
                 });
                 self.headset_screen_capture = connected && v["screen_capture"].as_bool().unwrap_or(false);
                 self.headset_media_sync = connected && v["media_sync"].as_bool().unwrap_or(false);
@@ -892,6 +919,10 @@ impl Model {
                     mbps_set: v["mbps_set"].as_u64().unwrap_or(0),
                     sent_mbps: v["sent_mbps"].as_f64().unwrap_or(0.0),
                     latency_ms: v["latency"]["total_ms"].as_f64(),
+                    rtt_ms: v["latency"]["rtt_ms"].as_f64(),
+                    network_ms: v["latency"]["network_ms"].as_f64(),
+                    decode_ms: v["latency"]["decode_ms"].as_f64(),
+                    loss_pct: v["latency"]["loss_pct"].as_f64(),
                 });
             }
             _ => {}
@@ -1883,7 +1914,7 @@ mod tests {
         let args = host_options(&Settings::default());
         assert_eq!(
             args,
-            ["--status", "--fps", "120", "--mbps", "100", "--config-dir", "/cfg", "--foveation", "medium", "--codec", "auto", "--game-scale", "0.7", "--desktop", "--desktop-fps", "30"]
+            ["--status", "--fps", "120", "--mbps", "100", "--config-dir", "/cfg", "--foveation", "high", "--codec", "auto", "--game-scale", "0.7", "--desktop", "--desktop-fps", "30"]
         );
         let eac_args = host_options(&Settings { stream_codec: cranvr_common::codec::StreamCodec::Eac, ..Default::default() });
         assert!(eac_args.windows(2).any(|w| w == ["--codec", "eac"]));
@@ -2050,15 +2081,20 @@ mod tests {
     #[test]
     fn the_hosts_headset_and_stats_lines_fill_the_model() {
         let mut model = Model::default();
-        model.apply_status(&serde_json::json!({"type": "headset", "connected": true, "eye": [2064, 2208], "fps": 120.0, "foveated": true, "foveation": "high"}));
+        model.apply_status(&serde_json::json!({
+            "type": "headset", "connected": true, "eye": [2064, 2208], "fps": 120.0, "foveated": true, "foveation": "high",
+            "link_kbps": 5_000_000, "supports_eac": true, "supports_foveation": true, "refresh_rates": [72.0, 90.0, 120.0]
+        }));
         model.apply_status(&serde_json::json!({
             "type": "stats", "fps": 119.6, "game_frames": 0, "render_ms": 3.1, "encode_ms": 4.2, "mbps": 40, "mbps_set": 100,
-            "sent_mbps": 28.2, "latency": {"frames": 590, "total_ms": 21.5, "rtt_ms": 2.0, "decode_ms": 3.0}
+            "sent_mbps": 28.2, "latency": {"frames": 590, "total_ms": 21.5, "rtt_ms": 2.0, "network_ms": 1.4, "decode_ms": 3.0, "loss_pct": 0.25}
         }));
         let headset = model.headset.clone().unwrap();
         assert_eq!((headset.eye, headset.fps, headset.foveation), ((2064, 2208), 120.0, Some(FoveationLevel::High)));
+        assert_eq!((headset.link_kbps, headset.supports_eac, headset.supports_foveation, headset.refresh_rates.as_slice()), (Some(5_000_000), true, true, &[72, 90, 120][..]));
         let stats = model.stats.clone().unwrap();
         assert_eq!((stats.fps, stats.mbps, stats.mbps_set, stats.sent_mbps, stats.latency_ms), (119.6, 40, 100, 28.2, Some(21.5)));
+        assert_eq!((stats.rtt_ms, stats.network_ms, stats.decode_ms, stats.loss_pct), (Some(2.0), Some(1.4), Some(3.0), Some(0.25)));
         model.apply_status(&serde_json::json!({"type": "headset", "connected": false}));
         assert!(model.headset.is_none() && model.stats.is_none());
     }
@@ -2088,9 +2124,9 @@ mod tests {
     fn the_foveation_level_reads_back_and_an_old_yes_or_no_gives_the_standard_level() {
         let old = Settings::read(r#"{"fps": 90, "foveation": true}"#);
         assert!(old.unreadable.is_empty() && old.problem(Path::new("app.json")).is_none());
-        assert_eq!(old.settings.foveation_level, FoveationLevel::Medium);
+        assert_eq!(old.settings.foveation_level, FoveationLevel::High);
         let text = old.settings.file_text(Some(r#"{"fps": 90, "foveation": true}"#)).unwrap();
-        assert!(!text.contains("\"foveation\"") && text.contains("\"foveation_level\": \"Medium\""), "{text}");
+        assert!(!text.contains("\"foveation\"") && text.contains("\"foveation_level\": \"High\""), "{text}");
         for level in FoveationLevel::ALL {
             let text = serde_json::to_string(&Settings { foveation_level: level, ..Default::default() }).unwrap();
             assert_eq!(Settings::read(&text).settings.foveation_level, level);

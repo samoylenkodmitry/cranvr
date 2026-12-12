@@ -131,12 +131,12 @@ fn scale_value(scale: f32) -> String {
 fn foveation_hint(settings: &Settings) -> &'static str {
     match settings.foveation_level {
         FoveationLevel::Off => match settings.stream_codec {
-            StreamCodec::Hevc | StreamCodec::Auto => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Low or Medium foveation keeps full sharpness in the center.",
-            StreamCodec::Eac => "Every pixel keeps the same detail. Each eye drops to 1248 px wide at 120 Hz instead of the headset's recommended width (1680 px on Quest 3). Direct GPU textures exceed the USB 3 byte budget during motion with foveation off.",
+            StreamCodec::Hevc | StreamCodec::Auto => "Every pixel keeps the same detail at up to 1680 px wide per eye. Encoding and decoding add latency and load on the Mac.",
+            StreamCodec::Eac => "Every pixel keeps the same detail at up to 1680 px wide per eye. Direct GPU textures exceed the USB 3 byte budget with foveation off.",
         },
         FoveationLevel::Low => "The center is sharp and the edges lose a little detail. Each frame takes about 2 ms longer to encode and decode than at Medium.",
-        FoveationLevel::Medium => "The center is sharp and the edges lose detail. This is the standard level.",
-        FoveationLevel::High => "The center gets the most bits and the edges lose the most detail. The sharp region around straight ahead is smaller.",
+        FoveationLevel::Medium => "The center is sharp and the edges lose detail.",
+        FoveationLevel::High => "The center gets the most bits and the edges lose the most detail. This is the standard level.",
     }
 }
 
@@ -741,7 +741,7 @@ const GAME_SETTINGS: &[GameSetting] = &[
         id: "game.eye_one_pass",
         label: "Both eyes in one pass",
         kind: GameKind::Toggle {
-            get: |o| o.eye_one_pass,
+            get: |o| !o.eye_per_pass && o.eye_one_pass,
             set: |o, on| {
                 o.eye_one_pass = on;
                 o.eye_one_pass_declined = !on;
@@ -864,7 +864,7 @@ fn window_line(wine: &launch::WineOptions, options: &GameOptions, engine: Option
     }
 }
 
-const EYE_HINT: &str = "For a game whose picture stays black, in the right eye or in both eyes. \"Each eye in its own pass\": the runtime refuses two-eye images, so the game draws each eye apart. This costs frames. \"Both eyes in one pass\": the runtime tells the game that a vertex shader may choose the eye, as a game that draws both eyes in one pass needs, or that draws both eyes into a picture of its own, as a Unity game with the OpenVR provider does.";
+const EYE_HINT: &str = "\"Both eyes in one pass\" is on by default so games draw both eyes together at full speed. If an eye stays black, cranvr switches to \"Each eye in its own pass\", which draws each eye apart at a lower frame rate.";
 
 const LEGACY_OPENGL_HINT: &str = "For an older OpenGL game that draws a blank picture. Off by default: a game that asks for no OpenGL version gets OpenGL 4.1 core profile. Turn this on to keep OpenGL 2.1 for fixed-function calls (glBegin, the matrix stack, glLight). Direct3D and Vulkan games ignore it. It applies when the game starts.";
 
@@ -1195,8 +1195,57 @@ fn eac_active(settings: &Settings, model: &Model) -> bool {
     }
 }
 
+fn recommend_items(settings: &Settings, model: &Model) -> Vec<Item> {
+    match &model.recommend {
+        crate::recommend::State::Idle => vec![Item::Buttons(Buttons {
+            title: "Recommended settings".into(),
+            detail: "Measure this Mac and the active headset link to suggest stream settings.".into(),
+            buttons: vec![Button::run("Test for recommended settings", "stream.recommend.test").styled(Style::Primary)],
+            hint: "Runs a 2-second GPU and encoder check and inspects the connected USB or Wi-Fi link.".into(),
+        })],
+        crate::recommend::State::Running => vec![Item::Buttons(Buttons {
+            title: "Recommended settings".into(),
+            detail: "Measuring this Mac and the active link. This takes about 2 seconds.".into(),
+            buttons: vec![Button::run("Test for recommended settings", "stream.recommend.test").styled(Style::Primary).running("Testing...", true)],
+            hint: String::new(),
+        })],
+        crate::recommend::State::Ready(rec) => {
+            let active = rec.settings.matches(settings);
+            let mut items = Vec::new();
+            let buttons = if active {
+                vec![Button::run("Test again", "stream.recommend.test")]
+            } else {
+                vec![
+                    Button::run("Apply recommended settings", "stream.recommend.apply").styled(Style::Primary),
+                    Button::run("Test again", "stream.recommend.test"),
+                ]
+            };
+            items.push(Item::Buttons(Buttons {
+                title: "Recommended settings".into(),
+                detail: rec.summary.clone(),
+                buttons,
+                hint: rec.measurements.clone(),
+            }));
+            if active {
+                items.push(Item::Text { text: "Recommended settings are active.".into(), tone: Tone::Good });
+            }
+            items
+        }
+        crate::recommend::State::Failed(err) => vec![
+            Item::Text { text: format!("Settings test failed: {err}"), tone: Tone::Warn },
+            Item::Buttons(Buttons {
+                title: "Recommended settings".into(),
+                detail: String::new(),
+                buttons: vec![Button::run("Try again", "stream.recommend.test").styled(Style::Primary)],
+                hint: String::new(),
+            }),
+        ],
+    }
+}
+
 fn stream_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Stream".into() }];
+    items.extend(recommend_items(settings, model));
     let using_eac = eac_active(settings, model);
     for setting in STREAM_SETTINGS {
         // Direct GPU EAC ignores HEVC bitrate caps and 10-bit toggles.
@@ -1631,6 +1680,8 @@ pub enum Effect {
     ForgetPairing(String),
     /// Tells the host whether the Mac window shows the Headset card and wants the headset's counters
     SetHeadsetCounters(bool),
+    /// Runs the hardware and link benchmark to recommend stream settings
+    TestRecommendedSettings,
 }
 
 /// What a request did.
@@ -1840,6 +1891,22 @@ fn run(settings: &mut Settings, model: &Model, id: &str, subject: Option<&str>) 
         "settings.reset" => Outcome { effects: vec![Effect::ResetBrokenSettings], ..Default::default() },
         "usb.download" => Outcome { effects: vec![Effect::DownloadUsb], ..Default::default() },
         "host.restart" => Outcome { effects: vec![Effect::RestartHost], ..Default::default() },
+        "stream.recommend.test" => {
+            if matches!(model.recommend, crate::recommend::State::Running) {
+                return Outcome::default();
+            }
+            if model.game.is_some() || model.game_program.is_some() {
+                return Outcome::refused("Stop the running game before testing for recommended settings.".into());
+            }
+            Outcome { effects: vec![Effect::TestRecommendedSettings], ..Default::default() }
+        }
+        "stream.recommend.apply" => match &model.recommend {
+            crate::recommend::State::Ready(rec) => {
+                let changed = rec.settings.apply_to(settings);
+                Outcome { changed, restart: changed, ..Default::default() }
+            }
+            _ => Outcome::refused("Run the recommended settings test first.".into()),
+        },
         "log.watch" => Outcome { effects: vec![Effect::WatchLog], ..Default::default() },
         "recording.toggle" => Outcome { effects: vec![Effect::ToggleRecording], ..Default::default() },
         "recording.crop" => match parse_crop_subject(subject) {

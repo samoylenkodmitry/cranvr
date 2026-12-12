@@ -410,7 +410,7 @@ fn a_foveated_stream_takes_the_clients_eye_size_when_the_host_has_no_width() {
     let stream = negotiate(&w, &c).unwrap();
     assert_eq!(stream.eye_size, [1680, 1760]);
     assert!(stream.foveation.is_some());
-    // A client that takes no foveation gets the host's own smaller width
+    // A client that takes no foveation gets the host's own unfoveated width
     c.foveation = false;
     let stream = negotiate(&w, &c).unwrap();
     assert_eq!((stream.eye_size[0], stream.foveation.is_none()), (1248, true));

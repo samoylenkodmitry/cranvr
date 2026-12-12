@@ -54,9 +54,9 @@ pub enum FoveationLevel {
     /// About 54 percent of the pixels of an eye
     Low,
     /// ALVR's default: about 31 percent of the pixels
-    #[default]
     Medium,
-    /// About 20 percent of the pixels
+    /// About 20 percent of the pixels (default: keeps full center density with lowest latency)
+    #[default]
     High,
 }
 

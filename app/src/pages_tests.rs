@@ -51,7 +51,7 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     let games = [lab()];
     let model = model_with(games.to_vec());
     let stream = page(&pages(&settings, &model), STREAM).clone();
-    for (id, value) in [("fps", "120"), ("mbps", "100"), ("ten_bit", "off"), ("stream_codec", "auto"), ("foveation_level", "medium"), ("game_scale", "70"), ("auto_game_scale", "on"), ("game_msaa_limit", "2"), ("hand_controllers", "on"), ("autostart", "on")] {
+    for (id, value) in [("fps", "120"), ("mbps", "100"), ("ten_bit", "off"), ("stream_codec", "auto"), ("foveation_level", "high"), ("game_scale", "70"), ("auto_game_scale", "on"), ("game_msaa_limit", "2"), ("hand_controllers", "on"), ("autostart", "on")] {
         assert_eq!(stream.find(id, None).and_then(Item::value), Some(value), "{id}");
     }
     // A change that the host reads at its start restarts it
@@ -59,9 +59,9 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     assert_eq!((out.changed, out.restart, settings.ten_bit), (true, true, true));
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("stream_codec", "eac"));
     assert_eq!((out.changed, out.restart, settings.stream_codec), (true, true, cranvr_common::codec::StreamCodec::Eac));
-    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("foveation_level", "high"));
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("foveation_level", "medium"));
     assert_eq!((out.changed, out.restart), (true, true));
-    assert_eq!(settings.foveation_level, FoveationLevel::High);
+    assert_eq!(settings.foveation_level, FoveationLevel::Medium);
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_scale", "85"));
     assert!(out.restart && (settings.game_scale - 0.85).abs() < 1e-6);
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("auto_game_scale", "off"));
@@ -103,11 +103,12 @@ fn a_game_s_page_shows_and_sets_its_vr_system_and_its_eyes_and_cranvrs_reason() 
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.openvr", "default").of(program.clone()));
     assert!(out.changed && !out.restart);
     assert!(!settings.launch.contains_key(&program), "{:?}", settings.launch);
-    // The two eye options ask for opposite things
+    // The two eye options ask for opposite things; one-pass is the default so turning it back on restores default
     apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.eye_per_pass", "on").of(program.clone()));
-    apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.eye_one_pass", "on").of(program.clone()));
     let options = &settings.launch[&program];
-    assert!(options.eye_one_pass && !options.eye_per_pass && !options.eye_one_pass_declined);
+    assert!(options.eye_per_pass && !options.eye_one_pass && !options.eye_per_pass_declined);
+    apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.eye_one_pass", "on").of(program.clone()));
+    assert!(!settings.launch.contains_key(&program), "{:?}", settings.launch);
     // Legacy OpenGL (2.1) starts off, adds CRANVR_GL_LEGACY=1 when on, and leaves no entry when turned back off
     let plain = steam::program(&added()).unwrap();
     assert_eq!(page(&super::pages(&settings, &model_with(games.to_vec())), &game_page(&plain)).find("game.legacy_opengl", Some(&plain)).and_then(Item::value), Some("off"));
@@ -290,7 +291,7 @@ fn a_game_s_graphics_choice_adds_its_engine_s_argument_and_says_where_it_comes_f
     assert_eq!(settings.launch[&program].graphics, Some(Graphics::Vulkan));
     let lines = texts(&settings, &program);
     assert!(lines.iter().any(|text| text.starts_with("The game gets -force-vulkan, the argument of Unity games")), "{lines:?}");
-    assert!(lines.iter().any(|text| text == "The game starts with: DXMT_SKIP_PRESENT=1 -force-vulkan"), "{lines:?}");
+    assert!(lines.iter().any(|text| text == "The game starts with: DXMT_SKIP_PRESENT=1 DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER=1 -force-vulkan"), "{lines:?}");
     // Without an engine the line asks for the argument, and a typed one wins
     apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.graphics", "vulkan").of(plain.clone()));
     assert!(texts(&settings, &plain).iter().any(|text| text.starts_with("cranvr does not know the argument for Vulkan")));
@@ -320,7 +321,7 @@ fn a_unity_game_gets_a_small_window_with_its_reason_until_the_mac_window_shows_t
     assert_eq!(choice.options[0].label, "As in Settings (Small)");
     let lines = texts(&settings, &program);
     assert!(lines.iter().any(|text| text.starts_with(&format!("The game gets {small}, the small window of Unity games"))), "{lines:?}");
-    assert!(lines.iter().any(|text| text == &format!("The game starts with: DXMT_SKIP_PRESENT=1 {small}")), "{lines:?}");
+    assert!(lines.iter().any(|text| text == &format!("The game starts with: DXMT_SKIP_PRESENT=1 DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER=1 {small}")), "{lines:?}");
     assert!(settings.launch.is_empty(), "the default leaves no entry");
     // A game of no known engine says that it keeps its own window
     assert!(texts(&settings, &plain).iter().any(|text| text.starts_with("cranvr knows no arguments of a small window for this game")));
@@ -328,14 +329,14 @@ fn a_unity_game_gets_a_small_window_with_its_reason_until_the_mac_window_shows_t
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.window", "own").of(program.clone()));
     assert!(out.changed && !out.restart);
     assert_eq!(settings.launch[&program].window, Some(launch::Window::Own));
-    assert!(texts(&settings, &program).iter().any(|text| text == "The game starts with: DXMT_SKIP_PRESENT=1"));
+    assert!(texts(&settings, &program).iter().any(|text| text == "The game starts with: DXMT_SKIP_PRESENT=1 DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER=1"));
     apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.window", "default").of(program.clone()));
     assert!(settings.launch.is_empty());
     // The picture on the Mac: the game keeps its own window, and the line says why
     settings.wine.mac_window = true;
     let lines = texts(&settings, &program);
     assert!(lines.iter().any(|text| text.starts_with("The game's window on the Mac shows its picture")), "{lines:?}");
-    assert!(lines.iter().any(|text| text == "The game starts with nothing added."), "{lines:?}");
+    assert!(lines.iter().any(|text| text == "The game starts with: DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER=1"), "{lines:?}");
     // A word that is no window changes nothing
     assert!(apply(&mut settings, &model_with(games.to_vec()), &Request::set("game.window", "huge").of(program.clone())).refused.is_some());
 }
@@ -1035,4 +1036,48 @@ fn desktop_page_hides_desktop_fps_and_skips_restart_while_desktop_is_off() {
     assert!(desktop.find("desktop_fps", None).is_none());
     let out = apply(&mut settings, &model, &Request::set("desktop_fps", "60"));
     assert_eq!((out.changed, out.restart), (true, false));
+}
+
+#[test]
+fn stream_page_tests_and_applies_recommended_settings() {
+    let mut settings = Settings::default();
+    let mut model = Model::default();
+    let stream = page(&pages(&settings, &model), STREAM).clone();
+    assert!(stream.find("stream.recommend.test", None).is_some());
+    assert!(stream.find("stream.recommend.apply", None).is_none());
+
+    // Pressing test starts the background benchmark
+    let out = apply(&mut settings, &model, &Request::run("stream.recommend.test"));
+    assert_eq!(out.effects, vec![Effect::TestRecommendedSettings]);
+
+    // Running a game refuses the benchmark until the game stops
+    let busy_game = Model { game: Some("Game".into()), ..Default::default() };
+    assert!(apply(&mut settings, &busy_game, &Request::run("stream.recommend.test")).refused.is_some());
+
+    // Ready recommendation exposes Apply and applies all fields with one restart
+    let rec = crate::recommend::Recommendation {
+        settings: crate::recommend::RecommendedSettings {
+            fps: 90,
+            stream_codec: cranvr_common::codec::StreamCodec::Hevc,
+            foveation_level: FoveationLevel::High,
+            mbps: 200,
+            ten_bit: true,
+            game_scale: 0.85,
+        },
+        summary: "90 Hz · HEVC 200 Mbps 10-bit · High foveation · 85% game size".into(),
+        measurements: "Measured on test Mac.".into(),
+    };
+    model.recommend = crate::recommend::State::Ready(rec);
+    let ready_page = page(&pages(&settings, &model), STREAM).clone();
+    assert!(ready_page.find("stream.recommend.apply", None).is_some());
+
+    let out = apply(&mut settings, &model, &Request::run("stream.recommend.apply"));
+    assert_eq!((out.changed, out.restart), (true, true));
+    assert_eq!((settings.fps, settings.mbps, settings.ten_bit), (90, 200, true));
+    assert!((settings.game_scale - 0.85).abs() < 0.01);
+
+    // Once active, Apply hides and the page says Recommended settings are active
+    let active_page = page(&pages(&settings, &model), STREAM).clone();
+    assert!(active_page.find("stream.recommend.apply", None).is_none());
+    assert!(active_page.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "Recommended settings are active.")));
 }
