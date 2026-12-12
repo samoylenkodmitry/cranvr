@@ -86,6 +86,9 @@ pub enum Event {
     /// values for the buttons of a held hand already. This event is for the hand that a pinch
     /// makes a controller of: its pinch counts for the panel only.
     Held([bool; 2]),
+    /// Updates the game render scale (`0.3..=1.0`) and rewrites `runtime-control.txt` without
+    /// restarting the host.
+    GameScale(f32),
 }
 
 /// Where the events of a link come from. The host's event loop owns it.
@@ -358,6 +361,9 @@ pub trait Headset: Send + Sync {
 
     /// Stops an active direct Mac-side video recording.
     fn mac_record_stop(&self) {}
+
+    /// Updates the game render scale (`0.3..=1.0`) and rewrites `runtime-control.txt` live.
+    fn set_game_scale(&self, _scale: f32) {}
 
     /// What the game shows between its scenes (`game_screen.rs`), or `None` while it shows nothing.
     /// The link sends it to the headset now and at a new connection while a screen shows.

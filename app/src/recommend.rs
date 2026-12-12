@@ -1,5 +1,5 @@
-//! Measures this Mac's Metal composer, EAC encoder, and VideoToolbox HEVC encoder alongside the
-//! active headset link, then recommends stream settings that the user can apply with one press.
+//! Measures this Mac's Metal composer, EAC encoder and VideoToolbox HEVC encoder alongside the
+//! active headset link, then suggests two stream presets: Extra reaction and Extra clarity.
 
 use crate::backend::{Headset, Model, Settings, Stats, StreamPath};
 use cranvr_common::{codec::StreamCodec, foveation::FoveationLevel};
@@ -18,7 +18,7 @@ pub const MIN_USB3_KBPS: u32 = 2_000_000;
 /// Default benchmark eye dimensions when no headset is connected (Quest 3 recommended eye size).
 const DEFAULT_BENCH_EYE: (u32, u32) = (1680, 1760);
 
-/// Measured compose, encode, and sustained throughput metrics for one candidate stream profile.
+/// Measured compose, encode and sustained throughput metrics for one candidate stream profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProfileScore {
     pub id: String,
@@ -55,6 +55,8 @@ pub struct LinkSnapshot {
     pub supports_foveation: bool,
     pub refresh_rates: Vec<u32>,
     pub eye: Option<(u32, u32)>,
+    /// Active stream refresh rate while connected, used to account for concurrent host load.
+    pub stream_fps: Option<f64>,
     pub rtt_ms: Option<f64>,
     pub network_ms: Option<f64>,
     pub decode_ms: Option<f64>,
@@ -75,6 +77,7 @@ impl LinkSnapshot {
 
     fn from_parts(headset: &Headset, stats: Option<&Stats>) -> Self {
         let eye = (headset.eye.0 > 0 && headset.eye.1 > 0).then_some(headset.eye);
+        let stream_fps = (headset.fps > 0.0).then_some(headset.fps);
         Self {
             connected: true,
             path: headset.path,
@@ -83,6 +86,7 @@ impl LinkSnapshot {
             supports_foveation: headset.supports_foveation,
             refresh_rates: headset.refresh_rates.clone(),
             eye,
+            stream_fps,
             rtt_ms: stats.and_then(|s| s.rtt_ms),
             network_ms: stats.and_then(|s| s.network_ms),
             decode_ms: stats.and_then(|s| s.decode_ms),
@@ -104,9 +108,18 @@ impl LinkSnapshot {
     fn benchmark_eye(&self) -> (u32, u32) {
         self.eye.unwrap_or(DEFAULT_BENCH_EYE)
     }
+
+    /// Extra GPU/encoder rate already consumed by the live host stream while running in VR.
+    fn concurrent_fps(&self) -> f64 {
+        if self.connected {
+            self.stream_fps.unwrap_or(90.0) * 0.85
+        } else {
+            0.0
+        }
+    }
 }
 
-/// Stream settings suggested by the benchmark and link measurements.
+/// Stream settings suggested by one recommendation preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecommendedSettings {
     pub fps: u32,
@@ -115,6 +128,25 @@ pub struct RecommendedSettings {
     pub mbps: u32,
     pub ten_bit: bool,
     pub game_scale: f32,
+    pub game_msaa_limit: u32,
+}
+
+/// What changed when applying a [`RecommendedSettings`] preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub changed: bool,
+    /// True when fps, codec or foveation changed (always requires a host restart).
+    pub core_changed: bool,
+    /// True when HEVC-only settings (bitrate or 10-bit) changed.
+    pub hevc_changed: bool,
+    pub game_scale_changed: bool,
+}
+
+impl Applied {
+    /// Whether the running host must restart to apply this change.
+    pub fn needs_restart(self, eac_active: bool) -> bool {
+        self.core_changed || (!eac_active && self.hevc_changed)
+    }
 }
 
 impl RecommendedSettings {
@@ -126,31 +158,57 @@ impl RecommendedSettings {
             && settings.mbps == self.mbps
             && settings.ten_bit == self.ten_bit
             && (settings.game_scale - self.game_scale).abs() < 0.01
+            && settings.game_msaa_limit == self.game_msaa_limit
     }
 
-    /// Writes the recommended values into `settings` and returns true when anything changed.
-    pub fn apply_to(&self, settings: &mut Settings) -> bool {
+    /// Writes the recommended values into `settings` and reports which parts changed.
+    pub fn apply_to(&self, settings: &mut Settings) -> Applied {
         if self.matches(settings) {
-            return false;
+            return Applied::default();
         }
+        let core_changed = settings.fps != self.fps
+            || settings.stream_codec != self.stream_codec
+            || settings.foveation_level != self.foveation_level;
+        let hevc_changed = settings.mbps != self.mbps || settings.ten_bit != self.ten_bit;
+        let game_scale_changed = (settings.game_scale - self.game_scale).abs() >= 0.01;
         settings.fps = self.fps;
         settings.stream_codec = self.stream_codec;
         settings.foveation_level = self.foveation_level;
         settings.mbps = self.mbps;
         settings.ten_bit = self.ten_bit;
         settings.game_scale = self.game_scale;
-        true
+        settings.game_msaa_limit = self.game_msaa_limit;
+        Applied { changed: true, core_changed, hevc_changed, game_scale_changed }
     }
+}
+
+/// One selectable recommendation preset (`Extra reaction` or `Extra clarity`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub settings: RecommendedSettings,
+    pub summary: String,
 }
 
 /// Complete recommendation displayed on the Stream page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recommendation {
-    pub settings: RecommendedSettings,
-    /// Short one-line summary of the suggested settings.
-    pub summary: String,
-    /// Measured processor, encoder, and link numbers behind the recommendation.
+    pub reaction: Preset,
+    pub clarity: Preset,
+    /// Measured processor, encoder and link numbers behind both presets.
     pub measurements: String,
+}
+
+impl Recommendation {
+    /// Looks up a preset by its action subject key (`"reaction"` or `"clarity"`).
+    pub fn preset(&self, key: &str) -> Option<&Preset> {
+        match key {
+            "reaction" => Some(&self.reaction),
+            "clarity" => Some(&self.clarity),
+            _ => None,
+        }
+    }
 }
 
 /// Live state of the recommended-settings test for the window and VR console.
@@ -241,17 +299,36 @@ fn find_profile<'a>(report: &'a BenchmarkReport, id: &str) -> Option<&'a Profile
     report.profiles.iter().find(|p| p.id == id)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MacTier {
+    Entry,
+    Mid,
+    Fast,
+}
+
 /// Returns true when `profile` sustains `hz` with enough GPU and encoder headroom for a game.
-fn sustains(profile: &ProfileScore, hz: u32) -> bool {
+fn sustains(profile: &ProfileScore, hz: u32, concurrent_fps: f64) -> bool {
     let frame_ms = 1000.0 / f64::from(hz);
-    profile.max_fps >= f64::from(hz) * 1.45 && profile.encode_ms <= frame_ms * 0.60
+    (profile.max_fps + concurrent_fps) >= f64::from(hz) * 1.45 && profile.encode_ms <= frame_ms * 0.60
+}
+
+fn classify_mac(hevc: Option<&ProfileScore>, eac: Option<&ProfileScore>, concurrent_fps: f64) -> MacTier {
+    let hevc_fps = hevc.map_or(0.0, |p| p.max_fps + concurrent_fps);
+    let eac_fps = eac.map_or(0.0, |p| p.max_fps + concurrent_fps);
+    if hevc_fps >= 340.0 && eac_fps >= 240.0 {
+        MacTier::Fast
+    } else if hevc_fps >= 210.0 {
+        MacTier::Mid
+    } else {
+        MacTier::Entry
+    }
 }
 
 /// Supported Stream refresh choices ordered from fastest to slowest, filtered by headset rates.
 fn candidate_rates(link: &LinkSnapshot) -> Vec<u32> {
-    const STREAM_RATES: [u32; 3] = [120, 90, 72];
+    const STREAM_RATES: [u32; 4] = [120, 90, 80, 72];
     if !link.connected || link.refresh_rates.is_empty() {
-        return STREAM_RATES.to_vec();
+        return vec![120, 90, 72];
     }
     let filtered: Vec<u32> = STREAM_RATES
         .into_iter()
@@ -264,17 +341,27 @@ fn candidate_rates(link: &LinkSnapshot) -> Vec<u32> {
     }
 }
 
-/// Chooses the HEVC bitrate cap from the active link type and live link measurements.
-fn choose_mbps(link: &LinkSnapshot) -> u32 {
+fn wifi_congested(link: &LinkSnapshot) -> bool {
+    link.connected
+        && link.path == Some(StreamPath::WiFi)
+        && (link.loss_pct.is_some_and(|v| v >= 0.5)
+            || link.rtt_ms.is_some_and(|v| v >= 10.0)
+            || link.network_ms.is_some_and(|v| v >= 6.0))
+}
+
+/// Chooses the HEVC bitrate cap for either low-latency reaction or higher visual clarity.
+fn choose_mbps(link: &LinkSnapshot, clarity: bool) -> u32 {
     if !link.connected {
-        return 150;
+        return if clarity { 200 } else { 150 };
     }
     match link.path {
         Some(StreamPath::Usb) => {
             if link.link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS) {
-                250
+                if clarity { 300 } else { 200 }
             } else if link.network_ms.is_some_and(|ms| ms > 3.5) {
-                100
+                if clarity { 150 } else { 100 }
+            } else if clarity {
+                200
             } else {
                 150
             }
@@ -288,39 +375,50 @@ fn choose_mbps(link: &LinkSnapshot) -> u32 {
                 _ => false,
             };
             if loss >= 1.0 || rtt.is_some_and(|v| v >= 15.0) || net.is_some_and(|v| v >= 8.0) {
-                50
+                if clarity { 100 } else { 50 }
             } else if loss >= 0.2
                 || rtt.is_some_and(|v| v >= 8.0)
                 || net.is_some_and(|v| v >= 5.0)
                 || (throttled && link.mbps_active.is_some_and(|active| active <= 110))
             {
-                100
+                if clarity { 150 } else { 100 }
             } else if rtt.is_some_and(|v| v < 4.0) && net.is_some_and(|v| v < 3.0) && !throttled {
+                if clarity { 250 } else { 150 }
+            } else if clarity {
                 200
             } else {
                 150
             }
         }
-        None => 150,
+        None => if clarity { 200 } else { 150 },
     }
 }
 
-/// Chooses game render scale from measured GPU compose and encoder headroom.
-fn choose_game_scale(fps: u32, hevc_fast: Option<&ProfileScore>, eac_fast: Option<&ProfileScore>) -> f32 {
-    let hevc_fps = hevc_fast.map_or(0.0, |p| p.max_fps);
-    let eac_fps = eac_fast.map_or(0.0, |p| p.max_fps);
-    if hevc_fps >= 350.0 && eac_fps >= 250.0 {
-        if fps <= 90 { 1.0 } else { 0.85 }
-    } else if hevc_fps >= 220.0 {
-        0.7
-    } else if hevc_fps >= 140.0 {
-        0.6
+fn format_summary(settings: &RecommendedSettings, eac_active: bool) -> String {
+    let codec_desc = if eac_active {
+        "Direct GPU".to_string()
     } else {
-        0.5
-    }
+        format!("HEVC {} Mbps {}", settings.mbps, if settings.ten_bit { "10-bit" } else { "8-bit" })
+    };
+    let fov_label = match settings.foveation_level {
+        FoveationLevel::Off => "Foveation off",
+        FoveationLevel::Low => "Low foveation",
+        FoveationLevel::Medium => "Medium foveation",
+        FoveationLevel::High => "High foveation",
+    };
+    let msaa = if settings.game_msaa_limit == 0 {
+        "Game MSAA"
+    } else {
+        "2x MSAA"
+    };
+    format!(
+        "{} Hz · {codec_desc} · {fov_label} · {:.0}% size · {msaa}",
+        settings.fps,
+        settings.game_scale * 100.0
+    )
 }
 
-/// Chooses optimal stream settings from a hardware benchmark report and live link snapshot.
+/// Chooses Extra reaction and Extra clarity presets from a hardware benchmark and live link snapshot.
 pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
     let eac_high = find_profile(report, "eac_high");
     let hevc_high_8 = find_profile(report, "hevc_high_8");
@@ -328,6 +426,7 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
     let hevc_off_8 = find_profile(report, "hevc_off_8");
     let hevc_off_10 = find_profile(report, "hevc_off_10");
 
+    let concurrent = link.concurrent_fps();
     let foveation_level = if link.connected && !link.supports_foveation {
         FoveationLevel::Off
     } else {
@@ -337,74 +436,125 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
     let usb3_eac = link.is_usb3_eac();
     let rates = candidate_rates(link);
 
-    // Pick the fastest refresh rate the primary codec sustains with game headroom.
-    let primary_hevc = if foveation_level == FoveationLevel::Off { hevc_off_8 } else { hevc_high_8 };
-    let primary_profile = if usb3_eac {
-        eac_high.or(primary_hevc)
-    } else {
-        primary_hevc.or(eac_high)
-    };
-    let fps = rates
-        .iter()
-        .copied()
-        .find(|&hz| primary_profile.is_some_and(|p| sustains(p, hz)))
-        .unwrap_or_else(|| *rates.last().unwrap_or(&72));
-
-    let eac_fits = usb3_eac && eac_high.is_some_and(|p| sustains(p, fps));
-    let stream_codec = if usb3_eac && !eac_fits && primary_hevc.is_some_and(|p| sustains(p, fps)) {
-        StreamCodec::Hevc
-    } else {
-        StreamCodec::Auto
-    };
-
     let (hevc_8, hevc_10) = if foveation_level == FoveationLevel::Off {
         (hevc_off_8, hevc_off_10)
     } else {
         (hevc_high_8, hevc_high_10)
     };
-    let frame_ms = 1000.0 / f64::from(fps);
-    let ten_bit = match (hevc_8, hevc_10) {
-        (Some(p8), Some(p10)) => sustains(p10, fps) && (p10.encode_ms <= p8.encode_ms + 1.5 || p10.encode_ms <= frame_ms * 0.50),
-        (None, Some(p10)) => sustains(p10, fps),
+    let primary_profile = if usb3_eac {
+        eac_high.or(hevc_8)
+    } else {
+        hevc_8.or(eac_high)
+    };
+
+    // Extra reaction: fastest sustainable refresh rate with lowest latency.
+    let reaction_fps = rates
+        .iter()
+        .copied()
+        .find(|&hz| primary_profile.is_some_and(|p| sustains(p, hz, concurrent)))
+        .unwrap_or_else(|| *rates.last().unwrap_or(&72));
+    let reaction_eac_fits = usb3_eac && eac_high.is_some_and(|p| sustains(p, reaction_fps, concurrent));
+    let reaction_codec = if usb3_eac && !reaction_eac_fits && hevc_8.is_some_and(|p| sustains(p, reaction_fps, concurrent)) {
+        StreamCodec::Hevc
+    } else {
+        StreamCodec::Auto
+    };
+    let reaction_ten_bit = match (hevc_8, hevc_10) {
+        (Some(p8), Some(p10)) => sustains(p10, reaction_fps, concurrent) && p10.encode_ms <= p8.encode_ms + 0.8,
+        (None, Some(p10)) => sustains(p10, reaction_fps, concurrent),
         _ => false,
     };
-
-    let chosen_hevc = if ten_bit { hevc_10.or(hevc_8) } else { hevc_8.or(hevc_10) };
-    let mbps = choose_mbps(link);
-    let game_scale = choose_game_scale(fps, chosen_hevc, eac_high);
-
-    let settings = RecommendedSettings {
-        fps,
-        stream_codec,
-        foveation_level,
-        mbps,
-        ten_bit,
-        game_scale,
-    };
-
-    let codec_desc = if eac_fits {
-        "Auto (Direct GPU on USB 3)".to_string()
-    } else if stream_codec == StreamCodec::Hevc {
-        format!("HEVC {} Mbps {}", mbps, if ten_bit { "10-bit" } else { "8-bit" })
-    } else {
-        format!("Auto (HEVC {} Mbps {})", mbps, if ten_bit { "10-bit" } else { "8-bit" })
-    };
-    let fov_label = match foveation_level {
-        FoveationLevel::Off => "Foveation off",
-        FoveationLevel::Low => "Low foveation",
-        FoveationLevel::Medium => "Medium foveation",
-        FoveationLevel::High => "High foveation",
-    };
-    let summary = format!(
-        "{fps} Hz · {codec_desc} · {fov_label} · {:.0}% game size",
-        game_scale * 100.0
+    let tier = classify_mac(
+        if reaction_ten_bit { hevc_10.or(hevc_8) } else { hevc_8.or(hevc_10) },
+        eac_high,
+        concurrent,
     );
+    let reaction_scale = match tier {
+        MacTier::Fast => 0.85,
+        MacTier::Mid => 0.7,
+        MacTier::Entry => {
+            if hevc_8.is_some_and(|p| p.max_fps + concurrent >= 135.0) {
+                0.6
+            } else {
+                0.5
+            }
+        }
+    };
+    let reaction_settings = RecommendedSettings {
+        fps: reaction_fps,
+        stream_codec: reaction_codec,
+        foveation_level,
+        mbps: choose_mbps(link, false),
+        ten_bit: reaction_ten_bit,
+        game_scale: reaction_scale,
+        game_msaa_limit: 2,
+    };
+
+    // Extra clarity: native 100% render size with full-center High foveation and clean 10-bit / EAC detail.
+    // On fast Macs keep full refresh rate unless Wi-Fi is congested; on slower Macs step down one rate
+    // so GPU headroom goes into sharper pixels instead of reprojection.
+    let step_down_rate = |from: u32| -> u32 {
+        rates.iter().copied().find(|&hz| hz < from).unwrap_or(from)
+    };
+    let clarity_fps = match tier {
+        MacTier::Fast if !wifi_congested(link) => reaction_fps,
+        MacTier::Fast => step_down_rate(reaction_fps),
+        MacTier::Mid | MacTier::Entry => step_down_rate(reaction_fps),
+    };
+    let clarity_eac_fits = usb3_eac && eac_high.is_some_and(|p| sustains(p, clarity_fps, concurrent));
+    let clarity_codec = if usb3_eac && !clarity_eac_fits && hevc_8.is_some_and(|p| sustains(p, clarity_fps, concurrent)) {
+        StreamCodec::Hevc
+    } else {
+        StreamCodec::Auto
+    };
+    let clarity_frame_ms = 1000.0 / f64::from(clarity_fps);
+    let clarity_ten_bit = match (hevc_8, hevc_10) {
+        (Some(p8), Some(p10)) => {
+            sustains(p10, clarity_fps, concurrent)
+                && (p10.encode_ms <= p8.encode_ms + 1.5 || p10.encode_ms <= clarity_frame_ms * 0.55)
+        }
+        (None, Some(p10)) => sustains(p10, clarity_fps, concurrent),
+        _ => false,
+    };
+    let clarity_scale = match tier {
+        MacTier::Fast | MacTier::Mid => 1.0,
+        MacTier::Entry => {
+            if hevc_8.is_some_and(|p| p.max_fps + concurrent >= 135.0) {
+                0.85
+            } else {
+                0.7
+            }
+        }
+    };
+    let clarity_msaa = if tier == MacTier::Fast { 0 } else { 2 };
+    let clarity_settings = RecommendedSettings {
+        fps: clarity_fps,
+        stream_codec: clarity_codec,
+        foveation_level,
+        mbps: choose_mbps(link, true),
+        ten_bit: clarity_ten_bit,
+        game_scale: clarity_scale,
+        game_msaa_limit: clarity_msaa,
+    };
+
+    let reaction = Preset {
+        key: "reaction",
+        title: "Extra reaction",
+        summary: format_summary(&reaction_settings, reaction_eac_fits),
+        settings: reaction_settings,
+    };
+    let clarity = Preset {
+        key: "clarity",
+        title: "Extra clarity",
+        summary: format_summary(&clarity_settings, clarity_eac_fits),
+        settings: clarity_settings,
+    };
 
     let mut notes = Vec::new();
     let gpu_name = if report.gpu.is_empty() { "This Mac" } else { report.gpu.as_str() };
     let mut perf_parts = Vec::new();
     if let Some(p) = eac_high {
-        perf_parts.push(format!("Direct GPU {:.0} fps ({:.1} ms pack)", p.max_fps, p.encode_ms));
+        perf_parts.push(format!("Direct GPU {:.0} fps ({:.1} ms)", p.max_fps, p.encode_ms));
     }
     if let Some(p) = hevc_high_10.or(hevc_high_8) {
         let depth = if p.ten_bit { "10-bit" } else { "8-bit" };
@@ -414,9 +564,9 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
         notes.push(format!("{gpu_name}: {}.", perf_parts.join(" · ")));
     }
     if let Some(off) = hevc_off_10.or(hevc_off_8) {
-        if off.max_fps >= f64::from(fps) * 1.15 {
+        if off.max_fps + concurrent >= f64::from(clarity_fps) * 1.15 {
             notes.push(format!(
-                "Full {} px without foveation runs at {:.0} fps ({:.1} ms encode) if you prefer Foveation off.",
+                "Full {} px with foveation off runs at {:.0} fps ({:.1} ms encode).",
                 off.eye_width, off.max_fps, off.encode_ms
             ));
         }
@@ -424,8 +574,8 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
     notes.push(describe_link(link));
 
     Recommendation {
-        settings,
-        summary,
+        reaction,
+        clarity,
         measurements: notes.join(" "),
     }
 }
@@ -438,14 +588,14 @@ fn describe_link(link: &LinkSnapshot) -> String {
     match link.path {
         Some(StreamPath::Usb) => match link.link_kbps {
             Some(kbps) if kbps >= MIN_USB3_KBPS => {
-                parts.push(format!("USB 3 link at {:.1} Gbps", f64::from(kbps) / 1_000_000.0));
+                parts.push(format!("USB 3 at {:.1} Gbps", f64::from(kbps) / 1_000_000.0));
             }
             Some(kbps) => {
-                parts.push(format!("USB link at {:.0} Mbps (below 2 Gbps for Direct GPU)", f64::from(kbps) / 1_000.0));
+                parts.push(format!("USB at {:.0} Mbps (below 2 Gbps for Direct GPU)", f64::from(kbps) / 1_000.0));
             }
-            None => parts.push("USB link".into()),
+            None => parts.push("USB".into()),
         },
-        Some(StreamPath::WiFi) => parts.push("Wi-Fi link".into()),
+        Some(StreamPath::WiFi) => parts.push("Wi-Fi".into()),
         None => parts.push("Headset connected".into()),
     }
     if let Some(rtt) = link.rtt_ms {

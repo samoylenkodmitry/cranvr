@@ -63,7 +63,8 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     assert_eq!((out.changed, out.restart), (true, true));
     assert_eq!(settings.foveation_level, FoveationLevel::Medium);
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_scale", "85"));
-    assert!(out.restart && (settings.game_scale - 0.85).abs() < 1e-6);
+    assert!(!out.restart && (settings.game_scale - 0.85).abs() < 1e-6);
+    assert_eq!(out.effects, vec![Effect::TellGameScale(settings.game_scale), Effect::SyncGameSizes]);
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("auto_game_scale", "off"));
     assert_eq!((out.changed, out.restart, settings.auto_game_scale), (true, true, false));
     // The anti-aliasing limit counts at a game's start, so the stream goes on
@@ -160,6 +161,18 @@ fn per_game_render_size_shows_learned_badge_allows_reset_and_locks_manual_choice
     let game_locked = page(&built_locked, &game_page(&program));
     assert_eq!(game_locked.find("game.render_scale", Some(&program)).and_then(Item::value), Some("85"));
     assert!(game_locked.find("game.size.forget", Some(&program)).is_none());
+
+    // Switching to 100% while Stream is 70% shows the override clearly on Play and Options
+    let mut low_stream = Settings { game_scale: 0.7, ..Default::default() };
+    let out = apply(&mut low_stream, &model, &Request::set("game.render_scale", "100").of(program.clone()));
+    assert!(out.changed && !out.restart && out.effects == vec![Effect::SyncGameSizes]);
+    let built_override = pages(&low_stream, &model);
+    let Some(Item::Buttons(row_override)) = page(&built_override, PLAY).find("game.play", Some(&program)) else { panic!() };
+    assert_eq!(row_override.detail, "OpenComposite · 100%");
+    let game_override = page(&built_override, &game_page(&program));
+    assert!(game_override.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text.contains("Overrides Stream (70%)") && text.contains("100% of the headset eye"))));
+    let Some(Item::Choice(scale_choice)) = game_override.find("game.render_scale", Some(&program)) else { panic!() };
+    assert_eq!(scale_choice.options[0].label, "As in Stream (70%)");
 
     // Switching back to Auto clears the entry and triggers SyncGameSizes to unlock
     let out = apply(&mut settings, &model, &Request::set("game.render_scale", "auto").of(program.clone()));
@@ -1039,12 +1052,13 @@ fn desktop_page_hides_desktop_fps_and_skips_restart_while_desktop_is_off() {
 }
 
 #[test]
-fn stream_page_tests_and_applies_recommended_settings() {
+fn stream_page_tests_and_applies_extra_reaction_and_extra_clarity_presets() {
     let mut settings = Settings::default();
     let mut model = Model::default();
     let stream = page(&pages(&settings, &model), STREAM).clone();
     assert!(stream.find("stream.recommend.test", None).is_some());
-    assert!(stream.find("stream.recommend.apply", None).is_none());
+    assert!(stream.find("stream.recommend.apply", Some("reaction")).is_none());
+    assert!(stream.find("stream.recommend.apply", Some("clarity")).is_none());
 
     // Pressing test starts the background benchmark
     let out = apply(&mut settings, &model, &Request::run("stream.recommend.test"));
@@ -1054,30 +1068,61 @@ fn stream_page_tests_and_applies_recommended_settings() {
     let busy_game = Model { game: Some("Game".into()), ..Default::default() };
     assert!(apply(&mut settings, &busy_game, &Request::run("stream.recommend.test")).refused.is_some());
 
-    // Ready recommendation exposes Apply and applies all fields with one restart
+    // Ready recommendation exposes both Extra reaction and Extra clarity buttons and measurements
     let rec = crate::recommend::Recommendation {
-        settings: crate::recommend::RecommendedSettings {
-            fps: 90,
-            stream_codec: cranvr_common::codec::StreamCodec::Hevc,
-            foveation_level: FoveationLevel::High,
-            mbps: 200,
-            ten_bit: true,
-            game_scale: 0.85,
+        reaction: crate::recommend::Preset {
+            key: "reaction",
+            title: "Extra reaction",
+            settings: crate::recommend::RecommendedSettings {
+                fps: 120,
+                stream_codec: cranvr_common::codec::StreamCodec::Auto,
+                foveation_level: FoveationLevel::High,
+                mbps: 200,
+                ten_bit: true,
+                game_scale: 0.85,
+                game_msaa_limit: 2,
+            },
+            summary: "120 Hz · Direct GPU · High foveation · 85% size · 2x MSAA".into(),
         },
-        summary: "90 Hz · HEVC 200 Mbps 10-bit · High foveation · 85% game size".into(),
+        clarity: crate::recommend::Preset {
+            key: "clarity",
+            title: "Extra clarity",
+            settings: crate::recommend::RecommendedSettings {
+                fps: 120,
+                stream_codec: cranvr_common::codec::StreamCodec::Auto,
+                foveation_level: FoveationLevel::High,
+                mbps: 300,
+                ten_bit: true,
+                game_scale: 1.0,
+                game_msaa_limit: 0,
+            },
+            summary: "120 Hz · Direct GPU · High foveation · 100% size · Game MSAA".into(),
+        },
         measurements: "Measured on test Mac.".into(),
     };
     model.recommend = crate::recommend::State::Ready(rec);
     let ready_page = page(&pages(&settings, &model), STREAM).clone();
-    assert!(ready_page.find("stream.recommend.apply", None).is_some());
+    assert!(ready_page.find("stream.recommend.apply", Some("reaction")).is_some());
+    assert!(ready_page.find("stream.recommend.apply", Some("clarity")).is_some());
+    assert!(ready_page.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "Measured on test Mac.")));
 
-    let out = apply(&mut settings, &model, &Request::run("stream.recommend.apply"));
+    // Applying Extra clarity updates every setting including game_scale and MSAA
+    let out = apply(&mut settings, &model, &Request::run("stream.recommend.apply").of("clarity"));
     assert_eq!((out.changed, out.restart), (true, true));
-    assert_eq!((settings.fps, settings.mbps, settings.ten_bit), (90, 200, true));
-    assert!((settings.game_scale - 0.85).abs() < 0.01);
+    assert_eq!((settings.fps, settings.mbps, settings.ten_bit, settings.game_msaa_limit), (120, 300, true, 0));
+    assert!((settings.game_scale - 1.0).abs() < 0.01);
 
-    // Once active, Apply hides and the page says Recommended settings are active
+    // Once Extra clarity is active, its Apply hides while Extra reaction remains available
     let active_page = page(&pages(&settings, &model), STREAM).clone();
-    assert!(active_page.find("stream.recommend.apply", None).is_none());
-    assert!(active_page.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "Recommended settings are active.")));
+    assert!(active_page.find("stream.recommend.apply", Some("clarity")).is_none());
+    assert!(active_page.find("stream.recommend.apply", Some("reaction")).is_some());
+    assert!(active_page.items.iter().any(|item| matches!(item, Item::Text { text, .. } if text == "Extra clarity settings are active.")));
+
+    // Switching to Extra reaction while EAC is active updates game_scale live without restarting host
+    let mut eac_model = model.clone();
+    eac_model.headset = Some(crate::backend::Headset { codec: Some(cranvr_common::codec::StreamCodec::Eac), ..Default::default() });
+    let out = apply(&mut settings, &eac_model, &Request::run("stream.recommend.apply").of("reaction"));
+    assert_eq!((out.changed, out.restart), (true, false));
+    assert_eq!(out.effects, vec![Effect::SyncGameSizes, Effect::TellGameScale(0.85)]);
+    assert_eq!(settings.game_msaa_limit, 2);
 }

@@ -520,7 +520,7 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--benchmark-settings") {
         benchmark::cli_main(&args[2..]);
     }
-    let (options, mut desktop, config_dir) = parse_args();
+    let (mut options, mut desktop, config_dir) = parse_args();
     std::fs::create_dir_all(&config_dir).expect("config dir");
     status::set_menu_file(config_dir.join("vr-menu.json"));
     logger::init(&config_dir.join("crash_log.txt"));
@@ -858,6 +858,20 @@ fn main() {
             Event::Recenter => {
                 game_predictor.reset();
                 shared.inputs.lock().unwrap().recenter = true;
+            }
+            Event::GameScale(scale) => {
+                options.game_scale = scale;
+                let eye = match shared.stream.lock().unwrap().as_ref() {
+                    Some(n) => game_eye::scaled([n.eye_width, n.eye_height], scale),
+                    None => game_eye::before_link(&wishes(&options), scale)
+                        .map_or(runtime_link::MAX_VIEW, |(eye, _)| eye),
+                };
+                let fps = link.written().1;
+                if let Err(e) = link.write_control_file(eye, fps) {
+                    warn!("Game runtime control file: {e}");
+                } else {
+                    info!("Game render size updated to {:.0}% ({}x{} per eye at {fps} Hz)", scale * 100.0, eye.0, eye.1);
+                }
             }
         }
     }

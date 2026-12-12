@@ -1419,6 +1419,11 @@ fn the_host_asks_for_headset_counters_only_while_the_mac_window_shows_them() {
     for wrong in ["counters", "counters maybe", "counters on now"] {
         assert_eq!(parse_command(wrong), None, "{wrong}");
     }
+    assert_eq!(parse_command("game_scale 1.0"), Some(Command::GameScale(1.0)));
+    assert_eq!(parse_command("game_scale 0.85"), Some(Command::GameScale(0.85)));
+    for wrong in ["game_scale", "game_scale 0.1", "game_scale 1.5", "game_scale nan", "game_scale 0.7 extra"] {
+        assert_eq!(parse_command(wrong), None, "{wrong}");
+    }
 
     let port = free_port();
     let (headset, mut events) = start(config(port)).unwrap();
