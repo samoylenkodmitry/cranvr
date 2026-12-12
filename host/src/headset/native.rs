@@ -478,6 +478,9 @@ fn apply_command(
             info!("Native protocol: mac record stop");
             headset.mac_record_stop();
         }
+        Command::GameScale(scale) => {
+            headset.set_game_scale(scale);
+        }
     }
 }
 
@@ -510,6 +513,8 @@ enum Command {
     MacRecordStart { out: std::path::PathBuf, crop: Option<crate::mac_capture::CropTarget> },
     /// Stop direct Mac-side video recording
     MacRecordStop,
+    /// Update the live game render scale (`0.3..=1.0`) in `runtime-control.txt` without restart
+    GameScale(f32),
 }
 
 #[derive(serde::Deserialize)]
@@ -573,6 +578,14 @@ fn parse_command(line: &str) -> Option<Command> {
             "open" => Command::OpenMenu,
             _ => return None,
         },
+        "game_scale" => {
+            let scale: f32 = words.next()?.parse().ok()?;
+            if scale.is_finite() && (0.3..=1.0).contains(&scale) {
+                Command::GameScale(scale)
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
     words.next().is_none().then_some(command)
@@ -2410,6 +2423,10 @@ impl Headset for Native {
         if let Some(cap) = &self.shared.mac_capture {
             cap.stop_recording();
         }
+    }
+
+    fn set_game_scale(&self, scale: f32) {
+        self.shared.emit(Event::GameScale(scale));
     }
 
     fn set_game_screen(&self, screen: Option<GameScreen>) {

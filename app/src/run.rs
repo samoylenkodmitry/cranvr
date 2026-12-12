@@ -7,7 +7,7 @@
 //! game or stops one. Nothing here holds Cranpose state.
 
 use crate::{
-    backend::{self, GameRefreshOverride, Model, Settings},
+    backend::{self, GameLaunchOverride, Model, Settings},
     black_eye,
     launch,
     pages::{self, Effect},
@@ -37,7 +37,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
     if outcome.changed {
         settings.save();
         if outcome.restart && backend::host_running() {
-            model.game_refresh_override = None;
+            model.game_launch_override = None;
             if let Err(e) = backend::start_host(settings) {
                 model.message = Some(e);
             }
@@ -60,8 +60,11 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                 });
             }
             Effect::StopAll => {
-                if model.game_refresh_override.is_some_and(|ov| !ov.seen_game) {
-                    restore_global_host_fps(settings, model);
+                if model.game_launch_override.is_some_and(|ov| !ov.seen_game) {
+                    restore_global_host_overrides(settings, model, backend::RestoreOverride {
+                        restore_fps: model.game_launch_override.is_some_and(|ov| ov.fps.is_some()),
+                        restore_game_scale: model.game_launch_override.is_some_and(|ov| ov.game_scale.is_some()),
+                    });
                 }
                 thread::spawn(steam::stop_all);
             }
@@ -83,7 +86,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
             Effect::RestartHost => {
                 model.network.clear();
                 model.audio = None;
-                model.game_refresh_override = None;
+                model.game_launch_override = None;
                 match backend::start_host(settings) {
                     Ok(()) => model.running = true,
                     Err(e) => model.message = Some(e),
@@ -125,6 +128,9 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                 crate::recommend::start(link);
                 model.recommend = crate::recommend::view();
             }
+            Effect::TellGameScale(scale) => {
+                backend::tell_host_game_scale(scale);
+            }
             Effect::PermissionSettings(permission) => permission.open_settings(),
             Effect::OpenSteam => {
                 // Steam may need seconds to start: keep the window responsive
@@ -147,7 +153,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                     model.settings_problem = None;
                     model.settings_broken = false;
                     if backend::host_running() {
-                        model.game_refresh_override = None;
+                        model.game_launch_override = None;
                         if let Err(e) = backend::start_host(settings) {
                             model.message = Some(e);
                         }
@@ -193,8 +199,9 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
     let reports = std::mem::take(&mut model.black_eyes);
     black_eye_reports(settings, model, reports);
     vr_system_verdicts(settings, model, crate::game_run::take_verdicts());
-    if backend::advance_game_refresh_override(model, settings, Instant::now()) {
-        restore_global_host_fps(settings, model);
+    let restore = backend::advance_game_launch_override(model, settings, Instant::now());
+    if restore.restore_fps || restore.restore_game_scale {
+        restore_global_host_overrides(settings, model, restore);
     }
     for chosen in backend::take_chosen() {
         chosen_program(settings, model, chosen);
@@ -239,7 +246,7 @@ fn black_eye_reports(settings: &mut Settings, model: &mut Model, reports: Vec<se
         let black_eye::Response { notice, restart } = black_eye::respond(&mut settings.launch, &model.games, program, report["eye"].as_str().unwrap_or("right"), images);
         model.notice = Some((notice, Instant::now() + black_eye::NOTICE_TIME));
         if let Some(program) = restart {
-            if let Some(ov) = model.game_refresh_override.as_mut() {
+            if let Some(ov) = model.game_launch_override.as_mut() {
                 ov.seen_game = false;
                 ov.since = Instant::now();
             }
@@ -267,7 +274,7 @@ fn vr_system_verdicts(settings: &mut Settings, model: &mut Model, verdicts: Vec<
         model.log(notice.window.clone());
         model.notice = Some((notice, Instant::now() + black_eye::NOTICE_TIME));
         if let Some(program) = restart {
-            if let Some(ov) = model.game_refresh_override.as_mut() {
+            if let Some(ov) = model.game_launch_override.as_mut() {
                 ov.seen_game = false;
                 ov.since = Instant::now();
             }
@@ -308,32 +315,50 @@ fn chosen_program(settings: &mut Settings, model: &mut Model, chosen: backend::C
     }
 }
 
-/// Ensures the host runs at the game's pinned refresh rate (when set) or `settings.fps`.
+/// Ensures the host runs at the game's pinned refresh rate and render size (when above Stream's
+/// default) without restarting when only render size changes.
 fn ensure_host_for_program(settings: &Settings, model: &mut Model, program: Option<&str>) {
     let override_fps = program
         .and_then(|p| launch::program_refresh_rate(&settings.launch, p))
         .filter(|&hz| hz != settings.fps);
+    let override_scale = program
+        .and_then(|p| launch::program_render_scale(&settings.launch, p))
+        .map(|pct| f32::from(pct) / 100.0)
+        .filter(|&scale| scale > settings.game_scale + 0.005);
     let target_fps = override_fps.unwrap_or(settings.fps);
-    model.game_refresh_override =
-        override_fps.map(|fps| GameRefreshOverride { fps, seen_game: false, since: Instant::now() });
+    let effective_scale = override_scale.unwrap_or(settings.game_scale);
+    model.game_launch_override = (override_fps.is_some() || override_scale.is_some()).then(|| GameLaunchOverride {
+        fps: override_fps,
+        game_scale: override_scale,
+        seen_game: false,
+        since: Instant::now(),
+    });
     if !backend::host_running() || backend::active_host_fps() != Some(target_fps) {
-        match backend::start_host_with_fps(settings, override_fps) {
+        match backend::start_host_with_overrides(settings, override_fps, override_scale) {
             Ok(()) => model.running = true,
             Err(e) => {
-                model.game_refresh_override = None;
+                model.game_launch_override = None;
                 model.message = Some(e);
             }
         }
+    } else if override_scale.is_some() {
+        backend::sync_manual_game_sizes_for(settings, effective_scale);
+        backend::tell_host_game_scale(effective_scale);
     }
 }
 
-/// Restores `settings.fps` when the running host still carries a finished game's refresh override.
-fn restore_global_host_fps(settings: &Settings, model: &mut Model) {
-    model.game_refresh_override = None;
-    if backend::host_running() && backend::active_host_fps() != Some(settings.fps) {
+/// Restores global `settings.fps` and `settings.game_scale` after a game with per-game overrides ends.
+fn restore_global_host_overrides(settings: &Settings, model: &mut Model, restore: backend::RestoreOverride) {
+    model.game_launch_override = None;
+    if restore.restore_fps && backend::host_running() && backend::active_host_fps() != Some(settings.fps) {
         match backend::start_host(settings) {
             Ok(()) => model.running = true,
             Err(e) => model.message = Some(e),
+        }
+    } else if restore.restore_game_scale {
+        backend::sync_manual_game_sizes(settings);
+        if backend::host_running() {
+            backend::tell_host_game_scale(settings.game_scale);
         }
     }
 }

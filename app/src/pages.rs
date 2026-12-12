@@ -115,13 +115,12 @@ fn numbers<T: ToString>(values: &[T], unit: &str) -> Vec<Opt> {
     values.iter().map(|value| Opt::new(value.to_string(), format!("{}{unit}", value.to_string()))).collect()
 }
 
-const FPS_CHOICES: [u32; 3] = [72, 90, 120];
 const MBPS_CHOICES: [u32; 6] = [50, 100, 150, 200, 250, 300];
 const GAME_SCALE_CHOICES: [f32; 5] = [0.5, 0.6, 0.7, 0.85, 1.0];
 const GAME_RENDER_SCALE_CHOICES: [u8; 6] = [40, 50, 60, 70, 85, 100];
 const AUTO_SCALE: &str = "auto";
-const RENDER_SCALE_HINT: &str = "Share of Game render size in Stream settings. Applies when the game starts. Auto starts at 100% and follows Auto-scale slow games; picking a percentage locks this game's size.";
-const REFRESH_RATE_HINT: &str = "Stream refresh rate for this game. The choice applies when the game starts from Play. Auto follows Refresh rate in Stream settings. A lower rate gives the Mac more time for each frame on a heavy game. The host restarts briefly when the rate differs from the active stream. The host restores the Stream setting after the game exits.";
+const RENDER_SCALE_HINT: &str = "Render size for this game as a percent of the headset eye size (100% is full headset resolution). Applies when the game starts. As in Stream follows Default render size and Auto-scale slow games. Picking a percentage locks this game to that exact size.";
+const REFRESH_RATE_HINT: &str = "Stream refresh rate for this game. Applies when the game starts from Play. As in Stream follows Refresh rate in Stream settings. A lower rate gives the Mac more time for each frame on a heavy game. The host restarts briefly when the rate differs from the active stream and restores Stream settings after exit.";
 
 /// A render size as a request names it: its percent, such as "85"
 fn scale_value(scale: f32) -> String {
@@ -178,7 +177,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         restarts: true,
         hint: no_hint,
         kind: Kind::Choice {
-            options: |_, _| numbers(&FPS_CHOICES, " Hz"),
+            options: |_, _| numbers(&launch::REFRESH_RATES, " Hz"),
             get: |s| s.fps.to_string(),
             set: |s, _, v| s.fps = v.parse().unwrap_or(s.fps),
         },
@@ -237,9 +236,9 @@ const STREAM_SETTINGS: &[Setting] = &[
     },
     Setting {
         id: "game_scale",
-        label: "Game render size",
-        restarts: true,
-        hint: |_| "A game that makes fewer frames than the refresh rate adds 10 to 18 ms of latency. The Log tab then names the game's rate. A smaller size or lower anti-aliasing in the game helps.",
+        label: "Default render size",
+        restarts: false,
+        hint: |_| "Default percent of the headset eye size for every game (100% is full 1680x1760 on Quest 3). Applies at each game start without restarting the stream. A game that drops below the refresh rate adds 10 to 18 ms of latency.",
         kind: Kind::Choice {
             options: |_, _| GAME_SCALE_CHOICES.iter().map(|scale| Opt::new(scale_value(*scale), format!("{}%", scale_value(*scale)))).collect(),
             get: |s| GAME_SCALE_CHOICES.iter().find(|scale| (s.game_scale - **scale).abs() < 0.01).map_or_else(|| scale_value(s.game_scale), |scale| scale_value(*scale)),
@@ -643,8 +642,8 @@ const GAME_SETTINGS: &[GameSetting] = &[
         id: "game.render_scale",
         label: "Render size",
         kind: GameKind::Choice {
-            options: |_| {
-                let mut options = vec![Opt::new(AUTO_SCALE, "Auto")];
+            options: |s| {
+                let mut options = vec![Opt::new(AUTO_SCALE, format!("As in Stream ({}%)", scale_value(s.game_scale)))];
                 options.extend(GAME_RENDER_SCALE_CHOICES.iter().map(|pct| Opt::new(pct.to_string(), format!("{pct}%"))));
                 options
             },
@@ -662,8 +661,8 @@ const GAME_SETTINGS: &[GameSetting] = &[
         id: "game.refresh_rate",
         label: "Refresh rate",
         kind: GameKind::Choice {
-            options: |_| {
-                let mut options = vec![Opt::new(AUTO_SCALE, "Auto")];
+            options: |s| {
+                let mut options = vec![Opt::new(AUTO_SCALE, format!("As in Stream ({} Hz)", s.fps))];
                 options.extend(launch::REFRESH_RATES.iter().map(|hz| Opt::new(hz.to_string(), format!("{hz} Hz"))));
                 options
             },
@@ -922,7 +921,7 @@ fn play_page(settings: &Settings, model: &Model) -> Page {
         let runs = runs(model, &program);
         let options = settings.launch.get(&program).cloned().unwrap_or_default();
         let vr = launch::openvr(&settings.wine, &options);
-        let detail = game_row_detail(vr.label(), &options, learned_share(model, &program));
+        let detail = game_row_detail(vr.label(), settings.game_scale, &options, learned_share(model, &program));
         let mut buttons = Vec::new();
         if game.exe.is_some() {
             let label = if runs { "Playing" } else { "Play" };
@@ -1135,16 +1134,14 @@ fn learned_share(model: &Model, program: &str) -> Option<f32> {
     model.learned_sizes.iter().find(|entry| entry.program.eq_ignore_ascii_case(program)).map(|entry| entry.share)
 }
 
-/// Detail line under a game on the Play page: its OpenVR runtime, render scale when below 100%,
-/// and pinned refresh rate when set.
-fn game_row_detail(vr_label: &str, options: &GameOptions, learned: Option<f32>) -> String {
+/// Detail line under a game on the Play page: its OpenVR runtime, pinned or auto-scaled render
+/// size (as an absolute percent of the headset eye) and pinned refresh rate when set.
+fn game_row_detail(vr_label: &str, global_scale: f32, options: &GameOptions, learned: Option<f32>) -> String {
     let mut parts = vec![vr_label.to_string()];
     if let Some(pct) = options.render_scale {
-        if pct < 100 {
-            parts.push(format!("{pct}%"));
-        }
+        parts.push(format!("{pct}%"));
     } else if let Some(share) = learned.filter(|&s| s < 0.995) {
-        parts.push(format!("{:.0}% auto", share * 100.0));
+        parts.push(format!("{:.0}% auto", share * global_scale * 100.0));
     }
     if let Some(hz) = launch::refresh_rate_override(options) {
         parts.push(format!("{hz} Hz"));
@@ -1167,25 +1164,19 @@ fn refresh_rate_line(global_fps: u32, override_fps: Option<u32>) -> String {
 fn render_scale_line(global_scale: f32, manual: Option<u8>, learned: Option<f32>) -> String {
     let global_pct = (global_scale * 100.0).round() as u32;
     if let Some(pct) = manual {
-        if global_scale < 0.995 {
-            let eff = (f32::from(pct) * global_scale).round() as u32;
-            return format!("Locked to {pct}% of the {global_pct}% Game render size ({eff}% of stream eye; auto-scaling skips this game).");
+        if u32::from(pct) == global_pct {
+            return format!("Locked to {pct}% of the headset eye. Matches Stream; auto-scaling skips this game.");
         }
-        return format!("Locked to {pct}% of Game render size (auto-scaling skips this game).");
+        return format!("Overrides Stream ({global_pct}%) for this game: renders at {pct}% of the headset eye. Auto-scaling skips this game.");
     }
     let Some(share) = learned else {
         return String::new();
     };
     if share >= 0.995 {
-        return "Kept at 100%: a smaller size did not raise frame rate.".into();
+        return format!("Kept at {global_pct}%: a smaller size did not raise frame rate.");
     }
-    let pct = (share * 100.0).round() as u32;
-    if global_scale < 0.995 {
-        let eff = (share * global_scale * 100.0).round() as u32;
-        format!("Auto-scaled to {pct}% of the {global_pct}% Game render size ({eff}% of stream eye) after a slow run.")
-    } else {
-        format!("Auto-scaled to {pct}% of Game render size after a slow run.")
-    }
+    let eff = (share * global_scale * 100.0).round() as u32;
+    format!("Auto-scaled to {eff}% of the headset eye after a slow run.")
 }
 
 fn eac_active(settings: &Settings, model: &Model) -> bool {
@@ -1199,7 +1190,7 @@ fn recommend_items(settings: &Settings, model: &Model) -> Vec<Item> {
     match &model.recommend {
         crate::recommend::State::Idle => vec![Item::Buttons(Buttons {
             title: "Recommended settings".into(),
-            detail: "Measure this Mac and the active headset link to suggest stream settings.".into(),
+            detail: "Measure this Mac and the active link to get Extra reaction and Extra clarity presets.".into(),
             buttons: vec![Button::run("Test for recommended settings", "stream.recommend.test").styled(Style::Primary)],
             hint: "Runs a 2-second GPU and encoder check and inspects the connected USB or Wi-Fi link.".into(),
         })],
@@ -1210,25 +1201,37 @@ fn recommend_items(settings: &Settings, model: &Model) -> Vec<Item> {
             hint: String::new(),
         })],
         crate::recommend::State::Ready(rec) => {
-            let active = rec.settings.matches(settings);
             let mut items = Vec::new();
-            let buttons = if active {
-                vec![Button::run("Test again", "stream.recommend.test")]
-            } else {
-                vec![
-                    Button::run("Apply recommended settings", "stream.recommend.apply").styled(Style::Primary),
-                    Button::run("Test again", "stream.recommend.test"),
-                ]
-            };
-            items.push(Item::Buttons(Buttons {
-                title: "Recommended settings".into(),
-                detail: rec.summary.clone(),
-                buttons,
-                hint: rec.measurements.clone(),
-            }));
-            if active {
-                items.push(Item::Text { text: "Recommended settings are active.".into(), tone: Tone::Good });
+            for preset in [&rec.reaction, &rec.clarity] {
+                let active = preset.settings.matches(settings);
+                let buttons = if active {
+                    Vec::new()
+                } else {
+                    vec![Button::run(format!("Apply {}", preset.title.to_lowercase()), "stream.recommend.apply")
+                        .of(preset.key)
+                        .styled(Style::Primary)]
+                };
+                items.push(Item::Buttons(Buttons {
+                    title: preset.title.into(),
+                    detail: preset.summary.clone(),
+                    buttons,
+                    hint: String::new(),
+                }));
+                if active {
+                    items.push(Item::Text {
+                        text: format!("{} settings are active.", preset.title),
+                        tone: Tone::Good,
+                    });
+                }
             }
+            items.push(Item::Text {
+                text: rec.measurements.clone(),
+                tone: Tone::Muted,
+            });
+            items.push(Item::Buttons(Buttons {
+                buttons: vec![Button::run("Test again", "stream.recommend.test")],
+                ..Default::default()
+            }));
             items
         }
         crate::recommend::State::Failed(err) => vec![
@@ -1252,6 +1255,13 @@ fn stream_page(settings: &Settings, model: &Model) -> Page {
         if using_eac && matches!(setting.id, "mbps" | "ten_bit") {
             continue;
         }
+        if setting.id == "game_scale" {
+            items.push(Item::Heading { text: "Default game settings".into() });
+            items.push(Item::Text {
+                text: "Defaults for every game. Override render size or refresh rate per game in Play -> Options.".into(),
+                tone: Tone::Muted,
+            });
+        }
         items.push(setting.item(settings, model));
         if using_eac && setting.id == "stream_codec" {
             items.push(Item::Text {
@@ -1261,12 +1271,16 @@ fn stream_page(settings: &Settings, model: &Model) -> Page {
         }
     }
     // The sizes that the host learned for games that stayed below the refresh rate
-    let sizes = model.learned_sizes.iter().map(|entry| format!("{} {:.0}%", entry.name(), entry.share * 100.0)).collect::<Vec<_>>();
+    let sizes = model
+        .learned_sizes
+        .iter()
+        .map(|entry| format!("{} {:.0}%", entry.name(), entry.share * settings.game_scale * 100.0))
+        .collect::<Vec<_>>();
     items.push(Item::Buttons(Buttons {
         title: if sizes.is_empty() { "No learned game sizes".into() } else { format!("Learned: {}", sizes.join(", ")) },
         detail: String::new(),
         buttons: if sizes.is_empty() { Vec::new() } else { vec![Button::run("Forget learned sizes", "sizes.forget")] },
-        hint: "Auto-learned shares of Game render size. Each game can also set a fixed Render size or reset its own learned size in Options. Fixed sizes are kept when forgetting learned sizes.".into(),
+        hint: "Auto-learned render sizes (% of headset eye). Each game can lock its own Render size or reset its learned size in Play -> Options. Locked sizes stay when forgetting learned sizes.".into(),
     }));
     Page { id: STREAM.into(), title: "Stream".into(), short: "Stream".into(), listed: true, items }
 }
@@ -1545,8 +1559,11 @@ pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
         None if settings.game.starts_with('/') => launch::engine(std::path::Path::new(&settings.game)),
         None => None,
     };
-    let mut items = Vec::new();
+    let mut items = vec![Item::Heading { text: "Overrides for this game".into() }];
     for setting in GAME_SETTINGS {
+        if setting.id == "game.graphics" {
+            items.push(Item::Heading { text: "Compatibility".into() });
+        }
         items.push(match &setting.kind {
             GameKind::Choice { options: offered, get, .. } => Item::Choice(Choice {
                 id: setting.id.into(),
@@ -1682,6 +1699,8 @@ pub enum Effect {
     SetHeadsetCounters(bool),
     /// Runs the hardware and link benchmark to recommend stream settings
     TestRecommendedSettings,
+    /// Updates the running host's `runtime-control.txt` render scale live without restarting
+    TellGameScale(f32),
 }
 
 /// What a request did.
@@ -1741,11 +1760,13 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 return Outcome::refused(format!("{} has no choice {value}", setting.label));
             }
             let changed = *settings != before;
-            // The host keeps running: Connection and Recording choices apply immediately.
+            // The host keeps running: Connection, Recording and Default render size apply live.
             let effects = if changed && setting.id == "connection" {
                 vec![Effect::TellConnection(settings.connection)]
             } else if changed && matches!(setting.id, "capture_source" | "sync_headset_captures") {
                 vec![Effect::SetCaptureConfig(settings.capture_source, settings.sync_headset_captures)]
+            } else if changed && setting.id == "game_scale" {
+                vec![Effect::TellGameScale(settings.game_scale), Effect::SyncGameSizes]
             } else {
                 Vec::new()
             };
@@ -1902,8 +1923,21 @@ fn run(settings: &mut Settings, model: &Model, id: &str, subject: Option<&str>) 
         }
         "stream.recommend.apply" => match &model.recommend {
             crate::recommend::State::Ready(rec) => {
-                let changed = rec.settings.apply_to(settings);
-                Outcome { changed, restart: changed, ..Default::default() }
+                let key = subject.unwrap_or("clarity");
+                let Some(preset) = rec.preset(key) else {
+                    return Outcome::refused(format!("cranvr has no preset {key}"));
+                };
+                let using_eac = eac_active(settings, model);
+                let applied = preset.settings.apply_to(settings);
+                let restart = applied.needs_restart(using_eac);
+                let mut effects = Vec::new();
+                if applied.game_scale_changed {
+                    effects.push(Effect::SyncGameSizes);
+                    if !restart {
+                        effects.push(Effect::TellGameScale(settings.game_scale));
+                    }
+                }
+                Outcome { changed: applied.changed, restart, effects, ..Default::default() }
             }
             _ => Outcome::refused("Run the recommended settings test first.".into()),
         },

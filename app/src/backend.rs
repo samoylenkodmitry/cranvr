@@ -596,12 +596,20 @@ pub struct PairRequest {
     pub code: String,
 }
 
-/// Temporary stream refresh-rate override held while a game launched from Play starts and runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GameRefreshOverride {
-    pub fps: u32,
+/// Temporary per-game stream overrides held while a game launched from Play starts and runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GameLaunchOverride {
+    pub fps: Option<u32>,
+    pub game_scale: Option<f32>,
     pub seen_game: bool,
     pub since: Instant,
+}
+
+/// Which global host settings must be restored after a game with per-game overrides ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreOverride {
+    pub restore_fps: bool,
+    pub restore_game_scale: bool,
 }
 
 /// What the window shows.
@@ -707,8 +715,8 @@ pub struct Model {
     pub media_sync_blocked: bool,
     /// Latest Mac release check and one-click updater state (see update.rs)
     pub update: crate::update::Status,
-    /// Active per-game refresh rate applied when starting a game from Play; cleared after exit.
-    pub game_refresh_override: Option<GameRefreshOverride>,
+    /// Active per-game refresh rate or render-scale override applied when starting a game from Play; cleared after exit.
+    pub game_launch_override: Option<GameLaunchOverride>,
     /// Hardware and link benchmark state for the Stream page recommendation controls.
     pub recommend: crate::recommend::State,
 }
@@ -739,13 +747,27 @@ pub fn learned_game_sizes() -> Vec<game_sizes::Entry> {
 }
 
 /// Syncs manually locked per-game render sizes into `game-sizes.txt` and `game-sizes-locked.txt`
-/// while preserving auto-learned entries for games left on Auto.
+/// relative to `settings.game_scale`, preserving auto-learned entries for games following Stream.
 pub fn sync_manual_game_sizes(settings: &Settings) {
-    let pinned = settings
-        .launch
-        .iter()
-        .filter_map(|(program, opts)| opts.render_scale.map(|pct| (program.as_str(), f32::from(pct) / 100.0)));
-    let _ = game_sizes::Sizes::new(&config_dir()).sync_manual(pinned);
+    sync_manual_game_sizes_for(settings, settings.game_scale);
+}
+
+/// Syncs manually locked per-game render sizes relative to `base_scale` (the host's active
+/// `runtime-control.txt` scale) so each pinned game renders at its exact absolute `%` of the
+/// headset eye size instead of multiplying two percentages.
+pub fn sync_manual_game_sizes_for(settings: &Settings, base_scale: f32) {
+    sync_manual_game_sizes_in(&config_dir(), settings, base_scale);
+}
+
+fn sync_manual_game_sizes_in(dir: &Path, settings: &Settings, base_scale: f32) {
+    let base = base_scale.clamp(game_sizes::MIN_SHARE, game_sizes::MAX_SHARE);
+    let pinned = settings.launch.iter().filter_map(|(program, opts)| {
+        opts.render_scale.map(|pct| {
+            let share = (f32::from(pct) / 100.0 / base).clamp(game_sizes::MIN_SHARE, game_sizes::MAX_SHARE);
+            (program.as_str(), share)
+        })
+    });
+    let _ = game_sizes::Sizes::new(dir).sync_manual(pinned);
 }
 
 /// Forgets the auto-learned render size for a single game (leaving locked games untouched).
@@ -1060,7 +1082,7 @@ pub fn watch_host(settings: &Settings, model: &Model) -> Option<String> {
     watch.count(lived);
     drop(watch);
     let override_fps = stored_host_fps_override();
-    Some(match start_host_with_fps(settings, override_fps) {
+    Some(match start_host_with_overrides(settings, override_fps, None) {
         Ok(()) => {
             let line = format!("cranvr: {reason}; the app started it again");
             HostLog::note(&line);
@@ -1269,6 +1291,17 @@ pub fn open_headset_menu() {
     }
 }
 
+/// Tells the running host the active game render scale (`0.3..=1.0`) so `runtime-control.txt`
+/// updates live without restarting the host or interrupting VR.
+pub fn tell_host_game_scale(scale: f32) {
+    let clamped = scale.clamp(game_sizes::MIN_SHARE, game_sizes::MAX_SHARE);
+    let line = format!("game_scale {clamped:.3}\n");
+    let mut input = HOST_INPUT.lock().unwrap();
+    if let Some(input) = input.as_mut() {
+        let _ = input.write_all(line.as_bytes()).and_then(|()| input.flush());
+    }
+}
+
 /// Returns the refresh rate passed to the currently running host, or `None` when stopped.
 pub fn active_host_fps() -> Option<u32> {
     if !host_running() {
@@ -1283,37 +1316,44 @@ fn stored_host_fps_override() -> Option<u32> {
     (fps != 0).then_some(fps)
 }
 
-/// Tracks a per-game refresh-rate override across ticks and returns `true` when the game ended
-/// (or failed to connect) so the caller should restore `settings.fps`.
-pub fn advance_game_refresh_override(model: &mut Model, settings: &Settings, now: Instant) -> bool {
-    let Some(mut ov) = model.game_refresh_override else {
-        return false;
+/// Tracks per-game refresh-rate and render-scale overrides across ticks and reports which global
+/// settings to restore when the game exits (or fails to connect).
+pub fn advance_game_launch_override(model: &mut Model, settings: &Settings, now: Instant) -> RestoreOverride {
+    let Some(mut ov) = model.game_launch_override else {
+        return RestoreOverride::default();
     };
     if model.game.is_some() || model.game_program.is_some() {
         ov.seen_game = true;
-        model.game_refresh_override = Some(ov);
-        return false;
+        model.game_launch_override = Some(ov);
+        return RestoreOverride::default();
     }
-    if ov.seen_game {
-        model.game_refresh_override = None;
-        return ov.fps != settings.fps;
+    let ended = if ov.seen_game {
+        true
+    } else {
+        let play_ended = model.pending.as_ref().is_some_and(|pending| {
+            matches!(pending.request, crate::pending::Request::Play(_))
+                && pending.progress(model, now) != crate::pending::Progress::Running
+        });
+        let timed_out = now.saturating_duration_since(ov.since) > crate::pending::ANSWER_TIME;
+        play_ended || timed_out
+    };
+    if !ended {
+        return RestoreOverride::default();
     }
-    let play_ended = model.pending.as_ref().is_some_and(|pending| {
-        matches!(pending.request, crate::pending::Request::Play(_))
-            && pending.progress(model, now) != crate::pending::Progress::Running
-    });
-    let timed_out = now.saturating_duration_since(ov.since) > crate::pending::ANSWER_TIME;
-    if play_ended || timed_out {
-        model.game_refresh_override = None;
-        return ov.fps != settings.fps;
+    model.game_launch_override = None;
+    RestoreOverride {
+        restore_fps: ov.fps.is_some_and(|hz| hz != settings.fps),
+        restore_game_scale: ov.game_scale.is_some_and(|s| (s - settings.game_scale).abs() >= 0.005),
     }
-    false
 }
 
 /// The command line of `cranvr-host`. `test` is for tests on one Mac: the probe needs no pairing and
 /// TCP media.
-fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: Option<u32>) -> Vec<OsString> {
+fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: Option<u32>, game_scale_override: Option<f32>) -> Vec<OsString> {
     let fps = fps_override.filter(|hz| crate::launch::REFRESH_RATES.contains(hz)).unwrap_or(settings.fps);
+    let game_scale = game_scale_override
+        .filter(|s| s.is_finite() && (game_sizes::MIN_SHARE..=game_sizes::MAX_SHARE).contains(s))
+        .unwrap_or(settings.game_scale);
     let mut args: Vec<OsString> = vec![];
     args.extend(["--status", "--fps", &fps.to_string(), "--mbps", &settings.mbps.to_string()].map(OsString::from));
     if native_port() != NATIVE_PORT {
@@ -1342,7 +1382,7 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: O
     if !settings.game_audio {
         args.push("--no-game-audio".into());
     }
-    args.extend(["--game-scale", &settings.game_scale.to_string()].map(OsString::from));
+    args.extend(["--game-scale", &game_scale.to_string()].map(OsString::from));
     if !settings.auto_game_scale {
         args.push("--no-auto-game-scale".into());
     }
@@ -1366,17 +1406,20 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: O
 
 /// Starts the host with these settings, after stopping a running one.
 pub fn start_host(settings: &Settings) -> Result<(), String> {
-    start_host_with_fps(settings, None)
+    start_host_with_overrides(settings, None, None)
 }
 
-/// Starts the host with `settings`, optionally replacing `--fps` with a validated per-game override.
-pub fn start_host_with_fps(settings: &Settings, fps_override: Option<u32>) -> Result<(), String> {
+/// Starts the host with `settings`, optionally replacing `--fps` and `--game-scale` with validated
+/// per-game overrides.
+pub fn start_host_with_overrides(settings: &Settings, fps_override: Option<u32>, game_scale_override: Option<f32>) -> Result<(), String> {
     stop_host();
-    sync_manual_game_sizes(settings);
+    let validated_scale = game_scale_override
+        .filter(|s| s.is_finite() && (game_sizes::MIN_SHARE..=game_sizes::MAX_SHARE).contains(s));
+    sync_manual_game_sizes_for(settings, validated_scale.unwrap_or(settings.game_scale));
     let validated = fps_override.filter(|hz| crate::launch::REFRESH_RATES.contains(hz));
     let effective_fps = validated.unwrap_or(settings.fps);
     let mut command = Command::new(host_binary()?);
-    command.args(host_args(settings, &config_dir(), env::var_os("CRANVR_TEST_TRUST_ALL").is_some(), validated));
+    command.args(host_args(settings, &config_dir(), env::var_os("CRANVR_TEST_TRUST_ALL").is_some(), validated, validated_scale));
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     HOST_FPS_OVERRIDE.store(validated.unwrap_or(0), Ordering::Release);
     ACTIVE_HOST_FPS.store(effective_fps, Ordering::Release);
@@ -1906,7 +1949,7 @@ mod tests {
     }
 
     fn host_options(settings: &Settings) -> Vec<String> {
-        host_args(settings, Path::new("/cfg"), false, None).into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        host_args(settings, Path::new("/cfg"), false, None, None).into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
@@ -1920,48 +1963,59 @@ mod tests {
         assert!(eac_args.windows(2).any(|w| w == ["--codec", "eac"]));
         // `--tcp` would force TCP media on every client: only a test asks for it
         assert!(!args.contains(&"--tcp".to_string()));
-        let test = host_args(&Settings::default(), Path::new("/cfg"), true, None);
+        let test = host_args(&Settings::default(), Path::new("/cfg"), true, None, None);
         assert!(test.iter().any(|a| a == "--tcp") && test.iter().any(|a| a == "--trust-all"));
-        let overridden: Vec<String> = host_args(&Settings::default(), Path::new("/cfg"), false, Some(80))
+        let overridden: Vec<String> = host_args(&Settings::default(), Path::new("/cfg"), false, Some(80), Some(1.0))
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(&overridden[..3], ["--status", "--fps", "80"]);
-        let ignored: Vec<String> = host_args(&Settings::default(), Path::new("/cfg"), false, Some(144))
+        assert!(overridden.windows(2).any(|w| w == ["--game-scale", "1"]));
+        let ignored: Vec<String> = host_args(&Settings::default(), Path::new("/cfg"), false, Some(144), Some(2.0))
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(&ignored[..3], ["--status", "--fps", "120"]);
+        assert!(ignored.windows(2).any(|w| w == ["--game-scale", "0.7"]));
     }
 
     #[test]
-    fn game_refresh_override_restores_on_exit_failure_and_timeout() {
+    fn game_launch_override_restores_on_exit_failure_and_timeout() {
         let start = Instant::now();
-        let settings = Settings { fps: 120, ..Default::default() };
+        let settings = Settings { fps: 120, game_scale: 0.7, ..Default::default() };
         let mut model = Model {
-            game_refresh_override: Some(GameRefreshOverride { fps: 90, seen_game: false, since: start }),
+            game_launch_override: Some(GameLaunchOverride { fps: Some(90), game_scale: Some(1.0), seen_game: false, since: start }),
             ..Default::default()
         };
-        assert!(!advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(10)));
-        // Connect then disconnect restores global fps
+        assert_eq!(advance_game_launch_override(&mut model, &settings, start + Duration::from_secs(10)), RestoreOverride::default());
+        // Connect then disconnect restores global fps and game scale
         model.game_program = Some("Heavy.exe".into());
-        assert!(!advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(15)));
+        assert_eq!(advance_game_launch_override(&mut model, &settings, start + Duration::from_secs(15)), RestoreOverride::default());
         model.game_program = None;
-        assert!(advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(20)));
-        assert!(model.game_refresh_override.is_none());
+        assert_eq!(
+            advance_game_launch_override(&mut model, &settings, start + Duration::from_secs(20)),
+            RestoreOverride { restore_fps: true, restore_game_scale: true }
+        );
+        assert!(model.game_launch_override.is_none());
 
         // Failed launch message restores immediately
         model.pending = Some(crate::pending::Pending::new(crate::pending::Request::Play("C:\\Heavy.exe".into()), &model, start));
-        model.game_refresh_override = Some(GameRefreshOverride { fps: 80, seen_game: false, since: start });
+        model.game_launch_override = Some(GameLaunchOverride { fps: None, game_scale: Some(1.0), seen_game: false, since: start });
         model.note_message("Wine failed".into());
-        assert!(advance_game_refresh_override(&mut model, &settings, start + Duration::from_secs(2)));
-        assert!(model.game_refresh_override.is_none());
+        assert_eq!(
+            advance_game_launch_override(&mut model, &settings, start + Duration::from_secs(2)),
+            RestoreOverride { restore_fps: false, restore_game_scale: true }
+        );
+        assert!(model.game_launch_override.is_none());
 
         // Launch without game connection restores after ANSWER_TIME
         model.pending = None;
-        model.game_refresh_override = Some(GameRefreshOverride { fps: 72, seen_game: false, since: start });
-        assert!(advance_game_refresh_override(&mut model, &settings, start + crate::pending::ANSWER_TIME + Duration::from_secs(1)));
-        assert!(model.game_refresh_override.is_none());
+        model.game_launch_override = Some(GameLaunchOverride { fps: Some(72), game_scale: None, seen_game: false, since: start });
+        assert_eq!(
+            advance_game_launch_override(&mut model, &settings, start + crate::pending::ANSWER_TIME + Duration::from_secs(1)),
+            RestoreOverride { restore_fps: true, restore_game_scale: false }
+        );
+        assert!(model.game_launch_override.is_none());
     }
 
     #[test]
@@ -2209,6 +2263,27 @@ mod tests {
         assert_eq!(steam_app_id(&root.join("steamapps/common/Other")).as_deref(), Some("1"));
         assert_eq!(steam_app_id(&root), None);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn manual_game_sizes_write_exact_absolute_shares_against_active_base_scale() {
+        let dir = env::temp_dir().join(format!("cranvr-game-sizes-abs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings { game_scale: 0.85, ..Default::default() };
+        settings.launch.insert("C:\\Games\\Heavy.exe".into(), GameOptions { render_scale: Some(70), ..Default::default() });
+        settings.launch.insert("C:\\Games\\Rhythm.exe".into(), GameOptions { render_scale: Some(100), ..Default::default() });
+
+        // At base_scale = 0.85: Heavy gets 0.70 / 0.85 = 0.824 (so 0.85 * 0.824 = 0.700), Rhythm clamps to 1.000
+        sync_manual_game_sizes_in(&dir, &settings, 0.85);
+        let sizes = game_sizes::Sizes::new(&dir);
+        assert!((sizes.share("C:\\Games\\Heavy.exe") * 0.85 - 0.70).abs() < 0.005);
+        assert!((sizes.share("C:\\Games\\Rhythm.exe") - 1.0).abs() < 0.001);
+
+        // When Rhythm launches with base_scale bumped live to 1.00: Rhythm renders at 100% and Heavy stays 70%
+        sync_manual_game_sizes_in(&dir, &settings, 1.0);
+        assert!((sizes.share("C:\\Games\\Heavy.exe") - 0.70).abs() < 0.002);
+        assert!((sizes.share("C:\\Games\\Rhythm.exe") - 1.0).abs() < 0.001);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
