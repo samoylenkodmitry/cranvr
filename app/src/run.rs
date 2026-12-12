@@ -120,6 +120,11 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                     model.headset_stats = None;
                 }
             }
+            Effect::TestRecommendedSettings => {
+                let link = crate::recommend::LinkSnapshot::from_model(model);
+                crate::recommend::start(link);
+                model.recommend = crate::recommend::view();
+            }
             Effect::PermissionSettings(permission) => permission.open_settings(),
             Effect::OpenSteam => {
                 // Steam may need seconds to start: keep the window responsive
@@ -173,6 +178,7 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
     model.recording_seconds = model.recording.since.map_or(0, |since| since.elapsed().as_secs());
     model.screenshot = crate::recorder::screenshot_view();
     model.update = crate::update::view();
+    model.recommend = crate::recommend::view();
     if model.network.iter().any(|note| note.contains("Update cranvr on the Mac.")) {
         crate::update::check_if_idle();
     }

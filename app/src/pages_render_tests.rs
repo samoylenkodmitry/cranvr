@@ -130,7 +130,7 @@ fn the_headset_card_draws_the_headsets_own_counters() {
         ..Default::default()
     };
     let model = Model {
-        headset: Some(Headset { eye: (2064, 2208), fps: 120.0, codec: None, foveation: None, path: Some(StreamPath::Usb) }),
+        headset: Some(Headset { eye: (2064, 2208), fps: 120.0, codec: None, foveation: None, path: Some(StreamPath::Usb), ..Default::default() }),
         headset_stats: Some(stats_page),
         ..Default::default()
     };

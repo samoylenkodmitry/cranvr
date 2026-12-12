@@ -45,22 +45,39 @@ fn the_choice_is_saved_by_name_and_a_missing_one_is_the_default() {
 }
 
 #[test]
-fn default_options_only_keep_the_mac_window_empty() {
-    assert_eq!(environment(&WineOptions::default(), &GameOptions::default()), [("DXMT_SKIP_PRESENT".to_owned(), "1".to_owned())]);
+fn default_options_keep_the_mac_window_empty_and_enable_both_eyes_in_one_pass() {
+    assert_eq!(
+        environment(&WineOptions::default(), &GameOptions::default()),
+        [
+            ("DXMT_SKIP_PRESENT".to_owned(), "1".to_owned()),
+            ("DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER".to_owned(), "1".to_owned()),
+        ]
+    );
     let wine = WineOptions { mac_window: true, ..Default::default() };
-    assert!(environment(&wine, &GameOptions::default()).is_empty());
+    assert_eq!(
+        environment(&wine, &GameOptions::default()),
+        [("DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER".to_owned(), "1".to_owned())]
+    );
+    let off = GameOptions { eye_one_pass: false, ..Default::default() };
+    assert!(environment(&wine, &off).is_empty());
     assert_eq!(arguments(&wine, &GameOptions::default(), Some(UNITY)).count(), 0);
 }
 
 #[test]
-fn both_eyes_in_one_pass_reaches_the_environment_and_a_reason_without_it_is_a_leftover() {
-    let game = GameOptions { eye_one_pass: true, eye_one_pass_reason: "because".into(), ..Default::default() };
-    let vars = environment(&WineOptions::default(), &game);
+fn both_eyes_in_one_pass_is_on_by_default_and_yields_to_each_eye_in_its_own_pass() {
+    let default = GameOptions::default();
+    assert!(default.eye_one_pass && default.is_default());
+    let vars = environment(&WineOptions::default(), &default);
     assert!(vars.contains(&("DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER".to_owned(), "1".to_owned())));
     assert!(!vars.iter().any(|(name, _)| name == "BASALT_MAX_ARRAY_SIZE"));
-    assert!(!game.is_default());
-    let reason = GameOptions { eye_one_pass_reason: "because".into(), ..Default::default() };
-    assert!(reason.is_default());
+    // Turning one-pass off is a non-default choice, and deserializing an entry without it keeps the default true
+    let off = GameOptions { eye_one_pass: false, ..Default::default() };
+    assert!(!off.is_default());
+    assert!(serde_json::from_str::<GameOptions>(r#"{"args": "-x"}"#).unwrap().eye_one_pass);
+    assert!(!serde_json::from_str::<GameOptions>(r#"{"eye_one_pass": false}"#).unwrap().eye_one_pass);
+    // An explicit reason on default one-pass counts as non-default
+    let with_reason = GameOptions { eye_one_pass_reason: "because".into(), ..Default::default() };
+    assert!(!with_reason.is_default());
 }
 
 #[test]
@@ -102,7 +119,7 @@ fn a_game_s_options_reach_its_environment_and_arguments() {
 #[test]
 fn overrides_for_every_program_and_for_one_compose_and_its_variables_come_last() {
     let wine = WineOptions { mac_window: true, dll_overrides: "dxgi=n".into(), env: "LEVEL=1".into(), ..Default::default() };
-    let game = GameOptions { dll_overrides: " winhttp=n,b ".into(), env: "LEVEL=2".into(), ..Default::default() };
+    let game = GameOptions { eye_one_pass: false, dll_overrides: " winhttp=n,b ".into(), env: "LEVEL=2".into(), ..Default::default() };
     let vars = environment(&wine, &game);
     assert_eq!(vars[0], ("WINEDLLOVERRIDES".to_owned(), "dxgi=n;winhttp=n,b".to_owned()));
     assert_eq!(vars.iter().rev().find(|(name, _)| name == "LEVEL").map(|(_, value)| value.as_str()), Some("2"));
@@ -162,7 +179,7 @@ fn the_graphics_choice_adds_the_game_s_own_arguments_else_its_engine_s() {
     assert_eq!(arguments(&wine, &own, Some(unity)).collect::<Vec<_>>(), ["fpfc"]);
     assert!(!own.is_default(), "typed arguments are an option of their own");
     assert!(!GameOptions { graphics: Some(Graphics::Vulkan), ..Default::default() }.is_default());
-    assert_eq!(summary(&WineOptions { mac_window: true, ..Default::default() }, &vulkan, Some(unity)), "fpfc -force-vulkan");
+    assert_eq!(summary(&WineOptions { mac_window: true, ..Default::default() }, &GameOptions { eye_one_pass: false, ..vulkan.clone() }, Some(unity)), "fpfc -force-vulkan");
     // The words of app.json are the console's words, and a missing choice is the game's own
     let text = serde_json::to_string(&vulkan).unwrap();
     assert!(text.contains(r#""graphics":"vulkan""#), "{text}");

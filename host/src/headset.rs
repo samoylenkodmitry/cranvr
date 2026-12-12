@@ -40,10 +40,24 @@ pub struct Button {
     pub value: f32,
 }
 
+/// Link and headset capabilities reported when a client connects, forwarded to the Mac app for
+/// hardware- and link-aware stream recommendations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkCaps {
+    /// Reported wired USB downstream link speed in kbps, when known.
+    pub link_kbps: Option<u32>,
+    /// True when the headset advertises 11-bit direct GPU EAC decoding.
+    pub supports_eac: bool,
+    /// True when the headset can unwarp foveated frames.
+    pub supports_foveation: bool,
+    /// Refresh rates the headset display supports, in Hz.
+    pub refresh_rates: Vec<f32>,
+}
+
 pub enum Event {
     /// A headset connected. `stream` is what the two sides agreed on. `cable` says that the link
     /// runs over a USB cable: `adb reverse` or the headset's USB network.
-    Connected { stream: Negotiated, ip: IpAddr, cable: bool, screen_capture: bool, media_sync: bool },
+    Connected { stream: Negotiated, ip: IpAddr, cable: bool, screen_capture: bool, media_sync: bool, caps: LinkCaps },
     Disconnected,
     /// The headset sent a new tracking sample. The sample time is on the headset's clock. Frames
     /// carry it back.

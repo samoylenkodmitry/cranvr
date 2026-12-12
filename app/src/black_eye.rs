@@ -3,21 +3,20 @@
 //! "both" (host/src/eye_check.rs). The app answers in the same way for both. Its answer depends on
 //! where the game draws its eyes ([`EyeImages`]).
 //!
-//! An OpenXR game draws into the runtime's swapchains. The app answers with the launch option "Each
-//! eye in its own pass": it turns the option on for the program, records why, shows a notice and
-//! starts the game again. When cranvr turned that option on and the picture is still black with it,
-//! the game draws both eyes into a texture of its own, which the option cannot reach. The app then
-//! turns the option off and turns on "Both eyes in one pass" (DXMT reports that a vertex shader may
-//! write the slice), and starts the game again.
+//! New games start with "Both eyes in one pass" on by default (DXMT reports that a vertex shader
+//! may write the render target slice). An OpenXR game draws into the runtime's swapchains. When an
+//! OpenXR game shows a black picture under the default single-pass mode, the app turns "Both eyes
+//! in one pass" off, turns on "Each eye in its own pass", records why, shows a notice and starts
+//! the game again. When the picture is still black after that fallback, the app says so once and
+//! changes nothing, so no run ends in a loop.
 //!
-//! An OpenVR game hands OpenComposite or SteamVR a texture of its own (a Unity game with the OpenVR
-//! provider draws both eyes into one). "Each eye in its own pass" only changes the runtime's
-//! swapchains, so it cannot help such a game. The app turns on "Both eyes in one pass" at once.
+//! When a game ran with both eye options off, an OpenXR game tries "Each eye in its own pass"
+//! first and switches once to "Both eyes in one pass" if the picture stays black. An OpenVR game
+//! hands OpenComposite or SteamVR a texture of its own, so "Each eye in its own pass" cannot help
+//! it: if "Both eyes in one pass" was off, the app turns it on at once.
 //!
-//! When the picture is still black with "Both eyes in one pass", the app says so once and changes
-//! nothing, so no run ends in a loop. When the user turned an option off by hand, or turned
-//! "Each eye in its own pass" on by hand, the choice stays the user's: the app only says how to fix
-//! the picture.
+//! When the user turned an option off by hand, or turned "Each eye in its own pass" on by hand,
+//! the choice stays the user's: the app only says how to fix the picture.
 //!
 //! The option is data of the program's launch options, as the Play tab shows it. Nothing here
 //! depends on which game it is.
@@ -27,6 +26,10 @@ use std::{collections::BTreeMap, time::Duration};
 
 /// The reason that the Options panel shows beside "Each eye in its own pass".
 pub const REASON: &str = "cranvr turned this on because the picture stayed black.";
+
+/// The reason that the Options panel shows beside "Each eye in its own pass" after default
+/// "Both eyes in one pass" stayed black on an OpenXR game.
+pub const REASON_FALLBACK: &str = "cranvr turned this on because the picture stayed black with \"Both eyes in one pass\".";
 
 /// The reason that the Options panel shows beside "Both eyes in one pass" after "Each eye in its own
 /// pass" did not help.
@@ -112,12 +115,10 @@ pub fn apply(launch: &mut BTreeMap<String, GameOptions>, known: &[String], progr
     let Some(program) = program.filter(|program| !program.is_empty()) else { return Outcome::Unknown { pass } };
     let key = crate::launch::options_key(launch, known, program);
     let options = launch.entry(key.clone()).or_default();
-    if options.eye_one_pass {
-        return Outcome::Leave { program: key, pass: Pass::Both };
-    }
     if options.eye_per_pass {
-        // Only cranvr's own choice gives way to the other option: a user's choice stays
-        if !options.eye_per_pass_reason.is_empty() && !options.eye_one_pass_declined {
+        // Only cranvr's first-try `eye_per_pass` gives way to `eye_one_pass`. A user's choice or a
+        // fallback from default `eye_one_pass` stays so no run loops.
+        if options.eye_per_pass_reason == REASON && !options.eye_one_pass_declined {
             options.eye_per_pass = false;
             options.eye_per_pass_reason.clear();
             options.eye_one_pass = true;
@@ -125,6 +126,21 @@ pub fn apply(launch: &mut BTreeMap<String, GameOptions>, known: &[String], progr
             return Outcome::Switch { program: key };
         }
         return Outcome::Leave { program: key, pass: Pass::Each };
+    }
+    if options.eye_one_pass {
+        // "Both eyes in one pass" is on by default. If an OpenXR game still stays black, fall back
+        // once to "Each eye in its own pass" unless cranvr already switched here from it.
+        if images == EyeImages::Swapchains && options.eye_one_pass_reason.is_empty() {
+            if options.eye_per_pass_declined {
+                return Outcome::Declined { program: key, pass: Pass::Each };
+            }
+            options.eye_one_pass = false;
+            options.eye_one_pass_reason.clear();
+            options.eye_per_pass = true;
+            options.eye_per_pass_reason = REASON_FALLBACK.to_owned();
+            return Outcome::Restart { program: key, pass: Pass::Each };
+        }
+        return Outcome::Leave { program: key, pass: Pass::Both };
     }
     match pass {
         Pass::Each if options.eye_per_pass_declined => return Outcome::Declined { program: key, pass },

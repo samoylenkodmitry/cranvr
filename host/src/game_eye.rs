@@ -76,9 +76,9 @@ mod tests {
     fn a_game_that_starts_before_the_link_gets_a_quest_3_stream_at_the_game_render_size() {
         // (foveation, rate, game render size) and the eye that the game gets
         let cases = [
-            (FoveationLevel::Off, 120.0, 1.0, (1248, 1306)),
-            (FoveationLevel::Off, 120.0, 0.7, (874, 914)),
-            (FoveationLevel::Off, 90.0, 0.7, (1052, 1102)),
+            (FoveationLevel::Off, 120.0, 1.0, (1680, 1760)),
+            (FoveationLevel::Off, 120.0, 0.7, (1176, 1232)),
+            (FoveationLevel::Off, 90.0, 0.7, (1176, 1232)),
             (FoveationLevel::Off, 72.0, 0.5, (864, 904)),
             (FoveationLevel::Low, 120.0, 1.0, (1680, 1760)),
             (FoveationLevel::Medium, 120.0, 0.7, (1176, 1232)),
@@ -91,11 +91,10 @@ mod tests {
     }
 
     #[test]
-    fn the_start_size_is_no_longer_a_whole_quest_3_eye() {
-        // The owner's settings on 2026-11-27: 120 Hz, foveation Off, game render size 100%. The
-        // stream's eye was 1248x1306 and the control file held 2064x2208 before the link.
+    fn the_start_size_stays_below_the_panel_size() {
         let (eye, _) = before_link(&wishes(120.0, FoveationLevel::Off), 1.0).unwrap();
-        assert!(eye.0 * eye.1 < 2064 * 2208 / 2, "{eye:?}");
+        assert_eq!(eye, (1680, 1760));
+        assert!(eye.0 * eye.1 < 2064 * 2208, "{eye:?}");
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub(crate) mod microphone;
 
 use super::{
     display_lock::{DisplayLock, Report},
-    Button, Device, Event, EventSource, FramePlan, Headset, LinkWindow, OutFrame,
+    Button, Device, Event, EventSource, FramePlan, Headset, LinkCaps, LinkWindow, OutFrame,
 };
 use crate::hand_mask::HandMask;
 use crate::pose::{DeviceMotion, Fov as ViewFov, Pose as RoomPose, Quat, Vec3, ViewsConfig};
@@ -791,6 +791,12 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
     } else {
         (MediaMode::Udp, DEFAULT_SHARD_LEN)
     };
+    let link_caps = LinkCaps {
+        link_kbps: pending.caps.link_kbps,
+        supports_eac: pending.caps.codecs.contains(&Codec::Eac),
+        supports_foveation: pending.caps.foveation,
+        refresh_rates: pending.caps.refresh_rates.clone(),
+    };
     let (peer, client_key, caps_views, cable, can_record, can_screen_capture, can_media_sync) = (
         pending.peer,
         pending.client_key,
@@ -831,11 +837,18 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
     let shared = Arc::clone(shared);
     thread::Builder::new()
         .name("native-session".into())
-        .spawn(move || run_session(&shared, &session, stream, caps_views, peer))
+        .spawn(move || run_session(&shared, &session, stream, caps_views, peer, link_caps))
         .expect("session thread");
 }
 
-fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::message::StreamParams, views: ProtoViews, peer: SocketAddr) {
+fn run_session(
+    shared: &Shared,
+    session: &Arc<Session>,
+    stream: cranvr_proto::message::StreamParams,
+    views: ProtoViews,
+    peer: SocketAddr,
+    caps: LinkCaps,
+) {
     let negotiated = Negotiated {
         eye_width: stream.eye_size[0],
         eye_height: stream.eye_size[1],
@@ -856,6 +869,7 @@ fn run_session(shared: &Shared, session: &Arc<Session>, stream: cranvr_proto::me
         cable: session.cable,
         screen_capture: session.screen_capture,
         media_sync: session.media_sync,
+        caps,
     });
     shared.emit(Event::Views(views_config(&views)));
     if let Some((codec, config)) = shared.decoder_config.lock().unwrap().clone() {

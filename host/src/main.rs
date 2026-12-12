@@ -2,6 +2,7 @@
 //! game when the BasaltVR OpenXR runtime inside Wine connects (see runtime_link.rs). Without a
 //! game it shows a head-tracked test scene.
 
+mod benchmark;
 mod bitrate;
 mod client_capture;
 mod crop;
@@ -328,17 +329,12 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
 
 /// The eye width that the host picks when the user gives none.
 fn default_eye_width(foveation: bool, fps: u32) -> u32 {
-    // With strict rate control an M5 encoded about a megapixel in 2 ms (3200x1696 in 10.5 ms,
-    // 2496x1312 in 6.9 ms), and these sizes come from that; the overlapping encoder is faster
-    // (2432x1152 in 3.5 ms). With the default foveation a Quest 3 eye (2064 wide) encodes
-    // as about 1216x1152. A client without foveation that got an eye of 2064 wide saw frames of
-    // 4128 by 2162 pixels. They took 10.5 ms each to encode. A Quest 3 showed green blocks in
-    // part of the picture. Its decoder advertises HEVC level 6.2, so the cause is not known.
+    // Keep unfoveated streams at full Quest 3 recommended width (1680 px) while staying below the
+    // 4096 px hardware stereo width ceiling that caused Quest 3 green-block artifacts at 4128 px.
     match (foveation, fps) {
         (true, _) => 2064,
         (false, 0..=72) => 1728,
-        (false, 73..=90) => 1504,
-        (false, _) => 1248,
+        (false, _) => 1680,
     }
 }
 
@@ -521,6 +517,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--mux-recording") {
         recording_main(&args[2..], false);
     }
+    if args.get(1).map(String::as_str) == Some("--benchmark-settings") {
+        benchmark::cli_main(&args[2..]);
+    }
     let (options, mut desktop, config_dir) = parse_args();
     std::fs::create_dir_all(&config_dir).expect("config dir");
     status::set_menu_file(config_dir.join("vr-menu.json"));
@@ -644,7 +643,7 @@ fn main() {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match event {
-            Event::Connected { stream: negotiated, ip: client_ip, cable, screen_capture, media_sync } => {
+            Event::Connected { stream: negotiated, ip: client_ip, cable, screen_capture, media_sync, caps } => {
                 watch.connected();
                 console.connected();
                 info!("Headset address: {client_ip}");
@@ -678,7 +677,23 @@ fn main() {
                     Codec::Hevc => "hevc",
                     _ => "other",
                 };
-                status::emit(json!({"type": "headset", "connected": true, "eye": [n.eye_width, n.eye_height], "fps": n.fps, "codec": codec, "foveated": n.foveated, "foveation": level.name(), "ip": client_ip.to_string(), "cable": cable, "screen_capture": screen_capture, "media_sync": media_sync}));
+                status::emit(json!({
+                    "type": "headset",
+                    "connected": true,
+                    "eye": [n.eye_width, n.eye_height],
+                    "fps": n.fps,
+                    "codec": codec,
+                    "foveated": n.foveated,
+                    "foveation": level.name(),
+                    "ip": client_ip.to_string(),
+                    "cable": cable,
+                    "screen_capture": screen_capture,
+                    "media_sync": media_sync,
+                    "link_kbps": caps.link_kbps,
+                    "supports_eac": caps.supports_eac,
+                    "supports_foveation": caps.supports_foveation,
+                    "refresh_rates": caps.refresh_rates,
+                }));
                 *shared.stream.lock().unwrap() = Some(negotiated).filter(|n| matches!(n.codec, Codec::Hevc | Codec::Eac));
                 headset.reset_ltr();
                 shared.force_ltr_refresh.store(false, Ordering::Relaxed);

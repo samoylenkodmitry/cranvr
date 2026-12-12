@@ -45,10 +45,11 @@ def summary(lines):
     numbers = {}
     for line in lines:
         for key in ("fps", "render_ms", "render_gpu_ms", "encode_ms", "encode_p95_ms"):
-            if key in line:
-                numbers.setdefault(key, []).append(line[key])
+            value = line.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                numbers.setdefault(key, []).append(value)
         for key, value in (line.get("latency") or {}).items():
-            if key != "frames":
+            if key != "frames" and isinstance(value, (int, float)) and not isinstance(value, bool):
                 numbers.setdefault(f"latency.{key}", []).append(value)
     worst = {"fps": min, "latency.client_fps": min}
     return {
@@ -57,6 +58,7 @@ def summary(lines):
             "worst": round(worst.get(key, max)(values), 2),
         }
         for key, values in numbers.items()
+        if values
     }
 
 

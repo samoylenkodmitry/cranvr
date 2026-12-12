@@ -5,8 +5,12 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
 
+fn default_eye_one_pass() -> bool {
+    true
+}
+
 /// The launch options of one program.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameOptions {
     /// The runtime refuses swapchains with two slices (BASALT_MAX_ARRAY_SIZE=1, cranvr's runtime
@@ -23,12 +27,10 @@ pub struct GameOptions {
     /// black right eye gives a notice, not a change.
     pub eye_per_pass_declined: bool,
     /// Both eyes in one pass (DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER=1, cranvr's DXMT patch 0010): DXMT
-    /// reports that a vertex shader may write the render target's slice. A Unity game with the OpenVR
-    /// provider draws both eyes into one two-slice texture that it owns, and with the report off its
-    /// instanced draws reach slice 0 only: the right eye stays black, and `eye_per_pass` cannot help,
-    /// because the game's texture is not a swapchain of the runtime. The black-eye answer (black_eye.rs)
-    /// turns this on at once for a game in OpenComposite or SteamVR. For an OpenXR game it turns this on
-    /// when the picture stays black with `eye_per_pass` on, and turns that off.
+    /// reports that a vertex shader may write the render target's slice. On by default so Unity
+    /// OpenXR and OpenVR games render both eyes in one pass at full speed. When an OpenXR game
+    /// still shows a black right eye, `black_eye.rs` turns this off and turns on `eye_per_pass`.
+    #[serde(default = "default_eye_one_pass")]
     pub eye_one_pass: bool,
     /// Why `eye_one_pass` is on, when cranvr turned it on. A change by the user clears it.
     pub eye_one_pass_reason: String,
@@ -75,6 +77,33 @@ pub struct GameOptions {
     /// profile so modern OpenGL VR games can use GLSL 1.50 and MSAA textures. Turn this on for an
     /// older OpenGL program that draws with fixed-function calls (`glBegin`, matrix stack, `glLight`).
     pub legacy_opengl: bool,
+}
+
+impl Default for GameOptions {
+    fn default() -> Self {
+        Self {
+            eye_per_pass: false,
+            eye_per_pass_reason: String::new(),
+            eye_per_pass_declined: false,
+            eye_one_pass: true,
+            eye_one_pass_reason: String::new(),
+            eye_one_pass_declined: false,
+            dll_overrides: String::new(),
+            steam_app_id: String::new(),
+            steam_app_id_reason: String::new(),
+            env: String::new(),
+            args: String::new(),
+            openvr: None,
+            openvr_reason: String::new(),
+            graphics: None,
+            vulkan_args: String::new(),
+            direct3d_args: String::new(),
+            window: None,
+            render_scale: None,
+            refresh_rate: None,
+            legacy_opengl: false,
+        }
+    }
 }
 
 /// The size of a game's own window on the Mac.
@@ -342,14 +371,13 @@ pub fn environment(wine: &WineOptions, game: &GameOptions) -> Vec<(String, Strin
     }
     if game.eye_per_pass {
         vars.push(("BASALT_MAX_ARRAY_SIZE".to_owned(), "1".to_owned()));
+    } else if game.eye_one_pass {
+        vars.push(("DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER".to_owned(), "1".to_owned()));
     }
     let steam_id = game.steam_app_id.trim();
     if !steam_id.is_empty() {
         vars.push(("SteamAppId".to_owned(), steam_id.to_owned()));
         vars.push(("SteamGameId".to_owned(), steam_id.to_owned()));
-    }
-    if game.eye_one_pass {
-        vars.push(("DXMT_RT_ARRAY_INDEX_FROM_ANY_SHADER".to_owned(), "1".to_owned()));
     }
     if game.legacy_opengl {
         vars.push(("CRANVR_GL_LEGACY".to_owned(), "1".to_owned()));
