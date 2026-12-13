@@ -1,69 +1,19 @@
 //! CLI entry point for `cranvr-nvenc-host`.
 
 use cranvr_nvenc_host::{
-    CranosNvencClient, GameEvent, HostConfig, NvencClient, NvencCodec, NvencSession, RuntimeLink,
-    SlotReceiver, StreamServer, MAX_SLOTS,
+    run_session_loop, CranosNvencClient, HostConfig, NvencClient, NvencCodec, NvencSession,
+    RuntimeLink, SlotReceiver, StreamServer,
 };
-use cranvr_proto::{identity::Identity, wire::Pose};
+use cranvr_proto::identity::Identity;
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc::Receiver, Arc};
+use std::sync::Arc;
 use std::time::Duration;
 
 enum NvencBackend {
     UnixSocket(PathBuf),
     CranosDevice { device: PathBuf, drm_node: PathBuf },
-}
-
-fn run_session_loop<N: NvencSession>(
-    server: &mut StreamServer,
-    runtime: &RuntimeLink,
-    rx: &Receiver<GameEvent>,
-    slots: &SlotReceiver,
-    nvenc: &mut N,
-    mut sync_slots: impl FnMut(&mut N, &mut [u64; MAX_SLOTS]) -> Result<(), cranvr_nvenc_host::NvencError>,
-) {
-    let mut synced = [0u64; MAX_SLOTS];
-    if let Err(err) = sync_slots(nvenc, &mut synced) {
-        eprintln!("NVENC slot sync failed: {err}");
-        return;
-    }
-    while let Ok(event) = rx.recv() {
-        match event {
-            GameEvent::Frame(frame) => {
-                if let Err(err) = sync_slots(nvenc, &mut synced) {
-                    eprintln!("NVENC slot sync failed: {err}");
-                    break;
-                }
-                let slot = frame.views.first().map_or(0, |v| (v.image_index / 2) % 4);
-                if !slots.has_slot(slot) {
-                    runtime.frame_consumed(frame.number);
-                    continue;
-                }
-                let poses = [
-                    frame.views.first().map_or(Pose::IDENTITY, |v| v.pose),
-                    frame.views.get(1).or(frame.views.first()).map_or(Pose::IDENTITY, |v| v.pose),
-                ];
-                if let Err(err) =
-                    server.encode_and_send_slot(nvenc, slot, poses, frame.tracking_ns)
-                {
-                    eprintln!("frame send failed: {err}");
-                    break;
-                }
-                runtime.frame_consumed(frame.number);
-            }
-            GameEvent::SwapchainDestroyed { .. } => {
-                slots.clear();
-                let _ = sync_slots(nvenc, &mut synced);
-            }
-            GameEvent::Haptic(haptic) => {
-                let _ = server.send_haptic(haptic);
-            }
-            GameEvent::Disconnected => break,
-            _ => {}
-        }
-    }
 }
 
 fn main() {
@@ -189,6 +139,7 @@ fn main() {
                     &slots,
                     &mut nvenc,
                     |client, synced| slots.sync_to_nvenc(client, synced),
+                    |_| false,
                 );
                 // Drop the socket without OP_SHUTDOWN so the UNIX NVENC worker keeps accepting reconnects.
                 drop(nvenc);
@@ -212,13 +163,14 @@ fn main() {
                     continue;
                 }
                 let drm_path: &Path = drm_node.as_path();
-                run_session_loop(
+                let _ = run_session_loop(
                     &mut server,
                     &runtime,
                     &rx,
                     &slots,
                     &mut nvenc,
                     |client, synced| slots.sync_to_cranos_nvenc(client, drm_path, synced),
+                    |client| client.shutdown().is_ok(),
                 );
                 // Release CranOS per-guest encoder session and VRAM pins while idle between headsets.
                 let _ = nvenc.shutdown();

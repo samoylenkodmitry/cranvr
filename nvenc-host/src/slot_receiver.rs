@@ -1,6 +1,6 @@
 //! UNIX-socket (`SCM_RIGHTS`) receiver for exported VRAM swapchain slot descriptors.
 
-use crate::cranos_nvenc::{resolve_virtgpu_res_handle, CranosNvencClient};
+use crate::cranos_nvenc::{resolve_virtgpu_res_handle, CranosNvencClient, CranosTransport};
 use crate::nvenc_client::{send_bytes_with_fd, NvencClient, NvencError, NvencSession, NvencSlot};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -149,6 +149,25 @@ impl SlotReceiver {
         guard.clear();
     }
 
+    /// Evicts a direct `virtio-gpu` resource-handle entry for `slot_id` (e.g. after `STALE_SLOT`)
+    /// so an unchanged numeric handle can never be silently rebound to a newly created resource.
+    ///
+    /// Slots backed by an owned DMA-BUF file descriptor keep their kernel object lifetime and are
+    /// left intact so they can be re-resolved and rebound cleanly.
+    pub fn invalidate_resource_slot(&self, slot_id: u32) {
+        let idx = slot_id as usize;
+        if idx >= MAX_SLOTS {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            guard.entries[idx].slot,
+            Some((_, SlotBacking::ResourceHandle(_)))
+        ) {
+            guard.remove(idx);
+        }
+    }
+
     /// Synchronizes changed or newly reconnected slots into `nvenc` without holding locks across I/O.
     pub fn sync_to_nvenc(
         &self,
@@ -198,27 +217,34 @@ impl SlotReceiver {
     /// Synchronizes changed, reconnected, or invalidated slots into a [`CranosNvencClient`],
     /// resolving DMA-BUF file descriptors via `drm_node` when needed or binding explicit
     /// `virtio-gpu` `res_handle` entries directly.
-    pub fn sync_to_cranos_nvenc<T: Read + Write>(
+    ///
+    /// Owned DMA-BUF file descriptors (`SlotBacking::Fd`) may be re-bound automatically when a
+    /// slot generation clears because the fd pins the kernel object's lifetime; direct numeric
+    /// `res_handle` entries are NEVER auto-rebound from an unchanged record and require fresh
+    /// producer registration.
+    pub fn sync_to_cranos_nvenc<T: CranosTransport>(
         &self,
         nvenc: &mut CranosNvencClient<T>,
         drm_node: &Path,
         synced: &mut [u64; MAX_SLOTS],
     ) -> Result<(), NvencError> {
-        let (current, present) = {
+        let (current, fd_backed) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 std::array::from_fn::<u64, MAX_SLOTS, _>(|i| guard.entries[i].generation),
-                std::array::from_fn::<bool, MAX_SLOTS, _>(|i| guard.entries[i].slot.is_some()),
+                std::array::from_fn::<bool, MAX_SLOTS, _>(|i| {
+                    matches!(guard.entries[i].slot, Some((_, SlotBacking::Fd(_))))
+                }),
             )
         };
-        let needs_rebind = (0..MAX_SLOTS)
-            .any(|i| present[i] && nvenc.slot_generation(i as u32).is_none());
-        if current == *synced && !needs_rebind {
+        let needs_fd_rebind =
+            (0..MAX_SLOTS).any(|i| fd_backed[i] && nvenc.slot_generation(i as u32).is_none());
+        if current == *synced && !needs_fd_rebind {
             return Ok(());
         }
         for (i, &cur_gen) in current.iter().enumerate() {
-            let slot_stale = present[i] && nvenc.slot_generation(i as u32).is_none();
-            if cur_gen == synced[i] && !slot_stale {
+            let fd_stale = fd_backed[i] && nvenc.slot_generation(i as u32).is_none();
+            if cur_gen == synced[i] && !fd_stale {
                 continue;
             }
             let snapshot = {
@@ -239,7 +265,7 @@ impl SlotReceiver {
                     nvenc.bind_resource(meta, res_handle)?;
                 }
                 None => {
-                    if synced[i] != 0 || nvenc.slot_generation(i as u32).is_some() {
+                    if nvenc.slot_generation(i as u32).is_some() {
                         nvenc.unregister_slot(i as u32)?;
                     }
                 }

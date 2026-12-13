@@ -9,7 +9,8 @@ pub mod stream_server;
 
 pub use annex_b::{CodecKind, ParameterSets, SplitResult};
 pub use cranos_nvenc::{
-    resolve_virtgpu_res_handle, CranosNvencClient, CranosNvencHello, RawDeviceIo,
+    resolve_virtgpu_res_handle, CranosNvencClient, CranosNvencHello, CranosTransport, RawDeviceIo,
+    STATUS_STALE_SLOT,
 };
 pub use nvenc_client::{
     EncodeOutput, NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
@@ -20,4 +21,6 @@ pub use slot_receiver::{
     send_slot_clear, send_slot_fd, send_slot_resource, send_slot_unregister, SlotReceiver,
     MAX_SLOTS,
 };
-pub use stream_server::{HostConfig, SessionStats, StreamError, StreamServer};
+pub use stream_server::{
+    run_session_loop, HostConfig, SessionOutcome, SessionStats, StreamError, StreamServer,
+};

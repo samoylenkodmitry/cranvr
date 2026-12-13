@@ -1,10 +1,12 @@
 //! Streams NVENC-encoded stereo frames to a Quest headset over `cranvr-proto`.
 
 use crate::annex_b::{inspect_access_unit, CodecKind, ParameterSets};
+use crate::cranos_nvenc::STATUS_STALE_SLOT;
 use crate::nvenc_client::{
     EncodeOutput, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
 };
-use crate::runtime_link::{GameHaptic, RuntimeLink};
+use crate::runtime_link::{GameEvent, GameHaptic, RuntimeLink};
+use crate::slot_receiver::{SlotReceiver, MAX_SLOTS};
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
     fec::ParityController,
@@ -21,6 +23,7 @@ use cranvr_common::inputs::*;
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    mpsc::Receiver,
     Arc, Mutex,
 };
 use std::thread;
@@ -91,7 +94,141 @@ struct SessionState {
     last_encode_us: AtomicU32,
 }
 
-/// Hosts one authenticated Quest headset connection and encodes frames through [`NvencClient`].
+/// Reason [`run_session_loop`] exited for the current headset session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// The game runtime disconnected or the event channel closed cleanly.
+    Disconnected,
+    /// Synchronizing swapchain slots with the NVENC backend failed before submission.
+    SlotSyncFailed,
+    /// The NVENC backend synchronously rejected an encode request; the frame was safely retired.
+    EncodeRejected,
+    /// The NVENC transport failed ambiguously (e.g. timeout/I/O error) after submission.
+    ///
+    /// The frame was NOT retired unless `confirmed_teardown` succeeded, preventing the runtime
+    /// from overwriting a swapchain surface the encoder may still be reading.
+    AmbiguousEncodeError { frame_number: u64, retired: bool },
+    /// Network transmission to the headset failed AFTER NVENC finished encoding; the frame was
+    /// already safely retired.
+    NetworkFailed,
+}
+
+/// Drives one active headset streaming session from BasaltVR [`GameEvent`]s while enforcing
+/// swapchain frame-retirement safety across slot sync failures, stale slots, synchronous encoder
+/// rejections, network errors, and ambiguous NVENC timeouts.
+///
+/// - Frames rejected before NVENC submission or synchronously rejected by the encoder are retired
+///   immediately via [`RuntimeLink::frame_consumed`].
+/// - Frames that complete NVENC encoding are retired immediately after the encoder finishes,
+///   before network I/O, so a failed headset send still releases the swapchain slot once.
+/// - On `STALE_SLOT` (`status == 4`), any direct `virtio-gpu` resource handle for that slot is
+///   evicted from `slots` (requiring fresh producer registration), the frame is retired, and the
+///   session continues cleanly.
+/// - On an ambiguous transport failure (`Io` / `Malformed` / `Disconnected`) during encode, the
+///   frame is ONLY retired if `confirm_teardown(nvenc)` returns `true` (proving the encoder has
+///   stopped reading the VRAM slot).
+pub fn run_session_loop<N: NvencSession>(
+    server: &mut StreamServer,
+    runtime: &RuntimeLink,
+    rx: &Receiver<GameEvent>,
+    slots: &SlotReceiver,
+    nvenc: &mut N,
+    mut sync_slots: impl FnMut(&mut N, &mut [u64; MAX_SLOTS]) -> Result<(), NvencError>,
+    mut confirm_teardown: impl FnMut(&mut N) -> bool,
+) -> SessionOutcome {
+    let mut synced = [0u64; MAX_SLOTS];
+    if let Err(err) = sync_slots(nvenc, &mut synced) {
+        eprintln!("NVENC slot sync failed: {err}");
+        return SessionOutcome::SlotSyncFailed;
+    }
+    while let Ok(event) = rx.recv() {
+        match event {
+            GameEvent::Frame(frame) => {
+                let mut retired = false;
+                let mut retire_once = || {
+                    if !retired {
+                        retired = true;
+                        runtime.frame_consumed(frame.number);
+                    }
+                };
+                if let Err(err) = sync_slots(nvenc, &mut synced) {
+                    eprintln!("NVENC slot sync failed: {err}");
+                    retire_once();
+                    return SessionOutcome::SlotSyncFailed;
+                }
+                let slot = frame.views.first().map_or(0, |v| (v.image_index / 2) % 4);
+                if !slots.has_slot(slot) {
+                    retire_once();
+                    continue;
+                }
+                let poses = [
+                    frame.views.first().map_or(Pose::IDENTITY, |v| v.pose),
+                    frame
+                        .views
+                        .get(1)
+                        .or(frame.views.first())
+                        .map_or(Pose::IDENTITY, |v| v.pose),
+                ];
+                match server.encode_and_send_slot_with_release(
+                    nvenc,
+                    slot,
+                    poses,
+                    frame.tracking_ns,
+                    &mut retire_once,
+                ) {
+                    Ok(_) => {
+                        retire_once();
+                    }
+                    Err(StreamError::Nvenc(NvencError::InvalidSlot(_))) => {
+                        retire_once();
+                    }
+                    Err(StreamError::Nvenc(NvencError::WorkerStatus { status, .. }))
+                        if status == STATUS_STALE_SLOT =>
+                    {
+                        slots.invalidate_resource_slot(slot);
+                        retire_once();
+                    }
+                    Err(StreamError::Nvenc(NvencError::WorkerStatus { .. })) => {
+                        retire_once();
+                        return SessionOutcome::EncodeRejected;
+                    }
+                    Err(StreamError::Nvenc(err)) => {
+                        eprintln!("ambiguous NVENC failure for frame {}: {err}", frame.number);
+                        if confirm_teardown(nvenc) {
+                            retire_once();
+                        }
+                        return SessionOutcome::AmbiguousEncodeError {
+                            frame_number: frame.number,
+                            retired,
+                        };
+                    }
+                    Err(StreamError::Proto(err)) => {
+                        eprintln!("headset network send failed: {err}");
+                        // Encode already completed before network I/O; ensure slot was retired.
+                        retire_once();
+                        return SessionOutcome::NetworkFailed;
+                    }
+                    Err(StreamError::NoSession | StreamError::Rejected(_)) => {
+                        retire_once();
+                        return SessionOutcome::NetworkFailed;
+                    }
+                }
+            }
+            GameEvent::SwapchainDestroyed { .. } => {
+                slots.clear();
+                let _ = sync_slots(nvenc, &mut synced);
+            }
+            GameEvent::Haptic(haptic) => {
+                let _ = server.send_haptic(haptic);
+            }
+            GameEvent::Disconnected => return SessionOutcome::Disconnected,
+            _ => {}
+        }
+    }
+    SessionOutcome::Disconnected
+}
+
+/// Hosts one authenticated Quest headset connection and encodes frames through [`NvencSession`].
 pub struct StreamServer {
     listener: HostListener,
     config: HostConfig,
@@ -209,10 +346,29 @@ impl StreamServer {
         eye_poses: [Pose; 2],
         tracking_sample: Nanos,
     ) -> Result<Option<EncodeOutput>, StreamError> {
+        self.encode_and_send_slot_with_release(nvenc, slot_id, eye_poses, tracking_sample, || {})
+    }
+
+    /// Like [`Self::encode_and_send_slot`], invoking `on_slot_released` immediately once the
+    /// encoder has finished reading `slot_id` (or when skipped because unfocused), before network
+    /// transmission begins.
+    pub fn encode_and_send_slot_with_release<N: NvencSession>(
+        &mut self,
+        nvenc: &mut N,
+        slot_id: u32,
+        eye_poses: [Pose; 2],
+        tracking_sample: Nanos,
+        on_slot_released: impl FnOnce(),
+    ) -> Result<Option<EncodeOutput>, StreamError> {
         let Some(state) = self.session.as_ref() else {
             return Err(StreamError::NoSession);
         };
+        if state.link.duplex.is_closed() {
+            on_slot_released();
+            return Err(StreamError::Proto(ProtoError::Closed));
+        }
         if !state.focused.load(Ordering::Relaxed) {
+            on_slot_released();
             return Ok(None);
         }
         let frame_num = state.frame_index.fetch_add(1, Ordering::Relaxed);
@@ -223,7 +379,13 @@ impl StreamServer {
             force_idr,
             &mut self.bitstream_buf,
         )?;
+        // Hardware encode has copied the compressed bitstream out of the VRAM slot; release the
+        // swapchain buffer before network I/O so slow or failed sends never stall the producer.
+        on_slot_released();
         state.last_encode_us.store(out.encode_us, Ordering::Relaxed);
+        if state.link.duplex.is_closed() {
+            return Err(StreamError::Proto(ProtoError::Closed));
+        }
 
         let codec_kind = match state.link.stream.codec {
             Codec::H264 => CodecKind::H264,
