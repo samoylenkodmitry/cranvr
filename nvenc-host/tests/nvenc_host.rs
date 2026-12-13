@@ -438,3 +438,64 @@ fn stream_server_supports_tcp_media_and_forwards_haptics() {
     let _ = nv_worker.join().unwrap();
     server.close_session();
 }
+
+#[test]
+fn runtime_link_matches_basalt_v9_wire_framing_view_config_and_swapchain_ack() {
+    let mut raw = Vec::new();
+    append_message(&mut raw, 15, &[1, 2, 3, 4]);
+    // [u32 (2 + 4) = 6][u16 kind = 15][payload]
+    assert_eq!(&raw[0..4], &6u32.to_le_bytes());
+    assert_eq!(&raw[4..6], &15u16.to_le_bytes());
+    assert_eq!(&raw[6..10], &[1, 2, 3, 4]);
+
+    let dir = std::env::temp_dir().join(format!("cranvr-wire-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (runtime, _events) = RuntimeLink::start(dir.join("control.txt"), (1024, 1024), 90).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", runtime.port())).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
+    hello.extend_from_slice(runtime.token().as_bytes());
+    hello.extend_from_slice(&1u64.to_le_bytes());
+    hello.extend_from_slice(&0u16.to_le_bytes());
+    let mut buf = Vec::new();
+    append_message(&mut buf, 1, &hello);
+    client.write_all(&buf).unwrap();
+    assert_eq!(read_message(&mut client).unwrap().0, 2); // HELLO_ACK
+    assert_eq!(read_message(&mut client).unwrap().0, 13);
+    assert_eq!(read_message(&mut client).unwrap().0, 13);
+
+    // CREATE_SWAPCHAIN -> 12-byte SWAPCHAIN_ACK ([u64 id][u32 generation])
+    let mut sc = Vec::new();
+    sc.extend_from_slice(&7u64.to_le_bytes());
+    sc.extend_from_slice(&1024u32.to_le_bytes());
+    sc.extend_from_slice(&1024u32.to_le_bytes());
+    sc.extend_from_slice(&87u32.to_le_bytes());
+    sc.extend_from_slice(&2u32.to_le_bytes());
+    buf.clear();
+    append_message(&mut buf, 3, &sc);
+    client.write_all(&buf).unwrap();
+    let (ack_kind, ack_payload) = read_message(&mut client).unwrap();
+    assert_eq!(ack_kind, 4);
+    assert_eq!(ack_payload.len(), 12);
+    assert_eq!(u64::from_le_bytes(ack_payload[0..8].try_into().unwrap()), 7);
+    assert_eq!(u32::from_le_bytes(ack_payload[8..12].try_into().unwrap()), 1);
+
+    // VIEW_CONFIG -> 36-byte [ipd: f32, left[4], right[4]]
+    let fov_l = Fov { left: -0.9, right: 0.7, up: 0.75, down: -0.9 };
+    let fov_r = Fov { left: -0.7, right: 0.9, up: 0.75, down: -0.9 };
+    runtime.send_view_config(
+        [fov_l, fov_r],
+        [
+            Pose { position: [-0.032, 0.0, 0.0], ..Pose::IDENTITY },
+            Pose { position: [0.032, 0.0, 0.0], ..Pose::IDENTITY },
+        ],
+    );
+    let (vc_kind, vc_payload) = read_message(&mut client).unwrap();
+    assert_eq!(vc_kind, 15);
+    assert_eq!(vc_payload.len(), 36);
+    let ipd = f32::from_le_bytes(vc_payload[0..4].try_into().unwrap());
+    assert!((ipd - 0.064).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

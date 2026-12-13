@@ -210,16 +210,23 @@ impl RuntimeLink {
         self.send(msg::BUTTON_STATE, &p);
     }
 
-    /// Updates the runtime's eye field of view and interpupillary offsets.
+    /// Updates the runtime's interpupillary distance and eye fields of view (in radians).
     pub fn send_view_config(&self, fovs: [Fov; 2], eye_poses: [Pose; 2]) {
-        let mut p = Vec::with_capacity(2 * (4 + 7) * 4);
-        for eye in 0..2 {
-            for v in [fovs[eye].left, fovs[eye].right, fovs[eye].up, fovs[eye].down] {
-                p.extend_from_slice(&v.to_le_bytes());
-            }
-            let mut pose_bytes = [0u8; 7 * 4];
-            write_pose(&mut pose_bytes, &eye_poses[eye]);
-            p.extend_from_slice(&pose_bytes);
+        let ipd = (eye_poses[1].position[0] - eye_poses[0].position[0]).abs();
+        let vals = [
+            ipd,
+            fovs[0].left,
+            fovs[0].right,
+            fovs[0].up,
+            fovs[0].down,
+            fovs[1].left,
+            fovs[1].right,
+            fovs[1].up,
+            fovs[1].down,
+        ];
+        let mut p = [0u8; 9 * 4];
+        for (i, v) in vals.into_iter().enumerate() {
+            p[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         self.send(msg::VIEW_CONFIG, &p);
     }
@@ -297,6 +304,7 @@ fn handle_client(
     connected.store(true, Ordering::Relaxed);
     let _ = events.send(GameEvent::Connected { app_name });
 
+    let mut generation = 0u32;
     while let Ok((kind, payload)) = read_message(&mut reader) {
         match kind {
             msg::CREATE_SWAPCHAIN if payload.len() >= 24 => {
@@ -304,7 +312,11 @@ fn handle_client(
                 let width = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                 let height = u32::from_le_bytes(payload[12..16].try_into().unwrap());
                 let image_count = u32::from_le_bytes(payload[20..24].try_into().unwrap());
-                send_on(writer_slot, msg::SWAPCHAIN_ACK, &id.to_le_bytes());
+                generation = generation.wrapping_add(1);
+                let mut ack = [0u8; 12];
+                ack[0..8].copy_from_slice(&id.to_le_bytes());
+                ack[8..12].copy_from_slice(&generation.to_le_bytes());
+                send_on(writer_slot, msg::SWAPCHAIN_ACK, &ack);
                 let _ = events.send(GameEvent::SwapchainCreated { id, width, height, image_count });
             }
             msg::DESTROY_SWAPCHAIN if payload.len() >= 8 => {
@@ -417,24 +429,28 @@ fn append_motion(out: &mut Vec<u8>, m: &Motion) {
     }
 }
 
-/// Appends one length-prefixed BasaltVR v9 frame (`[u16 kind][u32 len][payload]`).
+/// Appends one length-prefixed BasaltVR v9 frame (`[u32 (2 + payload.len())][u16 kind][payload]`).
 pub fn append_message(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let total_len = 2u32.saturating_add(payload.len() as u32);
+    out.extend_from_slice(&total_len.to_le_bytes());
     out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
 }
 
-/// Reads one length-prefixed BasaltVR v9 frame.
+/// Reads one length-prefixed BasaltVR v9 frame (`[u32 len][u16 kind][payload]`).
 pub fn read_message(reader: &mut impl Read) -> Result<(u16, Vec<u8>), RuntimeError> {
-    let mut hdr = [0u8; 6];
-    reader.read_exact(&mut hdr)?;
-    let kind = u16::from_le_bytes([hdr[0], hdr[1]]);
-    let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-    if len > MAX_MESSAGE {
-        return Err(RuntimeError::Protocol("runtime message exceeds limit"));
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let total_len = u32::from_le_bytes(len_bytes) as usize;
+    if !(2..=MAX_MESSAGE).contains(&total_len) {
+        return Err(RuntimeError::Protocol("runtime message length out of bounds"));
     }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
+    let mut kind_bytes = [0u8; 2];
+    reader.read_exact(&mut kind_bytes)?;
+    let kind = u16::from_le_bytes(kind_bytes);
+    let payload_len = total_len - 2;
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
         reader.read_exact(&mut payload)?;
     }
     Ok((kind, payload))
