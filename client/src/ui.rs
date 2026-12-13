@@ -112,11 +112,20 @@ fn Client() {
     crate::scripted::install_once();
     // The saved Room and Volume settings apply before any panel or link needs them
     hub().load_settings();
-    let Link { snapshot, frames, game_screen } = link();
-    let console = rememberMutableStateOf(|| hub().console());
-    let backdrop = rememberMutableStateOf(|| hub().backdrop());
     // Which panels show: the room's choice, saved, or the game's, which ends with the game
     let layout = rememberMutableStateOf(Layout::load);
+    // The hands belong to the game while the host asks for them (see `hands.rs`): then no panel
+    // stands where a pinch could press it
+    let hands_in_game = rememberMutableStateOf(|| false);
+    let Link { link_state, snapshot, frames, game_screen } = link(move |state| {
+        !hands_in_game.get_non_reactive()
+            && (*state != LinkState::Streaming
+                || layout.get_non_reactive().shown(PanelId::Connection)
+                || layout.get_non_reactive().shown(PanelId::Stats))
+    });
+    let console = rememberMutableStateOf(|| hub().console());
+    let console_chrome = rememberMutableStateOf(|| hub().console_chrome());
+    let backdrop = rememberMutableStateOf(|| hub().backdrop());
     let menu_open = rememberMutableStateOf(hand_menu::open_on_launch);
     // The address field of the connect panel is open. The Keyboard action of a button opens and
     // closes it too, so the state belongs to the app and not to the panel.
@@ -152,9 +161,6 @@ fn Client() {
     if hint.get() {
         LaunchedEffect((), async move |_| log::info!("the menu hint shows"));
     }
-    // The hands belong to the game while the host asks for them (see `hands.rs`): then no panel
-    // stands where a pinch could press it
-    let hands_in_game = rememberMutableStateOf(|| false);
     // The address and the connect at launch belong to the app, not to the connect panel: a user who
     // hid the panels still connects at launch
     let address = address_field();
@@ -181,7 +187,6 @@ fn Client() {
         // made only when what it shows changed, or for a new link.
         let mut turns = 0u32;
         let mut page_read = None;
-        let mut counters_now = false;
         let mut cutout_gen = crate::cutout::cutouts().generation();
         loop {
             let next_cutout_gen = crate::cutout::cutouts().generation();
@@ -189,7 +194,13 @@ fn Client() {
                 cutout_gen = next_cutout_gen;
                 visible_cutouts.set(crate::cutout::cutouts().visible_ids());
             }
-            console.set(hub().console());
+            let chrome = hub().console_chrome();
+            if console_chrome.get_non_reactive() != chrome {
+                console_chrome.set(chrome);
+            }
+            if chrome.open || console.get_non_reactive().open {
+                console.set(hub().console());
+            }
             let now = hub().backdrop();
             backdrop.set(now);
             hands_in_game.set(hands::belong_to_game(hub().feed.wish(), hub().feed.hand_points()));
@@ -203,7 +214,7 @@ fn Client() {
                 layout.set(next);
             }
             for fire in hub().take_fires() {
-                let streaming = snapshot.get_non_reactive().state == LinkState::Streaming;
+                let streaming = link_state.get_non_reactive() == LinkState::Streaming;
                 run_fire(fire.action, layout, typing, recenters, menu_open, streaming);
             }
             if hub().take_menu_request() && !menu_open.get_non_reactive() {
@@ -225,7 +236,6 @@ fn Client() {
                     }
                     Some(Remote::Counters(on)) => {
                         hub().set_counters_wanted(on);
-                        counters_now = on;
                     }
                     None => log::warn!("the Mac asked the headset for {}, which it does not know", request.to_json()),
                 }
@@ -234,7 +244,7 @@ fn Client() {
             if turns.is_multiple_of(20) {
                 let cutout_summaries = crate::cutout::cutouts().summaries();
                 let desktop_off = hub().desktop_off();
-                let read = (layout.get_non_reactive(), console.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries, desktop_off);
+                let read = (layout.get_non_reactive(), console_chrome.get_non_reactive().open, displays().menu_view().without_costs(), place.get_non_reactive(), shapes.get_non_reactive(), cutout_summaries, desktop_off);
                 if hub().headset_page_due(page_read.as_ref() != Some(&read)) {
                     let (shown, console_open, listed, at, display_shapes, cutout_summaries, desktop_off) = &read;
                     let input = MenuInput { layout: shown, console_open: *console_open, displays: listed, wishes: Default::default(), place: *at, adding: false, pages: &[], costs: false, recording: None, screenshot: None, shapes: *display_shapes, cutouts: cutout_summaries, cutout_notice: None, desktop_off: *desktop_off, enabling_desktop: false };
@@ -242,16 +252,8 @@ fn Client() {
                 }
                 page_read = Some(read);
             }
-            if (counters_now || turns.is_multiple_of(20)) && hub().counters_due() {
-                counters_now = false;
-                let extra: Vec<(&'static str, String)> = displays().stat_lines().into_iter().chain(crate::audio::stat_lines()).collect();
-                let page = crate::headset_page::counters_page(&hub().snapshot(), hub().device(), &extra);
-                hub().send_headset_counters(&page);
-            } else {
-                counters_now = false;
-            }
             if let Some(pointer) = &pointer_settings {
-                let streaming = snapshot.get_non_reactive().state == LinkState::Streaming;
+                let streaming = link_state.get_non_reactive() == LinkState::Streaming;
                 let shown = layout.get_non_reactive();
                 // A panel that the hand menu opens, a display in the room and the display on the hand are panels
                 // too: the beams show while any of them does
@@ -263,7 +265,7 @@ fn Client() {
                     !hands_in_game.get_non_reactive(),
                     shown.shown(PanelId::Connection) || shown.shown(PanelId::Stats) || shown.shown(PanelId::Keyboard),
                     streaming,
-                    console.get_non_reactive().open || menu_open.get_non_reactive(),
+                    console_chrome.get_non_reactive().open || menu_open.get_non_reactive(),
                     any_display,
                 );
                 let want = (pointer_mapping(&hub().controls()), beams);
@@ -337,7 +339,7 @@ fn Client() {
                 }
             }
             let focused = crate::focus::current().is_focused();
-            let streaming = hub().snapshot().state == LinkState::Streaming;
+            let streaming = hub().link_state() == LinkState::Streaming;
             displays().set_wanted(if focused && streaming { displays().existing_wishes(&current) } else { [None; crate::displays::STREAM_SLOTS] });
             delay(WISH_POLL).await;
         }
@@ -345,10 +347,10 @@ fn Client() {
     // What the app composes, in the log: a game with nothing shown carries the ball only
     let shown_layers = {
         let layout = layout.get();
-        let streaming = snapshot.get().state == LinkState::Streaming;
+        let streaming = link_state.get() == LinkState::Streaming;
         let menu = displays().menu_view();
         let with_video: Vec<u8> = menu.displays.iter().filter(|d| d.streaming).map(|d| d.info.stream).collect();
-        let mut counts = layers(&layout, streaming, console.get().open, menu_open.get(), !hands_in_game.get(), &with_video);
+        let mut counts = layers(&layout, streaming, console_chrome.get().open, menu_open.get(), !hands_in_game.get(), &with_video);
         for window_id in layout.windows_shown() {
             if let Some(win) = menu.windows.iter().find(|w| w.info.window_id == window_id) {
                 let parent_shown = layout.shown(PanelId::Display(win.info.parent_stream));
@@ -373,9 +375,9 @@ fn Client() {
         // its own place. The hand menu shows and hides them. While no link runs the connect panel
         // shows anyway, so a user always sees how to connect and sees the code that the Mac asks
         // them to compare.
-        let streaming = snapshot.get().state == LinkState::Streaming;
+        let streaming = link_state.get() == LinkState::Streaming;
         let room_for_panels = !hands_in_game.get();
-        let console_view = console.get();
+        let console_view = console_chrome.get();
         let panel_style = PanelStyle { interface: console_view.interface, theme: console_view.theme, room: console_view.room };
         let layout_state = layout;
         let layout = layout.get();
@@ -417,9 +419,9 @@ fn Client() {
                 }
             });
         });
-        ConsolePanel(console, snapshot);
+        ConsolePanel(console, link_state);
         if hand_menu::flat_menu() {
-            hand_menu::Menu(hand, console.get().open, hand_menu::ON_LEFT);
+            hand_menu::Menu(hand, console_chrome.get().open, hand_menu::ON_LEFT);
         }
         Behind(backdrop, frames);
     });
@@ -427,7 +429,7 @@ fn Client() {
     crate::game_screen::GameScreenPanel(game_screen);
     // A menu that a button opened shows while the hands belong to the game too: the user asked for it
     if !hands_in_game.get() || menu_open.get() {
-        let view = console.get();
+        let view = console_chrome.get();
         // The 3D ball joins a scene that draws anyway: while a controller's model shows or the menu
         // is open. Else the flat ball stands in, so the closed menu adds no 3D scene, in a game or
         // outside one.
@@ -435,7 +437,7 @@ fn Client() {
         let models_drawn = controller_models.is_some_and(|models| models.is_shown(XrHand::Left) || models.is_shown(XrHand::Right));
         let ball_3d = interface.is_3d() && (models_drawn || menu_open.get());
         let look = hand_menu::Look { interface, ball_3d, theme: view.theme, room: view.room };
-        HandPanels(hand, (view.open, look), view.controls, snapshot.get().state == LinkState::Streaming);
+        HandPanels(hand, (view.open, look), view.controls, link_state.get() == LinkState::Streaming);
         crate::record_gem::RecordGem(hand, view.theme);
     }
 }
@@ -520,10 +522,10 @@ pub fn PhoneApp() {
 #[composable]
 fn Phone() {
     hub().attach_phone();
-    let Link { snapshot, frames, game_screen } = link();
-    let address = address_field();
     let panels = rememberMutableStateOf(|| true);
-    let streaming = snapshot.get().state == LinkState::Streaming;
+    let Link { link_state, snapshot, frames, game_screen } = link(move |_| panels.get_non_reactive());
+    let address = address_field();
+    let streaming = link_state.get() == LinkState::Streaming;
     LaunchedEffect(streaming, async move |_| {
         panels.set(!streaming);
         // Nobody touches the screen while the stream runs, and it must not go to sleep
@@ -613,10 +615,11 @@ fn PhoneButtons(panels: MutableState<bool>) {
     );
 }
 
-/// What the headset's app and the phone's app share. It holds the link's numbers for the UI and the
-/// decoder's frames for the scene.
+/// What the headset's app and the phone's app share. It holds the link's state, its numbers for
+/// visible panels, and the decoder's frames for the scene.
 #[derive(Clone, Copy)]
 struct Link {
+    link_state: MutableState<LinkState>,
     snapshot: MutableState<Snapshot>,
     frames: MutableState<Option<StreamTarget>>,
     /// The game's loading screen and its message (see `game_screen.rs`)
@@ -624,19 +627,27 @@ struct Link {
 }
 
 /// Starts the effects that copy the hub's state into Cranpose state and keep the link up. The
-/// caller composes it once.
-fn link() -> Link {
+/// caller composes it once. `read_snapshot` reports whether a visible panel displays live stream
+/// counters or discovery lists; when false, periodic `Snapshot` clones and recompositions are skipped.
+fn link(read_snapshot: impl Fn(&LinkState) -> bool + 'static) -> Link {
     // The panel lists the Macs that answer. The search runs while no link does.
     crate::discovery::start(hub());
     // and the Mac behind the USB cable, which a headset on the cable shows first
     crate::usb::start(hub());
+    let link_state = rememberMutableStateOf(|| hub().link_state());
     let snapshot = rememberMutableStateOf(|| hub().snapshot());
     let game_screen = rememberMutableStateOf(|| hub().game_screen());
     LaunchedEffect((), async move |_| {
         // The screen is copied only when the host changed it
         let mut screen_seen = hub().game_screen_changes();
         loop {
-            snapshot.set(hub().snapshot());
+            let state = hub().link_state();
+            if link_state.get_non_reactive() != state {
+                link_state.set(state.clone());
+            }
+            if read_snapshot(&state) {
+                snapshot.set(hub().snapshot());
+            }
             let changes = hub().game_screen_changes();
             if changes != screen_seen {
                 screen_seen = changes;
@@ -663,7 +674,7 @@ fn link() -> Link {
             delay(STREAM_POLL).await;
         }
     });
-    Link { snapshot, frames, game_screen }
+    Link { link_state, snapshot, frames, game_screen }
 }
 
 pub(crate) fn text_style(size: f32, color: Color, weight: Option<FontWeight>) -> TextStyle {

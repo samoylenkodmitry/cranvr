@@ -184,6 +184,12 @@ pub struct Control {
     queue_ms: f64,
 }
 
+enum Visibility {
+    Changed(Change),
+    Active(Second),
+    Quiet,
+}
+
 impl Control {
     /// A controller for a stream at `fps` frames a second with the user's bitrate `ceiling`. It
     /// starts at `start`.
@@ -233,10 +239,11 @@ impl Control {
     /// before that game started. Probes at `UNSEEN_SCENE_INTERVAL` wake the control again if the
     /// headset now displays the stream.
     pub fn enter_unseen(&mut self) -> Option<Change> {
+        let was_unseen = self.is_unseen();
         self.silent = SILENT_TICKS;
         self.span.clear();
         self.calm = 0;
-        if self.target <= self.floor {
+        if was_unseen {
             return None;
         }
         let from = self.target;
@@ -247,27 +254,11 @@ impl Control {
     /// One second passed with these reports, or none. Returns the change of the target, if any.
     pub fn tick(&mut self, second: Option<Second>) -> Option<Change> {
         self.probe_in = self.probe_in.saturating_sub(1);
-        // While unseen the host throttles the invisible eye scene to a slow probe (`sent < min_frames`).
-        // A single shown frame from those probes means the headset mounted the stream again.
-        if self.is_unseen() && second.is_some_and(|s| s.frames > 0 && s.sent > 0 && s.sent < self.min_frames) {
-            return self.wake_if_unseen();
-        }
-        // A second whose frames the queue before the send dropped, so that few reached the link, tells of a full
-        // link. Its few reports are no sign of a headset that shows no stream (#157): such a second counted as one
-        // before, and two of them dropped the target to the floor and then started the control again at its start.
-        let full_link = |s: &Second| s.dropped > 0 && s.sent.saturating_sub(s.dropped) < self.min_frames;
-        let Some(second) = second.filter(|s| s.frames >= self.min_frames || full_link(s)) else {
-            // Frames went out and the headset reported few: it shows no stream. Few frames went out:
-            // a slow game, which says nothing.
-            return match second {
-                Some(s) if s.sent >= self.min_frames => self.silence(),
-                _ => None,
-            };
+        let second = match self.update_visibility(second) {
+            Visibility::Changed(change) => return Some(change),
+            Visibility::Quiet => return None,
+            Visibility::Active(second) => second,
         };
-        if let Some(change) = self.wake_if_unseen() {
-            return Some(change);
-        }
-        self.silent = 0;
         if self.hold > 0 {
             self.hold -= 1;
             return None;
@@ -292,6 +283,40 @@ impl Control {
         self.raise()
     }
 
+    /// Tracks whether the headset shows the eye stream without adjusting the HEVC bitrate.
+    /// Used by fixed-rate EAC streams so hidden passthrough rooms still throttle to 2 Hz probes.
+    pub fn tick_visibility(&mut self, second: Option<Second>) -> Option<Change> {
+        match self.update_visibility(second) {
+            Visibility::Changed(change) => Some(change),
+            Visibility::Active(_) | Visibility::Quiet => None,
+        }
+    }
+
+    fn update_visibility(&mut self, second: Option<Second>) -> Visibility {
+        // While unseen the host throttles the invisible eye scene to a slow probe (`sent < min_frames`).
+        // A single shown frame from those probes means the headset mounted the stream again.
+        if self.is_unseen() && second.is_some_and(|s| s.frames > 0 && s.sent > 0 && s.sent < self.min_frames) {
+            return self.wake_if_unseen().map_or(Visibility::Quiet, Visibility::Changed);
+        }
+        // A second whose frames the queue before the send dropped, so that few reached the link, tells of a full
+        // link. Its few reports are no sign of a headset that shows no stream (#157): such a second counted as one
+        // before, and two of them dropped the target to the floor and then started the control again at its start.
+        let full_link = |s: &Second| s.dropped > 0 && s.sent.saturating_sub(s.dropped) < self.min_frames;
+        let Some(second) = second.filter(|s| s.frames >= self.min_frames || full_link(s)) else {
+            // Frames went out and the headset reported few: it shows no stream. Few frames went out:
+            // a slow game, which says nothing.
+            return match second {
+                Some(s) if s.sent >= self.min_frames => self.silence().map_or(Visibility::Quiet, Visibility::Changed),
+                _ => Visibility::Quiet,
+            };
+        };
+        if let Some(change) = self.wake_if_unseen() {
+            return Visibility::Changed(change);
+        }
+        self.silent = 0;
+        Visibility::Active(second)
+    }
+
     /// The stream paused, as while the headset's app has no input focus. The next seconds decide
     /// nothing, as at a start, and the target stays.
     pub fn hold(&mut self) {
@@ -301,8 +326,8 @@ impl Control {
     }
 
     fn silence(&mut self) -> Option<Change> {
-        self.silent += 1;
-        if self.silent != SILENT_TICKS || self.target <= self.floor {
+        self.silent = self.silent.saturating_add(1);
+        if self.silent != SILENT_TICKS {
             return None;
         }
         let from = self.target;

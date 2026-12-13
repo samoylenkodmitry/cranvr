@@ -526,7 +526,6 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
             }
         }
     };
-    let clarity_msaa = if tier == MacTier::Fast { 0 } else { 2 };
     let clarity_settings = RecommendedSettings {
         fps: clarity_fps,
         stream_codec: clarity_codec,
@@ -534,7 +533,7 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
         mbps: choose_mbps(link, true),
         ten_bit: clarity_ten_bit,
         game_scale: clarity_scale,
-        game_msaa_limit: clarity_msaa,
+        game_msaa_limit: 2,
     };
 
     let reaction = Preset {

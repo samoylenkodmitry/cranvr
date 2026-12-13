@@ -5,7 +5,11 @@
 //! runs between the frame loop and the link.
 
 use crate::status;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicU32},
+    time::SystemTime,
+};
 
 /// What the frame loop and the panel's link share.
 #[derive(Default)]
@@ -18,11 +22,34 @@ pub struct LayerState {
     pub frames: AtomicU32,
 }
 
-/// The console's menu: the cranvr app's vr-menu.json, when it holds a JSON object. None without the
-/// app's file: the console then stays away.
-pub(crate) fn menu() -> Option<String> {
-    let text = std::fs::read_to_string(status::menu_file()?).ok()?;
-    matches!(serde_json::from_str::<serde_json::Value>(&text), Ok(serde_json::Value::Object(_))).then_some(text)
+/// Caches the validated `vr-menu.json` text by `(path, modified, len)` so periodic polls avoid
+/// re-reading and re-parsing the menu file when nothing changed on disk.
+#[derive(Default)]
+pub(crate) struct MenuCache {
+    stamp: Option<(PathBuf, Option<(SystemTime, u64)>)>,
+    menu: Option<String>,
+}
+
+impl MenuCache {
+    pub(crate) fn clear(&mut self) {
+        self.stamp = None;
+        self.menu = None;
+    }
+
+    /// Returns the console's menu when `vr-menu.json` holds a JSON object, or `None` without it.
+    pub(crate) fn read(&mut self) -> Option<&str> {
+        let path = status::menu_file()?;
+        let meta = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        if !self.stamp.as_ref().is_some_and(|(p, m)| p == path && *m == meta) {
+            self.menu = meta
+                .and_then(|_| std::fs::read_to_string(path).ok())
+                .filter(|text| matches!(serde_json::from_str::<serde_json::Value>(text), Ok(serde_json::Value::Object(_))));
+            self.stamp = Some((path.clone(), meta));
+        }
+        self.menu.as_deref()
+    }
 }
 
 /// The stream's state for the console (`HostMsg::MenuStatus`): the headset's refresh rate, the

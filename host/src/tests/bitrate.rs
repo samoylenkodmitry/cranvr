@@ -331,3 +331,25 @@ fn enter_unseen_drops_to_floor_and_wakes_on_shown_probe() {
     assert!(!control.is_unseen());
     assert_eq!(control.target(), 200 * MBPS);
 }
+
+#[test]
+fn tick_visibility_tracks_unseen_without_cutting_or_raising_bitrate() {
+    let mut control = Control::new(200 * MBPS, 200 * MBPS, FPS);
+    // Heavy misses and queue spikes must never cut bitrate when tracking visibility only (EAC).
+    for _ in 0..8 {
+        assert_eq!(control.tick_visibility(Some(Second { frames: 120, missed: 60, sent: 120, dropped: 0, network_ms: 25.0 })), None);
+    }
+    assert_eq!(control.target(), 200 * MBPS);
+    assert!(!control.is_unseen());
+    // Two consecutive unreported seconds enter unseen and a shown 2 Hz probe wakes immediately.
+    let unseen = Some(Second { frames: 0, missed: 0, sent: 120, dropped: 0, network_ms: 0.0 });
+    assert_eq!(control.tick_visibility(unseen), None);
+    assert_eq!(control.tick_visibility(unseen), Some(Change::Unseen { from: 200 * MBPS, to: FLOOR_BPS }));
+    assert!(control.is_unseen());
+    assert_eq!(control.tick_visibility(Some(Second { frames: 0, missed: 0, sent: 2, dropped: 0, network_ms: 0.0 })), None);
+    assert_eq!(
+        control.tick_visibility(Some(Second { frames: 1, missed: 0, sent: 2, dropped: 0, network_ms: 1.0 })),
+        Some(Change::Seen { from: FLOOR_BPS, to: 200 * MBPS })
+    );
+    assert!(!control.is_unseen());
+}

@@ -1544,6 +1544,18 @@ impl Decode<'_, '_> {
     }
 }
 
+/// Builds and sends the headset counters page on the background stats thread when requested,
+/// keeping blocking TCP writes off the OpenXR UI thread.
+fn maybe_send_headset_counters(hub: &Hub) {
+    if !hub.counters_due() {
+        return;
+    }
+    let extra: Vec<(&'static str, String)> =
+        crate::displays::displays().stat_lines().into_iter().chain(crate::audio::stat_lines()).collect();
+    let page = crate::headset_page::counters_page(&hub.snapshot(), hub.device(), &extra);
+    hub.send_headset_counters(&page);
+}
+
 /// Publishes the numbers for the UI until the session ends.
 fn stats_loop(s: &Shared<'_>) {
     let c = &s.counters;
@@ -1556,8 +1568,13 @@ fn stats_loop(s: &Shared<'_>) {
     let mut scene = StreamCounts::default();
     let mut crypto = s.link.duplex.crypto_stats();
     let mut log_due = Instant::now();
+    let mut counters_ticks = 0u32;
     while !s.stopped() {
         thread::sleep(Duration::from_millis(50));
+        if s.hub.take_counters_immediate() {
+            maybe_send_headset_counters(s.hub);
+            counters_ticks = 0;
+        }
         let elapsed = last.elapsed();
         if elapsed < STATS_EVERY {
             continue;
@@ -1690,6 +1707,10 @@ fn stats_loop(s: &Shared<'_>) {
             );
         }
         s.hub.report(s.id, |snapshot: &mut Snapshot| snapshot.stats = stats);
+        counters_ticks = counters_ticks.wrapping_add(1);
+        if counters_ticks.is_multiple_of(2) {
+            maybe_send_headset_counters(s.hub);
+        }
     }
 }
 

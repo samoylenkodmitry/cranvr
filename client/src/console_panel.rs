@@ -12,7 +12,7 @@
 use crate::{
     console::{self, edit_layout, size, FieldEdit, Pending, Press, Shown, View},
     field_edit::{FieldAction, FieldBuffer},
-    hub::{hub, LinkState, Snapshot},
+    hub::{hub, LinkState},
     keyboard_panel::{FieldPreview, KeySink, KeyboardBody},
     page_model::{self, Key, Line, Local, Look, Name, Row, LABEL},
     place, settings,
@@ -79,9 +79,9 @@ pub fn start_place() -> Pose {
 
 /// The console, while it is open.
 #[composable]
-pub fn ConsolePanel(view: MutableState<View>, snapshot: MutableState<Snapshot>) {
+pub fn ConsolePanel(view: MutableState<View>, link_state: MutableState<LinkState>) {
     let view = view.get();
-    let state = snapshot.get().state;
+    let state = link_state.get();
     if view.open {
         // The subspace leaves the composition with the console, so the next opening snaps it to the
         // head again
