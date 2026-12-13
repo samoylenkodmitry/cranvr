@@ -95,6 +95,8 @@ pub enum NvencError {
     Disconnected,
     #[error("invalid NVENC slot id {0} (limit is {MAX_SLOTS})")]
     InvalidSlot(u32),
+    #[error("CranOS NVENC slot {0} generation was invalidated")]
+    StaleSlot(u32),
 }
 
 /// Common hardware NVENC session interface shared by the host UNIX worker client

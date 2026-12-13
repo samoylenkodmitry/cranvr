@@ -859,8 +859,8 @@ fn cranos_nvenc_client_enforces_raw_pty_framing_generations_and_large_frames() {
     let mut bs = Vec::new();
     let stale_err = client.encode_slot(1, 0, true, &mut bs).unwrap_err();
     assert!(
-        matches!(stale_err, NvencError::WorkerStatus { opcode: GUEST_OP_ENCODE_SLOT, status: 4 }),
-        "expected STALE_SLOT, got {stale_err:?}"
+        matches!(stale_err, NvencError::StaleSlot(1)),
+        "expected StaleSlot(1), got {stale_err:?}"
     );
     assert_eq!(client.slot_generation(1), None);
     assert!(matches!(
@@ -1160,7 +1160,7 @@ fn slot_receiver_never_auto_rebinds_stale_direct_resource_handle_without_fresh_r
     let mut bs = Vec::new();
     assert!(matches!(
         nvenc.encode_slot(0, 0, true, &mut bs),
-        Err(NvencError::WorkerStatus { opcode: GUEST_OP_ENCODE_SLOT, status: 4 })
+        Err(NvencError::StaleSlot(0))
     ));
     assert_eq!(nvenc.slot_generation(0), None);
 
@@ -1168,8 +1168,12 @@ fn slot_receiver_never_auto_rebinds_stale_direct_resource_handle_without_fresh_r
     receiver.sync_to_cranos_nvenc(&mut nvenc, dummy_drm, &mut synced).unwrap();
     assert_eq!(nvenc.slot_generation(0), None);
 
-    // Evicting the stale resource slot also prevents a fresh session from binding it.
-    receiver.invalidate_resource_slot(0);
+    // Wrong expected generation MUST NOT evict the slot.
+    assert!(!receiver.invalidate_resource_slot(0, synced[0].wrapping_add(1)));
+    assert!(receiver.has_slot(0));
+
+    // Matching expected generation evicts the stale resource slot so a fresh session cannot bind it.
+    assert!(receiver.invalidate_resource_slot(0, synced[0]));
     assert!(!receiver.has_slot(0));
     receiver.sync_to_cranos_nvenc(&mut nvenc, dummy_drm, &mut synced).unwrap();
     assert_eq!(nvenc.slot_generation(0), None);
@@ -1492,5 +1496,241 @@ fn run_session_loop_retires_safe_frames_once_and_withholds_ambiguous_timeout() {
         server3.close_session();
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unix_worker_status_4_exits_as_encode_rejected_not_stale_slot() {
+    let dir = std::path::PathBuf::from(format!("/tmp/cvr-ux4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("slots.sock");
+    let slots = SlotReceiver::bind(&sock_path).unwrap();
+    let (runtime, rx) = RuntimeLink::start(dir.join("control.txt"), (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let mut rt_client = connect_runtime_client(&runtime);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        GameEvent::Connected { .. }
+    ));
+
+    let tmp_file = std::fs::File::open("/dev/null").unwrap();
+    send_slot_fd(
+        &sock_path,
+        NvencSlot { slot_id: 0, pitch: 0, mem_size: 8 << 20, offset: 0 },
+        tmp_file.as_raw_fd(),
+    )
+    .unwrap();
+
+    let host_id = Identity::generate().unwrap();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        fps: 90.0,
+        eye_width: 1024,
+        bitrate_bps: 80_000_000,
+        codec: NvencCodec::Hevc,
+        tcp_media: true,
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host_pub = server.public_key();
+    let client_handle = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        ClientLink::connect(addr, &quest_caps(), &client_id, Some(host_pub), Duration::from_secs(3))
+            .unwrap()
+    });
+    let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    let _client_link = client_handle.join().unwrap();
+
+    // Mock UNIX worker returning status = 4 (CRANOS_NVENC_ERR_ENCODE) on OP_ENCODE_SLOT.
+    let (nv_c, mut nv_w) = UnixStream::pair().unwrap();
+    let worker = thread::spawn(move || {
+        let mut hdr = [0u8; 24];
+        while nv_w.read_exact(&mut hdr).is_ok() {
+            let op = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+            let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                nv_w.read_exact(&mut body).unwrap();
+            }
+            let status = if op == OP_ENCODE_SLOT { 4u32 } else { 0u32 };
+            let mut rhdr = [0u8; 24];
+            rhdr[0..4].copy_from_slice(&NVENC_MAGIC.to_le_bytes());
+            rhdr[4..6].copy_from_slice(&NVENC_VERSION.to_le_bytes());
+            rhdr[6..8].copy_from_slice(&op.to_le_bytes());
+            rhdr[8..12].copy_from_slice(&status.to_le_bytes());
+            rhdr[16..24].copy_from_slice(&seq.to_le_bytes());
+            nv_w.write_all(&rhdr).unwrap();
+        }
+    });
+    let mut nvenc = NvencClient::from_stream(nv_c, Duration::from_secs(2)).unwrap();
+    nvenc.init(init).unwrap();
+
+    let rt_clone = Arc::clone(&runtime);
+    let loop_thr = thread::spawn(move || {
+        let outcome = run_session_loop(
+            &mut server,
+            &rt_clone,
+            &rx,
+            &slots,
+            &mut nvenc,
+            |c, synced| slots.sync_to_nvenc(c, synced),
+            |_| false,
+        );
+        (outcome, server, nvenc)
+    });
+
+    send_runtime_frame(&mut rt_client, 401, 0);
+    assert_eq!(read_frame_consumed(&mut rt_client), Some(401));
+    assert_eq!(read_frame_consumed(&mut rt_client), None);
+
+    let (outcome, mut server, nvenc) = loop_thr.join().unwrap();
+    assert_eq!(outcome, SessionOutcome::EncodeRejected);
+    drop(nvenc);
+    let _ = worker.join();
+    server.close_session();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
+    let dir = std::path::PathBuf::from(format!("/tmp/cvr-rep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("slots.sock");
+    let slots = SlotReceiver::bind(&sock_path).unwrap();
+    let (runtime, rx) = RuntimeLink::start(dir.join("control.txt"), (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let mut rt_client = connect_runtime_client(&runtime);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        GameEvent::Connected { .. }
+    ));
+
+    let slot_meta = NvencSlot { slot_id: 0, pitch: 0, mem_size: 8 << 20, offset: 0 };
+    send_slot_resource(&sock_path, slot_meta, 801).unwrap();
+
+    let host_id = Identity::generate().unwrap();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        fps: 90.0,
+        eye_width: 1024,
+        bitrate_bps: 80_000_000,
+        codec: NvencCodec::Hevc,
+        tcp_media: true,
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host_pub = server.public_key();
+    let client_handle = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        ClientLink::connect(addr, &quest_caps(), &client_id, Some(host_pub), Duration::from_secs(3))
+            .unwrap()
+    });
+    let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    let _client_link = client_handle.join().unwrap();
+
+    // When the first OP_ENCODE_SLOT arrives, register replacement res_handle 802 on SlotReceiver
+    // BEFORE replying STALE_SLOT to the previous encode. The replacement MUST NOT be evicted!
+    let sock_for_host = sock_path.clone();
+    let (nv_c, mut nv_h) = UnixStream::pair().unwrap();
+    let host_thr = thread::spawn(move || {
+        let mut hdr = [0u8; 24];
+        let mut bound_handles = Vec::new();
+        let mut gen_id = 50u64;
+        let mut encode_calls = 0u32;
+        while nv_h.read_exact(&mut hdr).is_ok() {
+            let op = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+            let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                nv_h.read_exact(&mut body).unwrap();
+            }
+            let mut status = 0u32;
+            let mut out = Vec::new();
+            match op {
+                GUEST_OP_HELLO => {
+                    out.extend_from_slice(&(MAX_SLOTS as u32).to_le_bytes());
+                    out.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+                GUEST_OP_INIT | GUEST_OP_UNBIND_SLOT | GUEST_OP_SHUTDOWN => {}
+                GUEST_OP_BIND_RESOURCE => {
+                    let rh = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                    bound_handles.push(rh);
+                    gen_id += 1;
+                    out.extend_from_slice(&gen_id.to_le_bytes());
+                }
+                GUEST_OP_ENCODE_SLOT => {
+                    encode_calls += 1;
+                    if encode_calls == 1 {
+                        // Producer registers replacement resource 802 mid-encode.
+                        send_slot_resource(&sock_for_host, slot_meta, 802).unwrap();
+                        status = 4; // STALE_SLOT for the old 801 encode
+                    } else {
+                        let frame_idx = u64::from_le_bytes(body[16..24].try_into().unwrap());
+                        let bs = sample_hevc_idr();
+                        out.extend_from_slice(&frame_idx.to_le_bytes());
+                        out.extend_from_slice(&(bs.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&1000u32.to_le_bytes());
+                        out.extend_from_slice(&3u32.to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&bs);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let mut rhdr = [0u8; 24];
+            rhdr[0..4].copy_from_slice(&CRANOS_NVENC_GUEST_MAGIC.to_le_bytes());
+            rhdr[4..6].copy_from_slice(&CRANOS_NVENC_GUEST_VERSION.to_le_bytes());
+            rhdr[6..8].copy_from_slice(&op.to_le_bytes());
+            rhdr[8..12].copy_from_slice(&status.to_le_bytes());
+            rhdr[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
+            rhdr[16..24].copy_from_slice(&seq.to_le_bytes());
+            nv_h.write_all(&rhdr).unwrap();
+            if !out.is_empty() {
+                nv_h.write_all(&out).unwrap();
+            }
+        }
+        bound_handles
+    });
+
+    let mut nvenc = CranosNvencClient::from_io(nv_c).unwrap();
+    nvenc.init(init).unwrap();
+    let dummy_drm = std::path::Path::new("/dev/dri/renderD128");
+    let rt_clone = Arc::clone(&runtime);
+    let loop_thr = thread::spawn(move || {
+        let outcome = run_session_loop(
+            &mut server,
+            &rt_clone,
+            &rx,
+            &slots,
+            &mut nvenc,
+            |c, synced| slots.sync_to_cranos_nvenc(c, dummy_drm, synced),
+            |_| false,
+        );
+        (outcome, server, slots, nvenc)
+    });
+
+    // Frame 501 hits STALE_SLOT after replacement 802 was registered -> retired, 802 preserved!
+    send_runtime_frame(&mut rt_client, 501, 0);
+    assert_eq!(read_frame_consumed(&mut rt_client), Some(501));
+
+    // Frame 502 binds 802 automatically and encodes cleanly without any re-registration!
+    send_runtime_frame(&mut rt_client, 502, 0);
+    assert_eq!(read_frame_consumed(&mut rt_client), Some(502));
+
+    // Disconnect runtime cleanly.
+    drop(rt_client);
+    let (outcome, mut server, slots, nvenc) = loop_thr.join().unwrap();
+    assert_eq!(outcome, SessionOutcome::Disconnected);
+    assert!(slots.has_slot(0));
+    assert_eq!(server.stats().frames_sent, 1);
+    drop(nvenc);
+    let bound_handles = host_thr.join().unwrap();
+    assert_eq!(bound_handles, vec![801, 802]);
+    server.close_session();
+    drop(slots);
     let _ = std::fs::remove_dir_all(&dir);
 }

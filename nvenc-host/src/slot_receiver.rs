@@ -150,22 +150,27 @@ impl SlotReceiver {
     }
 
     /// Evicts a direct `virtio-gpu` resource-handle entry for `slot_id` (e.g. after `STALE_SLOT`)
-    /// so an unchanged numeric handle can never be silently rebound to a newly created resource.
+    /// ONLY when its stored generation still matches `expected_generation`, so a fresh producer
+    /// registration that arrived while the stale encode was in flight is preserved untouched.
     ///
     /// Slots backed by an owned DMA-BUF file descriptor keep their kernel object lifetime and are
     /// left intact so they can be re-resolved and rebound cleanly.
-    pub fn invalidate_resource_slot(&self, slot_id: u32) {
+    pub fn invalidate_resource_slot(&self, slot_id: u32, expected_generation: u64) -> bool {
         let idx = slot_id as usize;
-        if idx >= MAX_SLOTS {
-            return;
+        if idx >= MAX_SLOTS || expected_generation == 0 {
+            return false;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            guard.entries[idx].slot,
-            Some((_, SlotBacking::ResourceHandle(_)))
-        ) {
+        if guard.entries[idx].generation == expected_generation
+            && matches!(
+                guard.entries[idx].slot,
+                Some((_, SlotBacking::ResourceHandle(_)))
+            )
+        {
             guard.remove(idx);
+            return true;
         }
+        false
     }
 
     /// Synchronizes changed or newly reconnected slots into `nvenc` without holding locks across I/O.

@@ -501,6 +501,7 @@ impl<T: CranosTransport> NvencSession for CranosNvencClient<T> {
                     // STALE_SLOT: clear cached generation; direct resource handles require fresh
                     // producer registration while owned DMA-BUF fds may re-resolve and rebind.
                     this.slot_generations[slot_id as usize] = 0;
+                    return Err(NvencError::StaleSlot(slot_id));
                 }
                 return Err(NvencError::WorkerStatus { opcode, status });
             }
