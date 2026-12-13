@@ -895,6 +895,7 @@ private:
         ID3D11Texture2D *eye[2] = {};
         ID3D11RenderTargetView *target[2] = {};
         uint32_t surface[2] = {};
+        HANDLE sharedHandle = nullptr;
         uint64_t pending = 0; // the frame that the host still reads, 0 when free
     };
     static constexpr int kSlots = 4;
@@ -987,6 +988,7 @@ private:
 
     Slot slots_[kSlots];
     uint32_t outWidth_ = 0, outHeight_ = 0;
+    bool stereoShared_ = false;
     uint64_t swapchainId_ = 0;
     std::atomic<bool> register_{false};
     std::mutex slotLock_;
@@ -2002,6 +2004,10 @@ bool Frames::Device() {
 
 void Frames::ReleaseOutputs() {
     for (auto &slot : slots_) {
+        if (slot.sharedHandle) {
+            CloseHandle(slot.sharedHandle);
+            slot.sharedHandle = nullptr;
+        }
         for (int e = 0; e < 2; e++) {
             if (slot.target[e]) {
                 slot.target[e]->Release();
@@ -2011,13 +2017,16 @@ void Frames::ReleaseOutputs() {
                 slot.eye[e]->Release();
                 slot.eye[e] = nullptr;
             }
+            slot.surface[e] = 0;
         }
         slot.pending = 0;
     }
+    stereoShared_ = false;
     outWidth_ = outHeight_ = 0;
 }
 
-// The eye images that the host reads: BGRA with sRGB, which DXMT backs with IOSurfaces
+// The eye images that the host reads: BGRA with sRGB. DXMT backs each eye with an IOSurface;
+// DXVK on Linux/CranOS backs one side-by-side stereo texture per slot with a shared NT handle.
 bool Frames::MakeOutputs() {
     ReleaseOutputs();
     D3D11_TEXTURE2D_DESC td = {};
@@ -2030,7 +2039,10 @@ bool Frames::MakeOutputs() {
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-    for (auto &slot : slots_) {
+
+    bool useStereoShared = false;
+    for (int s = 0; s < kSlots; s++) {
+        Slot &slot = slots_[s];
         for (int e = 0; e < 2; e++) {
             if (FAILED(device_->CreateTexture2D(&td, nullptr, &slot.eye[e])) ||
                 FAILED(device_->CreateRenderTargetView(slot.eye[e], nullptr, &slot.target[e]))) {
@@ -2040,12 +2052,60 @@ bool Frames::MakeOutputs() {
             }
             UINT size = sizeof slot.surface[e];
             if (FAILED(slot.eye[e]->GetPrivateData(kIOSurfaceIdGuid, &size, &slot.surface[e])) || !slot.surface[e]) {
+                if (s == 0 && e == 0) {
+                    useStereoShared = true;
+                    break;
+                }
                 Log("DXMT gave the eye image no IOSurface: is DXMT_BASALT_IOSURFACE=1 in vrserver's environment?");
                 ReleaseOutputs();
                 return false;
             }
         }
+        if (useStereoShared) {
+            break;
+        }
     }
+
+    if (useStereoShared) {
+        ReleaseOutputs();
+        td.Width = width_ * 2;
+        DWORD pid = GetCurrentProcessId();
+        for (int s = 0; s < kSlots; s++) {
+            Slot &slot = slots_[s];
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, &slot.eye[0])) ||
+                FAILED(device_->CreateRenderTargetView(slot.eye[0], nullptr, &slot.target[0]))) {
+                Log("a stereo eye image of %ux%u was not made", td.Width, td.Height);
+                ReleaseOutputs();
+                return false;
+            }
+            IDXGIResource1 *res1 = nullptr;
+            HRESULT hr = slot.eye[0]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void **>(&res1));
+            if (SUCCEEDED(hr) && res1) {
+                wchar_t name[96];
+                swprintf(name, sizeof name / sizeof name[0], L"Global\\cranvr_stereo_%lu_%d",
+                         static_cast<unsigned long>(pid), s);
+                hr = res1->CreateSharedHandle(nullptr, GENERIC_ALL, name, &slot.sharedHandle);
+                if (FAILED(hr)) {
+                    hr = res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &slot.sharedHandle);
+                }
+                res1->Release();
+            }
+            if (FAILED(hr) || !slot.sharedHandle) {
+                Log("DXVK gave stereo slot %d no shared NT handle (0x%08lx)", s, static_cast<unsigned long>(hr));
+                ReleaseOutputs();
+                return false;
+            }
+            slot.surface[0] = static_cast<uint32_t>(s + 1);
+            slot.surface[1] = static_cast<uint32_t>(s + 1);
+        }
+        stereoShared_ = true;
+        outWidth_ = width_;
+        outHeight_ = height_;
+        Log("stereo shared eye images ready: %d frames of %ux%u (DXVK shared NT handles, pid %lu)",
+            kSlots, td.Width, td.Height, static_cast<unsigned long>(pid));
+        return true;
+    }
+
     outWidth_ = width_;
     outHeight_ = height_;
     Log("eye images ready: %d frames of %ux%u", kSlots, width_, height_);
@@ -2274,10 +2334,18 @@ void Frames::Present(SharedTextureHandle_t syncTexture) {
                 context_->RSSetState(raster_);
                 context_->PSSetConstantBuffers(0, 1, &constants_);
                 context_->PSSetSamplers(0, 1, &sampler_);
-                D3D11_VIEWPORT viewport = {0, 0, static_cast<float>(outWidth_), static_cast<float>(outHeight_), 0, 1};
-                context_->RSSetViewports(1, &viewport);
                 for (int eye = 0; eye < 2; eye++) {
-                    context_->OMSetRenderTargets(1, &slot.target[eye], nullptr);
+                    D3D11_VIEWPORT viewport = {
+                        stereoShared_ ? static_cast<float>(eye * outWidth_) : 0.0f,
+                        0.0f,
+                        static_cast<float>(outWidth_),
+                        static_cast<float>(outHeight_),
+                        0.0f,
+                        1.0f,
+                    };
+                    context_->RSSetViewports(1, &viewport);
+                    ID3D11RenderTargetView *rtv = stereoShared_ ? slot.target[0] : slot.target[eye];
+                    context_->OMSetRenderTargets(1, &rtv, nullptr);
                     for (size_t i = 0; i < layers.size(); i++) {
                         Draw(layers[i], eye, i == 0, fov[eye]);
                     }

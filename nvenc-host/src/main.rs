@@ -101,7 +101,7 @@ fn main() {
         while let Ok(event) = rx.recv() {
             match event {
                 GameEvent::Frame(frame) => {
-                    let slot = frame.views.first().map_or(0, |v| v.image_index % 8);
+                    let slot = frame.views.first().map_or(0, |v| (v.image_index / 2) % 4);
                     let poses = [
                         frame.views.first().map_or(Pose::IDENTITY, |v| v.pose),
                         frame.views.get(1).or(frame.views.first()).map_or(Pose::IDENTITY, |v| v.pose),
