@@ -1,0 +1,12 @@
+[package]
+name = "cranvr-nvenc-host"
+description = "Streams NVENC frames from Linux or CranOS to a headset with cranvr's protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranvr-common.workspace = true
+cranvr-proto.workspace = true
+libc = "0.2"
+thiserror = "2"

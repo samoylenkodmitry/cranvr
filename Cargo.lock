@@ -1294,6 +1294,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranvr-nvenc-host"
+version = "0.1.0"
+dependencies = [
+ "cranvr-common",
+ "cranvr-proto",
+ "libc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cranvr-probe"
 version = "0.1.0"
 dependencies = [

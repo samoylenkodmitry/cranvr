@@ -67,10 +67,10 @@ jobs:
             . -> target
             client -> client/target
           cache-bin: false
-      - name: Clippy common and proto
-        run: cargo clippy -p cranvr-common -p cranvr-proto --all-targets -- -D warnings
-      - name: Test common and proto
-        run: cargo test -p cranvr-common -p cranvr-proto
+      - name: Clippy common, proto and nvenc-host
+        run: cargo clippy -p cranvr-common -p cranvr-proto -p cranvr-nvenc-host --all-targets -- -D warnings
+      - name: Test common, proto and nvenc-host
+        run: cargo test -p cranvr-common -p cranvr-proto -p cranvr-nvenc-host
       - name: Clippy client (desktop)
         run: cargo clippy --manifest-path client/Cargo.toml --all-targets -- -D warnings
       - name: Test client
