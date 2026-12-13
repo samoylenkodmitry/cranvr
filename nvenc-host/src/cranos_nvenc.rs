@@ -36,6 +36,10 @@ pub const OP_ENCODE_SLOT: u16 = 4;
 pub const OP_UNBIND_SLOT: u16 = 5;
 pub const OP_SHUTDOWN: u16 = 6;
 
+const STATUS_INVALID: u32 = 1;
+const STATUS_BUSY: u32 = 3;
+const STATUS_CAPACITY: u32 = 5;
+
 /// Status code returned by CranOS when a slot's `slot_generation` was invalidated by resource
 /// destruction, recreation, or session reset.
 pub const STATUS_STALE_SLOT: u32 = 4;
@@ -503,7 +507,14 @@ impl<T: CranosTransport> NvencSession for CranosNvencClient<T> {
                     this.slot_generations[slot_id as usize] = 0;
                     return Err(NvencError::StaleSlot(slot_id));
                 }
-                return Err(NvencError::WorkerStatus { opcode, status });
+                // CranOS can report a worker timeout in a valid reply. Only a known rejection
+                // proves the slot is free. Keep the transport open for the shutdown fence.
+                return Err(match status {
+                    STATUS_INVALID | STATUS_BUSY | STATUS_CAPACITY => {
+                        NvencError::WorkerStatus { opcode, status }
+                    }
+                    _ => NvencError::EncodeUnconfirmed { status },
+                });
             }
             if !(ENCODE_RESP_LEN..=ENCODE_RESP_LEN + max_bs).contains(&payload_len) {
                 this.invalidate();

@@ -710,10 +710,16 @@ fn sample_large_hevc_idr_with_tty_control_bytes(size: usize) -> Vec<u8> {
     b
 }
 
+enum MockEncode {
+    Success,
+    StaleOnce,
+    Failed { status: u32, shutdown_status: u32 },
+}
+
 fn spawn_mock_cranos_nvenc_host<S: Read + Write + Send + 'static>(
     mut stream: S,
     large_idr_len: usize,
-    fail_once_stale_slot: bool,
+    encode: MockEncode,
 ) -> thread::JoinHandle<Vec<(u16, u32, u64)>> {
     thread::spawn(move || {
         let mut seen = Vec::new();
@@ -763,7 +769,12 @@ fn spawn_mock_cranos_nvenc_host<S: Read + Write + Send + 'static>(
                     let slot_gen = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                     let frame_index = u64::from_le_bytes(payload[16..24].try_into().unwrap());
                     seen.push((opcode, flags, slot_gen));
-                    if fail_once_stale_slot && !stale_injected {
+                    if let MockEncode::Failed {
+                        status: failure, ..
+                    } = encode
+                    {
+                        status = failure;
+                    } else if matches!(encode, MockEncode::StaleOnce) && !stale_injected {
                         stale_injected = true;
                         bound[slot_id] = 0;
                         status = 4; // STALE_SLOT
@@ -796,6 +807,12 @@ fn spawn_mock_cranos_nvenc_host<S: Read + Write + Send + 'static>(
                     seen.push((opcode, slot_id as u32, 0));
                 }
                 GUEST_OP_SHUTDOWN => {
+                    if let MockEncode::Failed {
+                        shutdown_status, ..
+                    } = encode
+                    {
+                        status = shutdown_status;
+                    }
                     seen.push((opcode, 0, 0));
                 }
                 other => panic!("unexpected mock CranOS NVENC opcode {other}"),
@@ -822,7 +839,7 @@ fn spawn_mock_cranos_nvenc_host<S: Read + Write + Send + 'static>(
 fn cranos_nvenc_client_enforces_raw_pty_framing_generations_and_large_frames() {
     let (master, slave) = open_cooked_pty_pair();
     let large_len = 300 * 1024;
-    let host = spawn_mock_cranos_nvenc_host(master, large_len, true);
+    let host = spawn_mock_cranos_nvenc_host(master, large_len, MockEncode::StaleOnce);
 
     let dev = RawDeviceIo::from_file(slave, Duration::from_secs(3)).unwrap();
     let mut client = CranosNvencClient::from_io(dev).unwrap();
@@ -965,7 +982,7 @@ fn stream_server_and_slot_receiver_deliver_large_frame_over_cranos_nvenc() {
 
     let init = server.accept_one(None).unwrap();
     let (nv_client_sock, nv_host_sock) = UnixStream::pair().unwrap();
-    let nv_host = spawn_mock_cranos_nvenc_host(nv_host_sock, large_idr_len, false);
+    let nv_host = spawn_mock_cranos_nvenc_host(nv_host_sock, large_idr_len, MockEncode::Success);
     let mut nvenc = CranosNvencClient::from_io(nv_client_sock).unwrap();
     nvenc.init(init).unwrap();
 
@@ -1136,7 +1153,7 @@ fn slot_receiver_never_auto_rebinds_stale_direct_resource_handle_without_fresh_r
     send_slot_resource(&sock_path, slot_meta, 77).unwrap();
 
     let (client_sock, host_sock) = UnixStream::pair().unwrap();
-    let host = spawn_mock_cranos_nvenc_host(host_sock, 0, true);
+    let host = spawn_mock_cranos_nvenc_host(host_sock, 0, MockEncode::StaleOnce);
     let mut nvenc = CranosNvencClient::from_io(client_sock).unwrap();
     nvenc
         .init(NvencInit {
@@ -1244,8 +1261,49 @@ fn run_session_loop_retires_safe_frames_once_and_withholds_ambiguous_timeout() {
         (server, init, client_link)
     };
 
-    // Case 1: STALE_SLOT evicts direct res_handle, retires frame 101, fresh registration recovers,
-    // then hard encoder WorkerStatus (status 6) retires frame 103 and exits cleanly.
+    // A supervisor timeout can arrive as a complete error reply while the GPU still reads the slot.
+    for (number, status, shutdown_status) in [(91, 6, 6), (92, 6, 0), (93, 2, 2), (94, 99, 6)] {
+        let (mut server, init, _client_link) = start_pair(true);
+        let (guest, host) = UnixStream::pair().unwrap();
+        let worker = spawn_mock_cranos_nvenc_host(
+            host,
+            0,
+            MockEncode::Failed {
+                status,
+                shutdown_status,
+            },
+        );
+        let mut nvenc = CranosNvencClient::from_io(guest).unwrap();
+        nvenc.init(init).unwrap();
+        send_slot_resource(&sock_path, slot_meta, 500).unwrap();
+        send_runtime_frame(&mut rt_client, number, 0);
+        let outcome = run_session_loop(
+            &mut server,
+            &runtime,
+            &rx,
+            &slots,
+            &mut nvenc,
+            |client, synced| slots.sync_to_cranos_nvenc(client, dummy_drm, synced),
+            |client| client.shutdown().is_ok(),
+        );
+        let retired = shutdown_status == 0;
+        assert_eq!(
+            read_frame_consumed(&mut rt_client),
+            retired.then_some(number)
+        );
+        assert_eq!(
+            outcome,
+            SessionOutcome::AmbiguousEncodeError {
+                frame_number: number,
+                retired
+            }
+        );
+        drop(nvenc);
+        worker.join().unwrap();
+        server.close_session();
+    }
+
+    // A stale slot needs a new registration. An invalid request can retire immediately.
     {
         let (mut server, init, _client_link) = start_pair(true);
         send_slot_resource(&sock_path, slot_meta, 501).unwrap();
@@ -1290,7 +1348,7 @@ fn run_session_loop_retires_safe_frames_once_and_withholds_ambiguous_timeout() {
                                 out.extend_from_slice(&0u32.to_le_bytes());
                                 out.extend_from_slice(&bs);
                             }
-                            _ => status = 6, // synchronous encoder rejection
+                            _ => status = 1, // INVALID
                         }
                     }
                     _ => unreachable!(),
@@ -1334,7 +1392,7 @@ fn run_session_loop_retires_safe_frames_once_and_withholds_ambiguous_timeout() {
         send_runtime_frame(&mut rt_client, 102, 0);
         assert_eq!(read_frame_consumed(&mut rt_client), Some(102));
 
-        // Frame 103 hits synchronous encoder failure (status 6) -> retired once, loop exits.
+        // CranOS rejects frame 103 before submission.
         send_runtime_frame(&mut rt_client, 103, 0);
         assert_eq!(read_frame_consumed(&mut rt_client), Some(103));
         assert_eq!(read_frame_consumed(&mut rt_client), None);

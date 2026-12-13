@@ -89,6 +89,8 @@ pub enum NvencError {
     Io(#[from] io::Error),
     #[error("NVENC worker rejected opcode {opcode} with status {status}")]
     WorkerStatus { opcode: u16, status: u32 },
+    #[error("CranOS could not confirm encode completion (status {status})")]
+    EncodeUnconfirmed { status: u32 },
     #[error("NVENC worker reply header is malformed: {0}")]
     Malformed(&'static str),
     #[error("NVENC client stream was invalidated after a prior transport error")]
