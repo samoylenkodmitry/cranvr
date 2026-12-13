@@ -3,6 +3,7 @@
 pub mod annex_b;
 pub mod nvenc_client;
 pub mod runtime_link;
+pub mod slot_receiver;
 pub mod stream_server;
 
 pub use annex_b::{CodecKind, ParameterSets, SplitResult};
@@ -10,4 +11,7 @@ pub use nvenc_client::{
     EncodeOutput, NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSlot,
 };
 pub use runtime_link::{GameEvent, GameFrame, GameHaptic, RuntimeError, RuntimeLink};
+pub use slot_receiver::{
+    send_slot_clear, send_slot_fd, send_slot_unregister, SlotReceiver, MAX_SLOTS,
+};
 pub use stream_server::{HostConfig, SessionStats, StreamError, StreamServer};

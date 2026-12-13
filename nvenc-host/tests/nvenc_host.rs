@@ -4,6 +4,7 @@ use cranvr_nvenc_host::{
     runtime_link::{
         append_message, read_message, GameEvent, GameHaptic, RuntimeLink, PROTOCOL_VERSION,
     },
+    slot_receiver::{send_slot_clear, send_slot_fd, send_slot_unregister, SlotReceiver, MAX_SLOTS},
     stream_server::{HostConfig, StreamServer},
 };
 use cranvr_proto::{
@@ -538,4 +539,124 @@ fn nvenc_client_invalidates_stream_after_malformed_reply_length() {
     let follow = client.shutdown().unwrap_err();
     assert!(matches!(follow, NvencError::Disconnected), "expected Disconnected, got {follow:?}");
     let _ = worker.join();
+}
+
+#[test]
+fn slot_receiver_syncs_tiled_fds_across_reconnect_and_rejects_invalid_requests() {
+    let sock_path = std::env::temp_dir().join(format!(
+        "cranvr-slot-test-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let receiver = SlotReceiver::bind(&sock_path).unwrap();
+    assert!(!receiver.has_slot(0));
+
+    let (pipe_r, _pipe_w) = UnixStream::pair().unwrap();
+    let tiled_slot = NvencSlot {
+        slot_id: 2,
+        pitch: 0,
+        mem_size: 8 << 20,
+        offset: 0,
+    };
+    send_slot_fd(&sock_path, tiled_slot, pipe_r.as_raw_fd()).unwrap();
+    assert!(receiver.has_slot(2));
+    assert!(!receiver.has_slot(0));
+
+    assert!(send_slot_fd(
+        &sock_path,
+        NvencSlot { slot_id: 8, pitch: 0, mem_size: 4096, offset: 0 },
+        pipe_r.as_raw_fd(),
+    )
+    .is_err());
+    assert!(send_slot_fd(
+        &sock_path,
+        NvencSlot { slot_id: 0, pitch: 0, mem_size: 0, offset: 0 },
+        pipe_r.as_raw_fd(),
+    )
+    .is_err());
+    assert!(send_slot_fd(
+        &sock_path,
+        NvencSlot { slot_id: 0, pitch: 0, mem_size: 4096, offset: 4096 },
+        pipe_r.as_raw_fd(),
+    )
+    .is_err());
+    assert!(send_slot_unregister(&sock_path, 8).is_err());
+
+    let (c1, w1) = UnixStream::pair().unwrap();
+    let mock1 = spawn_mock_nvenc_worker(w1);
+    let mut nv1 = NvencClient::from_stream(c1, Duration::from_secs(2)).unwrap();
+    nv1.init(NvencInit {
+        width: 2048,
+        height: 1024,
+        fps_num: 90,
+        fps_den: 1,
+        bitrate_bps: 60_000_000,
+        max_bitrate_bps: 80_000_000,
+        codec: NvencCodec::Hevc,
+        format: NvencFormat::Bgra8,
+    })
+    .unwrap();
+
+    let mut synced1 = [0u64; MAX_SLOTS];
+    receiver.sync_to_nvenc(&mut nv1, &mut synced1).unwrap();
+    let gen_first = synced1[2];
+    assert_ne!(gen_first, 0);
+    // Repeated sync with unchanged slots sends zero IPC.
+    receiver.sync_to_nvenc(&mut nv1, &mut synced1).unwrap();
+    assert_eq!(synced1[2], gen_first);
+
+    // Dropping nv1 without OP_SHUTDOWN keeps the worker reusable on reconnect.
+    drop(nv1);
+    let seen1 = mock1.join().unwrap();
+    assert_eq!(seen1, vec![(OP_INIT, 0), (OP_REGISTER_SLOT, 0)]);
+
+    let (c2, w2) = UnixStream::pair().unwrap();
+    let mock2 = spawn_mock_nvenc_worker(w2);
+    let mut nv2 = NvencClient::from_stream(c2, Duration::from_secs(2)).unwrap();
+    nv2.init(NvencInit {
+        width: 2048,
+        height: 1024,
+        fps_num: 90,
+        fps_den: 1,
+        bitrate_bps: 60_000_000,
+        max_bitrate_bps: 80_000_000,
+        codec: NvencCodec::Hevc,
+        format: NvencFormat::Bgra8,
+    })
+    .unwrap();
+    let mut synced2 = [0u64; MAX_SLOTS];
+    receiver.sync_to_nvenc(&mut nv2, &mut synced2).unwrap();
+    assert_eq!(synced2[2], gen_first);
+    let mut bs = Vec::new();
+    let out = nv2.encode_slot(2, 1, true, &mut bs).unwrap();
+    assert_eq!(out.frame_index, 1);
+    assert!(!bs.is_empty());
+
+    send_slot_unregister(&sock_path, 2).unwrap();
+    assert!(!receiver.has_slot(2));
+    receiver.sync_to_nvenc(&mut nv2, &mut synced2).unwrap();
+    send_slot_fd(&sock_path, tiled_slot, pipe_r.as_raw_fd()).unwrap();
+    receiver.sync_to_nvenc(&mut nv2, &mut synced2).unwrap();
+    send_slot_clear(&sock_path).unwrap();
+    assert!(!receiver.has_slot(2));
+    receiver.sync_to_nvenc(&mut nv2, &mut synced2).unwrap();
+
+    drop(nv2);
+    let seen2 = mock2.join().unwrap();
+    assert_eq!(
+        seen2,
+        vec![
+            (OP_INIT, 0),
+            (OP_REGISTER_SLOT, 0),
+            (OP_ENCODE_SLOT, 1),
+            (OP_UNREGISTER_SLOT, 0),
+            (OP_REGISTER_SLOT, 0),
+            (OP_UNREGISTER_SLOT, 0),
+        ]
+    );
+    drop(receiver);
+    assert!(!sock_path.exists());
 }
