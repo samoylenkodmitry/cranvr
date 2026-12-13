@@ -1,6 +1,6 @@
 use cranvr_nvenc_host::{
     annex_b::{inspect_access_unit, CodecKind, ParameterSets},
-    nvenc_client::{NvencClient, NvencCodec, NvencFormat, NvencInit, NvencSlot},
+    nvenc_client::{NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSlot},
     runtime_link::{
         append_message, read_message, GameEvent, GameHaptic, RuntimeLink, PROTOCOL_VERSION,
     },
@@ -498,4 +498,44 @@ fn runtime_link_matches_basalt_v9_wire_framing_view_config_and_swapchain_ack() {
     assert!((ipd - 0.064).abs() < 1e-6);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nvenc_client_invalidates_stream_after_malformed_reply_length() {
+    let (client_sock, mut worker_sock) = UnixStream::pair().unwrap();
+    let worker = thread::spawn(move || {
+        let mut req_hdr = [0u8; 24];
+        worker_sock.read_exact(&mut req_hdr).unwrap();
+        let mut req_body = [0u8; 32];
+        worker_sock.read_exact(&mut req_body).unwrap();
+        let seq = u64::from_le_bytes(req_hdr[16..24].try_into().unwrap());
+        // Reply to OP_INIT with unexpected 16-byte payload length + trailing bytes.
+        let mut rhdr = [0u8; 24];
+        rhdr[0..4].copy_from_slice(&NVENC_MAGIC.to_le_bytes());
+        rhdr[4..6].copy_from_slice(&NVENC_VERSION.to_le_bytes());
+        rhdr[6..8].copy_from_slice(&OP_INIT.to_le_bytes());
+        rhdr[12..16].copy_from_slice(&16u32.to_le_bytes());
+        rhdr[16..24].copy_from_slice(&seq.to_le_bytes());
+        let _ = worker_sock.write_all(&rhdr);
+        let _ = worker_sock.write_all(&[0xAB; 16]);
+    });
+
+    let mut client = NvencClient::from_stream(client_sock, Duration::from_secs(2)).unwrap();
+    let err = client
+        .init(NvencInit {
+            width: 2048,
+            height: 1024,
+            fps_num: 90,
+            fps_den: 1,
+            bitrate_bps: 80_000_000,
+            max_bitrate_bps: 100_000_000,
+            codec: NvencCodec::Hevc,
+            format: NvencFormat::Bgra8,
+        })
+        .unwrap_err();
+    assert!(matches!(err, NvencError::Malformed(_)), "unexpected err: {err:?}");
+
+    let follow = client.shutdown().unwrap_err();
+    assert!(matches!(follow, NvencError::Disconnected), "expected Disconnected, got {follow:?}");
+    let _ = worker.join();
 }

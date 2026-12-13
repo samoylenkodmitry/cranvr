@@ -91,6 +91,8 @@ pub enum NvencError {
     WorkerStatus { opcode: u16, status: u32 },
     #[error("NVENC worker reply header is malformed: {0}")]
     Malformed(&'static str),
+    #[error("NVENC client stream was invalidated after a prior transport error")]
+    Disconnected,
     #[error("invalid NVENC slot id {0} (limit is {MAX_SLOTS})")]
     InvalidSlot(u32),
 }
@@ -99,6 +101,7 @@ pub enum NvencError {
 pub struct NvencClient {
     stream: UnixStream,
     seq: u64,
+    broken: bool,
 }
 
 impl NvencClient {
@@ -112,7 +115,12 @@ impl NvencClient {
     pub fn from_stream(stream: UnixStream, timeout: Duration) -> Result<Self, NvencError> {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        Ok(Self { stream, seq: 0 })
+        Ok(Self { stream, seq: 0, broken: false })
+    }
+
+    fn invalidate(&mut self) {
+        self.broken = true;
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
     /// Initializes the hardware NVENC encoder session.
@@ -232,6 +240,9 @@ impl NvencClient {
         payload: &[u8],
         fd: Option<RawFd>,
     ) -> Result<u64, NvencError> {
+        if self.broken {
+            return Err(NvencError::Disconnected);
+        }
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         let mut hdr = [0u8; HDR_LEN];
@@ -242,13 +253,20 @@ impl NvencClient {
         hdr[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         hdr[16..24].copy_from_slice(&seq.to_le_bytes());
 
-        if let Some(raw_fd) = fd {
-            send_header_with_fd(self.stream.as_raw_fd(), &hdr, raw_fd)?;
-        } else {
-            self.stream.write_all(&hdr)?;
-        }
-        if !payload.is_empty() {
-            self.stream.write_all(payload)?;
+        let res = (|| -> Result<(), NvencError> {
+            if let Some(raw_fd) = fd {
+                send_header_with_fd(self.stream.as_raw_fd(), &hdr, raw_fd)?;
+            } else {
+                self.stream.write_all(&hdr)?;
+            }
+            if !payload.is_empty() {
+                self.stream.write_all(payload)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.invalidate();
+            return Err(err);
         }
         Ok(seq)
     }
@@ -261,7 +279,10 @@ impl NvencClient {
         out: &mut Vec<u8>,
     ) -> Result<usize, NvencError> {
         let mut hdr = [0u8; HDR_LEN];
-        self.stream.read_exact(&mut hdr)?;
+        if let Err(err) = self.stream.read_exact(&mut hdr) {
+            self.invalidate();
+            return Err(NvencError::Io(err));
+        }
         let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
         let opcode = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
@@ -270,24 +291,37 @@ impl NvencClient {
         let seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
 
         if magic != MAGIC || version != VERSION {
+            self.invalidate();
             return Err(NvencError::Malformed("magic or version mismatch"));
         }
         if opcode != expected_op || seq != expected_seq {
+            self.invalidate();
             return Err(NvencError::Malformed("opcode or sequence mismatch"));
         }
         if status != 0 {
-            if payload_len > 0 && payload_len <= MAX_BITSTREAM {
+            if payload_len > MAX_BITSTREAM {
+                self.invalidate();
+                return Err(NvencError::Malformed("error reply payload exceeds limit"));
+            }
+            if payload_len > 0 {
                 let mut discard = vec![0u8; payload_len];
-                let _ = self.stream.read_exact(&mut discard);
+                if let Err(err) = self.stream.read_exact(&mut discard) {
+                    self.invalidate();
+                    return Err(NvencError::Io(err));
+                }
             }
             return Err(NvencError::WorkerStatus { opcode, status });
         }
         if payload_len > max_payload {
+            self.invalidate();
             return Err(NvencError::Malformed("reply payload exceeds limit"));
         }
         out.resize(payload_len, 0);
         if payload_len > 0 {
-            self.stream.read_exact(out)?;
+            if let Err(err) = self.stream.read_exact(out) {
+                self.invalidate();
+                return Err(NvencError::Io(err));
+            }
         }
         Ok(payload_len)
     }
@@ -299,7 +333,10 @@ impl NvencClient {
         bitstream_out: &mut Vec<u8>,
     ) -> Result<EncodeOutput, NvencError> {
         let mut hdr = [0u8; HDR_LEN];
-        self.stream.read_exact(&mut hdr)?;
+        if let Err(err) = self.stream.read_exact(&mut hdr) {
+            self.invalidate();
+            return Err(NvencError::Io(err));
+        }
         let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
         let opcode = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
@@ -308,35 +345,57 @@ impl NvencClient {
         let seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
 
         if magic != MAGIC || version != VERSION || opcode != expected_op || seq != expected_seq {
+            self.invalidate();
             return Err(NvencError::Malformed("encode reply header mismatch"));
         }
         if status != 0 {
-            if payload_len > 0 && payload_len <= ENCODE_RESP_LEN + MAX_BITSTREAM {
+            if payload_len > ENCODE_RESP_LEN + MAX_BITSTREAM {
+                self.invalidate();
+                return Err(NvencError::Malformed("error encode reply payload exceeds limit"));
+            }
+            if payload_len > 0 {
                 let mut discard = vec![0u8; payload_len];
-                let _ = self.stream.read_exact(&mut discard);
+                if let Err(err) = self.stream.read_exact(&mut discard) {
+                    self.invalidate();
+                    return Err(NvencError::Io(err));
+                }
             }
             return Err(NvencError::WorkerStatus { opcode, status });
         }
         if !(ENCODE_RESP_LEN..=ENCODE_RESP_LEN + MAX_BITSTREAM).contains(&payload_len) {
+            self.invalidate();
             return Err(NvencError::Malformed("invalid encode reply length"));
         }
 
         let mut resp = [0u8; ENCODE_RESP_LEN];
-        self.stream.read_exact(&mut resp)?;
+        if let Err(err) = self.stream.read_exact(&mut resp) {
+            self.invalidate();
+            return Err(NvencError::Io(err));
+        }
         let frame_index = u64::from_le_bytes(resp[0..8].try_into().unwrap());
         let bitstream_bytes = u32::from_le_bytes(resp[8..12].try_into().unwrap()) as usize;
         let encode_us = u32::from_le_bytes(resp[12..16].try_into().unwrap());
         let picture_type = u32::from_le_bytes(resp[16..20].try_into().unwrap());
         if bitstream_bytes != payload_len - ENCODE_RESP_LEN {
+            self.invalidate();
             return Err(NvencError::Malformed("bitstream length disagrees with payload length"));
         }
 
         bitstream_out.resize(bitstream_bytes, 0);
         if bitstream_bytes > 0 {
-            self.stream.read_exact(bitstream_out)?;
+            if let Err(err) = self.stream.read_exact(bitstream_out) {
+                self.invalidate();
+                return Err(NvencError::Io(err));
+            }
         }
         Ok(EncodeOutput { frame_index, encode_us, picture_type, bitstream_bytes })
     }
+}
+
+#[repr(C)]
+union AlignedCmsgBuf {
+    bytes: [u8; 64],
+    _align: libc::cmsghdr,
 }
 
 fn send_header_with_fd(sock: RawFd, hdr: &[u8; HDR_LEN], fd: RawFd) -> Result<(), NvencError> {
@@ -347,14 +406,14 @@ fn send_header_with_fd(sock: RawFd, hdr: &[u8; HDR_LEN], fd: RawFd) -> Result<()
             iov_base: hdr[sent..].as_ptr() as *mut libc::c_void,
             iov_len: hdr.len() - sent,
         };
-        let mut cmsg_buf = [0u8; 64];
+        let mut cmsg_buf = AlignedCmsgBuf { bytes: [0u8; 64] };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         if fd_pending {
             let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) };
-            assert!((space as usize) <= cmsg_buf.len());
-            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+            assert!((space as usize) <= std::mem::size_of::<AlignedCmsgBuf>());
+            msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() as *mut libc::c_void };
             msg.msg_controllen = space as _;
             unsafe {
                 let cmsg = libc::CMSG_FIRSTHDR(&msg);
