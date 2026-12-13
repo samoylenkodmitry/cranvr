@@ -1,7 +1,6 @@
 //! Streams NVENC-encoded stereo frames to a Quest headset over `cranvr-proto`.
 
 use crate::annex_b::{inspect_access_unit, CodecKind, ParameterSets};
-use crate::cranos_nvenc::STATUS_STALE_SLOT;
 use crate::nvenc_client::{
     EncodeOutput, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
 };
@@ -182,10 +181,10 @@ pub fn run_session_loop<N: NvencSession>(
                     Err(StreamError::Nvenc(NvencError::InvalidSlot(_))) => {
                         retire_once();
                     }
-                    Err(StreamError::Nvenc(NvencError::WorkerStatus { status, .. }))
-                        if status == STATUS_STALE_SLOT =>
-                    {
-                        slots.invalidate_resource_slot(slot);
+                    Err(StreamError::Nvenc(NvencError::StaleSlot(stale_slot))) => {
+                        if let Some(&gen_id) = synced.get(stale_slot as usize) {
+                            let _ = slots.invalidate_resource_slot(stale_slot, gen_id);
+                        }
                         retire_once();
                     }
                     Err(StreamError::Nvenc(NvencError::WorkerStatus { .. })) => {
