@@ -51,6 +51,10 @@ const UDP_POLL: Duration = Duration::from_millis(100);
 /// The socket buffers. A key frame is a burst of a few hundred packets. The operating systems'
 /// defaults are smaller than that: macOS 786 KB receive, Android about 200 KB.
 const SOCKET_BUFFER: usize = 4 << 20;
+/// Read buffer for framed TCP records: avoids separate `read()` syscalls for every 4-byte length
+/// prefix and 60 KB shard on high-throughput hybrid EAC streams while returning immediately when
+/// smaller control messages arrive.
+const TCP_READ_BUFFER: usize = 256 << 10;
 
 /// The message types of one end of a session.
 pub trait Side {
@@ -90,6 +94,8 @@ pub enum Incoming<'a, S: Side> {
 struct TcpWriter {
     stream: TcpStream,
     tx: TcpTx,
+    /// Reused staging buffer so a multi-shard TCP media unit goes out in one `write_all`.
+    batch: Vec<u8>,
 }
 
 /// What sealing and opening cost, summed since the session began. The client shows the cost of a
@@ -182,7 +188,7 @@ impl<S: Side> Duplex<S> {
         let Channels { tcp_tx, tcp_rx, udp_tx, udp_rx } = channels;
         Ok(Self {
             tcp_read: tcp.try_clone()?,
-            tcp_write: Mutex::new(TcpWriter { stream: tcp, tx: tcp_tx }),
+            tcp_write: Mutex::new(TcpWriter { stream: tcp, tx: tcp_tx, batch: Vec::new() }),
             tcp_rx: Mutex::new(tcp_rx),
             udp,
             udp_tx,
@@ -252,7 +258,7 @@ impl<S: Side> Duplex<S> {
     /// different threads never interleave and the counters follow the order of the stream.
     fn write_tcp(&self, buf: &mut PacketBuf) -> Result<(), Error> {
         let mut writer = self.tcp_write.lock().unwrap();
-        let TcpWriter { stream, tx } = &mut *writer;
+        let TcpWriter { stream, tx, .. } = &mut *writer;
         let started = Instant::now();
         let record = tx.seal(buf)?;
         self.crypto.sealed(record.len(), started);
@@ -304,7 +310,7 @@ impl<S: Side> Duplex<S> {
     /// [`Error::Crypto`]: TCP delivers every record, so a bad one means an attacker.
     pub fn read_tcp(&self, mut handler: impl FnMut(Incoming<'_, S>)) -> Error {
         let mut buf = Vec::new();
-        let mut reader = &self.tcp_read;
+        let mut reader = io::BufReader::with_capacity(TCP_READ_BUFFER, &self.tcp_read);
         let mut rx = self.tcp_rx.lock().unwrap();
         loop {
             if let Err(e) = read_tcp_packet(&mut reader, &mut buf) {
@@ -779,7 +785,28 @@ impl HostLink {
             }
             result
         } else {
-            self.sender.lock().unwrap().send_unit(meta, payload, |_| 0, |packet| self.duplex.write_tcp(packet))
+            let mut sender = self.sender.lock().unwrap();
+            let mut writer = self.duplex.tcp_write.lock().unwrap();
+            let TcpWriter { stream, tx, batch } = &mut *writer;
+            batch.clear();
+            let (mut packets, mut bytes, mut seal_ns) = (0u64, 0u64, 0u64);
+            let result = sender.send_unit(meta, payload, |_| 0, |packet| {
+                let started = Instant::now();
+                let record = tx.seal(packet)?;
+                seal_ns += started.elapsed().as_nanos() as u64;
+                packets += 1;
+                bytes += record.len() as u64;
+                batch.extend_from_slice(record);
+                Ok(())
+            });
+            if packets > 0 {
+                self.duplex.crypto.sealed_batch(packets, bytes, seal_ns);
+            }
+            let stats = result?;
+            if !batch.is_empty() {
+                stream.write_all(batch)?;
+            }
+            Ok(stats)
         }
     }
 }

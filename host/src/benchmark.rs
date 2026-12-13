@@ -114,7 +114,7 @@ fn bench_eac(renderer: &mut Renderer, eyes: &Eyes<'_>, id: &str, level: Foveatio
     let eye = eyes.size;
     let fov = level.config().map(|cfg| Foveation::new(eye, &cfg.centered(QUEST_3_FOV_L)));
     let (enc_eye_w, enc_eye_h) = fov.map_or((eye[0], eye[1]), |f| (f.optimized[0], f.optimized[1]));
-    let mut enc = EacEncoder::new(renderer, enc_eye_w * 2, enc_eye_h, true, true)?;
+    let mut enc = EacEncoder::new(renderer, enc_eye_w * 2, enc_eye_h, true, true, 120.0)?;
     let mut render_ms = Vec::with_capacity(SAMPLE_FRAMES);
     let mut gpu_ms = Vec::with_capacity(SAMPLE_FRAMES);
     let mut pack_ms = Vec::with_capacity(SAMPLE_FRAMES);

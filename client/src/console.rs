@@ -533,6 +533,18 @@ pub enum Shown {
     Edit(FieldEdit),
 }
 
+/// The parts of [`View`] that affect panels outside the open console: whether the console is open,
+/// its look, and the button mapping. Reading this instead of `View` avoids recomposing the root
+/// tree on every periodic `MenuStatus` update while the console is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chrome {
+    pub open: bool,
+    pub room: Room,
+    pub interface: Interface,
+    pub theme: Theme,
+    pub controls: Controls,
+}
+
 /// What the UI draws of the console.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -579,6 +591,16 @@ pub struct Console {
 }
 
 impl Console {
+    pub fn chrome(&self) -> Chrome {
+        Chrome {
+            open: self.open,
+            room: self.room,
+            interface: self.interface,
+            theme: self.theme,
+            controls: self.controls,
+        }
+    }
+
     pub fn view(&self) -> View {
         View {
             open: self.open,

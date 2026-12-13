@@ -455,3 +455,25 @@ fn pending_interface_ignores_stale_menu_until_echo_or_timeout() {
     console.pick_interface(Interface::Flat, now);
     assert!(console.should_apply_interface(Interface::ThreeD, now + ECHO_WAIT + Duration::from_millis(1)));
 }
+
+#[test]
+fn chrome_ignores_menu_status_updates_while_console_is_closed() {
+    let mut console = Console::default();
+    console.on_menu(menu(None));
+    console.on_status(Status { fps: 120.0, game: Some("Game.exe".into()), ..Status::default() });
+    assert!(!console.chrome().open);
+    let before = console.chrome();
+    // Periodic telemetry updates must change View but leave Chrome identical while the game runs.
+    console.on_status(Status {
+        fps: 118.4,
+        game_fps: 119.2,
+        latency_ms: Some(38.5),
+        game: Some("Game.exe".into()),
+        ..Status::default()
+    });
+    assert_eq!(console.chrome(), before);
+    // Ending the game flips open to true, which updates Chrome immediately.
+    console.on_status(Status::default());
+    assert!(console.chrome().open);
+    assert_ne!(console.chrome(), before);
+}

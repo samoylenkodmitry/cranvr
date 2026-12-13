@@ -74,7 +74,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -633,10 +633,10 @@ fn main() {
     // Predicts head and controller poses separately for a connected game (game_pose.rs)
     let mut game_predictor = game_pose::GamePredictor::default();
     let mut game_was_connected = false;
-    // The console in the headset gets the menu when it connects and when it changes
-    let mut console = ConsoleMenu::default();
+    // The console in the headset gets the menu on its own thread so disk reads, JSON parsing,
+    // and TCP writes never stall the 120 Hz tracking-pose loop.
+    let console = ConsoleMenu::start(Arc::clone(&headset));
     loop {
-        console.update(&*headset);
         let event = match events.next(Duration::from_millis(50)) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -880,45 +880,100 @@ fn main() {
 /// How often the host looks for a new menu for the headset's console
 const MENU_EVERY: Duration = Duration::from_secs(1);
 
-/// Sends the console's menu and the stream's state to a connected headset, each when it differs from
-/// the last one that went out. The state changes every few seconds, the pages seldom, so a change of
-/// the state sends no pages.
 #[derive(Default)]
-struct ConsoleMenu {
+struct MenuSync {
     connected: bool,
-    last: Option<String>,
-    last_status: Option<String>,
-    checked: Option<Instant>,
+    generation: u64,
+    stop: bool,
+}
+
+/// Sends the console's menu and the stream's state to a connected headset from a dedicated
+/// background thread, keeping filesystem I/O, JSON parsing, and TCP sends off the tracking loop.
+struct ConsoleMenu {
+    sync: Arc<(Mutex<MenuSync>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ConsoleMenu {
-    fn connected(&mut self) {
-        self.connected = true;
-        self.last = None;
-        self.last_status = None;
-        self.checked = None;
+    fn start(headset: Arc<dyn Headset>) -> Self {
+        let sync = Arc::new((Mutex::new(MenuSync::default()), Condvar::new()));
+        let bg = Arc::clone(&sync);
+        let thread = thread::Builder::new()
+            .name("console-menu".into())
+            .spawn(move || console_menu_loop(headset, bg))
+            .ok();
+        Self { sync, thread }
     }
 
-    fn disconnected(&mut self) {
-        self.connected = false;
+    fn connected(&self) {
+        let (lock, wake) = &*self.sync;
+        let mut state = lock.lock().unwrap();
+        state.connected = true;
+        state.generation = state.generation.wrapping_add(1);
+        wake.notify_one();
     }
 
-    fn update(&mut self, headset: &dyn Headset) {
-        if !self.connected || self.checked.is_some_and(|at| at.elapsed() < MENU_EVERY) {
-            return;
+    fn disconnected(&self) {
+        let (lock, wake) = &*self.sync;
+        let mut state = lock.lock().unwrap();
+        state.connected = false;
+        wake.notify_one();
+    }
+}
+
+impl Drop for ConsoleMenu {
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.sync;
+            let mut state = lock.lock().unwrap();
+            state.stop = true;
+            wake.notify_one();
         }
-        self.checked = Some(Instant::now());
-        let Some(menu) = desktop_layer::menu() else { return };
-        // The state goes first, so the console knows whether a game runs when the first menu comes
-        let status = desktop_layer::menu_status();
-        if self.last_status.as_deref() != Some(&status) {
-            headset.send_menu_status(&status);
-            self.last_status = Some(status);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
         }
-        if self.last.as_deref() != Some(&menu) {
-            info!("The console's menu goes to the headset: {} bytes", menu.len());
-            headset.send_menu(&menu);
-            self.last = Some(menu);
+    }
+}
+
+fn console_menu_loop(headset: Arc<dyn Headset>, sync: Arc<(Mutex<MenuSync>, Condvar)>) {
+    let (lock, wake) = &*sync;
+    let mut cache = desktop_layer::MenuCache::default();
+    let mut last_menu: Option<String> = None;
+    let mut last_status: Option<String> = None;
+    let mut seen_gen = 0u64;
+    loop {
+        let generation = {
+            let mut state = lock.lock().unwrap();
+            while !state.connected && !state.stop {
+                state = wake.wait(state).unwrap();
+            }
+            if state.stop {
+                return;
+            }
+            state.generation
+        };
+        if generation != seen_gen {
+            seen_gen = generation;
+            cache.clear();
+            last_menu = None;
+            last_status = None;
+        }
+        if let Some(menu) = cache.read() {
+            // The state goes first, so the console knows whether a game runs when the first menu comes
+            let status = desktop_layer::menu_status();
+            if last_status.as_deref() != Some(&status) {
+                headset.send_menu_status(&status);
+                last_status = Some(status);
+            }
+            if last_menu.as_deref() != Some(menu) {
+                info!("The console's menu goes to the headset: {} bytes", menu.len());
+                headset.send_menu(menu);
+                last_menu = Some(menu.to_string());
+            }
+        }
+        let state = lock.lock().unwrap();
+        if !state.stop && state.connected && state.generation == seen_gen {
+            let _ = wake.wait_timeout(state, MENU_EVERY).unwrap();
         }
     }
 }
@@ -1724,11 +1779,16 @@ fn frame_loop(
                     (send_dropped, send_most) = (send_dropped + queued.dropped, send_most.max(queued.most));
                     tick_at = Instant::now();
                     if std::mem::take(&mut unseen_before_game) && test_bitrate::fixed_mbps().is_none() {
+                        let eac = matches!(encoder.as_ref(), Some((ActiveEncoder::Eac(_), ..)));
                         if let Some(bitrate::Change::Unseen { from, to }) = control.enter_unseen() {
-                            info!("Eye stream bitrate: {} -> {} Mbps (game ended)", from / 1_000_000, to / 1_000_000);
-                            if to != bitrate {
-                                bitrate = to;
-                                new_bitrate = Some(to);
+                            if eac {
+                                info!("Eye stream (EAC): unseen idle (game ended)");
+                            } else {
+                                info!("Eye stream bitrate: {} -> {} Mbps (game ended)", from / 1_000_000, to / 1_000_000);
+                                if to != bitrate {
+                                    bitrate = to;
+                                    new_bitrate = Some(to);
+                                }
                             }
                         }
                         headset.clear_in_flight();
@@ -1857,7 +1917,7 @@ fn frame_loop(
             time_line = TimeLine::new(stream.fps);
             encoder = if stream.codec == Codec::Eac {
                 let hybrid_ncm = headset.datagrams_are_udp().unwrap_or(false);
-                match eac::EacEncoder::new(&renderer, eye_w * 2, eye_h, stream.full_range, hybrid_ncm) {
+                match eac::EacEncoder::new(&renderer, eye_w * 2, eye_h, stream.full_range, hybrid_ncm, stream.fps) {
                     Ok(eac_enc) => {
                         let fov_tag = if foveation.is_some() { " (foveated)" } else { "" };
                         let link_tag = if hybrid_ncm { "hybrid USB 3" } else { "TCP" };
@@ -2040,6 +2100,7 @@ fn frame_loop(
         }
         // Wake the bitrate controller immediately when a game starts while the headset was in passthrough.
         if (game.connected || game_frame.is_some()) && test_bitrate::fixed_mbps().is_none() {
+            let eac = matches!(active_enc, ActiveEncoder::Eac(_));
             if let Some(bitrate::Change::Seen { from, to }) = control.wake_if_unseen() {
                 unseen_before_game = true;
                 headset.clear_in_flight();
@@ -2047,10 +2108,14 @@ fn frame_loop(
                 let _ = headset.take_link_window();
                 tick_sent = 0;
                 tick_at = Instant::now();
-                info!("Eye stream bitrate: {} -> {} Mbps (game active)", from / 1_000_000, to / 1_000_000);
-                if to != bitrate {
-                    bitrate = to;
-                    new_bitrate = Some(to);
+                if eac {
+                    info!("Eye stream (EAC): active (game started)");
+                } else {
+                    info!("Eye stream bitrate: {} -> {} Mbps (game active)", from / 1_000_000, to / 1_000_000);
+                    if to != bitrate {
+                        bitrate = to;
+                        new_bitrate = Some(to);
+                    }
                 }
             }
         }
@@ -2302,21 +2367,43 @@ fn frame_loop(
             let sent = std::mem::take(&mut tick_sent);
             let queued = queue.take_counts();
             (send_dropped, send_most) = (send_dropped + queued.dropped, send_most.max(queued.most));
-            let change = window.filter(|_| fixed.is_none() && !is_eac).and_then(|w| {
-                let network_ms = w.network_ms / f64::from(w.network_frames.max(1));
-                control.tick(Some(bitrate::Second { frames: w.frames, missed: w.missed(), sent, dropped: queued.dropped, network_ms }))
+            let change = window.filter(|_| fixed.is_none()).and_then(|w| {
+                let second = bitrate::Second {
+                    frames: w.frames,
+                    missed: w.missed(),
+                    sent,
+                    dropped: queued.dropped,
+                    network_ms: w.network_ms / f64::from(w.network_frames.max(1)),
+                };
+                if is_eac {
+                    control.tick_visibility(Some(second))
+                } else {
+                    control.tick(Some(second))
+                }
             });
             if matches!(change, Some(bitrate::Change::Unseen { .. } | bitrate::Change::Seen { .. })) {
                 headset.clear_in_flight();
                 pending_plan = None;
+                if is_eac {
+                    info!(
+                        "Eye stream (EAC): {}",
+                        if control.is_unseen() {
+                            "headset shows no stream; throttling idle renders"
+                        } else {
+                            "headset shows the stream again"
+                        }
+                    );
+                }
             }
-            let wanted = fixed.map_or(control.target(), |m| m * 1_000_000);
-            if let Some(w) = window.filter(|_| change.is_some() || test_bitrate::active()) {
-                info!("{}", bitrate::describe(&w, sent, queued, change, wanted));
-            }
-            if wanted != bitrate {
-                bitrate = wanted;
-                new_bitrate = Some(wanted);
+            if !is_eac {
+                let wanted = fixed.map_or(control.target(), |m| m * 1_000_000);
+                if let Some(w) = window.filter(|_| change.is_some() || test_bitrate::active()) {
+                    info!("{}", bitrate::describe(&w, sent, queued, change, wanted));
+                }
+                if wanted != bitrate {
+                    bitrate = wanted;
+                    new_bitrate = Some(wanted);
+                }
             }
         }
         let idr = shared.force_idr.swap(false, Ordering::Relaxed);

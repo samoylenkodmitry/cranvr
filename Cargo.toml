@@ -18,11 +18,11 @@ cranvr-proto = { path = "proto" }
 # Cranpose's wgpu forks at the revision that the app and the client pin. That Cranpose needs fork
 # versions that crates.io gets only with Cranpose's next release.
 [patch.crates-io]
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "cb3b92543187eb7a742e0ba4832d4c61a84f6637" }
-cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "cb3b92543187eb7a742e0ba4832d4c61a84f6637" }
-cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "cb3b92543187eb7a742e0ba4832d4c61a84f6637" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "cb3b92543187eb7a742e0ba4832d4c61a84f6637" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "cb3b92543187eb7a742e0ba4832d4c61a84f6637" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c8c9b4882035813ff3d82c88ad577d177362eb0c" }
+cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c8c9b4882035813ff3d82c88ad577d177362eb0c" }
+cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c8c9b4882035813ff3d82c88ad577d177362eb0c" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c8c9b4882035813ff3d82c88ad577d177362eb0c" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "c8c9b4882035813ff3d82c88ad577d177362eb0c" }
 
 [profile.release]
 debug = 1

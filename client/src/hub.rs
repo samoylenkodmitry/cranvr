@@ -514,6 +514,8 @@ pub struct Hub {
     counters_for: AtomicU64,
     /// The counters page that went to the Mac last, with the connection that took it
     counters_sent: Mutex<Option<(u64, String)>>,
+    /// Signals `stats_loop` to send a counters page right away when the Mac opens the Headset card.
+    counters_immediate: AtomicBool,
     /// The connection for which the headset told the Mac its room and volume
     told_choices: AtomicU64,
     /// The saved settings of the console were loaded. A rebuilt composition must not load them
@@ -615,6 +617,7 @@ impl Hub {
             headset_page_changed: AtomicBool::new(true),
             counters_for: AtomicU64::new(0),
             counters_sent: Mutex::new(None),
+            counters_immediate: AtomicBool::new(false),
             told_choices: AtomicU64::new(0),
             settings_loaded: AtomicBool::new(false),
             recording: Mutex::new(RecordingSlot::default()),
@@ -629,6 +632,10 @@ impl Hub {
             direct_surface_enabled: AtomicBool::new(false),
             direct_surfaces: Mutex::new(None),
         }
+    }
+
+    pub fn link_state(&self) -> LinkState {
+        self.snapshot.lock().unwrap().state.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -775,6 +782,7 @@ impl Hub {
     fn end_connection(&self) {
         self.current.store(0, Ordering::Release);
         self.counters_for.store(0, Ordering::Release);
+        self.counters_immediate.store(false, Ordering::Release);
         *self.counters_sent.lock().unwrap() = None;
         if let Some(connection) = self.connection.lock().unwrap().take() {
             connection.stop();
@@ -791,6 +799,7 @@ impl Hub {
             return;
         }
         self.counters_for.store(0, Ordering::Release);
+        self.counters_immediate.store(false, Ordering::Release);
         *self.counters_sent.lock().unwrap() = None;
         self.console.lock().unwrap().clear();
         crate::cutout::cutouts().on_disconnect();
@@ -1164,6 +1173,10 @@ impl Hub {
         }
     }
 
+    pub fn console_chrome(&self) -> crate::console::Chrome {
+        self.console.lock().unwrap().chrome()
+    }
+
     pub fn console(&self) -> ConsoleView {
         self.console.lock().unwrap().view()
     }
@@ -1364,6 +1377,7 @@ impl Hub {
         let id = self.current.load(Ordering::Acquire);
         let next = if on { id } else { 0 };
         let prev = self.counters_for.swap(next, Ordering::Release);
+        self.counters_immediate.store(on, Ordering::Release);
         if on {
             *self.counters_sent.lock().unwrap() = None;
             if prev != next && next != 0 {
@@ -1373,6 +1387,11 @@ impl Hub {
             *self.counters_sent.lock().unwrap() = None;
             log::info!("the Mac hides the headset's counters");
         }
+    }
+
+    /// Returns true once after the Mac asks for counters so `stats_loop` replies without waiting.
+    pub fn take_counters_immediate(&self) -> bool {
+        self.counters_immediate.swap(false, Ordering::AcqRel)
     }
 
     /// Whether the headset's counters page should be made and sent now. Checks atomics first so a

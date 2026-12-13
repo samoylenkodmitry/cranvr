@@ -101,8 +101,8 @@ fn fast_mac_over_usb3_offers_extra_reaction_and_extra_clarity_presets() {
     assert_eq!(rec.clarity.settings.stream_codec, StreamCodec::Auto);
     assert_eq!(rec.clarity.settings.foveation_level, FoveationLevel::High);
     assert!((rec.clarity.settings.game_scale - 1.0).abs() < 0.01);
-    assert_eq!(rec.clarity.settings.game_msaa_limit, 0);
-    assert!(rec.clarity.summary.contains("100%") && rec.clarity.summary.contains("Game MSAA"), "{}", rec.clarity.summary);
+    assert_eq!(rec.clarity.settings.game_msaa_limit, 2);
+    assert!(rec.clarity.summary.contains("100%") && rec.clarity.summary.contains("2x MSAA"), "{}", rec.clarity.summary);
     assert!(rec.measurements.contains("5.0 Gbps"), "{}", rec.measurements);
     assert!(rec.measurements.contains("Full 1680 px with foveation off"), "{}", rec.measurements);
 }
@@ -114,7 +114,7 @@ fn benchmark_run_from_vr_while_streaming_still_recognizes_fast_mac() {
     assert!((rec.reaction.settings.game_scale - 0.85).abs() < 0.01);
     assert_eq!(rec.clarity.settings.fps, 120);
     assert!((rec.clarity.settings.game_scale - 1.0).abs() < 0.01);
-    assert_eq!(rec.clarity.settings.game_msaa_limit, 0);
+    assert_eq!(rec.clarity.settings.game_msaa_limit, 2);
 }
 
 #[test]
