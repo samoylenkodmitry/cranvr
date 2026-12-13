@@ -51,6 +51,9 @@ pub const SHOT_OFFSET_X: f32 = -(GEM + SHOT_GAP);
 const ABOVE_HAND: f32 = 45.0;
 /// How long a line beside the gems shows
 const NOTE_TIME: Duration = Duration::from_secs(3);
+/// How long a ray must rest on a gem before its hover label panel mounts, so fast swings across
+/// the left wrist during a game do not create and destroy an OpenXR panel swapchain.
+const HOVER_LABEL_DELAY: Duration = Duration::from_millis(250);
 /// How often the gems look at the Mac's state
 const POLL: Duration = Duration::from_millis(250);
 
@@ -68,6 +71,12 @@ pub const SHOT_CAPTURING: Color = Color(0.76, 0.96, 1.0, 1.0);
 /// The share of the idle light of a gem that cannot run now. The gem's core still clips to white,
 /// so the gem as a whole shows about half as bright as the idle gem.
 const DIM: f32 = 0.2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverGem {
+    Screenshot,
+    Record,
+}
 
 /// What the gems ride on
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,6 +196,24 @@ pub fn RecordGem(state: HandState, theme: Theme) {
     let note = rememberMutableStateOf(|| None::<(String, u32)>);
     let rec_hovered = rememberMutableStateOf(|| false);
     let shot_hovered = rememberMutableStateOf(|| false);
+    // Debounced hover target for the tooltip panel so a brief swing graze mounts no panel
+    let label_gem = rememberMutableStateOf(|| None::<HoverGem>);
+    let hovered_gem = if shot_hovered.get() {
+        Some(HoverGem::Screenshot)
+    } else if rec_hovered.get() {
+        Some(HoverGem::Record)
+    } else {
+        None
+    };
+    LaunchedEffect(hovered_gem, async move |_| {
+        match hovered_gem {
+            Some(gem) => {
+                delay(HOVER_LABEL_DELAY).await;
+                label_gem.set(Some(gem));
+            }
+            None => label_gem.set(None),
+        }
+    });
     // A new note of the Mac shows. The note that was there when the gems came into view does not.
     let mac_note = recording.get().filter(|state| state.note.is_some()).map(|state| state.note_id);
     let first_note = remember(|| mac_note).with(|first| *first);
@@ -288,14 +315,10 @@ pub fn RecordGem(state: HandState, theme: Theme) {
                     },
                 );
             });
-            let display_text = note.get().map(|(text, _)| text).or_else(|| {
-                if shot_hovered.get() {
-                    Some(if capturing { "Capturing..." } else { "Screenshot" }.into())
-                } else if rec_hovered.get() {
-                    Some(if running { "Stop recording" } else { "Record" }.into())
-                } else {
-                    None
-                }
+            let display_text = note.get().map(|(text, _)| text).or_else(|| match label_gem.get() {
+                Some(HoverGem::Screenshot) => Some(if capturing { "Capturing..." } else { "Screenshot" }.into()),
+                Some(HoverGem::Record) => Some(if running { "Stop recording" } else { "Record" }.into()),
+                None => None,
             });
             if let Some(text) = display_text {
                 let [note_w, note_h] = hologram_ui::note_pill_size(&text);

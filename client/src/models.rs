@@ -33,7 +33,12 @@ pub fn shown(choice: ModelsInGame, scene: Scene) -> [bool; 2] {
     match choice {
         ModelsInGame::Always => [true; 2],
         ModelsInGame::Never => [false; 2],
-        ModelsInGame::WhilePointing => [0, 1].map(|hand| scene.pointing[hand] || scene.handle[hand]),
+        ModelsInGame::WhilePointing => {
+            if !scene.beams {
+                return [false; 2];
+            }
+            [0, 1].map(|hand| scene.pointing[hand] || scene.handle[hand])
+        }
     }
 }
 

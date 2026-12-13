@@ -636,6 +636,7 @@ fn main() {
     // The console in the headset gets the menu on its own thread so disk reads, JSON parsing,
     // and TCP writes never stall the 120 Hz tracking-pose loop.
     let console = ConsoleMenu::start(Arc::clone(&headset));
+    realtime_thread();
     loop {
         let event = match events.next(Duration::from_millis(50)) {
             Ok(event) => event,
@@ -1214,8 +1215,8 @@ const MAX_REPEATS: u64 = 2;
 const MAX_IN_FLIGHT: usize = 2;
 
 /// Asks macOS to schedule this thread before ordinary work (and to run the GPU work it submits
-/// sooner). Without it, a busy Mac delays the frame threads and the stream drops frames.
-fn realtime_thread() {
+/// sooner). Without it, a busy Mac delays the frame and tracking threads and the stream drops frames.
+pub(crate) fn realtime_thread() {
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
     }
