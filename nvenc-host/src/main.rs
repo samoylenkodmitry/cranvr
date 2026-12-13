@@ -1,7 +1,8 @@
 //! CLI entry point for `cranvr-nvenc-host`.
 
 use cranvr_nvenc_host::{
-    GameEvent, HostConfig, NvencClient, NvencCodec, RuntimeLink, StreamServer,
+    GameEvent, HostConfig, NvencClient, NvencCodec, RuntimeLink, SlotReceiver, StreamServer,
+    MAX_SLOTS,
 };
 use cranvr_proto::{identity::Identity, wire::Pose};
 use std::env;
@@ -13,6 +14,7 @@ use std::time::Duration;
 fn main() {
     let mut cfg = HostConfig::default();
     let mut nvenc_sock = PathBuf::from("/run/cranos-nvenc.sock");
+    let mut slot_sock = PathBuf::from("/tmp/cranvr-slots.sock");
     let mut control_file = PathBuf::from("/tmp/cranvr-control.txt");
 
     let mut args = env::args().skip(1);
@@ -21,6 +23,11 @@ fn main() {
             "--nvenc-socket" => {
                 if let Some(p) = args.next() {
                     nvenc_sock = PathBuf::from(p);
+                }
+            }
+            "--slot-socket" => {
+                if let Some(p) = args.next() {
+                    slot_sock = PathBuf::from(p);
                 }
             }
             "--control-file" => {
@@ -52,7 +59,7 @@ fn main() {
             "--tcp" => cfg.tcp_media = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH] [--control-file PATH] [--port N] [--fps N] [--eye-width N] [--mbps N] [--h264] [--tcp]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH] [--slot-socket PATH] [--control-file PATH] [--port N] [--fps N] [--eye-width N] [--mbps N] [--h264] [--tcp]"
                 );
                 return;
             }
@@ -77,6 +84,9 @@ fn main() {
     let runtime = Arc::new(runtime);
     eprintln!("runtime control file: {}", runtime.control_file().display());
 
+    let slots = SlotReceiver::bind(&slot_sock).expect("failed to bind VRAM slot socket");
+    eprintln!("VRAM slot socket: {}", slots.socket_path().display());
+
     loop {
         let init = match server.accept_one(Some(Arc::clone(&runtime))) {
             Ok(init) => init,
@@ -98,10 +108,24 @@ fn main() {
             server.close_session();
             continue;
         }
+        let mut synced = [0u64; MAX_SLOTS];
+        if let Err(err) = slots.sync_to_nvenc(&mut nvenc, &mut synced) {
+            eprintln!("NVENC slot sync failed: {err}");
+            server.close_session();
+            continue;
+        }
         while let Ok(event) = rx.recv() {
             match event {
                 GameEvent::Frame(frame) => {
+                    if let Err(err) = slots.sync_to_nvenc(&mut nvenc, &mut synced) {
+                        eprintln!("NVENC slot sync failed: {err}");
+                        break;
+                    }
                     let slot = frame.views.first().map_or(0, |v| (v.image_index / 2) % 4);
+                    if !slots.has_slot(slot) {
+                        runtime.frame_consumed(frame.number);
+                        continue;
+                    }
                     let poses = [
                         frame.views.first().map_or(Pose::IDENTITY, |v| v.pose),
                         frame.views.get(1).or(frame.views.first()).map_or(Pose::IDENTITY, |v| v.pose),
@@ -114,6 +138,10 @@ fn main() {
                     }
                     runtime.frame_consumed(frame.number);
                 }
+                GameEvent::SwapchainDestroyed { .. } => {
+                    slots.clear();
+                    let _ = slots.sync_to_nvenc(&mut nvenc, &mut synced);
+                }
                 GameEvent::Haptic(haptic) => {
                     let _ = server.send_haptic(haptic);
                 }
@@ -121,7 +149,8 @@ fn main() {
                 _ => {}
             }
         }
-        let _ = nvenc.shutdown();
+        // Drop the socket without OP_SHUTDOWN so the NVENC worker keeps accepting reconnects.
+        drop(nvenc);
         server.close_session();
     }
 }

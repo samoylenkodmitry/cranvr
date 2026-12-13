@@ -255,7 +255,7 @@ impl NvencClient {
 
         let res = (|| -> Result<(), NvencError> {
             if let Some(raw_fd) = fd {
-                send_header_with_fd(self.stream.as_raw_fd(), &hdr, raw_fd)?;
+                send_bytes_with_fd(self.stream.as_raw_fd(), &hdr, raw_fd)?;
             } else {
                 self.stream.write_all(&hdr)?;
             }
@@ -376,9 +376,9 @@ impl NvencClient {
         let bitstream_bytes = u32::from_le_bytes(resp[8..12].try_into().unwrap()) as usize;
         let encode_us = u32::from_le_bytes(resp[12..16].try_into().unwrap());
         let picture_type = u32::from_le_bytes(resp[16..20].try_into().unwrap());
-        if bitstream_bytes != payload_len - ENCODE_RESP_LEN {
+        if bitstream_bytes == 0 || bitstream_bytes != payload_len - ENCODE_RESP_LEN {
             self.invalidate();
-            return Err(NvencError::Malformed("bitstream length disagrees with payload length"));
+            return Err(NvencError::Malformed("invalid or empty encode bitstream length"));
         }
 
         bitstream_out.resize(bitstream_bytes, 0);
@@ -398,7 +398,7 @@ union AlignedCmsgBuf {
     _align: libc::cmsghdr,
 }
 
-fn send_header_with_fd(sock: RawFd, hdr: &[u8; HDR_LEN], fd: RawFd) -> Result<(), NvencError> {
+pub(crate) fn send_bytes_with_fd(sock: RawFd, hdr: &[u8], fd: RawFd) -> io::Result<()> {
     let mut sent = 0usize;
     let mut fd_pending = true;
     while sent < hdr.len() {
@@ -434,13 +434,13 @@ fn send_header_with_fd(sock: RawFd, hdr: &[u8; HDR_LEN], fd: RawFd) -> Result<()
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(NvencError::Io(err));
+            return Err(err);
         }
         if n == 0 {
-            return Err(NvencError::Io(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "NVENC socket closed during sendmsg",
-            )));
+                "UNIX socket closed during sendmsg",
+            ));
         }
         sent += n as usize;
         fd_pending = false;
