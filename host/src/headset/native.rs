@@ -907,10 +907,15 @@ fn run_session(
         session.link.duplex.send_control(&HostMsg::HeadsetRequest(COUNTERS_ON.into())).ok();
     }
     let keys_before = crate::keyboard::injected_counts();
+    crate::realtime_thread();
     thread::scope(|scope| {
-        scope.spawn(|| ping_loop(session));
+        scope.spawn(|| {
+            crate::realtime_thread();
+            ping_loop(session);
+        });
         if session.link.duplex.has_udp() {
             scope.spawn(|| {
+                crate::realtime_thread();
                 session.link.duplex.read_udp(|incoming| handle(shared, session, incoming));
             });
         }

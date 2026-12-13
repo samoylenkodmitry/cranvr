@@ -19,8 +19,10 @@ fn in_a_game_a_hand_shows_its_model_while_its_ray_points_at_a_panel() {
     assert_eq!(shown(choice, in_game([false, false])), [false, false]);
     assert_eq!(shown(choice, in_game([false, true])), [false, true]);
     assert_eq!(shown(choice, in_game([true, true])), [true, true]);
-    // The rays hidden, no panel shows and no hand points
+    // The rays hidden: accidental grazes across the closed wrist ball or gems do not flash models
     assert_eq!(shown(choice, Scene { beams: false, ..in_game([false; 2]) }), [false, false]);
+    assert_eq!(shown(choice, Scene { beams: false, ..in_game([false, true]) }), [false, false]);
+    assert_eq!(shown(choice, Scene { beams: false, handle: [false, true], ..in_game([true, true]) }), [false, false]);
 }
 
 #[test]
