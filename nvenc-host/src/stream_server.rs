@@ -102,10 +102,7 @@ pub enum SessionOutcome {
     SlotSyncFailed,
     /// The NVENC backend synchronously rejected an encode request; the frame was safely retired.
     EncodeRejected,
-    /// The NVENC transport failed ambiguously (e.g. timeout/I/O error) after submission.
-    ///
-    /// The frame was NOT retired unless `confirmed_teardown` succeeded, preventing the runtime
-    /// from overwriting a swapchain surface the encoder may still be reading.
+    /// The encoder may still read the slot. Only a confirmed shutdown permits reuse.
     AmbiguousEncodeError { frame_number: u64, retired: bool },
     /// Network transmission to the headset failed AFTER NVENC finished encoding; the frame was
     /// already safely retired.
@@ -123,9 +120,8 @@ pub enum SessionOutcome {
 /// - On `STALE_SLOT` (`status == 4`), any direct `virtio-gpu` resource handle for that slot is
 ///   evicted from `slots` (requiring fresh producer registration), the frame is retired, and the
 ///   session continues cleanly.
-/// - On an ambiguous transport failure (`Io` / `Malformed` / `Disconnected`) during encode, the
-///   frame is ONLY retired if `confirm_teardown(nvenc)` returns `true` (proving the encoder has
-///   stopped reading the VRAM slot).
+/// - Transport errors and unconfirmed encode replies require a successful
+///   `confirm_teardown(nvenc)` before the runtime can reuse the slot.
 pub fn run_session_loop<N: NvencSession>(
     server: &mut StreamServer,
     runtime: &RuntimeLink,

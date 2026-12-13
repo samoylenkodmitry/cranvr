@@ -2,7 +2,7 @@
 
 use cranvr_nvenc_host::{
     run_session_loop, CranosNvencClient, HostConfig, NvencClient, NvencCodec, NvencSession,
-    RuntimeLink, SlotReceiver, StreamServer,
+    RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
 };
 use cranvr_proto::identity::Identity;
 use std::env;
@@ -163,7 +163,7 @@ fn main() {
                     continue;
                 }
                 let drm_path: &Path = drm_node.as_path();
-                let _ = run_session_loop(
+                let outcome = run_session_loop(
                     &mut server,
                     &runtime,
                     &rx,
@@ -172,8 +172,10 @@ fn main() {
                     |client, synced| slots.sync_to_cranos_nvenc(client, drm_path, synced),
                     |client| client.shutdown().is_ok(),
                 );
-                // Release CranOS per-guest encoder session and VRAM pins while idle between headsets.
-                let _ = nvenc.shutdown();
+                // The loop already requests shutdown when it cannot confirm frame completion.
+                if !matches!(outcome, SessionOutcome::AmbiguousEncodeError { .. }) {
+                    let _ = nvenc.shutdown();
+                }
             }
         }
         server.close_session();
