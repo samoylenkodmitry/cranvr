@@ -1,7 +1,9 @@
 //! Streams NVENC-encoded stereo frames to a Quest headset over `cranvr-proto`.
 
 use crate::annex_b::{inspect_access_unit, CodecKind, ParameterSets};
-use crate::nvenc_client::{EncodeOutput, NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit};
+use crate::nvenc_client::{
+    EncodeOutput, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
+};
 use crate::runtime_link::{GameHaptic, RuntimeLink};
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
@@ -200,9 +202,9 @@ impl StreamServer {
     /// Encodes cached VRAM swapchain `slot_id` through `nvenc` and transmits it to the headset.
     ///
     /// Sends `HostMsg::DecoderConfig` automatically whenever parameter sets appear or change.
-    pub fn encode_and_send_slot(
+    pub fn encode_and_send_slot<N: NvencSession>(
         &mut self,
-        nvenc: &mut NvencClient,
+        nvenc: &mut N,
         slot_id: u32,
         eye_poses: [Pose; 2],
         tracking_sample: Nanos,

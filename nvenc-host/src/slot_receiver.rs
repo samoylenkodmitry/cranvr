@@ -1,6 +1,7 @@
 //! UNIX-socket (`SCM_RIGHTS`) receiver for exported VRAM swapchain slot descriptors.
 
-use crate::nvenc_client::{send_bytes_with_fd, NvencClient, NvencError, NvencSlot};
+use crate::cranos_nvenc::{resolve_virtgpu_res_handle, CranosNvencClient};
+use crate::nvenc_client::{send_bytes_with_fd, NvencClient, NvencError, NvencSession, NvencSlot};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -19,15 +20,30 @@ const MSG_LEN: usize = 32;
 const OP_REGISTER: u16 = 1;
 const OP_UNREGISTER: u16 = 2;
 const OP_CLEAR_ALL: u16 = 3;
+const OP_REGISTER_RESOURCE: u16 = 4;
 const STATUS_OK: u8 = 0;
 const STATUS_INVALID: u8 = 1;
 
 /// Maximum swapchain slots tracked by [`SlotReceiver`].
 pub const MAX_SLOTS: usize = 8;
 
+enum SlotBacking {
+    Fd(OwnedFd),
+    ResourceHandle(u32),
+}
+
+impl SlotBacking {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Fd(fd) => Ok(Self::Fd(fd.try_clone()?)),
+            Self::ResourceHandle(res_handle) => Ok(Self::ResourceHandle(*res_handle)),
+        }
+    }
+}
+
 struct SlotEntry {
     generation: u64,
-    slot: Option<(NvencSlot, OwnedFd)>,
+    slot: Option<(NvencSlot, SlotBacking)>,
 }
 
 struct SlotState {
@@ -46,12 +62,12 @@ impl SlotState {
         }
     }
 
-    fn set(&mut self, slot: NvencSlot, fd: OwnedFd) {
+    fn set(&mut self, slot: NvencSlot, backing: SlotBacking) {
         let idx = slot.slot_id as usize;
         let gen_id = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.entries[idx].generation = gen_id;
-        self.entries[idx].slot = Some((slot, fd));
+        self.entries[idx].slot = Some((slot, backing));
     }
 
     fn remove(&mut self, slot_id: usize) {
@@ -154,17 +170,76 @@ impl SlotReceiver {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = &guard.entries[i];
                 let cloned = match &entry.slot {
-                    Some((meta, fd)) => Some((*meta, fd.try_clone()?)),
+                    Some((meta, backing)) => Some((*meta, backing.try_clone()?)),
                     None => None,
                 };
                 (entry.generation, cloned)
             };
             match snapshot.1 {
-                Some((meta, fd)) => {
+                Some((meta, SlotBacking::Fd(fd))) => {
                     nvenc.register_slot(meta, fd.as_raw_fd())?;
+                }
+                Some((_, SlotBacking::ResourceHandle(_))) => {
+                    return Err(NvencError::Malformed(
+                        "UNIX NVENC worker requires an exported DMA-BUF fd, not a virtio-gpu resource handle",
+                    ));
                 }
                 None => {
                     if synced[i] != 0 {
+                        nvenc.unregister_slot(i as u32)?;
+                    }
+                }
+            }
+            synced[i] = snapshot.0;
+        }
+        Ok(())
+    }
+
+    /// Synchronizes changed, reconnected, or invalidated slots into a [`CranosNvencClient`],
+    /// resolving DMA-BUF file descriptors via `drm_node` when needed or binding explicit
+    /// `virtio-gpu` `res_handle` entries directly.
+    pub fn sync_to_cranos_nvenc<T: Read + Write>(
+        &self,
+        nvenc: &mut CranosNvencClient<T>,
+        drm_node: &Path,
+        synced: &mut [u64; MAX_SLOTS],
+    ) -> Result<(), NvencError> {
+        let (current, present) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::array::from_fn::<u64, MAX_SLOTS, _>(|i| guard.entries[i].generation),
+                std::array::from_fn::<bool, MAX_SLOTS, _>(|i| guard.entries[i].slot.is_some()),
+            )
+        };
+        let needs_rebind = (0..MAX_SLOTS)
+            .any(|i| present[i] && nvenc.slot_generation(i as u32).is_none());
+        if current == *synced && !needs_rebind {
+            return Ok(());
+        }
+        for (i, &cur_gen) in current.iter().enumerate() {
+            let slot_stale = present[i] && nvenc.slot_generation(i as u32).is_none();
+            if cur_gen == synced[i] && !slot_stale {
+                continue;
+            }
+            let snapshot = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = &guard.entries[i];
+                let cloned = match &entry.slot {
+                    Some((meta, backing)) => Some((*meta, backing.try_clone()?)),
+                    None => None,
+                };
+                (entry.generation, cloned)
+            };
+            match snapshot.1 {
+                Some((meta, SlotBacking::ResourceHandle(res_handle))) => {
+                    nvenc.bind_resource(meta, res_handle)?;
+                }
+                Some((meta, SlotBacking::Fd(fd))) => {
+                    let res_handle = resolve_virtgpu_res_handle(drm_node, fd.as_raw_fd())?;
+                    nvenc.bind_resource(meta, res_handle)?;
+                }
+                None => {
+                    if synced[i] != 0 || nvenc.slot_generation(i as u32).is_some() {
                         nvenc.unregister_slot(i as u32)?;
                     }
                 }
@@ -193,6 +268,23 @@ pub fn send_slot_fd(socket_path: impl AsRef<Path>, slot: NvencSlot, fd: RawFd) -
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let msg = encode_slot_msg(OP_REGISTER, slot);
     send_bytes_with_fd(stream.as_raw_fd(), &msg, fd)?;
+    read_slot_ack(&mut stream)
+}
+
+/// Registers a CranOS guest `virtio-gpu` resource handle (`res_handle`) with a running
+/// [`SlotReceiver`].
+pub fn send_slot_resource(
+    socket_path: impl AsRef<Path>,
+    slot: NvencSlot,
+    res_handle: u32,
+) -> io::Result<()> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut msg = [0u8; MSG_LEN + 4];
+    msg[0..MSG_LEN].copy_from_slice(&encode_slot_msg(OP_REGISTER_RESOURCE, slot));
+    msg[MSG_LEN..MSG_LEN + 4].copy_from_slice(&res_handle.to_le_bytes());
+    stream.write_all(&msg)?;
     read_slot_ack(&mut stream)
 }
 
@@ -271,10 +363,35 @@ fn handle_slot_client(mut stream: UnixStream, state: &Arc<Mutex<SlotState>>) {
                     STATUS_INVALID
                 } else if let Some(fd) = rx_fd {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.set(NvencSlot { slot_id, pitch, mem_size, offset }, fd);
+                    guard.set(
+                        NvencSlot { slot_id, pitch, mem_size, offset },
+                        SlotBacking::Fd(fd),
+                    );
                     STATUS_OK
                 } else {
                     STATUS_INVALID
+                }
+            }
+            OP_REGISTER_RESOURCE => {
+                let mut extra = [0u8; 4];
+                if stream.read_exact(&mut extra).is_err() {
+                    return;
+                }
+                let res_handle = u32::from_le_bytes(extra);
+                if rx_fd.is_some()
+                    || res_handle == 0
+                    || (slot_id as usize) >= MAX_SLOTS
+                    || mem_size == 0
+                    || offset >= mem_size
+                {
+                    STATUS_INVALID
+                } else {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.set(
+                        NvencSlot { slot_id, pitch, mem_size, offset },
+                        SlotBacking::ResourceHandle(res_handle),
+                    );
+                    STATUS_OK
                 }
             }
             OP_UNREGISTER => {

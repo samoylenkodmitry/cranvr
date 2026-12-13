@@ -1,10 +1,21 @@
 use cranvr_nvenc_host::{
     annex_b::{inspect_access_unit, CodecKind, ParameterSets},
-    nvenc_client::{NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSlot},
+    cranos_nvenc::{
+        CranosNvencClient, RawDeviceIo, CRANOS_NVENC_GUEST_MAGIC, CRANOS_NVENC_GUEST_VERSION,
+        OP_BIND_RESOURCE as GUEST_OP_BIND_RESOURCE, OP_ENCODE_SLOT as GUEST_OP_ENCODE_SLOT,
+        OP_HELLO as GUEST_OP_HELLO, OP_INIT as GUEST_OP_INIT, OP_SHUTDOWN as GUEST_OP_SHUTDOWN,
+        OP_UNBIND_SLOT as GUEST_OP_UNBIND_SLOT,
+    },
+    nvenc_client::{
+        NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession, NvencSlot,
+    },
     runtime_link::{
         append_message, read_message, GameEvent, GameHaptic, RuntimeLink, PROTOCOL_VERSION,
     },
-    slot_receiver::{send_slot_clear, send_slot_fd, send_slot_unregister, SlotReceiver, MAX_SLOTS},
+    slot_receiver::{
+        send_slot_clear, send_slot_fd, send_slot_resource, send_slot_unregister, SlotReceiver,
+        MAX_SLOTS,
+    },
     stream_server::{HostConfig, StreamServer},
 };
 use cranvr_proto::{
@@ -657,6 +668,330 @@ fn slot_receiver_syncs_tiled_fds_across_reconnect_and_rejects_invalid_requests()
             (OP_UNREGISTER_SLOT, 0),
         ]
     );
+    drop(receiver);
+    assert!(!sock_path.exists());
+}
+
+fn open_cooked_pty_pair() -> (std::fs::File, std::fs::File) {
+    use std::ffi::CStr;
+    use std::os::fd::FromRawFd;
+
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(master_fd >= 0, "posix_openpt failed: {}", std::io::Error::last_os_error());
+    assert_eq!(unsafe { libc::grantpt(master_fd) }, 0);
+    assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0);
+    let name_ptr = unsafe { libc::ptsname(master_fd) };
+    assert!(!name_ptr.is_null(), "ptsname returned null");
+    let slave_path = unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap().to_owned();
+    let slave_c = std::ffi::CString::new(slave_path).unwrap();
+    let slave_fd = unsafe { libc::open(slave_c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    assert!(slave_fd >= 0, "open(pty slave) failed: {}", std::io::Error::last_os_error());
+
+    // Deliberately put the slave TTY in cooked mode with signal/flow-control/CRLF translation so
+    // RawDeviceIo::from_file must switch it to raw mode or binary frames will corrupt/hang.
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut tio) }, 0);
+    tio.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG;
+    tio.c_iflag |= libc::IXON | libc::ICRNL;
+    tio.c_oflag |= libc::OPOST;
+    assert_eq!(unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &tio) }, 0);
+
+    unsafe { (std::fs::File::from_raw_fd(master_fd), std::fs::File::from_raw_fd(slave_fd)) }
+}
+
+fn sample_large_hevc_idr_with_tty_control_bytes(size: usize) -> Vec<u8> {
+    let mut b = sample_hevc_idr();
+    let pattern: [u8; 10] = [0x03, 0x04, 0x0A, 0x0D, 0x11, 0x13, 0x1A, 0x1C, 0x7F, 0xA5];
+    while b.len() < size {
+        let take = (size - b.len()).min(pattern.len());
+        b.extend_from_slice(&pattern[..take]);
+    }
+    b
+}
+
+fn spawn_mock_cranos_nvenc_host<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    large_idr_len: usize,
+    fail_once_stale_slot: bool,
+) -> thread::JoinHandle<Vec<(u16, u32, u64)>> {
+    thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut next_gen = 100u64;
+        let mut bound = [0u64; MAX_SLOTS];
+        let mut stale_injected = false;
+        let mut hdr = [0u8; 24];
+        while stream.read_exact(&mut hdr).is_ok() {
+            let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
+            let opcode = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+            let payload_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+            assert_eq!(magic, CRANOS_NVENC_GUEST_MAGIC);
+            assert_eq!(version, CRANOS_NVENC_GUEST_VERSION);
+
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0 {
+                stream.read_exact(&mut payload).unwrap();
+            }
+
+            let mut status = 0u32;
+            let mut reply_payload = Vec::new();
+            match opcode {
+                GUEST_OP_HELLO => {
+                    seen.push((opcode, 0, 0));
+                    reply_payload.extend_from_slice(&(MAX_SLOTS as u32).to_le_bytes());
+                    reply_payload.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
+                    reply_payload.extend_from_slice(&1u32.to_le_bytes());
+                    reply_payload.extend_from_slice(&0u32.to_le_bytes());
+                }
+                GUEST_OP_INIT => {
+                    seen.push((opcode, 0, 0));
+                    bound.fill(0);
+                }
+                GUEST_OP_BIND_RESOURCE => {
+                    let res_handle = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let slot_id = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                    next_gen += 1;
+                    bound[slot_id] = next_gen;
+                    seen.push((opcode, res_handle, next_gen));
+                    reply_payload.extend_from_slice(&next_gen.to_le_bytes());
+                }
+                GUEST_OP_ENCODE_SLOT => {
+                    let slot_id = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    let flags = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    let slot_gen = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                    let frame_index = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+                    seen.push((opcode, flags, slot_gen));
+                    if fail_once_stale_slot && !stale_injected {
+                        stale_injected = true;
+                        bound[slot_id] = 0;
+                        status = 4; // STALE_SLOT
+                    } else if bound[slot_id] == 0 || bound[slot_id] != slot_gen {
+                        status = 4;
+                    } else {
+                        let force_idr = (flags & 1) != 0 || frame_index == 0;
+                        let bs = if force_idr {
+                            if large_idr_len > 0 {
+                                sample_large_hevc_idr_with_tty_control_bytes(large_idr_len)
+                            } else {
+                                sample_hevc_idr()
+                            }
+                        } else {
+                            sample_hevc_pframe()
+                        };
+                        reply_payload.extend_from_slice(&frame_index.to_le_bytes());
+                        reply_payload.extend_from_slice(&(bs.len() as u32).to_le_bytes());
+                        reply_payload.extend_from_slice(&1850u32.to_le_bytes());
+                        reply_payload.extend_from_slice(
+                            &(if force_idr { 3u32 } else { 1u32 }).to_le_bytes(),
+                        );
+                        reply_payload.extend_from_slice(&0u32.to_le_bytes());
+                        reply_payload.extend_from_slice(&bs);
+                    }
+                }
+                GUEST_OP_UNBIND_SLOT => {
+                    let slot_id = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    bound[slot_id] = 0;
+                    seen.push((opcode, slot_id as u32, 0));
+                }
+                GUEST_OP_SHUTDOWN => {
+                    seen.push((opcode, 0, 0));
+                }
+                other => panic!("unexpected mock CranOS NVENC opcode {other}"),
+            }
+
+            let mut rhdr = [0u8; 24];
+            rhdr[0..4].copy_from_slice(&CRANOS_NVENC_GUEST_MAGIC.to_le_bytes());
+            rhdr[4..6].copy_from_slice(&CRANOS_NVENC_GUEST_VERSION.to_le_bytes());
+            rhdr[6..8].copy_from_slice(&opcode.to_le_bytes());
+            rhdr[8..12].copy_from_slice(&status.to_le_bytes());
+            rhdr[12..16].copy_from_slice(&(reply_payload.len() as u32).to_le_bytes());
+            rhdr[16..24].copy_from_slice(&seq.to_le_bytes());
+            stream.write_all(&rhdr).unwrap();
+            if !reply_payload.is_empty() {
+                stream.write_all(&reply_payload).unwrap();
+            }
+            let _ = stream.flush();
+        }
+        seen
+    })
+}
+
+#[test]
+fn cranos_nvenc_client_enforces_raw_pty_framing_generations_and_large_frames() {
+    let (master, slave) = open_cooked_pty_pair();
+    let large_len = 300 * 1024;
+    let host = spawn_mock_cranos_nvenc_host(master, large_len, true);
+
+    let dev = RawDeviceIo::from_file(slave, Duration::from_secs(3)).unwrap();
+    let mut client = CranosNvencClient::from_io(dev).unwrap();
+    assert!(client.hello().nvenc_available);
+    assert_eq!(client.hello().max_slots, MAX_SLOTS as u32);
+    assert_eq!(client.hello().max_bitstream_bytes, 4 * 1024 * 1024);
+
+    client
+        .init(NvencInit {
+            width: 2048,
+            height: 1024,
+            fps_num: 90,
+            fps_den: 1,
+            bitrate_bps: 80_000_000,
+            max_bitrate_bps: 100_000_000,
+            codec: NvencCodec::Hevc,
+            format: NvencFormat::Bgra8,
+        })
+        .unwrap();
+
+    // Include TTY control bytes inside the resource handle (0x03040A0D) and mem_size/offset.
+    let res_handle: u32 = 0x0304_0A0D;
+    let slot = NvencSlot {
+        slot_id: 1,
+        pitch: 0,
+        mem_size: 8 << 20,
+        offset: 0x0013_0000,
+    };
+    let gen1 = client.bind_resource(slot, res_handle).unwrap();
+    assert_eq!(client.slot_generation(1), Some(gen1));
+
+    // First encode injects STALE_SLOT (status 4), clearing local slot_generation without
+    // poisoning the transport.
+    let mut bs = Vec::new();
+    let stale_err = client.encode_slot(1, 0, true, &mut bs).unwrap_err();
+    assert!(
+        matches!(stale_err, NvencError::WorkerStatus { opcode: GUEST_OP_ENCODE_SLOT, status: 4 }),
+        "expected STALE_SLOT, got {stale_err:?}"
+    );
+    assert_eq!(client.slot_generation(1), None);
+    assert!(matches!(
+        client.encode_slot(1, 0, true, &mut bs),
+        Err(NvencError::InvalidSlot(1))
+    ));
+
+    // Rebind receives a fresh monotonic slot_generation and encodes a 300 KiB keyframe containing
+    // ^C/^D/\n/\r/XON/XOFF bytes cleanly across the PTY.
+    let gen2 = client.bind_resource(slot, res_handle).unwrap();
+    assert!(gen2 > gen1);
+    let out0 = client.encode_slot(1, 0, true, &mut bs).unwrap();
+    assert_eq!(out0.bitstream_bytes, large_len);
+    assert_eq!(bs, sample_large_hevc_idr_with_tty_control_bytes(large_len));
+
+    client.unregister_slot(1).unwrap();
+    assert_eq!(client.slot_generation(1), None);
+    client.shutdown().unwrap();
+    drop(client);
+
+    let seen = host.join().unwrap();
+    assert_eq!(seen[0], (GUEST_OP_HELLO, 0, 0));
+    assert_eq!(seen[1], (GUEST_OP_INIT, 0, 0));
+    assert_eq!(seen[2], (GUEST_OP_BIND_RESOURCE, res_handle, gen1));
+    assert_eq!(seen[3], (GUEST_OP_ENCODE_SLOT, 1, gen1));
+    assert_eq!(seen[4], (GUEST_OP_BIND_RESOURCE, res_handle, gen2));
+    assert_eq!(seen[5], (GUEST_OP_ENCODE_SLOT, 1, gen2));
+    assert_eq!(seen[6], (GUEST_OP_UNBIND_SLOT, 1, 0));
+    assert_eq!(seen[7], (GUEST_OP_SHUTDOWN, 0, 0));
+}
+
+#[test]
+fn cranos_nvenc_client_rejects_wrong_device_magic_closed() {
+    let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+    let peer = thread::spawn(move || {
+        let mut hdr = [0u8; 24];
+        peer_sock.read_exact(&mut hdr).unwrap();
+        // Reply with wrong magic ("CNVE" instead of "CNVG").
+        let mut bad = hdr;
+        bad[0..4].copy_from_slice(&NVENC_MAGIC.to_le_bytes());
+        peer_sock.write_all(&bad).unwrap();
+    });
+    let err = CranosNvencClient::from_io(client_sock).err().unwrap();
+    assert!(matches!(err, NvencError::Malformed(_)), "unexpected err: {err:?}");
+    let _ = peer.join();
+}
+
+#[test]
+fn stream_server_and_slot_receiver_deliver_large_frame_over_cranos_nvenc() {
+    let sock_path = std::env::temp_dir().join(format!(
+        "cranvr-cranos-slot-test-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let receiver = SlotReceiver::bind(&sock_path).unwrap();
+    let slot_meta = NvencSlot { slot_id: 0, pitch: 0, mem_size: 8 << 20, offset: 0 };
+    assert!(send_slot_resource(&sock_path, slot_meta, 0).is_err());
+    send_slot_resource(&sock_path, slot_meta, 42).unwrap();
+    assert!(receiver.has_slot(0));
+
+    let host_id = Identity::generate().unwrap();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        fps: 90.0,
+        eye_width: 1024,
+        bitrate_bps: 80_000_000,
+        codec: NvencCodec::Hevc,
+        tcp_media: true,
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host_pub = server.public_key();
+    let large_idr_len = 280 * 1024;
+
+    let client_thread = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let mut frame_rx = FrameReceiver::new();
+        let mut frames = Vec::new();
+        let _ = link.duplex.read_tcp(|inc| {
+            if let Incoming::Media(pkt) = inc {
+                if let Ok(Some(unit)) = frame_rx.push(pkt, 1_000_000) {
+                    frames.push((unit.meta.frame, unit.meta.key, unit.payload().to_vec()));
+                    if frames.len() >= 2 {
+                        link.duplex.close();
+                    }
+                }
+            }
+        });
+        frames
+    });
+
+    let init = server.accept_one(None).unwrap();
+    let (nv_client_sock, nv_host_sock) = UnixStream::pair().unwrap();
+    let nv_host = spawn_mock_cranos_nvenc_host(nv_host_sock, large_idr_len, false);
+    let mut nvenc = CranosNvencClient::from_io(nv_client_sock).unwrap();
+    nvenc.init(init).unwrap();
+
+    let mut synced = [0u64; MAX_SLOTS];
+    let dummy_drm = std::path::Path::new("/dev/dri/renderD128");
+    receiver.sync_to_cranos_nvenc(&mut nvenc, dummy_drm, &mut synced).unwrap();
+    assert!(nvenc.slot_generation(0).is_some());
+
+    server
+        .encode_and_send_slot(&mut nvenc, 0, [Pose::IDENTITY; 2], 1_000_000)
+        .unwrap();
+    server
+        .encode_and_send_slot(&mut nvenc, 0, [Pose::IDENTITY; 2], 1_011_111)
+        .unwrap();
+
+    let frames = client_thread.join().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!((frames[0].0, frames[0].1), (0, true));
+    assert_eq!(frames[0].2, sample_large_hevc_idr_with_tty_control_bytes(large_idr_len));
+    assert_eq!((frames[1].0, frames[1].1), (1, false));
+    assert_eq!(frames[1].2, sample_hevc_pframe());
+
+    nvenc.shutdown().unwrap();
+    drop(nvenc);
+    let seen = nv_host.join().unwrap();
+    assert!(seen.iter().any(|(op, res, _)| *op == GUEST_OP_BIND_RESOURCE && *res == 42));
+    server.close_session();
     drop(receiver);
     assert!(!sock_path.exists());
 }

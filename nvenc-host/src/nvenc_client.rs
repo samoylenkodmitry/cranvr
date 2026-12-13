@@ -12,8 +12,8 @@ const MAGIC: u32 = 0x434E_5645;
 const VERSION: u16 = 1;
 const HDR_LEN: usize = 24;
 const ENCODE_RESP_LEN: usize = 24;
-const MAX_BITSTREAM: usize = 4 * 1024 * 1024;
-const MAX_SLOTS: u32 = 8;
+pub(crate) const MAX_BITSTREAM: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SLOTS: u32 = 8;
 
 const OP_INIT: u16 = 1;
 const OP_ENCODE_FD: u16 = 2;
@@ -23,7 +23,7 @@ const OP_REGISTER_SLOT: u16 = 5;
 const OP_ENCODE_SLOT: u16 = 6;
 const OP_UNREGISTER_SLOT: u16 = 7;
 
-const FLAG_FORCE_IDR: u32 = 1 << 0;
+pub(crate) const FLAG_FORCE_IDR: u32 = 1 << 0;
 
 /// Codec selected for the hardware NVENC session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +95,28 @@ pub enum NvencError {
     Disconnected,
     #[error("invalid NVENC slot id {0} (limit is {MAX_SLOTS})")]
     InvalidSlot(u32),
+}
+
+/// Common hardware NVENC session interface shared by the host UNIX worker client
+/// ([`NvencClient`]) and the CranOS guest side-channel client ([`crate::CranosNvencClient`]).
+pub trait NvencSession {
+    /// Initializes the hardware NVENC encoder session.
+    fn init(&mut self, cfg: NvencInit) -> Result<(), NvencError>;
+
+    /// Encodes a previously bound swapchain `slot_id` into `bitstream_out`.
+    fn encode_slot(
+        &mut self,
+        slot_id: u32,
+        frame_index: u64,
+        force_idr: bool,
+        bitstream_out: &mut Vec<u8>,
+    ) -> Result<EncodeOutput, NvencError>;
+
+    /// Releases a bound swapchain slot.
+    fn unregister_slot(&mut self, slot_id: u32) -> Result<(), NvencError>;
+
+    /// Tears down the active encoder session.
+    fn shutdown(&mut self) -> Result<(), NvencError>;
 }
 
 /// Blocking UNIX-socket client talking to `cranos_nvenc_worker`.
@@ -389,6 +411,30 @@ impl NvencClient {
             }
         }
         Ok(EncodeOutput { frame_index, encode_us, picture_type, bitstream_bytes })
+    }
+}
+
+impl NvencSession for NvencClient {
+    fn init(&mut self, cfg: NvencInit) -> Result<(), NvencError> {
+        NvencClient::init(self, cfg)
+    }
+
+    fn encode_slot(
+        &mut self,
+        slot_id: u32,
+        frame_index: u64,
+        force_idr: bool,
+        bitstream_out: &mut Vec<u8>,
+    ) -> Result<EncodeOutput, NvencError> {
+        NvencClient::encode_slot(self, slot_id, frame_index, force_idr, bitstream_out)
+    }
+
+    fn unregister_slot(&mut self, slot_id: u32) -> Result<(), NvencError> {
+        NvencClient::unregister_slot(self, slot_id)
+    }
+
+    fn shutdown(&mut self) -> Result<(), NvencError> {
+        NvencClient::shutdown(self)
     }
 }
 
