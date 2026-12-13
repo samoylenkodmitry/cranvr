@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "vt", "proto", "host", "probe", "app"]
+members = ["common", "vt", "proto", "host", "nvenc-host", "probe", "app"]
 resolver = "2"
 
 [workspace.package]

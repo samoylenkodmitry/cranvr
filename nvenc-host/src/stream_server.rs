@@ -1,0 +1,446 @@
+//! Streams NVENC-encoded stereo frames to a Quest headset over `cranvr-proto`.
+
+use crate::annex_b::{inspect_access_unit, CodecKind, ParameterSets};
+use crate::nvenc_client::{EncodeOutput, NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit};
+use crate::runtime_link::{GameHaptic, RuntimeLink};
+use cranvr_proto::{
+    clock::{now_ns, ClockSync},
+    fec::ParityController,
+    identity::Identity,
+    link::{HostLink, HostListener, Incoming, MediaMode},
+    media::{FrameMeta, DEFAULT_SHARD_LEN, MAX_SHARD_LEN},
+    message::{
+        buttons, negotiate, ClientDatagram, ClientMsg, Focus, HandInput, Haptics, HostDatagram,
+        HostMsg, HostWishes, Input, Pong, RejectReason, Tracking,
+    },
+    wire::{Codec, Error as ProtoError, Nanos, Pose, Rect},
+};
+use cranvr_common::inputs::*;
+use std::net::SocketAddr;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use thiserror::Error;
+
+const PARITY_MIN: f32 = 0.05;
+const PARITY_MAX: f32 = 0.50;
+
+/// Configuration for [`StreamServer`].
+#[derive(Clone, Debug)]
+pub struct HostConfig {
+    pub bind_addr: SocketAddr,
+    pub fps: f32,
+    pub eye_width: u32,
+    pub bitrate_bps: u64,
+    pub codec: NvencCodec,
+    pub tcp_media: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: ([0, 0, 0, 0], 9950).into(),
+            fps: 90.0,
+            eye_width: 1024,
+            bitrate_bps: 80_000_000,
+            codec: NvencCodec::Hevc,
+            tcp_media: false,
+        }
+    }
+}
+
+/// Counters captured for one active streaming session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub frames_sent: u64,
+    pub keyframes_sent: u64,
+    pub decoder_configs_sent: u64,
+    pub tracking_samples: u64,
+    pub last_encode_us: u32,
+}
+
+/// Errors produced by [`StreamServer`].
+#[derive(Debug, Error)]
+pub enum StreamError {
+    #[error("protocol error: {0}")]
+    Proto(#[from] ProtoError),
+    #[error("NVENC worker error: {0}")]
+    Nvenc(#[from] NvencError),
+    #[error("client rejected: {0:?}")]
+    Rejected(RejectReason),
+    #[error("no active headset session")]
+    NoSession,
+}
+
+struct SessionState {
+    link: Arc<HostLink>,
+    parity: Mutex<ParityController>,
+    clock: Mutex<ClockSync>,
+    latest_tracking: Mutex<Option<Tracking>>,
+    force_idr: AtomicBool,
+    focused: AtomicBool,
+    frame_index: AtomicU32,
+    frames_sent: AtomicU64,
+    keyframes_sent: AtomicU64,
+    decoder_configs_sent: AtomicU64,
+    tracking_samples: AtomicU64,
+    last_encode_us: AtomicU32,
+}
+
+/// Hosts one authenticated Quest headset connection and encodes frames through [`NvencClient`].
+pub struct StreamServer {
+    listener: HostListener,
+    config: HostConfig,
+    session: Option<Arc<SessionState>>,
+    params: ParameterSets,
+    param_scratch: Vec<u8>,
+    bitstream_buf: Vec<u8>,
+}
+
+impl StreamServer {
+    /// Binds the TCP listener with `identity` and `config`.
+    pub fn bind(config: HostConfig, identity: Identity) -> Result<Self, StreamError> {
+        let listener = HostListener::bind(config.bind_addr, identity)?;
+        Ok(Self {
+            listener,
+            config,
+            session: None,
+            params: ParameterSets::default(),
+            param_scratch: Vec::with_capacity(256),
+            bitstream_buf: Vec::with_capacity(256 * 1024),
+        })
+    }
+
+    /// Returns the local TCP socket address of the host listener.
+    pub fn local_addr(&self) -> Result<SocketAddr, StreamError> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Returns the host's Ed25519 public key.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.listener.public_key()
+    }
+
+    /// Accepts one headset connection, negotiates stream parameters, and spawns reader threads.
+    ///
+    /// When `runtime` is provided, incoming Quest tracking and controller inputs forward directly
+    /// to the BasaltVR v9 runtime link.
+    pub fn accept_one(&mut self, runtime: Option<Arc<RuntimeLink>>) -> Result<NvencInit, StreamError> {
+        let pending = self.listener.accept()?;
+        let wishes = HostWishes {
+            eye_width: self.config.eye_width,
+            eye_width_unfoveated: self.config.eye_width,
+            refresh_hz: self.config.fps,
+            bitrate_bps: self.config.bitrate_bps,
+            codecs: match self.config.codec {
+                NvencCodec::Hevc => vec![Codec::Hevc, Codec::H264],
+                NvencCodec::H264 => vec![Codec::H264, Codec::Hevc],
+            },
+            foveation: None,
+            full_range: true,
+            slices: 1,
+        };
+        let stream = match negotiate(&wishes, &pending.caps) {
+            Ok(s) => s,
+            Err(reason) => {
+                pending.reject(reason.clone());
+                return Err(StreamError::Rejected(reason));
+            }
+        };
+        let mode = if self.config.tcp_media || pending.caps.tcp_only {
+            MediaMode::Tcp
+        } else {
+            MediaMode::Udp
+        };
+        let shard = if mode == MediaMode::Tcp {
+            MAX_SHARD_LEN
+        } else {
+            DEFAULT_SHARD_LEN
+        };
+        let link = Arc::new(pending.accept(stream.clone(), mode, shard)?);
+        let state = Arc::new(SessionState {
+            link: Arc::clone(&link),
+            parity: Mutex::new(ParityController::new(PARITY_MIN, PARITY_MAX)),
+            clock: Mutex::new(ClockSync::new()),
+            latest_tracking: Mutex::new(None),
+            force_idr: AtomicBool::new(true),
+            focused: AtomicBool::new(true),
+            frame_index: AtomicU32::new(0),
+            frames_sent: AtomicU64::new(0),
+            keyframes_sent: AtomicU64::new(0),
+            decoder_configs_sent: AtomicU64::new(0),
+            tracking_samples: AtomicU64::new(0),
+            last_encode_us: AtomicU32::new(0),
+        });
+
+        spawn_readers(Arc::clone(&state), runtime);
+        self.params = ParameterSets::default();
+        self.session = Some(state);
+
+        let stereo_width = stream.eye_size[0].saturating_mul(2);
+        let stereo_height = stream.eye_size[1];
+        let codec = match stream.codec {
+            Codec::H264 => NvencCodec::H264,
+            _ => NvencCodec::Hevc,
+        };
+        Ok(NvencInit {
+            width: stereo_width,
+            height: stereo_height,
+            fps_num: stream.refresh_hz.round().max(1.0) as u32,
+            fps_den: 1,
+            bitrate_bps: stream.bitrate_bps.min(u32::MAX as u64) as u32,
+            max_bitrate_bps: stream.bitrate_bps.saturating_mul(5).saturating_div(4).min(u32::MAX as u64) as u32,
+            codec,
+            format: NvencFormat::Bgra8,
+        })
+    }
+
+    /// Encodes cached VRAM swapchain `slot_id` through `nvenc` and transmits it to the headset.
+    ///
+    /// Sends `HostMsg::DecoderConfig` automatically whenever parameter sets appear or change.
+    pub fn encode_and_send_slot(
+        &mut self,
+        nvenc: &mut NvencClient,
+        slot_id: u32,
+        eye_poses: [Pose; 2],
+        tracking_sample: Nanos,
+    ) -> Result<Option<EncodeOutput>, StreamError> {
+        let Some(state) = self.session.as_ref() else {
+            return Err(StreamError::NoSession);
+        };
+        if !state.focused.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let frame_num = state.frame_index.fetch_add(1, Ordering::Relaxed);
+        let force_idr = state.force_idr.swap(false, Ordering::AcqRel);
+        let out = nvenc.encode_slot(
+            slot_id,
+            u64::from(frame_num),
+            force_idr,
+            &mut self.bitstream_buf,
+        )?;
+        state.last_encode_us.store(out.encode_us, Ordering::Relaxed);
+
+        let codec_kind = match state.link.stream.codec {
+            Codec::H264 => CodecKind::H264,
+            _ => CodecKind::Hevc,
+        };
+        let split = inspect_access_unit(
+            codec_kind,
+            &self.bitstream_buf,
+            &mut self.params,
+            &mut self.param_scratch,
+        );
+        if split.params_changed {
+            state.link.duplex.send_control(&HostMsg::DecoderConfig {
+                stream: 0,
+                codec: codec_kind.into_wire(),
+                config: self.params.as_bytes().to_vec(),
+            })?;
+            state.decoder_configs_sent.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let [eye_w, eye_h] = state.link.stream.eye_size;
+        let sent = now_ns();
+        let meta = FrameMeta {
+            stream: 0,
+            frame: frame_num,
+            slice: 0,
+            key: split.keyframe,
+            tracking_sample,
+            target_display: tracking_sample,
+            sent,
+            eye_poses,
+            slices: vec![Rect { x: 0, y: 0, w: eye_w * 2, h: eye_h }],
+        };
+        let parity = state.parity.lock().unwrap().clone();
+        state.link.send_unit(&meta, &self.bitstream_buf, &parity)?;
+        state.frames_sent.fetch_add(1, Ordering::Relaxed);
+        if split.keyframe {
+            state.keyframes_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(out))
+    }
+
+    /// Returns the most recent tracking sample received from the connected headset.
+    pub fn latest_tracking(&self) -> Option<Tracking> {
+        let state = self.session.as_ref()?;
+        *state.latest_tracking.lock().unwrap()
+    }
+
+    /// Returns session counters for the active headset connection.
+    pub fn stats(&self) -> SessionStats {
+        let Some(state) = self.session.as_ref() else {
+            return SessionStats::default();
+        };
+        SessionStats {
+            frames_sent: state.frames_sent.load(Ordering::Relaxed),
+            keyframes_sent: state.keyframes_sent.load(Ordering::Relaxed),
+            decoder_configs_sent: state.decoder_configs_sent.load(Ordering::Relaxed),
+            tracking_samples: state.tracking_samples.load(Ordering::Relaxed),
+            last_encode_us: state.last_encode_us.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Forwards a game haptic pulse to the connected headset.
+    pub fn send_haptic(&self, haptic: GameHaptic) -> Result<(), StreamError> {
+        let Some(state) = self.session.as_ref() else {
+            return Err(StreamError::NoSession);
+        };
+        state.link.duplex.send_datagram(&HostDatagram::Haptics(Haptics {
+            hand: haptic.hand.min(1) as u8,
+            duration_ns: haptic.duration_ns,
+            frequency: haptic.frequency_hz,
+            amplitude: haptic.amplitude,
+        }))?;
+        Ok(())
+    }
+
+    /// Requests an IDR keyframe on the next encoded frame.
+    pub fn request_keyframe(&self) {
+        if let Some(state) = self.session.as_ref() {
+            state.force_idr.store(true, Ordering::Release);
+        }
+    }
+
+    /// Closes the active headset session.
+    pub fn close_session(&mut self) {
+        if let Some(state) = self.session.take() {
+            let _ = state.link.duplex.send_control(&HostMsg::Bye);
+            state.link.duplex.close();
+        }
+    }
+}
+
+impl Drop for StreamServer {
+    fn drop(&mut self) {
+        self.close_session();
+    }
+}
+
+fn spawn_readers(state: Arc<SessionState>, runtime: Option<Arc<RuntimeLink>>) {
+    let tcp_state = Arc::clone(&state);
+    let tcp_rt = runtime.clone();
+    let _ = thread::Builder::new().name("cranvr-nvenc-tcp-rx".into()).spawn(move || {
+        let _ = tcp_state.link.duplex.read_tcp(|incoming| {
+            handle_incoming(&tcp_state, tcp_rt.as_deref(), incoming);
+        });
+        tcp_state.link.duplex.close();
+    });
+
+    if state.link.duplex.has_udp() {
+        let udp_state = Arc::clone(&state);
+        let udp_rt = runtime;
+        let _ = thread::Builder::new().name("cranvr-nvenc-udp-rx".into()).spawn(move || {
+            let _ = udp_state.link.duplex.read_udp(|incoming| {
+                handle_incoming(&udp_state, udp_rt.as_deref(), incoming);
+            });
+        });
+    }
+}
+
+fn handle_incoming(
+    state: &SessionState,
+    runtime: Option<&RuntimeLink>,
+    incoming: Incoming<'_, cranvr_proto::link::HostSide>,
+) {
+    match incoming {
+        Incoming::Control(msg) => match msg {
+            ClientMsg::RequestKeyFrame { stream: 0, .. } => {
+                state.force_idr.store(true, Ordering::Release);
+            }
+            ClientMsg::Focus(focus) => {
+                state.focused.store(focus == Focus::Focused, Ordering::Relaxed);
+                if focus == Focus::Focused {
+                    state.force_idr.store(true, Ordering::Release);
+                }
+            }
+            ClientMsg::Views(views) => {
+                if let Some(rt) = runtime {
+                    rt.send_view_config(views.fov, views.eye_pose);
+                }
+            }
+            ClientMsg::Bye => {
+                state.link.duplex.close();
+            }
+            _ => {}
+        },
+        Incoming::Datagram(dg) => match dg {
+            ClientDatagram::Tracking(t) => {
+                *state.latest_tracking.lock().unwrap() = Some(t);
+                state.tracking_samples.fetch_add(1, Ordering::Relaxed);
+                if let Some(rt) = runtime {
+                    let mask = u32::from(t.left_grip.is_some())
+                        | (u32::from(t.right_grip.is_some()) << 1);
+                    rt.send_tracking_batch(
+                        t.sample_time,
+                        Some(&t.head),
+                        [
+                            t.left_grip.as_ref().map(|g| (g, t.left_aim.as_ref())),
+                            t.right_grip.as_ref().map(|g| (g, t.right_aim.as_ref())),
+                        ],
+                        mask,
+                    );
+                }
+            }
+            ClientDatagram::InputHold(hold) => {
+                if let Some(rt) = runtime {
+                    forward_input(rt, &hold.input, hold.held);
+                }
+            }
+            ClientDatagram::Loss(report) => {
+                state.parity.lock().unwrap().on_report(&report);
+            }
+            ClientDatagram::Ping(ping) => {
+                let recv = now_ns();
+                let _ = state.link.duplex.send_datagram(&HostDatagram::Pong(Pong {
+                    id: ping.id,
+                    ping_sent: ping.sent,
+                    received: recv,
+                    sent: now_ns(),
+                }));
+            }
+            ClientDatagram::Pong(pong) => {
+                state.clock.lock().unwrap().add(pong.ping_sent, pong.received, pong.sent, now_ns());
+            }
+            _ => {}
+        },
+        Incoming::Media(_) => {}
+    }
+}
+
+fn forward_input(rt: &RuntimeLink, input: &Input, held: [bool; 2]) {
+    let rest = HandInput::default();
+    let left = if held[0] { &rest } else { &input.hands[0] };
+    let right = if held[1] { &rest } else { &input.hands[1] };
+
+    let send_bool = |id: u64, on: bool| rt.send_button(id, false, if on { 1.0 } else { 0.0 });
+    send_bool(LEFT_X_CLICK_ID, left.buttons & buttons::PRIMARY != 0);
+    send_bool(LEFT_Y_CLICK_ID, left.buttons & buttons::SECONDARY != 0);
+    send_bool(LEFT_MENU_CLICK_ID, left.buttons & buttons::MENU != 0);
+    send_bool(LEFT_THUMBSTICK_CLICK_ID, left.buttons & buttons::STICK_CLICK != 0);
+    send_bool(LEFT_X_TOUCH_ID, left.touches & buttons::PRIMARY != 0);
+    send_bool(LEFT_Y_TOUCH_ID, left.touches & buttons::SECONDARY != 0);
+    send_bool(LEFT_THUMBSTICK_TOUCH_ID, left.touches & buttons::STICK_CLICK != 0);
+    send_bool(LEFT_TRIGGER_TOUCH_ID, left.touches & buttons::TRIGGER_CLICK != 0);
+    send_bool(LEFT_THUMBREST_TOUCH_ID, left.touches & buttons::THUMB_REST != 0);
+    rt.send_button(LEFT_TRIGGER_VALUE_ID, true, left.trigger);
+    rt.send_button(LEFT_SQUEEZE_VALUE_ID, true, left.grip);
+    rt.send_button(LEFT_THUMBSTICK_X_ID, true, left.stick[0]);
+    rt.send_button(LEFT_THUMBSTICK_Y_ID, true, left.stick[1]);
+
+    send_bool(RIGHT_A_CLICK_ID, right.buttons & buttons::PRIMARY != 0);
+    send_bool(RIGHT_B_CLICK_ID, right.buttons & buttons::SECONDARY != 0);
+    send_bool(RIGHT_THUMBSTICK_CLICK_ID, right.buttons & buttons::STICK_CLICK != 0);
+    send_bool(RIGHT_A_TOUCH_ID, right.touches & buttons::PRIMARY != 0);
+    send_bool(RIGHT_B_TOUCH_ID, right.touches & buttons::SECONDARY != 0);
+    send_bool(RIGHT_THUMBSTICK_TOUCH_ID, right.touches & buttons::STICK_CLICK != 0);
+    send_bool(RIGHT_TRIGGER_TOUCH_ID, right.touches & buttons::TRIGGER_CLICK != 0);
+    send_bool(RIGHT_THUMBREST_TOUCH_ID, right.touches & buttons::THUMB_REST != 0);
+    rt.send_button(RIGHT_TRIGGER_VALUE_ID, true, right.trigger);
+    rt.send_button(RIGHT_SQUEEZE_VALUE_ID, true, right.grip);
+    rt.send_button(RIGHT_THUMBSTICK_X_ID, true, right.stick[0]);
+    rt.send_button(RIGHT_THUMBSTICK_Y_ID, true, right.stick[1]);
+}
