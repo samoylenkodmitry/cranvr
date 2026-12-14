@@ -153,7 +153,7 @@ index 141dc72..1f78b57 100644
          if (!ConvertRuntimeDescriptor(query.PrivateRuntimeDataSize, d3dkmt, &desc))
            return E_INVALIDARG;
 diff --git a/src/d3d11/d3d11_resource.cpp b/src/d3d11/d3d11_resource.cpp
-index 8f2bc99..9bc2ed7 100644
+index 8f2bc99..6947f61 100644
 --- a/src/d3d11/d3d11_resource.cpp
 +++ b/src/d3d11/d3d11_resource.cpp
 @@ -222,8 +222,30 @@ namespace dxvk {
@@ -203,7 +203,7 @@ index 8f2bc99..9bc2ed7 100644
        return E_INVALIDARG;
  
      OBJECT_ATTRIBUTES attr = { };
-@@ -321,13 +346,15 @@ namespace dxvk {
+@@ -321,13 +346,23 @@ namespace dxvk {
          attr.Attributes = OBJ_CASE_INSENSITIVE;
      }
  
@@ -214,15 +214,26 @@ index 8f2bc99..9bc2ed7 100644
 +      : bufRes->GetBuffer()->storage()->kmtLocal();
 +    auto keyedMutex = texture ? texture->GetImage()->getKeyedMutex() : Rc<DxvkKeyedMutex>();
      if (keyedMutex) {
-       D3DKMT_HANDLE handles[] = {local, keyedMutex->kmtLocal(), keyedMutex->getSyncObject()->kmtLocal()};
-       if (!D3DKMTShareObjects(3, handles, &attr, dwAccess, pHandle))
-         return S_OK;
+-      D3DKMT_HANDLE handles[] = {local, keyedMutex->kmtLocal(), keyedMutex->getSyncObject()->kmtLocal()};
+-      if (!D3DKMTShareObjects(3, handles, &attr, dwAccess, pHandle))
+-        return S_OK;
 -    } else if (!D3DKMTShareObjects(1, &local, &attr, dwAccess, pHandle)) {
++      auto syncObject = keyedMutex->getSyncObject();
++      D3DKMT_HANDLE syncLocal = syncObject ? syncObject->kmtLocal() : 0;
++      if (syncLocal) {
++        D3DKMT_HANDLE handles[] = {local, keyedMutex->kmtLocal(), syncLocal};
++        if (!D3DKMTShareObjects(3, handles, &attr, dwAccess, pHandle))
++          return S_OK;
++      } else {
++        D3DKMT_HANDLE handles[] = {local, keyedMutex->kmtLocal()};
++        if (!D3DKMTShareObjects(2, handles, &attr, dwAccess, pHandle))
++          return S_OK;
++      }
 +    } else if (local && !D3DKMTShareObjects(1, &local, &attr, dwAccess, pHandle)) {
        return S_OK;
      }
  
-@@ -336,7 +363,9 @@ namespace dxvk {
+@@ -336,7 +371,9 @@ namespace dxvk {
      if (lpName)
        Logger::warn("Naming shared resources not supported");
  
@@ -336,10 +347,35 @@ index 4e33715..d8a785e 100644
      DxvkResourceBufferInfo      m_bufferInfo    = { };
  
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
-index b3d9254..3b0771c 100644
+index b3d9254..824f00e 100644
 --- a/src/dxvk/dxvk_image.cpp
 +++ b/src/dxvk/dxvk_image.cpp
-@@ -71,16 +71,18 @@ namespace dxvk {
+@@ -17,6 +17,11 @@ namespace dxvk {
+     m_fence = device->createFence(fenceInfo);
+     if (!m_fence)
+       throw DxvkError("DxvkKeyedMutex: Failed to create fence");
++    // Drop unexported timeline semaphores (e.g. Mesa Venus): the remote opener gets
++    // m_fence == nullptr and bumps D3DKMT FenceValue without signalling our local
++    // semaphore, which would deadlock our next AcquireSync in vkWaitSemaphores(-1).
++    if (!m_fence->kmtLocal())
++      m_fence = nullptr;
+ 
+     D3DKMT_CREATEKEYEDMUTEX2 create = { };
+     create.Flags.NtSecuritySharing = ntShared;
+@@ -38,8 +43,10 @@ namespace dxvk {
+     m_fence(fence),
+     m_kmtLocal(kmtLocal),
+     m_kmtGlobal(kmtGlobal) {
+-    if (!fence)
+-      Logger::err("DxvkKeyedMutex::DxvkKeyedMutex: No fence provided");
++    if (m_fence && !m_fence->kmtLocal())
++      m_fence = nullptr;
++    if (!m_fence)
++      Logger::warn("DxvkKeyedMutex::DxvkKeyedMutex: No shared fence; using D3DKMT sync only");
+   }
+ 
+     
+@@ -71,16 +78,18 @@ namespace dxvk {
      if (status)
        return DXGI_ERROR_INVALID_CALL;
  
@@ -366,7 +402,7 @@ index b3d9254..3b0771c 100644
      }
  
      m_fenceValue = acquire.FenceValue;
-@@ -93,13 +95,15 @@ namespace dxvk {
+@@ -93,13 +102,15 @@ namespace dxvk {
      if (!m_owned.load(std::memory_order_acquire))
        return DXGI_ERROR_INVALID_CALL;
  
