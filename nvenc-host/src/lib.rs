@@ -27,6 +27,6 @@ pub use slot_receiver::{
     MAX_SLOTS,
 };
 pub use stream_server::{
-    run_session_loop, AudioSlot, HostConfig, SessionOutcome, SessionStats, StreamError,
-    StreamServer,
+    accept_one_draining_runtime, run_session_loop, AudioSlot, HostConfig, SessionOutcome,
+    SessionStats, StreamError, StreamServer,
 };

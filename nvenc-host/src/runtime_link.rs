@@ -336,6 +336,7 @@ fn handle_client(
     let _ = events.send(GameEvent::Connected { app_name });
 
     let mut generation = 0u32;
+    let mut haptic_quiet = [true; 2];
     while let Ok((kind, payload)) = read_message(&mut reader) {
         match kind {
             msg::CREATE_SWAPCHAIN if payload.len() >= 24 => {
@@ -365,12 +366,14 @@ fn handle_client(
                 let duration_ns = u64::from_le_bytes(payload[4..12].try_into().unwrap());
                 let frequency_hz = f32::from_le_bytes(payload[12..16].try_into().unwrap());
                 let amplitude = f32::from_le_bytes(payload[16..20].try_into().unwrap());
-                let _ = events.send(GameEvent::Haptic(GameHaptic {
-                    hand,
-                    duration_ns,
-                    frequency_hz,
-                    amplitude,
-                }));
+                if forwards_haptic(&mut haptic_quiet, hand, amplitude) {
+                    let _ = events.send(GameEvent::Haptic(GameHaptic {
+                        hand,
+                        duration_ns,
+                        frequency_hz,
+                        amplitude,
+                    }));
+                }
             }
             msg::TEARDOWN => break,
             _ => {}
@@ -380,6 +383,16 @@ fn handle_client(
     *writer_slot.lock().unwrap() = None;
     connected.store(false, Ordering::Relaxed);
     let _ = events.send(GameEvent::Disconnected);
+}
+
+fn forwards_haptic(quiet: &mut [bool; 2], hand: u32, amplitude: f32) -> bool {
+    let Some(was_quiet) = quiet.get_mut(hand as usize) else {
+        return false;
+    };
+    let silent = amplitude.is_nan() || amplitude <= 0.0;
+    let forward = !(silent && *was_quiet);
+    *was_quiet = silent;
+    forward
 }
 
 fn send_on(writer_slot: &Arc<Mutex<Option<TcpStream>>>, kind: u16, payload: &[u8]) {

@@ -28,7 +28,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const PARITY_MIN: f32 = 0.05;
@@ -60,14 +60,57 @@ impl Default for HostConfig {
     }
 }
 
-/// Counters captured for one active streaming session.
+/// Counters and headset-reported latency stats captured for one active streaming session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStats {
     pub frames_sent: u64,
     pub keyframes_sent: u64,
     pub decoder_configs_sent: u64,
     pub tracking_samples: u64,
+    pub input_events: u64,
+    pub haptics_sent: u64,
     pub last_encode_us: u32,
+    pub timing_samples: u64,
+    pub last_decode_us: u32,
+    pub last_pose_to_display_us: u32,
+    pub mean_pose_to_display_us: u32,
+    pub min_pose_to_display_us: u32,
+    pub max_pose_to_display_us: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TimingStats {
+    samples: u64,
+    last_decode_us: u32,
+    last_pose_to_display_us: u32,
+    sum_pose_to_display_us: u64,
+    min_pose_to_display_us: u32,
+    max_pose_to_display_us: u32,
+}
+
+impl TimingStats {
+    fn record(&mut self, decode_us: u32, pose_to_display_us: u32) {
+        if self.samples == 0 {
+            self.min_pose_to_display_us = pose_to_display_us;
+            self.max_pose_to_display_us = pose_to_display_us;
+        } else {
+            self.min_pose_to_display_us = self.min_pose_to_display_us.min(pose_to_display_us);
+            self.max_pose_to_display_us = self.max_pose_to_display_us.max(pose_to_display_us);
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.last_decode_us = decode_us;
+        self.last_pose_to_display_us = pose_to_display_us;
+        self.sum_pose_to_display_us = self
+            .sum_pose_to_display_us
+            .saturating_add(u64::from(pose_to_display_us));
+    }
+
+    fn mean_pose_to_display_us(&self) -> u32 {
+        self.sum_pose_to_display_us
+            .checked_div(self.samples)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32
+    }
 }
 
 /// Errors produced by [`StreamServer`].
@@ -96,7 +139,10 @@ struct SessionState {
     keyframes_sent: AtomicU64,
     decoder_configs_sent: AtomicU64,
     tracking_samples: AtomicU64,
+    input_events: AtomicU64,
+    haptics_sent: AtomicU64,
     last_encode_us: AtomicU32,
+    timing: Mutex<TimingStats>,
 }
 
 const _: () = assert!(AUDIO_FRAMES_PER_DATAGRAM * AUDIO_BYTES_PER_FRAME <= MAX_AUDIO_BYTES);
@@ -182,6 +228,57 @@ pub enum SessionOutcome {
     NetworkFailed,
 }
 
+/// Waits for a headset connection while continuing to retire incoming runtime frames and clear
+/// destroyed swapchains so SteamVR / VR games never stall on their finite swapchain slots while
+/// waiting for initial connect or headset reconnect.
+pub fn accept_one_draining_runtime(
+    server: &mut StreamServer,
+    runtime: &Arc<RuntimeLink>,
+    rx: &mut Receiver<GameEvent>,
+    slots: &SlotReceiver,
+) -> Result<NvencInit, StreamError> {
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let stop_ref = &stop;
+        scope.spawn(move || {
+            while !stop_ref.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(GameEvent::Frame(frame)) => {
+                        runtime.frame_consumed(frame.number);
+                    }
+                    Ok(GameEvent::SwapchainDestroyed { .. }) => {
+                        slots.clear();
+                    }
+                    Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        let res = server.accept_one(Some(Arc::clone(runtime)));
+        stop.store(true, Ordering::Release);
+        res
+    })
+}
+
+fn log_session_stats(tag: &str, stats: SessionStats, elapsed: Duration) {
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let fps = stats.frames_sent as f64 / secs;
+    eprintln!(
+        "nvenc-host {tag}: frames={} fps={:.1} encode_us={} tracking={} inputs={} haptics={} timing_n={} decode_ms={:.2} pose_to_display_ms={:.2}/{:.2}/{:.2}",
+        stats.frames_sent,
+        fps,
+        stats.last_encode_us,
+        stats.tracking_samples,
+        stats.input_events,
+        stats.haptics_sent,
+        stats.timing_samples,
+        f64::from(stats.last_decode_us) / 1000.0,
+        f64::from(stats.mean_pose_to_display_us) / 1000.0,
+        f64::from(stats.min_pose_to_display_us) / 1000.0,
+        f64::from(stats.max_pose_to_display_us) / 1000.0,
+    );
+}
+
 /// Drives one active headset streaming session from BasaltVR [`GameEvent`]s while enforcing
 /// swapchain frame-retirement safety across slot sync failures, stale slots, synchronous encoder
 /// rejections, network errors, and ambiguous NVENC timeouts.
@@ -209,16 +306,22 @@ pub fn run_session_loop<N: NvencSession>(
         eprintln!("NVENC slot sync failed: {err}");
         return SessionOutcome::SlotSyncFailed;
     }
-    loop {
+    let session_start = Instant::now();
+    let mut last_log = session_start;
+    let outcome = loop {
+        if last_log.elapsed() >= Duration::from_secs(5) {
+            log_session_stats("stats", server.stats(), session_start.elapsed());
+            last_log = Instant::now();
+        }
         let event = match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => {
                 if server.is_session_closed() {
-                    return SessionOutcome::NetworkFailed;
+                    break SessionOutcome::NetworkFailed;
                 }
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => break SessionOutcome::Disconnected,
         };
         match event {
             GameEvent::Frame(frame) => {
@@ -232,7 +335,7 @@ pub fn run_session_loop<N: NvencSession>(
                 if let Err(err) = sync_slots(nvenc, &mut synced) {
                     eprintln!("NVENC slot sync failed: {err}");
                     retire_once();
-                    return SessionOutcome::SlotSyncFailed;
+                    break SessionOutcome::SlotSyncFailed;
                 }
                 let slot = frame.views.first().map_or(0, |v| (v.image_index / 2) % 4);
                 if !slots.has_slot(slot) {
@@ -268,14 +371,14 @@ pub fn run_session_loop<N: NvencSession>(
                     }
                     Err(StreamError::Nvenc(NvencError::WorkerStatus { .. })) => {
                         retire_once();
-                        return SessionOutcome::EncodeRejected;
+                        break SessionOutcome::EncodeRejected;
                     }
                     Err(StreamError::Nvenc(err)) => {
                         eprintln!("ambiguous NVENC failure for frame {}: {err}", frame.number);
                         if confirm_teardown(nvenc) {
                             retire_once();
                         }
-                        return SessionOutcome::AmbiguousEncodeError {
+                        break SessionOutcome::AmbiguousEncodeError {
                             frame_number: frame.number,
                             retired,
                         };
@@ -284,11 +387,11 @@ pub fn run_session_loop<N: NvencSession>(
                         eprintln!("headset network send failed: {err}");
                         // Encode already completed before network I/O; ensure slot was retired.
                         retire_once();
-                        return SessionOutcome::NetworkFailed;
+                        break SessionOutcome::NetworkFailed;
                     }
                     Err(StreamError::NoSession | StreamError::Rejected(_)) => {
                         retire_once();
-                        return SessionOutcome::NetworkFailed;
+                        break SessionOutcome::NetworkFailed;
                     }
                 }
             }
@@ -299,11 +402,12 @@ pub fn run_session_loop<N: NvencSession>(
             GameEvent::Haptic(haptic) => {
                 let _ = server.send_haptic(haptic);
             }
-            GameEvent::Disconnected => return SessionOutcome::Disconnected,
+            GameEvent::Disconnected => break SessionOutcome::Disconnected,
             _ => {}
         }
-    }
-    SessionOutcome::Disconnected
+    };
+    log_session_stats("session_end", server.stats(), session_start.elapsed());
+    outcome
 }
 
 /// Hosts one authenticated Quest headset connection and encodes frames through [`NvencSession`].
@@ -404,7 +508,10 @@ impl StreamServer {
             keyframes_sent: AtomicU64::new(0),
             decoder_configs_sent: AtomicU64::new(0),
             tracking_samples: AtomicU64::new(0),
+            input_events: AtomicU64::new(0),
+            haptics_sent: AtomicU64::new(0),
             last_encode_us: AtomicU32::new(0),
+            timing: Mutex::new(TimingStats::default()),
         });
 
         if let Some(rt) = &runtime {
@@ -515,7 +622,9 @@ impl StreamServer {
             slice: 0,
             key: split.keyframe,
             tracking_sample,
-            target_display: tracking_sample,
+            // Game-paced frames are not scheduled by DisplayLock; setting target_display to a past
+            // tracking_sample would cause the headset compositor to treat every frame as late.
+            target_display: 0,
             sent,
             eye_poses,
             slices: vec![Rect {
@@ -540,17 +649,26 @@ impl StreamServer {
         *state.latest_tracking.lock().unwrap()
     }
 
-    /// Returns session counters for the active headset connection.
+    /// Returns session counters and headset-reported latency stats for the active connection.
     pub fn stats(&self) -> SessionStats {
         let Some(state) = self.session.as_ref() else {
             return SessionStats::default();
         };
+        let timing = *state.timing.lock().unwrap();
         SessionStats {
             frames_sent: state.frames_sent.load(Ordering::Relaxed),
             keyframes_sent: state.keyframes_sent.load(Ordering::Relaxed),
             decoder_configs_sent: state.decoder_configs_sent.load(Ordering::Relaxed),
             tracking_samples: state.tracking_samples.load(Ordering::Relaxed),
+            input_events: state.input_events.load(Ordering::Relaxed),
+            haptics_sent: state.haptics_sent.load(Ordering::Relaxed),
             last_encode_us: state.last_encode_us.load(Ordering::Relaxed),
+            timing_samples: timing.samples,
+            last_decode_us: timing.last_decode_us,
+            last_pose_to_display_us: timing.last_pose_to_display_us,
+            mean_pose_to_display_us: timing.mean_pose_to_display_us(),
+            min_pose_to_display_us: timing.min_pose_to_display_us,
+            max_pose_to_display_us: timing.max_pose_to_display_us,
         }
     }
 
@@ -568,6 +686,7 @@ impl StreamServer {
                 frequency: haptic.frequency_hz,
                 amplitude: haptic.amplitude,
             }))?;
+        state.haptics_sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -673,8 +792,25 @@ fn handle_incoming(
                 }
             }
             ClientDatagram::InputHold(hold) => {
+                state.input_events.fetch_add(1, Ordering::Relaxed);
                 if let Some(rt) = runtime {
                     forward_input(rt, &hold.input, hold.held);
+                }
+            }
+            ClientDatagram::FrameTiming(ft) => {
+                if ft.stream == 0
+                    && ft.tracking_sample != 0
+                    && ft.display_time >= ft.tracking_sample
+                {
+                    let decode_us = (ft.decode_end.saturating_sub(ft.received) / 1000)
+                        .min(u64::from(u32::MAX)) as u32;
+                    let pose_to_display_us = ((ft.display_time - ft.tracking_sample) / 1000)
+                        .min(u64::from(u32::MAX)) as u32;
+                    state
+                        .timing
+                        .lock()
+                        .unwrap()
+                        .record(decode_us, pose_to_display_us);
                 }
             }
             ClientDatagram::Loss(report) => {
