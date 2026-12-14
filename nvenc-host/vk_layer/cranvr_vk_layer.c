@@ -123,6 +123,8 @@ struct shadow_pool {
     struct shadow_pool *next;
 };
 
+#define MAX_CACHED_PHYS 8
+
 struct inst_dispatch {
     void *key;
     VkInstance instance;
@@ -131,9 +133,15 @@ struct inst_dispatch {
     bool ext_mem_caps_enabled;
     PFN_vkGetInstanceProcAddr gipa;
     PFN_vkDestroyInstance destroy_instance;
+    PFN_vkGetPhysicalDeviceProperties get_phys_props;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 get_img_fmt_props2;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2KHR get_img_fmt_props2_khr;
     PFN_vkEnumerateDeviceExtensionProperties enum_dev_exts;
     PFN_vkSetDebugUtilsObjectNameEXT set_debug_name;
+    VkPhysicalDevice venus_cache_phys[MAX_CACHED_PHYS];
+    uint8_t venus_cache_val[MAX_CACHED_PHYS]; /* 1 = no, 2 = yes */
+    uint32_t venus_cache_count;
     struct inst_dispatch *next;
 };
 
@@ -2215,7 +2223,12 @@ static VkResult layer_create_instance(const VkInstanceCreateInfo *info,
     }
     d->gipa = gipa;
     d->destroy_instance = (PFN_vkDestroyInstance)gipa(*out, "vkDestroyInstance");
+    d->get_phys_props = (PFN_vkGetPhysicalDeviceProperties)gipa(*out, "vkGetPhysicalDeviceProperties");
     d->get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*out, "vkGetPhysicalDeviceMemoryProperties");
+    d->get_img_fmt_props2 = (PFN_vkGetPhysicalDeviceImageFormatProperties2)gipa(
+        *out, "vkGetPhysicalDeviceImageFormatProperties2");
+    d->get_img_fmt_props2_khr = (PFN_vkGetPhysicalDeviceImageFormatProperties2KHR)gipa(
+        *out, "vkGetPhysicalDeviceImageFormatProperties2KHR");
     d->enum_dev_exts = (PFN_vkEnumerateDeviceExtensionProperties)gipa(*out, "vkEnumerateDeviceExtensionProperties");
     d->set_debug_name = (PFN_vkSetDebugUtilsObjectNameEXT)gipa(*out, "vkSetDebugUtilsObjectNameEXT");
     pthread_mutex_lock(&g_tables_mu);
@@ -2244,6 +2257,151 @@ static bool phys_supports_ext(const VkExtensionProperties *props, uint32_t count
         if (!strcmp(props[i].extensionName, target)) return true;
     }
     return false;
+}
+
+static bool phys_is_venus_with_opaque_fd(struct inst_dispatch *d, VkPhysicalDevice phys) {
+    if (!d || !d->get_phys_props || !d->enum_dev_exts) return false;
+    pthread_mutex_lock(&g_tables_mu);
+    for (uint32_t i = 0; i < d->venus_cache_count; i++) {
+        if (d->venus_cache_phys[i] == phys) {
+            bool cached = d->venus_cache_val[i] == 2;
+            pthread_mutex_unlock(&g_tables_mu);
+            return cached;
+        }
+    }
+    pthread_mutex_unlock(&g_tables_mu);
+
+    VkPhysicalDeviceProperties pd;
+    memset(&pd, 0, sizeof(pd));
+    d->get_phys_props(phys, &pd);
+    bool ok = false;
+    if (strncmp(pd.deviceName, "Virtio-GPU Venus", 16) == 0) {
+        uint32_t ext_count = 0;
+        if (d->enum_dev_exts(phys, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0) {
+            VkExtensionProperties *exts = calloc(ext_count, sizeof(*exts));
+            if (exts) {
+                ok = d->enum_dev_exts(phys, NULL, &ext_count, exts) == VK_SUCCESS
+                     && phys_supports_ext(exts, ext_count, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+                free(exts);
+            }
+        }
+    }
+
+    pthread_mutex_lock(&g_tables_mu);
+    bool exists = false;
+    for (uint32_t i = 0; i < d->venus_cache_count; i++) {
+        if (d->venus_cache_phys[i] == phys) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && d->venus_cache_count < MAX_CACHED_PHYS) {
+        d->venus_cache_phys[d->venus_cache_count] = phys;
+        d->venus_cache_val[d->venus_cache_count] = ok ? 2 : 1;
+        d->venus_cache_count++;
+    }
+    pthread_mutex_unlock(&g_tables_mu);
+    return ok;
+}
+
+static VkResult layer_get_img_fmt_props2_common(
+    VkPhysicalDevice phys,
+    const VkPhysicalDeviceImageFormatInfo2 *info,
+    VkImageFormatProperties2 *props,
+    bool khr
+) {
+    struct inst_dispatch *d = find_inst(phys, false);
+    if (!d) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 next = khr
+        ? (d->get_img_fmt_props2_khr ? d->get_img_fmt_props2_khr : d->get_img_fmt_props2)
+        : (d->get_img_fmt_props2 ? d->get_img_fmt_props2 : d->get_img_fmt_props2_khr);
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+
+    VkResult res = next(phys, info, props);
+    if (res != VK_ERROR_FORMAT_NOT_SUPPORTED || !info || !props) {
+        return res;
+    }
+    if (info->tiling != VK_IMAGE_TILING_OPTIMAL && info->tiling != VK_IMAGE_TILING_LINEAR) {
+        return res;
+    }
+    const VkPhysicalDeviceExternalImageFormatInfo *ext_in = NULL;
+    const VkImageFormatListCreateInfo *fmt_list_in = NULL;
+    const VkImageStencilUsageCreateInfo *stencil_in = NULL;
+    bool unsupported_prefix = false;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)info->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) {
+            ext_in = (const VkPhysicalDeviceExternalImageFormatInfo *)s;
+            break;
+        } else if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            fmt_list_in = (const VkImageFormatListCreateInfo *)s;
+        } else if (s->sType == VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO) {
+            stencil_in = (const VkImageStencilUsageCreateInfo *)s;
+        } else {
+            unsupported_prefix = true;
+        }
+    }
+    if (!ext_in || unsupported_prefix
+        || ext_in->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        return res;
+    }
+    if (!phys_is_venus_with_opaque_fd(d, phys)) {
+        return res;
+    }
+
+    // Mesa Venus rejects OPTIMAL/LINEAR + OPAQUE_FD_BIT during format queries on NVIDIA hosts
+    // even though vkCreateImage + vkAllocateMemory(OPAQUE_FD_BIT) + vkGetMemoryFdKHR +
+    // cross-device import succeed natively. Re-query the non-external format and expose
+    // OPAQUE_FD_BIT only when the underlying image format itself is supported.
+    VkImageFormatListCreateInfo fmt_list_copy;
+    VkImageStencilUsageCreateInfo stencil_copy;
+    const void *base_next = ext_in->pNext;
+    if (stencil_in) {
+        stencil_copy = *stencil_in;
+        stencil_copy.pNext = base_next;
+        base_next = &stencil_copy;
+    }
+    if (fmt_list_in) {
+        fmt_list_copy = *fmt_list_in;
+        fmt_list_copy.pNext = base_next;
+        base_next = &fmt_list_copy;
+    }
+    VkPhysicalDeviceImageFormatInfo2 base_info = *info;
+    base_info.pNext = base_next;
+
+    VkResult base_res = next(phys, &base_info, props);
+    if (base_res != VK_SUCCESS) {
+        return base_res;
+    }
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)props->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+            VkExternalImageFormatProperties *ep = (VkExternalImageFormatProperties *)s;
+            ep->externalMemoryProperties.externalMemoryFeatures =
+                VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
+                | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+            ep->externalMemoryProperties.exportFromImportedHandleTypes =
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            ep->externalMemoryProperties.compatibleHandleTypes =
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL layer_get_img_fmt_props2(
+    VkPhysicalDevice phys,
+    const VkPhysicalDeviceImageFormatInfo2 *info,
+    VkImageFormatProperties2 *props
+) {
+    return layer_get_img_fmt_props2_common(phys, info, props, false);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL layer_get_img_fmt_props2_khr(
+    VkPhysicalDevice phys,
+    const VkPhysicalDeviceImageFormatInfo2 *info,
+    VkImageFormatProperties2 *props
+) {
+    return layer_get_img_fmt_props2_common(phys, info, props, true);
 }
 
 static VkResult layer_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo *info,
@@ -2554,6 +2712,12 @@ cranvr_vk_layer_GetInstanceProcAddr(VkInstance inst, const char *name) {
     if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)layer_destroy_instance;
     struct inst_dispatch *d = find_inst(inst, false);
     if (!d) return NULL;
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2")) {
+        return d->get_img_fmt_props2 ? (PFN_vkVoidFunction)layer_get_img_fmt_props2 : NULL;
+    }
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR")) {
+        return d->get_img_fmt_props2_khr ? (PFN_vkVoidFunction)layer_get_img_fmt_props2_khr : NULL;
+    }
     return intercept_dev(name, d->gipa(inst, name), d->debug_utils_enabled);
 }
 
