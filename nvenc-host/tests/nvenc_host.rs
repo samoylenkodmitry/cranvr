@@ -1867,7 +1867,7 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
         .unwrap()
     });
     let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
-    let _client_link = client_handle.join().unwrap();
+    let client_link = client_handle.join().unwrap();
 
     // When the first OP_ENCODE_SLOT arrives, register replacement res_handle 802 on SlotReceiver
     // BEFORE replying STALE_SLOT to the previous encode. The replacement MUST NOT be evicted!
@@ -1961,10 +1961,11 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
     send_runtime_frame(&mut rt_client, 502, 0);
     assert_eq!(read_frame_consumed(&mut rt_client), Some(502));
 
-    // Disconnect runtime cleanly.
+    // Close headset cleanly to end the session loop.
+    client_link.duplex.close();
     drop(rt_client);
     let (outcome, mut server, slots, nvenc) = loop_thr.join().unwrap();
-    assert_eq!(outcome, SessionOutcome::Disconnected);
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
     assert!(slots.has_slot(0));
     assert_eq!(server.stats().frames_sent, 1);
     drop(nvenc);
@@ -2682,23 +2683,39 @@ fn stream_server_announces_game_runs_on_connect_frame_and_runtime_disconnect() {
     assert!(slots.has_slot(0));
 
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<bool>();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<(u32, bool)>();
+    let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
     let client1 = thread::spawn(move || {
         let client_id = Identity::generate().unwrap();
-        let link = ClientLink::connect(
-            addr,
-            &quest_caps(),
-            &client_id,
-            Some(host_pub),
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let link = Arc::new(
+            ClientLink::connect(
+                addr,
+                &quest_caps(),
+                &client_id,
+                Some(host_pub),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        );
+        let closer_link = Arc::clone(&link);
+        let closer = thread::spawn(move || {
+            let _ = close_rx.recv();
+            closer_link.duplex.close();
+        });
+        let mut framer = FrameReceiver::new();
         let _ = link.duplex.read_tcp(|inc| match inc {
             Incoming::Control(HostMsg::GameRuns(runs)) => {
                 let _ = ev_tx.send(runs);
             }
+            Incoming::Media(shard) => {
+                if let Ok(Some(unit)) = framer.push(shard, 0) {
+                    let _ = frame_tx.send((unit.meta.frame, unit.meta.key));
+                }
+            }
             Incoming::Control(HostMsg::Bye) => link.duplex.close(),
             _ => {}
         });
+        let _ = closer.join();
     });
 
     let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
@@ -2735,17 +2752,54 @@ fn stream_server_announces_game_runs_on_connect_frame_and_runtime_disconnect() {
     );
     send_runtime_frame(&mut rt_sock, 1, 0);
     assert_eq!(read_frame_consumed(&mut rt_sock), Some(1));
-    send_runtime_frame(&mut rt_sock, 2, 0);
-    assert_eq!(read_frame_consumed(&mut rt_sock), Some(2));
-    // Disconnect runtime cleanly and verify GameRuns(false) arrives without any duplicate true.
+    assert_eq!(frame_rx.recv_timeout(Duration::from_secs(3)).unwrap(), (0, true));
+
+    // Simulate SteamVR driver_cranvr's HostLink::Reconnect() when a game attaches: teardown +
+    // immediate TCP reconnect + DESTROY_SWAPCHAIN + CREATE_SWAPCHAIN without re-exporting Vulkan
+    // slots. The headset MUST stay connected without flashing GameRuns(false), slots MUST stay
+    // intact, and the next frame MUST encode cleanly as a fresh IDR keyframe.
+    let mut td_buf = Vec::new();
+    append_message(&mut td_buf, 8, &1u32.to_le_bytes());
+    let _ = rt_sock.write_all(&td_buf);
     drop(rt_sock);
+    thread::sleep(Duration::from_millis(50));
+    let mut rt_sock2 = connect_runtime_client(&runtime);
+    let mut sc_buf = Vec::new();
+    append_message(&mut sc_buf, 5, &1u64.to_le_bytes()); // DESTROY_SWAPCHAIN(1)
+    let mut create_sc = Vec::new();
+    create_sc.extend_from_slice(&2u64.to_le_bytes());
+    create_sc.extend_from_slice(&1024u32.to_le_bytes());
+    create_sc.extend_from_slice(&1024u32.to_le_bytes());
+    create_sc.extend_from_slice(&87u32.to_le_bytes());
+    create_sc.extend_from_slice(&8u32.to_le_bytes());
+    append_message(&mut sc_buf, 3, &create_sc); // CREATE_SWAPCHAIN(2)
+    rt_sock2.write_all(&sc_buf).unwrap();
+    assert_eq!(read_message(&mut rt_sock2).unwrap().0, 6); // DESTROY_SWAPCHAIN_ACK
+    assert_eq!(read_message(&mut rt_sock2).unwrap().0, 4); // SWAPCHAIN_ACK
+    send_runtime_frame(&mut rt_sock2, 2, 0);
+    assert_eq!(read_frame_consumed(&mut rt_sock2), Some(2));
+    assert_eq!(
+        frame_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        (1, true),
+        "post-reconnect frame must reuse live VRAM slot and emit a fresh IDR keyframe"
+    );
     assert!(
-        !ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-        "headset must receive GameRuns(false) when runtime disconnects"
+        ev_rx.try_recv().is_err(),
+        "brief SteamVR runtime reconnect must not flash GameRuns(false)"
     );
 
+    // True game exit: disconnecting without reconnecting past GAME_EXIT_GRACE (2s) announces
+    // GameRuns(false) so the headset returns to passthrough while staying connected.
+    drop(rt_sock2);
+    assert!(
+        !ev_rx.recv_timeout(Duration::from_secs(4)).unwrap(),
+        "headset must receive GameRuns(false) after game exit grace period"
+    );
+    close_tx.send(()).unwrap();
+
     let (mut server, slots, outcome) = session_handle.join().unwrap();
-    assert_eq!(outcome, SessionOutcome::Disconnected);
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
+    assert!(slots.has_slot(0), "logical SwapchainDestroyed must not clear live VRAM slots");
     client1.join().unwrap();
     let _ = worker.join();
     assert!(ev_rx.try_recv().is_err(), "unexpected duplicate GameRuns control messages");

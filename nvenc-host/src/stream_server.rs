@@ -33,6 +33,10 @@ use thiserror::Error;
 
 const PARITY_MIN: f32 = 0.05;
 const PARITY_MAX: f32 = 0.50;
+/// Delay before announcing `HostMsg::GameRuns(false)` after a runtime TCP disconnect so SteamVR's
+/// brief `HostLink::Reconnect()` when a game attaches (~500 ms) does not flash the headset into
+/// passthrough or tear down its swapchains.
+const GAME_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Configuration for [`StreamServer`].
 #[derive(Clone, Debug)]
@@ -239,14 +243,19 @@ pub enum SessionOutcome {
     NetworkFailed,
 }
 
-/// Waits for a headset connection while continuing to retire incoming runtime frames and clear
-/// destroyed swapchains so SteamVR / VR games never stall on their finite swapchain slots while
-/// waiting for initial connect or headset reconnect.
+/// Waits for a headset connection while continuing to retire incoming runtime frames so SteamVR /
+/// VR games never stall on their finite swapchain slots while waiting for initial connect or
+/// headset reconnect.
+///
+/// Logical `SwapchainDestroyed` events are intentionally not allowed to clear `slots`: SteamVR's
+/// `driver_cranvr` sends `DESTROY_SWAPCHAIN` + `CREATE_SWAPCHAIN` after `HostLink::Reconnect()`
+/// while keeping the same underlying Vulkan output textures alive, and `libcranvr_vk_layer.so`
+/// already unregisters individual slots on actual `vkDestroyImage` / `vkFreeMemory` / device teardown.
 pub fn accept_one_draining_runtime(
     server: &mut StreamServer,
     runtime: &Arc<RuntimeLink>,
     rx: &mut Receiver<GameEvent>,
-    slots: &SlotReceiver,
+    _slots: &SlotReceiver,
 ) -> Result<NvencInit, StreamError> {
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -256,9 +265,6 @@ pub fn accept_one_draining_runtime(
                 match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(GameEvent::Frame(frame)) => {
                         runtime.frame_consumed(frame.number);
-                    }
-                    Ok(GameEvent::SwapchainDestroyed { .. }) => {
-                        slots.clear();
                     }
                     Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -322,10 +328,15 @@ pub fn run_session_loop<N: NvencSession>(
     }
     let session_start = Instant::now();
     let mut last_log = session_start;
+    let mut runtime_disconnected_at: Option<Instant> = None;
     let outcome = loop {
         if last_log.elapsed() >= Duration::from_secs(5) {
             log_session_stats("stats", server.stats(), session_start.elapsed());
             last_log = Instant::now();
+        }
+        if runtime_disconnected_at.is_some_and(|at| at.elapsed() >= GAME_EXIT_GRACE) {
+            runtime_disconnected_at = None;
+            let _ = server.set_game_runs(false);
         }
         let event = match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => event,
@@ -335,10 +346,14 @@ pub fn run_session_loop<N: NvencSession>(
                 }
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => break SessionOutcome::Disconnected,
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = server.set_game_runs(false);
+                break SessionOutcome::Disconnected;
+            }
         };
         match event {
             GameEvent::Frame(frame) => {
+                runtime_disconnected_at = None;
                 let mut retired = false;
                 let mut retire_once = || {
                     if !retired {
@@ -410,18 +425,24 @@ pub fn run_session_loop<N: NvencSession>(
                 }
             }
             GameEvent::Connected { .. } => {
+                runtime_disconnected_at = None;
                 let _ = server.set_game_runs(true);
+                server.request_keyframe();
             }
             GameEvent::SwapchainDestroyed { .. } => {
-                slots.clear();
+                // Keep live VRAM slots intact: SteamVR's driver_cranvr re-announces its logical
+                // swapchain ID via DESTROY_SWAPCHAIN + CREATE_SWAPCHAIN after HostLink::Reconnect()
+                // without recreating the underlying Vulkan textures. Only sync real layer unregisters.
                 let _ = sync_slots(nvenc, &mut synced);
             }
             GameEvent::Haptic(haptic) => {
                 let _ = server.send_haptic(haptic);
             }
             GameEvent::Disconnected => {
-                let _ = server.set_game_runs(false);
-                break SessionOutcome::Disconnected;
+                // Keep the headset session and NVENC alive across runtime reconnects (for example
+                // SteamVR's HostLink::Reconnect() when a game attaches). Announce GameRuns(false)
+                // only after GAME_EXIT_GRACE elapses without a reconnect.
+                runtime_disconnected_at = Some(Instant::now());
             }
             _ => {}
         }
