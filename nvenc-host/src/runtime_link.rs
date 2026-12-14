@@ -90,6 +90,7 @@ pub struct RuntimeLink {
     port: u16,
     token: String,
     writer: Arc<Mutex<Option<TcpStream>>>,
+    view_config: Arc<Mutex<Option<[u8; 9 * 4]>>>,
     connected: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
 }
@@ -114,11 +115,13 @@ impl RuntimeLink {
         )?;
 
         let writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+        let view_config: Arc<Mutex<Option<[u8; 9 * 4]>>> = Arc::new(Mutex::new(None));
         let connected = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
         let accept_writer = Arc::clone(&writer);
+        let accept_view_config = Arc::clone(&view_config);
         let accept_connected = Arc::clone(&connected);
         let accept_stopped = Arc::clone(&stopped);
         let accept_token = token.clone();
@@ -135,13 +138,25 @@ impl RuntimeLink {
                         stream,
                         &accept_token,
                         &accept_writer,
+                        &accept_view_config,
                         &accept_connected,
                         &tx,
                     );
                 }
             })?;
 
-        Ok((Self { control_file: control_path, port, token, writer, connected, stopped }, rx))
+        Ok((
+            Self {
+                control_file: control_path,
+                port,
+                token,
+                writer,
+                view_config,
+                connected,
+                stopped,
+            },
+            rx,
+        ))
     }
 
     /// Returns the path of the `BASALT_CONTROL` file written for the runtime.
@@ -239,6 +254,7 @@ impl RuntimeLink {
         for (i, v) in vals.into_iter().enumerate() {
             p[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
+        *self.view_config.lock().unwrap() = Some(p);
         self.send(msg::VIEW_CONFIG, &p);
     }
 
@@ -280,6 +296,7 @@ fn handle_client(
     mut reader: TcpStream,
     expected_token: &str,
     writer_slot: &Arc<Mutex<Option<TcpStream>>>,
+    view_config: &Arc<Mutex<Option<[u8; 9 * 4]>>>,
     connected: &Arc<AtomicBool>,
     events: &mpsc::Sender<GameEvent>,
 ) {
@@ -299,8 +316,11 @@ fn handle_client(
     let app_name = String::from_utf8_lossy(&payload[44..44 + name_len]).into_owned();
 
     let Ok(mut writer) = reader.try_clone() else { return };
-    let mut init_buf = Vec::with_capacity(64);
+    let mut init_buf = Vec::with_capacity(108);
     append_message(&mut init_buf, msg::HELLO_ACK, &PROTOCOL_VERSION.to_le_bytes());
+    if let Some(vc) = *view_config.lock().unwrap() {
+        append_message(&mut init_buf, msg::VIEW_CONFIG, &vc);
+    }
     for hand in 0..2u32 {
         let mut p = [0u8; 12];
         p[0..4].copy_from_slice(&hand.to_le_bytes());
