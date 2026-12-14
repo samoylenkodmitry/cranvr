@@ -382,6 +382,9 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
     let mut nvenc = NvencClient::from_stream(nv_client_sock, Duration::from_secs(2)).unwrap();
     nvenc.init(init).unwrap();
 
+    // accept_one forwards the headset's initial IPD/FOV immediately before tracking arrives.
+    assert_eq!(read_message(&mut rt_client).unwrap().0, 15); // VIEW_CONFIG
+
     // Verify headset tracking reaches the BasaltVR runtime link.
     let (kind, payload) = read_message(&mut rt_client).unwrap();
     assert_eq!(kind, 9); // HEAD_POSE
@@ -2206,5 +2209,86 @@ fn run_session_loop_exits_promptly_when_headset_disconnects_before_first_frame()
     loop_thread.join().unwrap();
     client.join().unwrap();
     let _ = host_mock.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_link_replays_initial_headset_view_config_to_late_connecting_runtime() {
+    let dir = std::env::temp_dir().join(format!(
+        "cranvr-view-config-replay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl_path = dir.join("ctrl.txt");
+
+    let host_id = Identity::generate().unwrap();
+    let host_pub = host_id.public_key();
+    let mut cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        tcp_media: true,
+        ..HostConfig::default()
+    };
+    cfg.fps = 90.0;
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    let (runtime, _rx) = RuntimeLink::start(&ctrl_path, (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+
+    let mut caps = quest_caps();
+    caps.views.eye_pose[0].position = [-0.0315, 0.0, 0.0];
+    caps.views.eye_pose[1].position = [0.0315, 0.0, 0.0];
+    caps.views.fov[0] = Fov { left: -0.94, right: 0.70, up: 0.77, down: -0.96 };
+    caps.views.fov[1] = Fov { left: -0.70, right: 0.94, up: 0.77, down: -0.96 };
+    let expected_caps = caps.clone();
+
+    let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+    let client = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &caps,
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let _ = close_rx.recv_timeout(Duration::from_secs(3));
+        link.duplex.close();
+    });
+
+    // Headset connects BEFORE the game/SteamVR runtime connects to RuntimeLink.
+    let _init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+
+    // Now the runtime connects and sends HELLO; it must immediately receive HELLO_ACK + VIEW_CONFIG.
+    let mut rt_sock = TcpStream::connect(("127.0.0.1", runtime.port())).unwrap();
+    rt_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
+    hello.extend_from_slice(runtime.token().as_bytes());
+    hello.extend_from_slice(&1u64.to_le_bytes());
+    hello.extend_from_slice(&0u16.to_le_bytes());
+    let mut buf = Vec::new();
+    append_message(&mut buf, 1, &hello);
+    rt_sock.write_all(&buf).unwrap();
+
+    assert_eq!(read_message(&mut rt_sock).unwrap().0, 2); // HELLO_ACK
+    let (vc_kind, vc_payload) = read_message(&mut rt_sock).unwrap();
+    assert_eq!(vc_kind, 15, "late-connecting runtime must immediately receive cached VIEW_CONFIG");
+    assert_eq!(vc_payload.len(), 36);
+    let ipd = f32::from_le_bytes(vc_payload[0..4].try_into().unwrap());
+    let left_fov_left = f32::from_le_bytes(vc_payload[4..8].try_into().unwrap());
+    let right_fov_right = f32::from_le_bytes(vc_payload[24..28].try_into().unwrap());
+    assert!((ipd - 0.063).abs() < 1e-5, "unexpected ipd {ipd}");
+    assert!((left_fov_left - expected_caps.views.fov[0].left).abs() < 1e-6);
+    assert!((right_fov_right - expected_caps.views.fov[1].right).abs() < 1e-6);
+    assert_eq!(read_message(&mut rt_sock).unwrap().0, 13); // left INTERACTION_PROFILE
+    assert_eq!(read_message(&mut rt_sock).unwrap().0, 13); // right INTERACTION_PROFILE
+
+    let _ = close_tx.send(());
+    client.join().unwrap();
+    server.close_session();
     let _ = std::fs::remove_dir_all(&dir);
 }

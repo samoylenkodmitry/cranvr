@@ -389,6 +389,7 @@ impl StreamServer {
         } else {
             DEFAULT_SHARD_LEN
         };
+        let initial_views = pending.caps.views;
         let link = Arc::new(pending.accept(stream.clone(), mode, shard)?);
         let state = Arc::new(SessionState {
             link: Arc::clone(&link),
@@ -406,6 +407,9 @@ impl StreamServer {
             last_encode_us: AtomicU32::new(0),
         });
 
+        if let Some(rt) = &runtime {
+            rt.send_view_config(initial_views.fov, initial_views.eye_pose);
+        }
         spawn_readers(Arc::clone(&state), runtime);
         self.params = ParameterSets::default();
         self.audio_slot.set(Some(Arc::clone(&state)));
