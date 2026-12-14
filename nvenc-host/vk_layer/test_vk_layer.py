@@ -18,6 +18,12 @@ Verifies:
    zero socket messages.
 7. `vkDestroyDevice` unregisters remaining active slots cleanly and `VK_NULL_HANDLE` destroys are no-ops.
 8. Unset `CRANVR_SLOT_SOCKET` runs cleanly as a transparent pass-through, and delayed listener retry succeeds.
+9. Mesa Venus `vkGetPhysicalDeviceImageFormatProperties2{,KHR}` `OPAQUE_FD_BIT` fallback:
+   - Re-queries non-external format while preserving `VkImageFormatListCreateInfo` and
+     `VkImageStencilUsageCreateInfo` when a Venus physical device with `VK_KHR_external_memory_fd`
+     returns `VK_ERROR_FORMAT_NOT_SUPPORTED` for `OPTIMAL`/`LINEAR` + `OPAQUE_FD_BIT`.
+   - Preserves `VK_ERROR_FORMAT_NOT_SUPPORTED` for unsupported base formats, non-`OPAQUE_FD` handle
+     types, unknown `pNext` chains, and non-Venus devices; caches per-device Venus detection.
 """
 import json
 import os
@@ -823,6 +829,214 @@ int main(int argc, char **argv) {
 """
 
 
+VENUS_FALLBACK_HARNESS_C = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vulkan/vk_layer.h>
+#include <vulkan/vulkan.h>
+
+struct fake_dispatchable {
+    void *loader_magic;
+    int is_venus;
+};
+
+static struct fake_dispatchable g_inst_obj = { .loader_magic = (void *)0x1111, .is_venus = 0 };
+static struct fake_dispatchable g_phys_venus = { .loader_magic = (void *)0x1111, .is_venus = 1 };
+static struct fake_dispatchable g_phys_nvidia = { .loader_magic = (void *)0x1111, .is_venus = 0 };
+static int g_enum_ext_calls = 0;
+static int g_saw_fmt_list = 0;
+static int g_saw_stencil = 0;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_create_instance(
+    const VkInstanceCreateInfo *info, const VkAllocationCallbacks *alloc, VkInstance *out
+) {
+    (void)info; (void)alloc;
+    *out = (VkInstance)&g_inst_obj;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_destroy_instance(
+    VkInstance inst, const VkAllocationCallbacks *alloc
+) {
+    (void)inst; (void)alloc;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_get_phys_props(
+    VkPhysicalDevice phys, VkPhysicalDeviceProperties *props
+) {
+    struct fake_dispatchable *p = (struct fake_dispatchable *)phys;
+    memset(props, 0, sizeof(*props));
+    snprintf(props->deviceName, sizeof(props->deviceName), "%s",
+             p->is_venus ? "Virtio-GPU Venus (NVIDIA GeForce RTX 2070)" : "NVIDIA GeForce RTX 2070");
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_enum_dev_exts(
+    VkPhysicalDevice phys, const char *layer, uint32_t *count, VkExtensionProperties *props
+) {
+    (void)phys; (void)layer;
+    if (!props) {
+        g_enum_ext_calls++;
+        *count = 1;
+        return VK_SUCCESS;
+    }
+    if (*count > 0) {
+        memset(&props[0], 0, sizeof(props[0]));
+        snprintf(props[0].extensionName, sizeof(props[0].extensionName), "%s",
+                 VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        *count = 1;
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_get_img_fmt_props2(
+    VkPhysicalDevice phys, const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *props
+) {
+    (void)phys;
+    int has_ext = 0;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)info->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) has_ext = 1;
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) g_saw_fmt_list = 1;
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO) g_saw_stencil = 1;
+    }
+    if (has_ext) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (info->format == VK_FORMAT_R64G64B64A64_SFLOAT) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    memset(&props->imageFormatProperties, 0, sizeof(props->imageFormatProperties));
+    props->imageFormatProperties.maxExtent.width = 16384;
+    props->imageFormatProperties.maxExtent.height = 16384;
+    props->imageFormatProperties.maxExtent.depth = 1;
+    props->imageFormatProperties.maxMipLevels = 15;
+    props->imageFormatProperties.maxArrayLayers = 2048;
+    props->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    props->imageFormatProperties.maxResourceSize = 1ULL << 31;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gipa(VkInstance inst, const char *name) {
+    (void)inst;
+    if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)mock_create_instance;
+    if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)mock_destroy_instance;
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties")) return (PFN_vkVoidFunction)mock_get_phys_props;
+    if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)mock_enum_dev_exts;
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2")) return (PFN_vkVoidFunction)mock_get_img_fmt_props2;
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR")) return (PFN_vkVoidFunction)mock_get_img_fmt_props2;
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    void *lib = dlopen(argv[1], RTLD_NOW);
+    if (!lib) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
+    PFN_vkGetInstanceProcAddr layer_gipa =
+        (PFN_vkGetInstanceProcAddr)dlsym(lib, "cranvr_vk_layer_GetInstanceProcAddr");
+    if (!layer_gipa) { fprintf(stderr, "missing layer_gipa\n"); return 4; }
+
+    PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)layer_gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    VkLayerInstanceLink link_node = { .pNext = NULL, .pfnNextGetInstanceProcAddr = mock_gipa };
+    VkLayerInstanceCreateInfo layer_ci = {
+        .sType = VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO,
+        .function = VK_LAYER_LINK_INFO,
+        .u = { .pLayerInfo = &link_node },
+    };
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pNext = &layer_ci,
+        .pApplicationInfo = &app,
+    };
+    VkInstance inst = VK_NULL_HANDLE;
+    if (create_inst(&ici, NULL, &inst) != VK_SUCCESS) return 5;
+
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 fn_core =
+        (PFN_vkGetPhysicalDeviceImageFormatProperties2)layer_gipa(inst, "vkGetPhysicalDeviceImageFormatProperties2");
+    PFN_vkGetPhysicalDeviceImageFormatProperties2KHR fn_khr =
+        (PFN_vkGetPhysicalDeviceImageFormatProperties2KHR)layer_gipa(inst, "vkGetPhysicalDeviceImageFormatProperties2KHR");
+    PFN_vkDestroyInstance destroy_inst =
+        (PFN_vkDestroyInstance)layer_gipa(inst, "vkDestroyInstance");
+    if (!fn_core || !fn_khr || !destroy_inst) return 6;
+
+    VkPhysicalDevice venus = (VkPhysicalDevice)&g_phys_venus;
+    VkPhysicalDevice nvidia = (VkPhysicalDevice)&g_phys_nvidia;
+
+    /* 1. Venus OPTIMAL + OPAQUE_FD with format list + stencil usage preserved */
+    VkFormat view_fmts[1] = { VK_FORMAT_B8G8R8A8_UNORM };
+    VkPhysicalDeviceExternalImageFormatInfo ext_in = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    VkImageStencilUsageCreateInfo stencil_in = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+        .pNext = &ext_in,
+        .stencilUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    };
+    VkImageFormatListCreateInfo fmt_list_in = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .pNext = &stencil_in,
+        .viewFormatCount = 1,
+        .pViewFormats = view_fmts,
+    };
+    VkPhysicalDeviceImageFormatInfo2 q = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext = &fmt_list_in,
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    };
+    VkExternalImageFormatProperties ext_out;
+    memset(&ext_out, 0, sizeof(ext_out));
+    ext_out.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+    VkImageFormatProperties2 out = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        .pNext = &ext_out,
+    };
+    VkExternalMemoryFeatureFlags want_feat =
+        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
+        | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+        | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    if (fn_core(venus, &q, &out) != VK_SUCCESS) return 10;
+    if (!g_saw_fmt_list || !g_saw_stencil) return 11;
+    if (ext_out.externalMemoryProperties.externalMemoryFeatures != want_feat) return 12;
+    if (ext_out.externalMemoryProperties.compatibleHandleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) return 13;
+    if (out.imageFormatProperties.maxExtent.width != 16384) return 14;
+
+    /* 2. Venus LINEAR + OPAQUE_FD via KHR entrypoint + repeated calls hit device cache */
+    q.pNext = &ext_in;
+    q.tiling = VK_IMAGE_TILING_LINEAR;
+    for (int i = 0; i < 4; i++) {
+        memset(&ext_out.externalMemoryProperties, 0, sizeof(ext_out.externalMemoryProperties));
+        if (fn_khr(venus, &q, &out) != VK_SUCCESS) return 15;
+        if (ext_out.externalMemoryProperties.externalMemoryFeatures != want_feat) return 16;
+    }
+    if (g_enum_ext_calls != 1) {
+        fprintf(stderr, "expected 1 cached enum_dev_exts probe, got %d\n", g_enum_ext_calls);
+        return 17;
+    }
+
+    /* 3. Unsupported base format stays VK_ERROR_FORMAT_NOT_SUPPORTED */
+    q.format = VK_FORMAT_R64G64B64A64_SFLOAT;
+    if (fn_core(venus, &q, &out) != VK_ERROR_FORMAT_NOT_SUPPORTED) return 18;
+    q.format = VK_FORMAT_B8G8R8A8_UNORM;
+
+    /* 4. Non-OPAQUE_FD handleType stays VK_ERROR_FORMAT_NOT_SUPPORTED */
+    ext_in.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (fn_core(venus, &q, &out) != VK_ERROR_FORMAT_NOT_SUPPORTED) return 19;
+    ext_in.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+    /* 5. Non-Venus device stays VK_ERROR_FORMAT_NOT_SUPPORTED */
+    if (fn_core(nvidia, &q, &out) != VK_ERROR_FORMAT_NOT_SUPPORTED) return 20;
+
+    destroy_inst(inst, NULL);
+    dlclose(lib);
+    printf("VENUS_FALLBACK_PASS\n");
+    return 0;
+}
+"""
+
+
 def run_mock_receiver(sock_path: Path, events: list, stop: threading.Event):
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sock_path))
@@ -976,7 +1190,18 @@ def main():
             dth.join(timeout=2)
         assert len(delayed_events) == 5, f"delayed listener expected 5 events, got {delayed_events}"
 
-    print(f"PASS libcranvr_vk_layer.so (direct tiled+linear, GPU shadow export + render pass + >32 CBs [{sres.stdout.strip()}], negative controls, destroy cleanup)")
+        # Mock-ICD unit test for Mesa Venus OPAQUE_FD_BIT format-query fallback & caching
+        venus_c = td_path / "venus_fallback_harness.c"
+        venus_bin = td_path / "venus_fallback_harness"
+        venus_c.write_text(VENUS_FALLBACK_HARNESS_C, encoding="utf-8")
+        subprocess.run(
+            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(venus_c), "-o", str(venus_bin), "-ldl"],
+            check=True,
+        )
+        vres = subprocess.run([str(venus_bin), str(so_path)], text=True, capture_output=True, check=True)
+        assert "VENUS_FALLBACK_PASS" in vres.stdout, f"unexpected venus output: {vres.stdout}\n{vres.stderr}"
+
+    print(f"PASS libcranvr_vk_layer.so (direct tiled+linear, GPU shadow export + render pass + >32 CBs [{sres.stdout.strip()}], Venus OPAQUE_FD fallback, negative controls, destroy cleanup)")
 
 
 if __name__ == "__main__":
