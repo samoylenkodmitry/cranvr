@@ -308,6 +308,7 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
         codec: NvencCodec::Hevc,
         tcp_media: false,
         audio: false,
+        ..HostConfig::default()
     };
     let mut server = StreamServer::bind(cfg, host_id).unwrap();
     let addr = server.local_addr().unwrap();
@@ -447,6 +448,7 @@ fn stream_server_supports_tcp_media_and_forwards_haptics() {
         codec: NvencCodec::Hevc,
         tcp_media: true,
         audio: false,
+        ..HostConfig::default()
     };
     let mut server = StreamServer::bind(cfg, host_id).unwrap();
     let addr = server.local_addr().unwrap();
@@ -1071,6 +1073,7 @@ fn stream_server_and_slot_receiver_deliver_large_frame_over_cranos_nvenc() {
         codec: NvencCodec::Hevc,
         tcp_media: true,
         audio: false,
+        ..HostConfig::default()
     };
     let mut server = StreamServer::bind(cfg, host_id).unwrap();
     let addr = server.local_addr().unwrap();
@@ -1396,6 +1399,7 @@ fn run_session_loop_retires_safe_frames_once_and_withholds_ambiguous_timeout() {
             codec: NvencCodec::Hevc,
             tcp_media,
             audio: false,
+            ..HostConfig::default()
         };
         let mut server = StreamServer::bind(cfg, host_id).unwrap();
         let addr = server.local_addr().unwrap();
@@ -1751,6 +1755,7 @@ fn unix_worker_status_4_exits_as_encode_rejected_not_stale_slot() {
         codec: NvencCodec::Hevc,
         tcp_media: true,
         audio: false,
+        ..HostConfig::default()
     };
     let mut server = StreamServer::bind(cfg, host_id).unwrap();
     let addr = server.local_addr().unwrap();
@@ -1851,6 +1856,7 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
         codec: NvencCodec::Hevc,
         tcp_media: true,
         audio: false,
+        ..HostConfig::default()
     };
     let mut server = StreamServer::bind(cfg, host_id).unwrap();
     let addr = server.local_addr().unwrap();
@@ -2891,5 +2897,152 @@ fn stream_server_announces_game_runs_on_connect_frame_and_runtime_disconnect() {
     let _ = worker2.join();
     drop(slots);
     drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dual_stack_server_streams_over_ipv6_and_answers_v4_v6_discovery() {
+    use cranvr_proto::{discovery, identity::fingerprint, PROTOCOL_VERSION};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+    let dir = std::env::temp_dir().join(format!("cranvr-dualstack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let slot_sock = dir.join("slots.sock");
+    let slots = SlotReceiver::bind(&slot_sock).unwrap();
+    let dmabuf = std::fs::File::open("/dev/null").unwrap();
+    send_slot_fd(
+        &slot_sock,
+        NvencSlot {
+            slot_id: 0,
+            pitch: 8192,
+            mem_size: 8192 * 1024,
+            offset: 0,
+        },
+        dmabuf.as_raw_fd(),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !slots.has_slot(0) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slots.has_slot(0));
+
+    let host_id = Identity::generate().unwrap();
+    let cfg = HostConfig {
+        bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        host_name: String::from("CranOS DualStack"),
+        discovery_port: Some(0),
+        tcp_media: true,
+        ..HostConfig::default()
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let v4_addr = server.local_addr().unwrap();
+    let v6_addr = server
+        .local_ipv6_addr()
+        .expect("dual-stack server must bind IPv6 companion listener");
+    assert_eq!(v4_addr.port(), v6_addr.port());
+    let host_pub = server.public_key();
+    let expected_fp = fingerprint(&host_pub);
+
+    let (disc_v4, disc_v6) = server.discovery_addrs();
+    let disc_v4 = disc_v4.expect("IPv4 discovery responder bound");
+    let disc_v6 = disc_v6.expect("IPv6 discovery responder bound");
+
+    // Probe IPv4 discovery responder over loopback.
+    {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let query = discovery::Query {
+            version: PROTOCOL_VERSION,
+            nonce: 0x1122_3344_5566_7788,
+        };
+        sock.send_to(
+            &query.to_bytes(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, disc_v4.port())),
+        )
+        .unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        let ans = discovery::Answer::parse(&buf[..n]).expect("valid IPv4 discovery answer");
+        assert_eq!(ans.version, PROTOCOL_VERSION);
+        assert_eq!(ans.port, v4_addr.port());
+        assert_eq!(ans.fingerprint, expected_fp);
+        assert_eq!(ans.nonce, query.nonce);
+        assert_eq!(ans.name, "CranOS DualStack");
+    }
+
+    // Probe IPv6 discovery responder over loopback (mirrors Quest 3 USB link-local path).
+    {
+        let sock = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let query = discovery::Query {
+            version: PROTOCOL_VERSION,
+            nonce: 0x8877_6655_4433_2211,
+        };
+        sock.send_to(
+            &query.to_bytes(),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, disc_v6.port())),
+        )
+        .unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        let ans = discovery::Answer::parse(&buf[..n]).expect("valid IPv6 discovery answer");
+        assert_eq!(ans.version, PROTOCOL_VERSION);
+        assert_eq!(ans.port, v4_addr.port());
+        assert_eq!(ans.fingerprint, expected_fp);
+        assert_eq!(ans.nonce, query.nonce);
+        assert_eq!(ans.name, "CranOS DualStack");
+    }
+
+    // Stream one HEVC frame over IPv6, then reconnect and stream over IPv4 on the same server.
+    for target in [
+        SocketAddr::from((Ipv6Addr::LOCALHOST, v6_addr.port())),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, v4_addr.port())),
+    ] {
+        let (got_tx, got_rx) = std::sync::mpsc::channel::<u32>();
+        let client_thr = thread::spawn(move || {
+            let cid = Identity::generate().unwrap();
+            let link = ClientLink::connect(
+                target,
+                &quest_caps(),
+                &cid,
+                Some(host_pub),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            let mut framer = FrameReceiver::new();
+            let _ = link.duplex.read_tcp(|inc| match inc {
+                Incoming::Media(shard) => {
+                    if let Ok(Some(unit)) = framer.push(shard, 0) {
+                        let _ = got_tx.send(unit.meta.frame);
+                        link.duplex.close();
+                    }
+                }
+                Incoming::Control(HostMsg::Bye) => link.duplex.close(),
+                _ => {}
+            });
+        });
+
+        let init = server.accept_one(None).unwrap();
+        let (csock, wsock) = UnixStream::pair().unwrap();
+        let worker = spawn_mock_nvenc_worker(wsock);
+        let mut nvenc = NvencClient::from_stream(csock, Duration::from_secs(2)).unwrap();
+        nvenc.init(init).unwrap();
+        let mut synced = [0u64; MAX_SLOTS];
+        slots.sync_to_nvenc(&mut nvenc, &mut synced).unwrap();
+        server
+            .encode_and_send_slot(&mut nvenc, 0, [Pose::IDENTITY; 2], 1234)
+            .unwrap();
+        let frame_idx = got_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(frame_idx, 0, "headset must receive frame 0 over {target}");
+        server.close_session();
+        client_thr.join().unwrap();
+        drop(nvenc);
+        let _ = worker.join();
+    }
+
+    drop(server);
+    drop(slots);
     let _ = std::fs::remove_dir_all(&dir);
 }
