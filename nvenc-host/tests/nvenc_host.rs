@@ -2132,3 +2132,78 @@ fn audio_receiver_negotiates_and_forwards_pcm_across_reconnect_and_focus() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_session_loop_exits_promptly_when_headset_disconnects_before_first_frame() {
+    let dir = std::env::temp_dir().join(format!(
+        "cranvr-idle-disconnect-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl_path = dir.join("ctrl.txt");
+    let slot_sock = dir.join("slots.sock");
+
+    let host_id = Identity::generate().unwrap();
+    let host_pub = host_id.public_key();
+    let mut cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        tcp_media: true,
+        ..HostConfig::default()
+    };
+    cfg.fps = 90.0;
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    let (runtime, rx) = RuntimeLink::start(&ctrl_path, (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let slots = SlotReceiver::bind(&slot_sock).unwrap();
+
+    let (master, slave) = open_cooked_pty_pair();
+    let host_mock = spawn_mock_cranos_nvenc_host(master, 0, MockEncode::Success);
+    let dev = RawDeviceIo::from_file(slave, Duration::from_secs(3)).unwrap();
+    let mut nvenc = CranosNvencClient::from_io(dev).unwrap();
+
+    let client = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let _ = link.duplex.send_control(&ClientMsg::Bye);
+        link.duplex.close();
+    });
+
+    let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    nvenc.init(init).unwrap();
+
+    let started = std::time::Instant::now();
+    let outcome = run_session_loop(
+        &mut server,
+        &runtime,
+        &rx,
+        &slots,
+        &mut nvenc,
+        |_, _| Ok(()),
+        |c| c.shutdown().is_ok(),
+    );
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "run_session_loop hung after idle headset disconnect: {:?}",
+        started.elapsed()
+    );
+
+    client.join().unwrap();
+    let _ = nvenc.shutdown();
+    drop(nvenc);
+    let _ = host_mock.join().unwrap();
+    server.close_session();
+    drop(slots);
+    let _ = std::fs::remove_dir_all(&dir);
+}
