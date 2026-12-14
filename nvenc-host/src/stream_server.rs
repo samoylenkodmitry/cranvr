@@ -24,10 +24,11 @@ use cranvr_proto::{
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    mpsc::Receiver,
+    mpsc::{Receiver, RecvTimeoutError},
     Arc, Mutex,
 };
 use std::thread;
+use std::time::Duration;
 use thiserror::Error;
 
 const PARITY_MIN: f32 = 0.05;
@@ -208,7 +209,17 @@ pub fn run_session_loop<N: NvencSession>(
         eprintln!("NVENC slot sync failed: {err}");
         return SessionOutcome::SlotSyncFailed;
     }
-    while let Ok(event) = rx.recv() {
+    loop {
+        let event = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => {
+                if server.is_session_closed() {
+                    return SessionOutcome::NetworkFailed;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match event {
             GameEvent::Frame(frame) => {
                 let mut retired = false;
@@ -554,6 +565,13 @@ impl StreamServer {
                 amplitude: haptic.amplitude,
             }))?;
         Ok(())
+    }
+
+    /// Reports whether the active headset link has closed or no session is active.
+    pub fn is_session_closed(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|state| state.link.duplex.is_closed())
     }
 
     /// Requests an IDR keyframe on the next encoded frame.
