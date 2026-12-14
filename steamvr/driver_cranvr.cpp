@@ -969,6 +969,8 @@ private:
     ID3D11Texture2D *syncTexture_ = nullptr;
     IDXGIKeyedMutex *syncMutex_ = nullptr;
     bool syncHeld_ = false;
+    bool sharedFenceSupported_ = true;
+    bool syncSkipLogged_ = false;
     double syncWaitMs_ = 0;
     uint32_t syncTimeouts_ = 0;
     // Present hands each frame to this thread, which waits for the frame's GPU work and then tells the host. The
@@ -1983,10 +1985,27 @@ bool Frames::Device() {
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
     device_->CreateRasterizerState(&rd, &raster_);
+    ID3D11Multithread *multithread = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void **>(&multithread))) && multithread) {
+        multithread->SetMultithreadProtected(TRUE);
+        multithread->Release();
+    }
     if (!done_) {
         ID3D11Device5 *device5 = nullptr;
         if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D11Device5), reinterpret_cast<void **>(&device5)))) {
             device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), reinterpret_cast<void **>(&done_));
+            ID3D11Fence *sharedFence = nullptr;
+            HANDLE sharedFenceHandle = nullptr;
+            HRESULT sfHr = device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
+                                                reinterpret_cast<void **>(&sharedFence));
+            if (SUCCEEDED(sfHr) && sharedFence) {
+                sfHr = sharedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &sharedFenceHandle);
+                if (sharedFenceHandle) {
+                    CloseHandle(sharedFenceHandle);
+                }
+                sharedFence->Release();
+            }
+            sharedFenceSupported_ = SUCCEEDED(sfHr) && sharedFenceHandle != nullptr;
             device5->Release();
         }
         context_->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void **>(&context4_));
@@ -2211,6 +2230,13 @@ void Frames::Draw(const Layer &layer, int eye, bool base, const EyeFov &fov) {
 }
 
 bool Frames::AcquireSync(SharedTextureHandle_t handle) {
+    if (stereoShared_ && !sharedFenceSupported_) {
+        if (handle && !syncSkipLogged_) {
+            syncSkipLogged_ = true;
+            Log("shared fences are unsupported on this GPU; skipping compositor sync texture keyed mutex");
+        }
+        return true;
+    }
     if (handle != syncHandle_) {
         if (syncMutex_) {
             syncMutex_->Release();
