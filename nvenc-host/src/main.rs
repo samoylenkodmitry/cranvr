@@ -1,8 +1,8 @@
 //! CLI entry point for `cranvr-nvenc-host`.
 
 use cranvr_nvenc_host::{
-    run_session_loop, CranosNvencClient, HostConfig, NvencClient, NvencCodec, NvencSession,
-    RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
+    run_session_loop, AudioReceiver, CranosNvencClient, HostConfig, NvencClient, NvencCodec,
+    NvencSession, RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
 };
 use cranvr_proto::identity::Identity;
 use std::env;
@@ -24,6 +24,7 @@ fn main() {
     let mut drm_node = PathBuf::from("/dev/dri/renderD128");
     let mut slot_sock = PathBuf::from("/tmp/cranvr-slots.sock");
     let mut control_file = PathBuf::from("/tmp/cranvr-control.txt");
+    let mut audio_sock: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -51,6 +52,12 @@ fn main() {
             "--control-file" => {
                 if let Some(p) = args.next() {
                     control_file = PathBuf::from(p);
+                }
+            }
+            "--audio-socket" => {
+                if let Some(p) = args.next() {
+                    audio_sock = Some(PathBuf::from(p));
+                    cfg.audio = true;
                 }
             }
             "--port" => {
@@ -82,7 +89,7 @@ fn main() {
             "--tcp" => cfg.tcp_media = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
                 );
                 return;
             }
@@ -105,9 +112,9 @@ fn main() {
 
     // Match Quest 3's 1680x1760 eye aspect ratio before any headset connects so a runtime started
     // early allocates stereo textures matching the negotiated NVENC dimensions.
-    let initial_eye_height = eye_height.unwrap_or_else(|| {
-        ((cfg.eye_width.saturating_mul(1760).saturating_add(840)) / 1680) & !1
-    }).max(2);
+    let initial_eye_height = eye_height
+        .unwrap_or_else(|| ((cfg.eye_width.saturating_mul(1760).saturating_add(840)) / 1680) & !1)
+        .max(2);
     let (runtime, rx) = RuntimeLink::start(
         &control_file,
         (cfg.eye_width, initial_eye_height),
@@ -116,6 +123,13 @@ fn main() {
     .expect("failed to start BasaltVR runtime link");
     let runtime = Arc::new(runtime);
     eprintln!("runtime control file: {}", runtime.control_file().display());
+
+    let _audio = audio_sock.as_deref().map(|path| {
+        let rx = AudioReceiver::bind(path, server.audio_slot())
+            .expect("failed to bind audio PCM socket");
+        eprintln!("audio PCM socket: {}", rx.socket_path().display());
+        rx
+    });
 
     let slots = SlotReceiver::bind(&slot_sock).expect("failed to bind VRAM slot socket");
     eprintln!("VRAM slot socket: {}", slots.socket_path().display());
@@ -150,7 +164,10 @@ fn main() {
                 let mut nvenc = match NvencClient::connect(sock_path, Duration::from_secs(5)) {
                     Ok(c) => c,
                     Err(err) => {
-                        eprintln!("NVENC worker connect failed ({}): {err}", sock_path.display());
+                        eprintln!(
+                            "NVENC worker connect failed ({}): {err}",
+                            sock_path.display()
+                        );
                         server.close_session();
                         continue;
                     }
@@ -173,7 +190,8 @@ fn main() {
                 drop(nvenc);
             }
             NvencBackend::CranosDevice { device, drm_node } => {
-                let mut nvenc = match CranosNvencClient::open_device(device, Duration::from_secs(5)) {
+                let mut nvenc = match CranosNvencClient::open_device(device, Duration::from_secs(5))
+                {
                     Ok(c) => c,
                     Err(err) => {
                         eprintln!(

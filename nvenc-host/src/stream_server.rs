@@ -1,11 +1,13 @@
 //! Streams NVENC-encoded stereo frames to a Quest headset over `cranvr-proto`.
 
 use crate::annex_b::{inspect_access_unit, CodecKind, ParameterSets};
+use crate::audio_receiver::{AUDIO_BYTES_PER_FRAME, AUDIO_FRAMES_PER_DATAGRAM, AUDIO_SAMPLE_RATE};
 use crate::nvenc_client::{
     EncodeOutput, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
 };
 use crate::runtime_link::{GameEvent, GameHaptic, RuntimeLink};
 use crate::slot_receiver::{SlotReceiver, MAX_SLOTS};
+use cranvr_common::inputs::*;
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
     fec::ParityController,
@@ -13,12 +15,12 @@ use cranvr_proto::{
     link::{HostLink, HostListener, Incoming, MediaMode},
     media::{FrameMeta, DEFAULT_SHARD_LEN, MAX_SHARD_LEN},
     message::{
-        buttons, negotiate, ClientDatagram, ClientMsg, Focus, HandInput, Haptics, HostDatagram,
-        HostMsg, HostWishes, Input, Pong, RejectReason, Tracking,
+        buttons, negotiate, Audio, AudioFormat, ClientDatagram, ClientMsg, Focus, HandInput,
+        Haptics, HostDatagram, HostMsg, HostWishes, Input, Pong, RejectReason, Tracking,
+        MAX_AUDIO_BYTES,
     },
     wire::{Codec, Error as ProtoError, Nanos, Pose, Rect},
 };
-use cranvr_common::inputs::*;
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -40,6 +42,7 @@ pub struct HostConfig {
     pub bitrate_bps: u64,
     pub codec: NvencCodec,
     pub tcp_media: bool,
+    pub audio: bool,
 }
 
 impl Default for HostConfig {
@@ -51,6 +54,7 @@ impl Default for HostConfig {
             bitrate_bps: 80_000_000,
             codec: NvencCodec::Hevc,
             tcp_media: false,
+            audio: false,
         }
     }
 }
@@ -86,11 +90,79 @@ struct SessionState {
     force_idr: AtomicBool,
     focused: AtomicBool,
     frame_index: AtomicU32,
+    audio_sequence: AtomicU32,
     frames_sent: AtomicU64,
     keyframes_sent: AtomicU64,
     decoder_configs_sent: AtomicU64,
     tracking_samples: AtomicU64,
     last_encode_us: AtomicU32,
+}
+
+const _: () = assert!(AUDIO_FRAMES_PER_DATAGRAM * AUDIO_BYTES_PER_FRAME <= MAX_AUDIO_BYTES);
+
+impl SessionState {
+    fn send_audio_pcm(&self, pcm: &[u8]) -> usize {
+        if self.link.duplex.is_closed() || !self.focused.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let total_frames = pcm.len() / AUDIO_BYTES_PER_FRAME;
+        if total_frames == 0 {
+            return 0;
+        }
+        let arrived = now_ns();
+        let chunk_bytes = if total_frames * AUDIO_BYTES_PER_FRAME <= MAX_AUDIO_BYTES {
+            total_frames * AUDIO_BYTES_PER_FRAME
+        } else {
+            AUDIO_FRAMES_PER_DATAGRAM * AUDIO_BYTES_PER_FRAME
+        };
+        let mut first_frame = 0usize;
+        let mut sent_frames = 0usize;
+        for chunk in pcm[..total_frames * AUDIO_BYTES_PER_FRAME].chunks(chunk_bytes) {
+            let frames = chunk.len() / AUDIO_BYTES_PER_FRAME;
+            if frames == 0 {
+                break;
+            }
+            let behind =
+                ((total_frames - first_frame) as f64 / f64::from(AUDIO_SAMPLE_RATE) * 1e9) as u64;
+            let msg = Audio {
+                sequence: self.audio_sequence.fetch_add(1, Ordering::Relaxed),
+                host_time: arrived.saturating_sub(behind),
+                pcm: chunk.to_vec(),
+            };
+            if self
+                .link
+                .duplex
+                .send_datagram(&HostDatagram::Audio(msg))
+                .is_err()
+            {
+                break;
+            }
+            sent_frames += frames;
+            first_frame += frames;
+        }
+        sent_frames
+    }
+}
+
+/// Shared handle letting an out-of-band audio capture thread forward PCM to the current headset.
+#[derive(Clone, Default)]
+pub struct AudioSlot {
+    current: Arc<Mutex<Option<Arc<SessionState>>>>,
+}
+
+impl AudioSlot {
+    /// Sends interleaved 48 kHz 16-bit stereo PCM frames to the currently focused headset session.
+    /// Returns the number of stereo frames forwarded (`0` when no focused headset is connected).
+    pub fn send_pcm(&self, pcm: &[u8]) -> usize {
+        let Some(state) = self.current.lock().unwrap().clone() else {
+            return 0;
+        };
+        state.send_audio_pcm(pcm)
+    }
+
+    fn set(&self, state: Option<Arc<SessionState>>) {
+        *self.current.lock().unwrap() = state;
+    }
 }
 
 /// Reason [`run_session_loop`] exited for the current headset session.
@@ -228,6 +300,7 @@ pub struct StreamServer {
     listener: HostListener,
     config: HostConfig,
     session: Option<Arc<SessionState>>,
+    audio_slot: AudioSlot,
     params: ParameterSets,
     param_scratch: Vec<u8>,
     bitstream_buf: Vec<u8>,
@@ -241,10 +314,16 @@ impl StreamServer {
             listener,
             config,
             session: None,
+            audio_slot: AudioSlot::default(),
             params: ParameterSets::default(),
             param_scratch: Vec::with_capacity(256),
             bitstream_buf: Vec::with_capacity(256 * 1024),
         })
+    }
+
+    /// Returns the shared audio slot kept synchronized with the active headset session.
+    pub fn audio_slot(&self) -> AudioSlot {
+        self.audio_slot.clone()
     }
 
     /// Returns the local TCP socket address of the host listener.
@@ -261,7 +340,10 @@ impl StreamServer {
     ///
     /// When `runtime` is provided, incoming Quest tracking and controller inputs forward directly
     /// to the BasaltVR v9 runtime link.
-    pub fn accept_one(&mut self, runtime: Option<Arc<RuntimeLink>>) -> Result<NvencInit, StreamError> {
+    pub fn accept_one(
+        &mut self,
+        runtime: Option<Arc<RuntimeLink>>,
+    ) -> Result<NvencInit, StreamError> {
         let pending = self.listener.accept()?;
         let wishes = HostWishes {
             eye_width: self.config.eye_width,
@@ -276,13 +358,16 @@ impl StreamServer {
             full_range: true,
             slices: 1,
         };
-        let stream = match negotiate(&wishes, &pending.caps) {
+        let mut stream = match negotiate(&wishes, &pending.caps) {
             Ok(s) => s,
             Err(reason) => {
                 pending.reject(reason.clone());
                 return Err(StreamError::Rejected(reason));
             }
         };
+        if self.config.audio {
+            stream.audio = Some(AudioFormat::HOST_CAPTURE);
+        }
         let mode = if self.config.tcp_media || pending.caps.tcp_only {
             MediaMode::Tcp
         } else {
@@ -302,6 +387,7 @@ impl StreamServer {
             force_idr: AtomicBool::new(true),
             focused: AtomicBool::new(true),
             frame_index: AtomicU32::new(0),
+            audio_sequence: AtomicU32::new(0),
             frames_sent: AtomicU64::new(0),
             keyframes_sent: AtomicU64::new(0),
             decoder_configs_sent: AtomicU64::new(0),
@@ -311,6 +397,7 @@ impl StreamServer {
 
         spawn_readers(Arc::clone(&state), runtime);
         self.params = ParameterSets::default();
+        self.audio_slot.set(Some(Arc::clone(&state)));
         self.session = Some(state);
 
         let stereo_width = stream.eye_size[0].saturating_mul(2);
@@ -325,7 +412,11 @@ impl StreamServer {
             fps_num: stream.refresh_hz.round().max(1.0) as u32,
             fps_den: 1,
             bitrate_bps: stream.bitrate_bps.min(u32::MAX as u64) as u32,
-            max_bitrate_bps: stream.bitrate_bps.saturating_mul(5).saturating_div(4).min(u32::MAX as u64) as u32,
+            max_bitrate_bps: stream
+                .bitrate_bps
+                .saturating_mul(5)
+                .saturating_div(4)
+                .min(u32::MAX as u64) as u32,
             codec,
             format: NvencFormat::Bgra8,
         })
@@ -412,7 +503,12 @@ impl StreamServer {
             target_display: tracking_sample,
             sent,
             eye_poses,
-            slices: vec![Rect { x: 0, y: 0, w: eye_w * 2, h: eye_h }],
+            slices: vec![Rect {
+                x: 0,
+                y: 0,
+                w: eye_w * 2,
+                h: eye_h,
+            }],
         };
         let parity = state.parity.lock().unwrap().clone();
         state.link.send_unit(&meta, &self.bitstream_buf, &parity)?;
@@ -448,12 +544,15 @@ impl StreamServer {
         let Some(state) = self.session.as_ref() else {
             return Err(StreamError::NoSession);
         };
-        state.link.duplex.send_datagram(&HostDatagram::Haptics(Haptics {
-            hand: haptic.hand.min(1) as u8,
-            duration_ns: haptic.duration_ns,
-            frequency: haptic.frequency_hz,
-            amplitude: haptic.amplitude,
-        }))?;
+        state
+            .link
+            .duplex
+            .send_datagram(&HostDatagram::Haptics(Haptics {
+                hand: haptic.hand.min(1) as u8,
+                duration_ns: haptic.duration_ns,
+                frequency: haptic.frequency_hz,
+                amplitude: haptic.amplitude,
+            }))?;
         Ok(())
     }
 
@@ -466,6 +565,7 @@ impl StreamServer {
 
     /// Closes the active headset session.
     pub fn close_session(&mut self) {
+        self.audio_slot.set(None);
         if let Some(state) = self.session.take() {
             let _ = state.link.duplex.send_control(&HostMsg::Bye);
             state.link.duplex.close();
@@ -482,21 +582,25 @@ impl Drop for StreamServer {
 fn spawn_readers(state: Arc<SessionState>, runtime: Option<Arc<RuntimeLink>>) {
     let tcp_state = Arc::clone(&state);
     let tcp_rt = runtime.clone();
-    let _ = thread::Builder::new().name("cranvr-nvenc-tcp-rx".into()).spawn(move || {
-        let _ = tcp_state.link.duplex.read_tcp(|incoming| {
-            handle_incoming(&tcp_state, tcp_rt.as_deref(), incoming);
+    let _ = thread::Builder::new()
+        .name("cranvr-nvenc-tcp-rx".into())
+        .spawn(move || {
+            let _ = tcp_state.link.duplex.read_tcp(|incoming| {
+                handle_incoming(&tcp_state, tcp_rt.as_deref(), incoming);
+            });
+            tcp_state.link.duplex.close();
         });
-        tcp_state.link.duplex.close();
-    });
 
     if state.link.duplex.has_udp() {
         let udp_state = Arc::clone(&state);
         let udp_rt = runtime;
-        let _ = thread::Builder::new().name("cranvr-nvenc-udp-rx".into()).spawn(move || {
-            let _ = udp_state.link.duplex.read_udp(|incoming| {
-                handle_incoming(&udp_state, udp_rt.as_deref(), incoming);
+        let _ = thread::Builder::new()
+            .name("cranvr-nvenc-udp-rx".into())
+            .spawn(move || {
+                let _ = udp_state.link.duplex.read_udp(|incoming| {
+                    handle_incoming(&udp_state, udp_rt.as_deref(), incoming);
+                });
             });
-        });
     }
 }
 
@@ -511,7 +615,9 @@ fn handle_incoming(
                 state.force_idr.store(true, Ordering::Release);
             }
             ClientMsg::Focus(focus) => {
-                state.focused.store(focus == Focus::Focused, Ordering::Relaxed);
+                state
+                    .focused
+                    .store(focus == Focus::Focused, Ordering::Relaxed);
                 if focus == Focus::Focused {
                     state.force_idr.store(true, Ordering::Release);
                 }
@@ -531,8 +637,8 @@ fn handle_incoming(
                 *state.latest_tracking.lock().unwrap() = Some(t);
                 state.tracking_samples.fetch_add(1, Ordering::Relaxed);
                 if let Some(rt) = runtime {
-                    let mask = u32::from(t.left_grip.is_some())
-                        | (u32::from(t.right_grip.is_some()) << 1);
+                    let mask =
+                        u32::from(t.left_grip.is_some()) | (u32::from(t.right_grip.is_some()) << 1);
                     rt.send_tracking_batch(
                         t.sample_time,
                         Some(&t.head),
@@ -562,7 +668,11 @@ fn handle_incoming(
                 }));
             }
             ClientDatagram::Pong(pong) => {
-                state.clock.lock().unwrap().add(pong.ping_sent, pong.received, pong.sent, now_ns());
+                state
+                    .clock
+                    .lock()
+                    .unwrap()
+                    .add(pong.ping_sent, pong.received, pong.sent, now_ns());
             }
             _ => {}
         },
@@ -579,12 +689,24 @@ fn forward_input(rt: &RuntimeLink, input: &Input, held: [bool; 2]) {
     send_bool(LEFT_X_CLICK_ID, left.buttons & buttons::PRIMARY != 0);
     send_bool(LEFT_Y_CLICK_ID, left.buttons & buttons::SECONDARY != 0);
     send_bool(LEFT_MENU_CLICK_ID, left.buttons & buttons::MENU != 0);
-    send_bool(LEFT_THUMBSTICK_CLICK_ID, left.buttons & buttons::STICK_CLICK != 0);
+    send_bool(
+        LEFT_THUMBSTICK_CLICK_ID,
+        left.buttons & buttons::STICK_CLICK != 0,
+    );
     send_bool(LEFT_X_TOUCH_ID, left.touches & buttons::PRIMARY != 0);
     send_bool(LEFT_Y_TOUCH_ID, left.touches & buttons::SECONDARY != 0);
-    send_bool(LEFT_THUMBSTICK_TOUCH_ID, left.touches & buttons::STICK_CLICK != 0);
-    send_bool(LEFT_TRIGGER_TOUCH_ID, left.touches & buttons::TRIGGER_CLICK != 0);
-    send_bool(LEFT_THUMBREST_TOUCH_ID, left.touches & buttons::THUMB_REST != 0);
+    send_bool(
+        LEFT_THUMBSTICK_TOUCH_ID,
+        left.touches & buttons::STICK_CLICK != 0,
+    );
+    send_bool(
+        LEFT_TRIGGER_TOUCH_ID,
+        left.touches & buttons::TRIGGER_CLICK != 0,
+    );
+    send_bool(
+        LEFT_THUMBREST_TOUCH_ID,
+        left.touches & buttons::THUMB_REST != 0,
+    );
     rt.send_button(LEFT_TRIGGER_VALUE_ID, true, left.trigger);
     rt.send_button(LEFT_SQUEEZE_VALUE_ID, true, left.grip);
     rt.send_button(LEFT_THUMBSTICK_X_ID, true, left.stick[0]);
@@ -592,12 +714,24 @@ fn forward_input(rt: &RuntimeLink, input: &Input, held: [bool; 2]) {
 
     send_bool(RIGHT_A_CLICK_ID, right.buttons & buttons::PRIMARY != 0);
     send_bool(RIGHT_B_CLICK_ID, right.buttons & buttons::SECONDARY != 0);
-    send_bool(RIGHT_THUMBSTICK_CLICK_ID, right.buttons & buttons::STICK_CLICK != 0);
+    send_bool(
+        RIGHT_THUMBSTICK_CLICK_ID,
+        right.buttons & buttons::STICK_CLICK != 0,
+    );
     send_bool(RIGHT_A_TOUCH_ID, right.touches & buttons::PRIMARY != 0);
     send_bool(RIGHT_B_TOUCH_ID, right.touches & buttons::SECONDARY != 0);
-    send_bool(RIGHT_THUMBSTICK_TOUCH_ID, right.touches & buttons::STICK_CLICK != 0);
-    send_bool(RIGHT_TRIGGER_TOUCH_ID, right.touches & buttons::TRIGGER_CLICK != 0);
-    send_bool(RIGHT_THUMBREST_TOUCH_ID, right.touches & buttons::THUMB_REST != 0);
+    send_bool(
+        RIGHT_THUMBSTICK_TOUCH_ID,
+        right.touches & buttons::STICK_CLICK != 0,
+    );
+    send_bool(
+        RIGHT_TRIGGER_TOUCH_ID,
+        right.touches & buttons::TRIGGER_CLICK != 0,
+    );
+    send_bool(
+        RIGHT_THUMBREST_TOUCH_ID,
+        right.touches & buttons::THUMB_REST != 0,
+    );
     rt.send_button(RIGHT_TRIGGER_VALUE_ID, true, right.trigger);
     rt.send_button(RIGHT_SQUEEZE_VALUE_ID, true, right.grip);
     rt.send_button(RIGHT_THUMBSTICK_X_ID, true, right.stick[0]);

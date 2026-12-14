@@ -1,6 +1,7 @@
 //! Linux and CranOS VR streaming host backed by the isolated NVENC worker and `cranvr-proto`.
 
 pub mod annex_b;
+pub mod audio_receiver;
 pub mod cranos_nvenc;
 pub mod nvenc_client;
 pub mod runtime_link;
@@ -8,6 +9,10 @@ pub mod slot_receiver;
 pub mod stream_server;
 
 pub use annex_b::{CodecKind, ParameterSets, SplitResult};
+pub use audio_receiver::{
+    AudioReceiver, AUDIO_BYTES_PER_FRAME, AUDIO_CHANNELS, AUDIO_FRAMES_PER_DATAGRAM,
+    AUDIO_SAMPLE_RATE,
+};
 pub use cranos_nvenc::{
     resolve_virtgpu_res_handle, CranosNvencClient, CranosNvencHello, CranosTransport, RawDeviceIo,
     STATUS_STALE_SLOT,
@@ -22,5 +27,6 @@ pub use slot_receiver::{
     MAX_SLOTS,
 };
 pub use stream_server::{
-    run_session_loop, HostConfig, SessionOutcome, SessionStats, StreamError, StreamServer,
+    run_session_loop, AudioSlot, HostConfig, SessionOutcome, SessionStats, StreamError,
+    StreamServer,
 };
