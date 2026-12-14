@@ -29,6 +29,7 @@ fn fast_mac_report() -> BenchmarkReport {
             score("hevc_high_8", "hevc", "high", 1680, false, 513.0, 2.7),
             score("hevc_high_10", "hevc", "high", 1680, true, 503.0, 2.5),
             score("hevc_medium_10", "hevc", "medium", 1680, true, 390.0, 3.0),
+            score("hevc_panel_medium_10", "hevc", "medium", 2064, true, 277.0, 4.3),
             score("hevc_low_8", "hevc", "low", 1680, false, 263.0, 4.8),
             score("hevc_off_8", "hevc", "off", 1680, false, 155.0, 10.5),
             score("hevc_off_10", "hevc", "off", 1680, true, 155.0, 10.4),
@@ -46,6 +47,7 @@ fn contended_fast_mac_report() -> BenchmarkReport {
             score("hevc_high_8", "hevc", "high", 1680, false, 280.0, 2.9),
             score("hevc_high_10", "hevc", "high", 1680, true, 270.0, 2.7),
             score("hevc_medium_10", "hevc", "medium", 1680, true, 220.0, 3.4),
+            score("hevc_panel_medium_10", "hevc", "medium", 2064, true, 165.0, 4.5),
             score("hevc_low_8", "hevc", "low", 1680, false, 160.0, 5.1),
             score("hevc_off_8", "hevc", "off", 1680, false, 110.0, 10.8),
             score("hevc_off_10", "hevc", "off", 1680, true, 110.0, 10.7),
@@ -62,6 +64,7 @@ fn entry_mac_report() -> BenchmarkReport {
             score("hevc_high_8", "hevc", "high", 1680, false, 160.0, 4.4),
             score("hevc_high_10", "hevc", "high", 1680, true, 120.0, 6.8),
             score("hevc_medium_10", "hevc", "medium", 1680, true, 95.0, 8.2),
+            score("hevc_panel_medium_10", "hevc", "medium", 2064, true, 65.0, 10.5),
             score("hevc_low_8", "hevc", "low", 1680, false, 80.0, 9.5),
             score("hevc_off_8", "hevc", "off", 1680, false, 65.0, 11.0),
             score("hevc_off_10", "hevc", "off", 1680, true, 60.0, 12.2),
@@ -93,16 +96,18 @@ fn fast_mac_over_usb3_offers_extra_reaction_and_extra_clarity_presets() {
     assert_eq!(rec.reaction.settings.fps, 120);
     assert_eq!(rec.reaction.settings.stream_codec, StreamCodec::Auto);
     assert_eq!(rec.reaction.settings.foveation_level, FoveationLevel::High);
-    assert!((rec.reaction.settings.game_scale - 0.85).abs() < 0.01);
+    assert!((rec.reaction.settings.game_scale - 1.0).abs() < 0.01);
     assert_eq!(rec.reaction.settings.game_msaa_limit, 2);
-    assert!(rec.reaction.summary.contains("Direct GPU") && rec.reaction.summary.contains("85%"), "{}", rec.reaction.summary);
+    assert!(rec.reaction.summary.contains("Direct GPU") && rec.reaction.summary.contains("100%"), "{}", rec.reaction.summary);
 
     assert_eq!(rec.clarity.settings.fps, 120);
-    assert_eq!(rec.clarity.settings.stream_codec, StreamCodec::Auto);
-    assert_eq!(rec.clarity.settings.foveation_level, FoveationLevel::High);
-    assert!((rec.clarity.settings.game_scale - 1.0).abs() < 0.01);
+    assert_eq!(rec.clarity.settings.stream_codec, StreamCodec::Hevc);
+    assert_eq!(rec.clarity.settings.foveation_level, FoveationLevel::Medium);
+    assert_eq!(rec.clarity.settings.mbps, 300);
+    assert!(rec.clarity.settings.ten_bit);
+    assert!((rec.clarity.settings.game_scale - 1.25).abs() < 0.01);
     assert_eq!(rec.clarity.settings.game_msaa_limit, 2);
-    assert!(rec.clarity.summary.contains("100%") && rec.clarity.summary.contains("2x MSAA"), "{}", rec.clarity.summary);
+    assert!(rec.clarity.summary.contains("HEVC 300 Mbps 10-bit") && rec.clarity.summary.contains("125% panel"), "{}", rec.clarity.summary);
     assert!(rec.measurements.contains("5.0 Gbps"), "{}", rec.measurements);
     assert!(rec.measurements.contains("Full 1680 px with foveation off"), "{}", rec.measurements);
 }
@@ -111,9 +116,11 @@ fn fast_mac_over_usb3_offers_extra_reaction_and_extra_clarity_presets() {
 fn benchmark_run_from_vr_while_streaming_still_recognizes_fast_mac() {
     let rec = choose(&contended_fast_mac_report(), &usb3_link());
     assert_eq!(rec.reaction.settings.fps, 120);
-    assert!((rec.reaction.settings.game_scale - 0.85).abs() < 0.01);
+    assert!((rec.reaction.settings.game_scale - 1.0).abs() < 0.01);
     assert_eq!(rec.clarity.settings.fps, 120);
-    assert!((rec.clarity.settings.game_scale - 1.0).abs() < 0.01);
+    assert_eq!(rec.clarity.settings.stream_codec, StreamCodec::Hevc);
+    assert_eq!(rec.clarity.settings.foveation_level, FoveationLevel::Medium);
+    assert!((rec.clarity.settings.game_scale - 1.25).abs() < 0.01);
     assert_eq!(rec.clarity.settings.game_msaa_limit, 2);
 }
 
@@ -174,7 +181,7 @@ fn slower_mac_steps_clarity_to_72hz_higher_scale_and_reaction_to_90hz_lower_scal
     let rec = choose(&entry_mac_report(), &idle_link);
     assert_eq!(rec.reaction.settings.fps, 90);
     assert!(!rec.reaction.settings.ten_bit);
-    assert!((rec.reaction.settings.game_scale - 0.6).abs() < 0.01);
+    assert!((rec.reaction.settings.game_scale - 0.7).abs() < 0.01);
     assert_eq!(rec.clarity.settings.fps, 72);
     assert!((rec.clarity.settings.game_scale - 0.85).abs() < 0.01);
     assert_eq!(rec.clarity.settings.game_msaa_limit, 2);
@@ -185,17 +192,18 @@ fn slower_mac_steps_clarity_to_72hz_higher_scale_and_reaction_to_90hz_lower_scal
 fn apply_to_tracks_host_restart_and_game_scale_changes_independently() {
     let rec = choose(&fast_mac_report(), &usb3_link());
     let mut settings = Settings::default();
-    let applied = rec.clarity.settings.apply_to(&mut settings);
-    assert!(applied.changed && applied.hevc_changed && applied.game_scale_changed);
-    assert!(applied.needs_restart(false) && !applied.needs_restart(true));
-    assert!(rec.clarity.settings.matches(&settings));
-    assert!(!rec.clarity.settings.apply_to(&mut settings).changed);
-
-    // Switching from clarity to reaction on EAC changes only game_scale, mbps and msaa (no EAC restart)
-    let switched = rec.reaction.settings.apply_to(&mut settings);
-    assert!(switched.changed && !switched.core_changed && switched.game_scale_changed);
-    assert!(switched.needs_restart(false) && !switched.needs_restart(true));
+    // Applying Extra reaction on EAC changes only game_scale, mbps and 10-bit (no EAC restart)
+    let applied_reaction = rec.reaction.settings.apply_to(&mut settings);
+    assert!(applied_reaction.changed && !applied_reaction.core_changed && !applied_reaction.stream_eye_changed && applied_reaction.game_scale_changed);
+    assert!(applied_reaction.needs_restart(false) && !applied_reaction.needs_restart(true));
     assert!(rec.reaction.settings.matches(&settings));
+    assert!(!rec.reaction.settings.apply_to(&mut settings).changed);
+
+    // Switching from Extra reaction (100% EAC High) to Extra clarity (125% HEVC Medium) restarts host
+    let applied_clarity = rec.clarity.settings.apply_to(&mut settings);
+    assert!(applied_clarity.changed && applied_clarity.core_changed && applied_clarity.stream_eye_changed && applied_clarity.game_scale_changed);
+    assert!(applied_clarity.needs_restart(true) && applied_clarity.needs_restart(false));
+    assert!(rec.clarity.settings.matches(&settings));
 }
 
 #[test]

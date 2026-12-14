@@ -53,10 +53,14 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                 let program = steam::program(&game);
                 ensure_host_for_program(settings, model, program.as_deref());
                 // Steam may need seconds to start: keep the window responsive
-                thread::spawn(move || {
-                    if let Err(e) = steam::play(&game) {
-                        backend::notify(e);
+                thread::spawn(move || match steam::play(&game) {
+                    Ok(steam::PlayStart::Started) => {}
+                    Ok(steam::PlayStart::Cancelled) => {
+                        if let Some(program) = program {
+                            backend::clear_pending_play(program);
+                        }
                     }
+                    Err(e) => backend::notify(e),
                 });
             }
             Effect::StopAll => {
@@ -203,6 +207,7 @@ pub fn tick(settings: &mut Settings, model: &mut Model, slow: bool) {
     if restore.restore_fps || restore.restore_game_scale {
         restore_global_host_overrides(settings, model, restore);
     }
+    clear_finished_pending(model, Instant::now());
     for chosen in backend::take_chosen() {
         chosen_program(settings, model, chosen);
     }
@@ -305,7 +310,7 @@ fn chosen_program(settings: &mut Settings, model: &mut Model, chosen: backend::C
             let program = steam::mac_to_windows(&path);
             ensure_host_for_program(settings, model, Some(&program));
             let result = steam::run_program(&path);
-            if result.is_ok() {
+            if result == Ok(steam::PlayStart::Started) {
                 model.pending = Some(Pending::new(crate::pending::Request::Play(program), model, Instant::now()));
             }
             settings.game = path.display().to_string();
@@ -333,7 +338,11 @@ fn ensure_host_for_program(settings: &Settings, model: &mut Model, program: Opti
         seen_game: false,
         since: Instant::now(),
     });
-    if !backend::host_running() || backend::active_host_fps() != Some(target_fps) {
+    let target_panel = effective_scale > 1.005;
+    if !backend::host_running()
+        || backend::active_host_fps() != Some(target_fps)
+        || backend::active_host_panel_scale() != target_panel
+    {
         match backend::start_host_with_overrides(settings, override_fps, override_scale) {
             Ok(()) => model.running = true,
             Err(e) => {
@@ -347,10 +356,20 @@ fn ensure_host_for_program(settings: &Settings, model: &mut Model, program: Opti
     }
 }
 
+/// Clears `model.pending` once it reaches `Progress::Done` so a quick game exit or Steam stop
+/// within `ANSWER_TIME` cannot resurrect the completed request back into "Starting...".
+fn clear_finished_pending(model: &mut Model, now: Instant) {
+    if model.pending.as_ref().is_some_and(|p| p.progress(model, now) == crate::pending::Progress::Done) {
+        model.pending = None;
+    }
+}
+
 /// Restores global `settings.fps` and `settings.game_scale` after a game with per-game overrides ends.
 fn restore_global_host_overrides(settings: &Settings, model: &mut Model, restore: backend::RestoreOverride) {
     model.game_launch_override = None;
-    if restore.restore_fps && backend::host_running() && backend::active_host_fps() != Some(settings.fps) {
+    let needs_restart = (restore.restore_fps && backend::active_host_fps() != Some(settings.fps))
+        || (restore.restore_game_scale && backend::active_host_panel_scale() != (settings.game_scale > 1.005));
+    if needs_restart && backend::host_running() {
         match backend::start_host(settings) {
             Ok(()) => model.running = true,
             Err(e) => model.message = Some(e),
@@ -405,3 +424,7 @@ pub fn headless() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/run.rs"]
+mod tests;

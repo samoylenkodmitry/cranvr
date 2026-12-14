@@ -61,6 +61,7 @@ fn config(port: u16) -> Config {
         microphone: None,
         tcp_media: false,
         codec: cranvr_common::codec::StreamCodec::Hevc,
+        game_scale: 1.0,
         wishes: HostWishes {
             eye_width: 2064,
             eye_width_unfoveated: 0,
@@ -2060,22 +2061,27 @@ fn auto_codec_uses_eac_only_when_usb3_stream_is_foveated() {
     use cranvr_common::{codec::StreamCodec, foveation::FoveationLevel};
     use cranvr_proto::eac::MIN_USB3_KBPS;
     let mut usb3_caps = caps("Quest");
+    usb3_caps.eye_size = [1680, 1760];
     usb3_caps.codecs = vec![Codec::Eac, Codec::Hevc];
     usb3_caps.cable = true;
     usb3_caps.foveation = true;
     usb3_caps.link_kbps = Some(MIN_USB3_KBPS);
     let cases = [
-        (StreamCodec::Auto, FoveationLevel::High, Codec::Eac),
-        (StreamCodec::Auto, FoveationLevel::Off, Codec::Hevc),
-        (StreamCodec::Eac, FoveationLevel::Off, Codec::Eac),
+        (StreamCodec::Auto, FoveationLevel::High, 1.0, Codec::Eac, (1680, 1760)),
+        (StreamCodec::Auto, FoveationLevel::Medium, 1.0, Codec::Hevc, (1680, 1760)),
+        (StreamCodec::Auto, FoveationLevel::High, 1.25, Codec::Hevc, (2064, 2162)),
+        (StreamCodec::Auto, FoveationLevel::Medium, 1.25, Codec::Hevc, (2064, 2162)),
+        (StreamCodec::Auto, FoveationLevel::Off, 1.0, Codec::Hevc, (1680, 1760)),
+        (StreamCodec::Eac, FoveationLevel::Off, 1.0, Codec::Eac, (1680, 1760)),
     ];
-    for (codec, level, expected) in cases {
+    for (codec, level, game_scale, expected, expected_eye) in cases {
         let port = free_port();
         let wishes = crate::wishes(&crate::options_for(120.0, level, 0));
-        let (_headset, mut events) = start(Config { codec, wishes, ..config(port) }).unwrap();
+        let (_headset, mut events) = start(Config { codec, game_scale, wishes, ..config(port) }).unwrap();
         let client = ClientLink::connect(([127, 0, 0, 1], port).into(), &usb3_caps, &identity(), None, Duration::from_secs(10)).unwrap();
         let Event::Connected { stream, .. } = wait_for(&mut *events, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
-        assert_eq!(stream.codec, expected, "{codec:?} with foveation {level:?}");
+        assert_eq!(stream.codec, expected, "{codec:?} with foveation {level:?} at scale {game_scale}");
+        assert_eq!((stream.eye_width, stream.eye_height), expected_eye, "{codec:?} with foveation {level:?} at scale {game_scale}");
         client.duplex.close();
     }
 }

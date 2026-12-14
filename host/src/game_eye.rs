@@ -7,6 +7,7 @@
 //! headset with another eye changes the size at its link. A game that runs then keeps the size of
 //! its start, and the host tells the app so.
 
+use crate::runtime_link;
 use cranvr_proto::{
     message::{negotiate, ClientCaps, HostWishes, Views},
     wire::{Codec, Fov, Pose},
@@ -40,18 +41,43 @@ pub fn quest_3_caps() -> ClientCaps {
 }
 
 /// The eye that a game renders for a stream's eye: the game render size's share of it, as the
-/// runtime takes it (even, and within its limits).
+/// runtime takes it (even, aspect-preserving, and within its limits).
 pub fn scaled(eye: [u32; 2], game_scale: f32) -> (u32, u32) {
-    let scale = |v: u32| (v as f32 * game_scale).round() as u32;
-    crate::runtime_link::view_size((scale(eye[0]), scale(eye[1])))
+    let raw_w = f64::from(eye[0]) * f64::from(game_scale);
+    let raw_h = f64::from(eye[1]) * f64::from(game_scale);
+    let fit = (f64::from(runtime_link::MAX_VIEW.0) / raw_w.max(1.0))
+        .min(f64::from(runtime_link::MAX_VIEW.1) / raw_h.max(1.0))
+        .min(1.0);
+    runtime_link::view_size(((raw_w * fit).round() as u32, (raw_h * fit).round() as u32))
+}
+
+/// Raises the wished foveated stream width when `game_scale` exceeds `1.0` (for example `1.25` for
+/// Quest 3's 2064-wide panel) so both the encoded stream and the headset swapchain carry the
+/// higher resolution without exceeding `MAX_VIEW`.
+pub fn stream_wishes_for_scale(wishes: &HostWishes, caps: &ClientCaps, game_scale: f32) -> HostWishes {
+    let mut out = wishes.clone();
+    if out.eye_width == 0 && out.foveation.is_some() && caps.foveation && game_scale > 1.005 {
+        out.eye_width = scaled(caps.eye_size, game_scale).0;
+    }
+    out
+}
+
+/// The eye that a game renders for a negotiated stream. A foveated stream whose eye was already
+/// raised for `game_scale > 1.0` renders at `1.0` of that raised eye instead of scaling twice.
+pub fn for_stream(eye: [u32; 2], foveated: bool, eye_width_given: bool, game_scale: f32) -> (u32, u32) {
+    let factor = if foveated && !eye_width_given && game_scale > 1.005 { 1.0 } else { game_scale };
+    scaled(eye, factor)
 }
 
 /// The eye and the refresh rate for a game that starts before any headset links: those of the
 /// stream that a Quest 3 would get from `wishes`, at the game render size. `None` when a Quest 3
 /// would get no stream, such as from a host that encodes no codec of the Quest's.
 pub fn before_link(wishes: &HostWishes, game_scale: f32) -> Option<((u32, u32), u32)> {
-    let stream = negotiate(wishes, &quest_3_caps()).ok()?;
-    Some((scaled(stream.eye_size, game_scale), stream.refresh_hz.round() as u32))
+    let caps = quest_3_caps();
+    let adjusted = stream_wishes_for_scale(wishes, &caps, game_scale);
+    let stream = negotiate(&adjusted, &caps).ok()?;
+    let eye = for_stream(stream.eye_size, stream.foveation.is_some(), wishes.eye_width != 0, game_scale);
+    Some((eye, stream.refresh_hz.round() as u32))
 }
 
 /// The words for a game that keeps the eye of its start while a new link gives another one.
@@ -82,6 +108,7 @@ mod tests {
             (FoveationLevel::Off, 72.0, 0.5, (864, 904)),
             (FoveationLevel::Low, 120.0, 1.0, (1680, 1760)),
             (FoveationLevel::Medium, 120.0, 0.7, (1176, 1232)),
+            (FoveationLevel::Medium, 120.0, 1.25, (2064, 2162)),
             (FoveationLevel::High, 120.0, 0.3, (504, 528)),
         ];
         for (level, fps, scale, eye) in cases {

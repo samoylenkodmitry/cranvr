@@ -137,6 +137,9 @@ pub struct Applied {
     pub changed: bool,
     /// True when fps, codec or foveation changed (always requires a host restart).
     pub core_changed: bool,
+    /// True when crossing the `100%` / `125%` panel-resolution boundary (requires a host restart
+    /// to renegotiate stream eye size).
+    pub stream_eye_changed: bool,
     /// True when HEVC-only settings (bitrate or 10-bit) changed.
     pub hevc_changed: bool,
     pub game_scale_changed: bool,
@@ -145,7 +148,7 @@ pub struct Applied {
 impl Applied {
     /// Whether the running host must restart to apply this change.
     pub fn needs_restart(self, eac_active: bool) -> bool {
-        self.core_changed || (!eac_active && self.hevc_changed)
+        self.core_changed || self.stream_eye_changed || (!eac_active && self.hevc_changed)
     }
 }
 
@@ -169,6 +172,7 @@ impl RecommendedSettings {
         let core_changed = settings.fps != self.fps
             || settings.stream_codec != self.stream_codec
             || settings.foveation_level != self.foveation_level;
+        let stream_eye_changed = (settings.game_scale > 1.005) != (self.game_scale > 1.005);
         let hevc_changed = settings.mbps != self.mbps || settings.ten_bit != self.ten_bit;
         let game_scale_changed = (settings.game_scale - self.game_scale).abs() >= 0.01;
         settings.fps = self.fps;
@@ -178,7 +182,7 @@ impl RecommendedSettings {
         settings.ten_bit = self.ten_bit;
         settings.game_scale = self.game_scale;
         settings.game_msaa_limit = self.game_msaa_limit;
-        Applied { changed: true, core_changed, hevc_changed, game_scale_changed }
+        Applied { changed: true, core_changed, stream_eye_changed, hevc_changed, game_scale_changed }
     }
 }
 
@@ -411,10 +415,14 @@ fn format_summary(settings: &RecommendedSettings, eac_active: bool) -> String {
     } else {
         "2x MSAA"
     };
+    let scale_label = if settings.game_scale > 1.005 {
+        format!("{:.0}% panel", settings.game_scale * 100.0)
+    } else {
+        format!("{:.0}% size", settings.game_scale * 100.0)
+    };
     format!(
-        "{} Hz · {codec_desc} · {fov_label} · {:.0}% size · {msaa}",
+        "{} Hz · {codec_desc} · {fov_label} · {scale_label} · {msaa}",
         settings.fps,
-        settings.game_scale * 100.0
     )
 }
 
@@ -423,20 +431,19 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
     let eac_high = find_profile(report, "eac_high");
     let hevc_high_8 = find_profile(report, "hevc_high_8");
     let hevc_high_10 = find_profile(report, "hevc_high_10");
+    let hevc_medium_10 = find_profile(report, "hevc_medium_10");
+    let hevc_panel_medium_10 = find_profile(report, "hevc_panel_medium_10");
     let hevc_off_8 = find_profile(report, "hevc_off_8");
     let hevc_off_10 = find_profile(report, "hevc_off_10");
 
     let concurrent = link.concurrent_fps();
-    let foveation_level = if link.connected && !link.supports_foveation {
-        FoveationLevel::Off
-    } else {
-        FoveationLevel::High
-    };
+    let supports_foveation = !link.connected || link.supports_foveation;
+    let reaction_foveation = if supports_foveation { FoveationLevel::High } else { FoveationLevel::Off };
 
     let usb3_eac = link.is_usb3_eac();
     let rates = candidate_rates(link);
 
-    let (hevc_8, hevc_10) = if foveation_level == FoveationLevel::Off {
+    let (hevc_8, hevc_10) = if reaction_foveation == FoveationLevel::Off {
         (hevc_off_8, hevc_off_10)
     } else {
         (hevc_high_8, hevc_high_10)
@@ -447,7 +454,7 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
         hevc_8.or(eac_high)
     };
 
-    // Extra reaction: fastest sustainable refresh rate with lowest latency.
+    // Extra reaction: fastest sustainable refresh rate with lowest latency (Direct GPU EAC on USB 3).
     let reaction_fps = rates
         .iter()
         .copied()
@@ -470,29 +477,29 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
         concurrent,
     );
     let reaction_scale = match tier {
-        MacTier::Fast => 0.85,
-        MacTier::Mid => 0.7,
+        MacTier::Fast => 1.0,
+        MacTier::Mid => 0.85,
         MacTier::Entry => {
             if hevc_8.is_some_and(|p| p.max_fps + concurrent >= 135.0) {
-                0.6
+                0.7
             } else {
-                0.5
+                0.6
             }
         }
     };
     let reaction_settings = RecommendedSettings {
         fps: reaction_fps,
         stream_codec: reaction_codec,
-        foveation_level,
+        foveation_level: reaction_foveation,
         mbps: choose_mbps(link, false),
         ten_bit: reaction_ten_bit,
         game_scale: reaction_scale,
         game_msaa_limit: 2,
     };
 
-    // Extra clarity: native 100% render size with full-center High foveation and clean 10-bit / EAC detail.
-    // On fast Macs keep full refresh rate unless Wi-Fi is congested; on slower Macs step down one rate
-    // so GPU headroom goes into sharper pixels instead of reprojection.
+    // Extra clarity: full physical panel resolution (125%, 2064x2162 on Quest 3) with wider Medium
+    // foveation and 10-bit HEVC when the Mac sustains it. On slower Macs step down refresh rate
+    // or fall back to 100% / 85% so GPU headroom goes into sharper pixels instead of reprojection.
     let step_down_rate = |from: u32| -> u32 {
         rates.iter().copied().find(|&hz| hz < from).unwrap_or(from)
     };
@@ -501,35 +508,56 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
         MacTier::Fast => step_down_rate(reaction_fps),
         MacTier::Mid | MacTier::Entry => step_down_rate(reaction_fps),
     };
-    let clarity_eac_fits = usb3_eac && eac_high.is_some_and(|p| sustains(p, clarity_fps, concurrent));
-    let clarity_codec = if usb3_eac && !clarity_eac_fits && hevc_8.is_some_and(|p| sustains(p, clarity_fps, concurrent)) {
+    let panel_probe = hevc_panel_medium_10.or(hevc_medium_10);
+    let clarity_panel_hevc = supports_foveation
+        && tier >= MacTier::Mid
+        && panel_probe.is_some_and(|p| sustains(p, clarity_fps, concurrent));
+    let clarity_frame_ms = 1000.0 / f64::from(clarity_fps);
+    let clarity_foveation = if clarity_panel_hevc {
+        FoveationLevel::Medium
+    } else {
+        reaction_foveation
+    };
+    let clarity_eac_fits = !clarity_panel_hevc
+        && usb3_eac
+        && eac_high.is_some_and(|p| sustains(p, clarity_fps, concurrent));
+    let clarity_codec = if clarity_panel_hevc
+        || (usb3_eac && !clarity_eac_fits && hevc_8.is_some_and(|p| sustains(p, clarity_fps, concurrent)))
+    {
         StreamCodec::Hevc
     } else {
         StreamCodec::Auto
     };
-    let clarity_frame_ms = 1000.0 / f64::from(clarity_fps);
-    let clarity_ten_bit = match (hevc_8, hevc_10) {
-        (Some(p8), Some(p10)) => {
-            sustains(p10, clarity_fps, concurrent)
-                && (p10.encode_ms <= p8.encode_ms + 1.5 || p10.encode_ms <= clarity_frame_ms * 0.55)
+    let clarity_ten_bit = if clarity_panel_hevc {
+        true
+    } else {
+        match (hevc_8, hevc_10) {
+            (Some(p8), Some(p10)) => {
+                sustains(p10, clarity_fps, concurrent)
+                    && (p10.encode_ms <= p8.encode_ms + 1.5 || p10.encode_ms <= clarity_frame_ms * 0.55)
+            }
+            (None, Some(p10)) => sustains(p10, clarity_fps, concurrent),
+            _ => false,
         }
-        (None, Some(p10)) => sustains(p10, clarity_fps, concurrent),
-        _ => false,
     };
-    let clarity_scale = match tier {
-        MacTier::Fast | MacTier::Mid => 1.0,
-        MacTier::Entry => {
-            if hevc_8.is_some_and(|p| p.max_fps + concurrent >= 135.0) {
-                0.85
-            } else {
-                0.7
+    let clarity_scale = if clarity_panel_hevc {
+        cranvr_common::game_sizes::MAX_GAME_SCALE
+    } else {
+        match tier {
+            MacTier::Fast | MacTier::Mid => 1.0,
+            MacTier::Entry => {
+                if hevc_8.is_some_and(|p| p.max_fps + concurrent >= 135.0) {
+                    0.85
+                } else {
+                    0.7
+                }
             }
         }
     };
     let clarity_settings = RecommendedSettings {
         fps: clarity_fps,
         stream_codec: clarity_codec,
-        foveation_level,
+        foveation_level: clarity_foveation,
         mbps: choose_mbps(link, true),
         ten_bit: clarity_ten_bit,
         game_scale: clarity_scale,

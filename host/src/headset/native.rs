@@ -98,6 +98,8 @@ pub struct Config {
     pub tcp_media: bool,
     /// User choice for eye-stream codec (`auto`, `hevc`, or `eac`).
     pub codec: StreamCodec,
+    /// Configured game render scale (`0.3..=1.25`); values above `1.0` raise foveated stream size.
+    pub game_scale: f32,
     pub wishes: HostWishes,
     /// Plan the frames of the host's own scene for the headset's display grid
     pub display_lock: bool,
@@ -580,7 +582,9 @@ fn parse_command(line: &str) -> Option<Command> {
         },
         "game_scale" => {
             let scale: f32 = words.next()?.parse().ok()?;
-            if scale.is_finite() && (0.3..=1.0).contains(&scale) {
+            if scale.is_finite()
+                && (cranvr_common::game_sizes::MIN_SHARE..=cranvr_common::game_sizes::MAX_GAME_SCALE).contains(&scale)
+            {
                 Command::GameScale(scale)
             } else {
                 return None;
@@ -763,6 +767,28 @@ fn ask_user(config: &Config, shared: &Arc<Shared>, mut pending: Pending, name: &
 /// How often a waiting approval looks for the user's answer and for the client's departure
 const APPROVAL_POLL: Duration = Duration::from_millis(100);
 
+/// Maximum raw EAC-NV12 byte rate (bytes/s) that stays within Quest 3's USB 3 NCM link budget.
+/// Fits `1600x736` (`883 KB`) at 120 Hz (`106 MB/s`) and switches wider foveation or panel-size
+/// 120 Hz streams to HEVC automatically instead of saturating USB 3.
+const MAX_AUTO_EAC_RAW_BYTES_PER_SEC: f64 = 115_000_000.0;
+
+fn eac_fits_auto_budget(wishes: &HostWishes, caps: &cranvr_proto::message::ClientCaps) -> bool {
+    let mut probe = wishes.clone();
+    probe.codecs = vec![Codec::Eac];
+    let Ok(stream) = negotiate(&probe, caps) else {
+        return false;
+    };
+    let Some(fov) = stream.foveation else {
+        return false;
+    };
+    let foveation = cranvr_common::foveation::Foveation::new(stream.eye_size, &fov.into());
+    let stereo_w = foveation.optimized[0] * 2;
+    let height = foveation.optimized[1];
+    let raw_bytes = cranvr_proto::eac::y_byte_len(stereo_w, height)
+        + cranvr_proto::eac::uv_byte_len(stereo_w, height);
+    (raw_bytes as f64) * f64::from(stream.refresh_hz) <= MAX_AUTO_EAC_RAW_BYTES_PER_SEC
+}
+
 /// Negotiates a stream with a client that may connect, sends the welcome and starts the session.
 fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: &str) {
     let _starting = shared.starting.lock().unwrap();
@@ -772,7 +798,7 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
         pending.reject(RejectReason::Busy);
         return;
     }
-    let mut wishes = config.wishes.clone();
+    let mut wishes = crate::game_eye::stream_wishes_for_scale(&config.wishes, &pending.caps, config.game_scale);
     let allow_eac = match config.codec {
         StreamCodec::Hevc => false,
         StreamCodec::Auto => {
@@ -780,6 +806,7 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
                 && pending.caps.link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS)
                 && wishes.foveation.is_some()
                 && pending.caps.foveation
+                && eac_fits_auto_budget(&wishes, &pending.caps)
         }
         StreamCodec::Eac => pending.caps.cable,
     };

@@ -65,6 +65,13 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_scale", "85"));
     assert!(!out.restart && (settings.game_scale - 0.85).abs() < 1e-6);
     assert_eq!(out.effects, vec![Effect::TellGameScale(settings.game_scale), Effect::SyncGameSizes]);
+    // Crossing into 125% panel resolution restarts the host to renegotiate stream eye size
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_scale", "125"));
+    assert!(out.changed && out.restart && (settings.game_scale - 1.25).abs() < 1e-6);
+    assert_eq!(out.effects, vec![Effect::SyncGameSizes]);
+    let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("game_scale", "85"));
+    assert!(out.changed && out.restart && (settings.game_scale - 0.85).abs() < 1e-6);
+    assert_eq!(out.effects, vec![Effect::SyncGameSizes]);
     let out = apply(&mut settings, &model_with(games.to_vec()), &Request::set("auto_game_scale", "off"));
     assert_eq!((out.changed, out.restart, settings.auto_game_scale), (true, true, false));
     // The anti-aliasing limit counts at a game's start, so the stream goes on
@@ -180,8 +187,10 @@ fn per_game_render_size_shows_learned_badge_allows_reset_and_locks_manual_choice
     assert_eq!(out.effects, vec![Effect::SyncGameSizes]);
     assert!(!settings.launch.contains_key(&program));
 
-    // Rejects unsupported scale values
-    assert!(apply(&mut settings, &model, &Request::set("game.render_scale", "125").of(program)).refused.is_some());
+    // Accepts 125% panel scale and rejects unsupported scale values
+    let out = apply(&mut settings, &model, &Request::set("game.render_scale", "125").of(program.clone()));
+    assert!(out.changed && !out.restart && settings.launch[&program].render_scale == Some(125));
+    assert!(apply(&mut settings, &model, &Request::set("game.render_scale", "150").of(program)).refused.is_some());
 }
 
 #[test]

@@ -1037,14 +1037,15 @@ impl Hub {
         };
         let mut views = sent.views;
         let level = SuperResolutionLevel::from_u8(self.super_resolution.load(Ordering::Relaxed));
-        if direct && self.layer_settings.load(Ordering::Relaxed) {
+        let layer_settings = self.layer_settings.load(Ordering::Relaxed);
+        if direct && layer_settings {
             views.left.super_resolution = None;
             views.right.super_resolution = None;
             views.sharpening = compositor_sharpening(level);
         } else {
             let packed = self.native_eye.load(Ordering::Relaxed);
             let native_eye = (packed != 0).then_some([(packed >> 32) as u32, packed as u32]);
-            apply_super_resolution(&mut views, native_eye, level);
+            apply_super_resolution(&mut views, native_eye, level, layer_settings);
         }
         // A phone's scene shows the newest frame, so it has no target. The connection reports the
         // phone's timing when the frame arrives (see `connection.rs`).
@@ -1746,11 +1747,13 @@ pub fn compositor_sharpening(level: SuperResolutionLevel) -> Sharpening {
     }
 }
 
-/// Applies the live on-headset SGSR super-resolution setting to both eyes of a streamed frame.
-/// Targets at least the headset's recommended eye resolution when known so lower-resolution
-/// streams upscale directly into the native OpenXR swapchain in one GPU pass.
-pub fn apply_super_resolution(views: &mut StreamedViews, native_eye: Option<[u32; 2]>, level: SuperResolutionLevel) {
-    views.sharpening = Sharpening::None;
+/// Applies the live on-headset sharpening and super-resolution setting to a streamed frame.
+/// When the OpenXR runtime supports `XR_FB_composition_layer_settings`, requests hardware
+/// post-warp compositor sharpening (`Normal` / `Quality`) so lens distortion does not soften
+/// foveated or EAC streams. Runs the GLES SGSR pass whenever upscaling is needed, when hardware
+/// layer sharpening is unavailable, or at `High` as mild clamped pre-warp contrast restoration.
+pub fn apply_super_resolution(views: &mut StreamedViews, native_eye: Option<[u32; 2]>, level: SuperResolutionLevel, layer_settings: bool) {
+    views.sharpening = if layer_settings { compositor_sharpening(level) } else { Sharpening::None };
     let Some(sharpness) = level.sharpness() else {
         views.left.super_resolution = None;
         views.right.super_resolution = None;
@@ -1762,9 +1765,17 @@ pub fn apply_super_resolution(views: &mut StreamedViews, native_eye: Option<[u32
             Some([nw, nh]) if nw > 0 && nh > 0 => (nw.max(base.0), nh.max(base.1)),
             _ => base,
         };
-        if output_size.0 > 0 && output_size.1 > 0 {
-            view.super_resolution = Some(SuperResolution::new(output_size).with_sharpness(sharpness));
-        }
+        let upscaling = output_size.0 > base.0 || output_size.1 > base.1;
+        let gles_sharpness = if !layer_settings || upscaling {
+            Some(sharpness)
+        } else if level == SuperResolutionLevel::High {
+            Some(0.65)
+        } else {
+            None
+        };
+        view.super_resolution = gles_sharpness
+            .filter(|_| output_size.0 > 0 && output_size.1 > 0)
+            .map(|s| SuperResolution::new(output_size).with_sharpness(s));
     }
 }
 
@@ -1932,14 +1943,28 @@ mod tests {
         let layout = StreamLayout::new([1344, 1408], None);
         let mut views = streamed_views_for_slices(&poses(), &fov(), &layout, 2);
 
-        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Medium);
+        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Medium, false);
+        assert_eq!(views.sharpening, Sharpening::None);
         assert_eq!(views.left.super_resolution, Some(SuperResolution::new((2064, 2208)).with_sharpness(0.75)));
         assert_eq!(views.right.super_resolution, Some(SuperResolution::new((2064, 2208)).with_sharpness(0.75)));
 
-        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::High);
+        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::High, true);
+        assert_eq!(views.sharpening, Sharpening::Quality);
         assert_eq!(views.left.super_resolution, Some(SuperResolution::new((2064, 2208)).with_sharpness(1.0)));
 
-        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Off);
+        // At 1:1 native or panel resolution with layer_settings, Low and Medium rely on hardware
+        // post-warp sharpening without extra GLES taps; High combines mild pre-warp and Quality.
+        let panel_layout = StreamLayout::new([2064, 2162], Some(cranvr_common::foveation::FoveationConfig::default().into()));
+        let mut panel_views = streamed_views_for_slices(&poses(), &fov(), &panel_layout, 2);
+        apply_super_resolution(&mut panel_views, Some([1680, 1760]), SuperResolutionLevel::Medium, true);
+        assert_eq!(panel_views.sharpening, Sharpening::Quality);
+        assert!(panel_views.left.super_resolution.is_none());
+        apply_super_resolution(&mut panel_views, Some([1680, 1760]), SuperResolutionLevel::High, true);
+        assert_eq!(panel_views.sharpening, Sharpening::Quality);
+        assert_eq!(panel_views.left.super_resolution, Some(SuperResolution::new((2064, 2162)).with_sharpness(0.65)));
+
+        apply_super_resolution(&mut views, Some([2064, 2208]), SuperResolutionLevel::Off, true);
+        assert_eq!(views.sharpening, Sharpening::None);
         assert!(views.left.super_resolution.is_none());
         assert!(views.right.super_resolution.is_none());
     }

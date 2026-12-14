@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, OnceLock,
     },
@@ -760,7 +760,7 @@ pub fn sync_manual_game_sizes_for(settings: &Settings, base_scale: f32) {
 }
 
 fn sync_manual_game_sizes_in(dir: &Path, settings: &Settings, base_scale: f32) {
-    let base = base_scale.clamp(game_sizes::MIN_SHARE, game_sizes::MAX_SHARE);
+    let base = base_scale.clamp(game_sizes::MIN_SHARE, game_sizes::MAX_GAME_SCALE);
     let pinned = settings.launch.iter().filter_map(|(program, opts)| {
         opts.render_scale.map(|pct| {
             let share = (f32::from(pct) / 100.0 / base).clamp(game_sizes::MIN_SHARE, game_sizes::MAX_SHARE);
@@ -957,6 +957,8 @@ enum HostLine {
     Log(String),
     Exited,
     Message(String),
+    /// A background game launch was cancelled before spawning the game
+    PlayCancelled(String),
     /// A recording saved this file
     Saved(PathBuf),
 }
@@ -964,6 +966,11 @@ enum HostLine {
 /// Shows a message in the window, from any thread.
 pub fn notify(text: String) {
     channel().0.send(HostLine::Message(text)).ok();
+}
+
+/// Clears a pending Play request for `program` when its background launch was cancelled.
+pub fn clear_pending_play(program: String) {
+    channel().0.send(HostLine::PlayCancelled(program)).ok();
 }
 
 fn channel() -> &'static (Sender<HostLine>, Mutex<Receiver<HostLine>>) {
@@ -998,6 +1005,8 @@ pub fn take_chosen() -> Vec<Chosen> {
 static HOST: Mutex<Option<Child>> = Mutex::new(None);
 /// Refresh rate passed to the running host process (`0` when stopped).
 static ACTIVE_HOST_FPS: AtomicU32 = AtomicU32::new(0);
+/// Whether the running host was started at panel scale (`> 1.0`) so foveated streams negotiate higher eye size.
+static ACTIVE_HOST_PANEL_SCALE: AtomicBool = AtomicBool::new(false);
 /// Per-game refresh-rate override to preserve across crash recovery (`0` when following `settings.fps`).
 static HOST_FPS_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 /// The process ID of the last host whose output ended: all its lines are in the channel then
@@ -1291,15 +1300,20 @@ pub fn open_headset_menu() {
     }
 }
 
-/// Tells the running host the active game render scale (`0.3..=1.0`) so `runtime-control.txt`
+/// Tells the running host the active game render scale (`0.3..=1.25`) so `runtime-control.txt`
 /// updates live without restarting the host or interrupting VR.
 pub fn tell_host_game_scale(scale: f32) {
-    let clamped = scale.clamp(game_sizes::MIN_SHARE, game_sizes::MAX_SHARE);
+    let clamped = scale.clamp(game_sizes::MIN_SHARE, game_sizes::MAX_GAME_SCALE);
     let line = format!("game_scale {clamped:.3}\n");
     let mut input = HOST_INPUT.lock().unwrap();
     if let Some(input) = input.as_mut() {
         let _ = input.write_all(line.as_bytes()).and_then(|()| input.flush());
     }
+}
+
+/// Returns true when the currently running host was started at panel scale (`> 1.0`).
+pub fn active_host_panel_scale() -> bool {
+    host_running() && ACTIVE_HOST_PANEL_SCALE.load(Ordering::Acquire)
 }
 
 /// Returns the refresh rate passed to the currently running host, or `None` when stopped.
@@ -1352,7 +1366,7 @@ pub fn advance_game_launch_override(model: &mut Model, settings: &Settings, now:
 fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: Option<u32>, game_scale_override: Option<f32>) -> Vec<OsString> {
     let fps = fps_override.filter(|hz| crate::launch::REFRESH_RATES.contains(hz)).unwrap_or(settings.fps);
     let game_scale = game_scale_override
-        .filter(|s| s.is_finite() && (game_sizes::MIN_SHARE..=game_sizes::MAX_SHARE).contains(s))
+        .filter(|s| s.is_finite() && (game_sizes::MIN_SHARE..=game_sizes::MAX_GAME_SCALE).contains(s))
         .unwrap_or(settings.game_scale);
     let mut args: Vec<OsString> = vec![];
     args.extend(["--status", "--fps", &fps.to_string(), "--mbps", &settings.mbps.to_string()].map(OsString::from));
@@ -1414,8 +1428,9 @@ pub fn start_host(settings: &Settings) -> Result<(), String> {
 pub fn start_host_with_overrides(settings: &Settings, fps_override: Option<u32>, game_scale_override: Option<f32>) -> Result<(), String> {
     stop_host();
     let validated_scale = game_scale_override
-        .filter(|s| s.is_finite() && (game_sizes::MIN_SHARE..=game_sizes::MAX_SHARE).contains(s));
-    sync_manual_game_sizes_for(settings, validated_scale.unwrap_or(settings.game_scale));
+        .filter(|s| s.is_finite() && (game_sizes::MIN_SHARE..=game_sizes::MAX_GAME_SCALE).contains(s));
+    let effective_scale = validated_scale.unwrap_or(settings.game_scale);
+    sync_manual_game_sizes_for(settings, effective_scale);
     let validated = fps_override.filter(|hz| crate::launch::REFRESH_RATES.contains(hz));
     let effective_fps = validated.unwrap_or(settings.fps);
     let mut command = Command::new(host_binary()?);
@@ -1423,6 +1438,7 @@ pub fn start_host_with_overrides(settings: &Settings, fps_override: Option<u32>,
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     HOST_FPS_OVERRIDE.store(validated.unwrap_or(0), Ordering::Release);
     ACTIVE_HOST_FPS.store(effective_fps, Ordering::Release);
+    ACTIVE_HOST_PANEL_SCALE.store(effective_scale > 1.005, Ordering::Release);
     let pid = child.id();
     {
         let mut watch = WATCH.lock().unwrap();
@@ -1549,6 +1565,7 @@ pub fn stop_host() {
     HOST_INPUT.lock().unwrap().take();
     clear_last_capture_lines();
     ACTIVE_HOST_FPS.store(0, Ordering::Release);
+    ACTIVE_HOST_PANEL_SCALE.store(false, Ordering::Release);
     HOST_FPS_OVERRIDE.store(0, Ordering::Release);
     if let Some(mut child) = HOST.lock().unwrap().take() {
         // A host that ended by itself needs no signal
@@ -1602,6 +1619,13 @@ pub fn pump(model: &mut Model) {
                 }
             }
             HostLine::Message(text) => model.note_message(text),
+            HostLine::PlayCancelled(program) => {
+                if model.pending.as_ref().is_some_and(|p| {
+                    matches!(&p.request, crate::pending::Request::Play(active) if crate::pending::same_program(active, &program))
+                }) {
+                    model.pending = None;
+                }
+            }
             HostLine::Saved(path) => {
                 // The console in VR says it for a few seconds too
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();

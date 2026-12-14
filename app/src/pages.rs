@@ -116,10 +116,10 @@ fn numbers<T: ToString>(values: &[T], unit: &str) -> Vec<Opt> {
 }
 
 const MBPS_CHOICES: [u32; 6] = [50, 100, 150, 200, 250, 300];
-const GAME_SCALE_CHOICES: [f32; 5] = [0.5, 0.6, 0.7, 0.85, 1.0];
-const GAME_RENDER_SCALE_CHOICES: [u8; 6] = [40, 50, 60, 70, 85, 100];
+const GAME_SCALE_CHOICES: [f32; 6] = [0.5, 0.6, 0.7, 0.85, 1.0, 1.25];
+const GAME_RENDER_SCALE_CHOICES: [u8; 7] = [40, 50, 60, 70, 85, 100, 125];
 const AUTO_SCALE: &str = "auto";
-const RENDER_SCALE_HINT: &str = "Render size for this game as a percent of the headset eye size (100% is full headset resolution). Applies when the game starts. As in Stream follows Default render size and Auto-scale slow games. Picking a percentage locks this game to that exact size.";
+const RENDER_SCALE_HINT: &str = "Render size for this game as a percent of the headset recommended eye (100% is 1680x1760 on Quest 3; 125% matches the 2064x2162 panel with foveated HEVC). Applies when the game starts. As in Stream follows Default render size and Auto-scale slow games. Picking a percentage locks this game to that exact size.";
 const REFRESH_RATE_HINT: &str = "Stream refresh rate for this game. Applies when the game starts from Play. As in Stream follows Refresh rate in Stream settings. A lower rate gives the Mac more time for each frame on a heavy game. The host restarts briefly when the rate differs from the active stream and restores Stream settings after exit.";
 
 /// A render size as a request names it: its percent, such as "85"
@@ -186,7 +186,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "stream_codec",
         label: "Codec",
         restarts: true,
-        hint: |_| "Auto picks 11-bit direct GPU EAC textures on foveated USB 3 links of 2 Gbps or faster. Auto picks HEVC on other links and when foveation is off. Direct GPU skips video encoding and decoding to reduce latency.",
+        hint: |_| "Auto picks 11-bit direct GPU EAC textures on foveated USB 3 links of 2 Gbps or faster when the frame fits the USB 3 rate budget. Auto picks HEVC at 125% panel resolution or when the frame exceeds that budget. Direct GPU skips video encoding and decoding to reduce latency.",
         kind: Kind::Choice {
             options: |_, _| {
                 StreamCodec::ALL
@@ -238,7 +238,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "game_scale",
         label: "Default render size",
         restarts: false,
-        hint: |_| "Default percent of the headset eye size for every game (100% is full 1680x1760 on Quest 3). Applies at each game start without restarting the stream. A game that drops below the refresh rate adds 10 to 18 ms of latency.",
+        hint: |_| "Default percent of the headset recommended eye for every game (100% is 1680x1760 on Quest 3; 125% matches the 2064x2162 panel with foveated HEVC). Changes between 50% and 100% apply at each game start. Switching to or from 125% restarts the stream.",
         kind: Kind::Choice {
             options: |_, _| GAME_SCALE_CHOICES.iter().map(|scale| Opt::new(scale_value(*scale), format!("{}%", scale_value(*scale)))).collect(),
             get: |s| GAME_SCALE_CHOICES.iter().find(|scale| (s.game_scale - **scale).abs() < 0.01).map_or_else(|| scale_value(s.game_scale), |scale| scale_value(*scale)),
@@ -1760,11 +1760,15 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 return Outcome::refused(format!("{} has no choice {value}", setting.label));
             }
             let changed = *settings != before;
-            // The host keeps running: Connection, Recording and Default render size apply live.
+            let crosses_panel = setting.id == "game_scale" && (before.game_scale > 1.005) != (settings.game_scale > 1.005);
+            // Connection, Recording and Default render size (up to 100%) apply live.
+            // Crossing the 100% / 125% panel boundary restarts the host to renegotiate stream eye size.
             let effects = if changed && setting.id == "connection" {
                 vec![Effect::TellConnection(settings.connection)]
             } else if changed && matches!(setting.id, "capture_source" | "sync_headset_captures") {
                 vec![Effect::SetCaptureConfig(settings.capture_source, settings.sync_headset_captures)]
+            } else if changed && setting.id == "game_scale" && crosses_panel {
+                vec![Effect::SyncGameSizes]
             } else if changed && setting.id == "game_scale" {
                 vec![Effect::TellGameScale(settings.game_scale), Effect::SyncGameSizes]
             } else {
@@ -1775,7 +1779,7 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 "desktop_fps" => settings.desktop,
                 _ => true,
             };
-            Outcome { changed, restart: changed && setting.restarts && live_setting, effects, ..Default::default() }
+            Outcome { changed, restart: changed && ((setting.restarts && live_setting) || crosses_panel), effects, ..Default::default() }
         }
         Request::Set { id, subject: Some(program), value } => {
             let Some(setting) = GAME_SETTINGS.iter().find(|setting| setting.id == id) else {

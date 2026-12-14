@@ -16,6 +16,7 @@ fn benchmark_measures_all_candidate_profiles_and_roundtrips_json() {
             "hevc_low_8",
             "hevc_off_8",
             "hevc_off_10",
+            "hevc_panel_medium_10",
         ]
     );
     for profile in &report.profiles {

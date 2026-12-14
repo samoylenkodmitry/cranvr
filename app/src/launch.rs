@@ -66,7 +66,7 @@ pub struct GameOptions {
     pub direct3d_args: String,
     /// The game's own window on the Mac: None follows [`WineOptions::mac_window`] (see [`window`])
     pub window: Option<Window>,
-    /// Fixed per-game render size as an absolute percent (`40..=100`) of the headset eye size.
+    /// Fixed per-game render size as an absolute percent (`40..=125`) of the headset recommended eye.
     /// `None` follows Stream's Default render size and `auto_game_scale`.
     pub render_scale: Option<u8>,
     /// Fixed per-game stream refresh rate in Hz (`72`, `80`, `90`, or `120`). `None` (`Auto`)
@@ -343,13 +343,13 @@ pub fn program_refresh_rate(launch: &BTreeMap<String, GameOptions>, program: &st
     refresh_rate_override(options)
 }
 
-/// Returns the fixed per-game render-size percentage (`40..=100` of headset eye) stored for
+/// Returns the fixed per-game render-size percentage (`40..=125` of headset recommended eye) stored for
 /// `program`, matching Windows paths without case when no exact key matches.
 pub fn program_render_scale(launch: &BTreeMap<String, GameOptions>, program: &str) -> Option<u8> {
     let options = launch
         .get(program)
         .or_else(|| launch.iter().find(|(key, _)| key.eq_ignore_ascii_case(program)).map(|(_, options)| options))?;
-    options.render_scale.filter(|pct| (40..=100).contains(pct))
+    options.render_scale.filter(|pct| (40..=125).contains(pct))
 }
 
 /// The program's OpenVR runtime: its own choice, else the choice for every program.
