@@ -133,6 +133,7 @@ struct SessionState {
     latest_tracking: Mutex<Option<Tracking>>,
     force_idr: AtomicBool,
     focused: AtomicBool,
+    game_runs: AtomicBool,
     frame_index: AtomicU32,
     audio_sequence: AtomicU32,
     frames_sent: AtomicU64,
@@ -148,6 +149,16 @@ struct SessionState {
 const _: () = assert!(AUDIO_FRAMES_PER_DATAGRAM * AUDIO_BYTES_PER_FRAME <= MAX_AUDIO_BYTES);
 
 impl SessionState {
+    fn set_game_runs(&self, running: bool) -> Result<(), StreamError> {
+        if self.game_runs.load(Ordering::Acquire) != running {
+            self.link
+                .duplex
+                .send_control(&HostMsg::GameRuns(running))?;
+            self.game_runs.store(running, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn send_audio_pcm(&self, pcm: &[u8]) -> usize {
         if self.link.duplex.is_closed() || !self.focused.load(Ordering::Relaxed) {
             return 0;
@@ -306,6 +317,9 @@ pub fn run_session_loop<N: NvencSession>(
         eprintln!("NVENC slot sync failed: {err}");
         return SessionOutcome::SlotSyncFailed;
     }
+    if runtime.is_connected() {
+        let _ = server.set_game_runs(true);
+    }
     let session_start = Instant::now();
     let mut last_log = session_start;
     let outcome = loop {
@@ -395,6 +409,9 @@ pub fn run_session_loop<N: NvencSession>(
                     }
                 }
             }
+            GameEvent::Connected { .. } => {
+                let _ = server.set_game_runs(true);
+            }
             GameEvent::SwapchainDestroyed { .. } => {
                 slots.clear();
                 let _ = sync_slots(nvenc, &mut synced);
@@ -402,7 +419,10 @@ pub fn run_session_loop<N: NvencSession>(
             GameEvent::Haptic(haptic) => {
                 let _ = server.send_haptic(haptic);
             }
-            GameEvent::Disconnected => break SessionOutcome::Disconnected,
+            GameEvent::Disconnected => {
+                let _ = server.set_game_runs(false);
+                break SessionOutcome::Disconnected;
+            }
             _ => {}
         }
     };
@@ -502,6 +522,7 @@ impl StreamServer {
             latest_tracking: Mutex::new(None),
             force_idr: AtomicBool::new(true),
             focused: AtomicBool::new(true),
+            game_runs: AtomicBool::new(false),
             frame_index: AtomicU32::new(0),
             audio_sequence: AtomicU32::new(0),
             frames_sent: AtomicU64::new(0),
@@ -516,6 +537,9 @@ impl StreamServer {
 
         if let Some(rt) = &runtime {
             rt.send_view_config(initial_views.fov, initial_views.eye_pose);
+            if rt.is_connected() {
+                state.set_game_runs(true)?;
+            }
         }
         spawn_readers(Arc::clone(&state), runtime);
         self.params = ParameterSets::default();
@@ -613,6 +637,7 @@ impl StreamServer {
             })?;
             state.decoder_configs_sent.fetch_add(1, Ordering::Relaxed);
         }
+        state.set_game_runs(true)?;
 
         let [eye_w, eye_h] = state.link.stream.eye_size;
         let sent = now_ns();
@@ -695,6 +720,16 @@ impl StreamServer {
         self.session
             .as_ref()
             .is_none_or(|state| state.link.duplex.is_closed())
+    }
+
+    /// Notifies the connected headset whether a VR game is actively running so it switches out of
+    /// passthrough and composes the streamed eye scene (or returns to passthrough when stopped).
+    /// Duplicate calls with the current state are ignored.
+    pub fn set_game_runs(&self, running: bool) -> Result<(), StreamError> {
+        self.session
+            .as_ref()
+            .ok_or(StreamError::NoSession)?
+            .set_game_runs(running)
     }
 
     /// Requests an IDR keyframe on the next encoded frame.
