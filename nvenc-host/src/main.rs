@@ -18,6 +18,7 @@ enum NvencBackend {
 
 fn main() {
     let mut cfg = HostConfig::default();
+    let mut eye_height: Option<u32> = None;
     let mut nvenc_sock = PathBuf::from("/run/cranos-nvenc.sock");
     let mut cranos_nvenc_device: Option<PathBuf> = None;
     let mut drm_node = PathBuf::from("/dev/dri/renderD128");
@@ -67,6 +68,11 @@ fn main() {
                     cfg.eye_width = v;
                 }
             }
+            "--eye-height" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) {
+                    eye_height = Some(v);
+                }
+            }
             "--mbps" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<u64>().ok()) {
                     cfg.bitrate_bps = v.saturating_mul(1_000_000);
@@ -76,7 +82,7 @@ fn main() {
             "--tcp" => cfg.tcp_media = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--port N] [--fps N] [--eye-width N] [--mbps N] [--h264] [--tcp]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
                 );
                 return;
             }
@@ -97,9 +103,14 @@ fn main() {
     let addr = server.local_addr().expect("failed to read local address");
     eprintln!("cranvr-nvenc-host listening on {addr}");
 
+    // Match Quest 3's 1680x1760 eye aspect ratio before any headset connects so a runtime started
+    // early allocates stereo textures matching the negotiated NVENC dimensions.
+    let initial_eye_height = eye_height.unwrap_or_else(|| {
+        ((cfg.eye_width.saturating_mul(1760).saturating_add(840)) / 1680) & !1
+    }).max(2);
     let (runtime, rx) = RuntimeLink::start(
         &control_file,
-        (cfg.eye_width, cfg.eye_width),
+        (cfg.eye_width, initial_eye_height),
         cfg.fps.round() as u32,
     )
     .expect("failed to start BasaltVR runtime link");
@@ -109,6 +120,7 @@ fn main() {
     let slots = SlotReceiver::bind(&slot_sock).expect("failed to bind VRAM slot socket");
     eprintln!("VRAM slot socket: {}", slots.socket_path().display());
 
+    let mut active_eye_size = (cfg.eye_width, initial_eye_height);
     loop {
         let init = match server.accept_one(Some(Arc::clone(&runtime))) {
             Ok(init) => init,
@@ -117,6 +129,22 @@ fn main() {
                 continue;
             }
         };
+        let negotiated_eye = (init.width / 2, init.height);
+        if runtime.is_connected() && negotiated_eye != active_eye_size {
+            eprintln!(
+                "warning: connected runtime configured for {}x{} eye but headset negotiated {}x{}; restart runtime or pass --eye-height {}",
+                active_eye_size.0, active_eye_size.1, negotiated_eye.0, negotiated_eye.1, negotiated_eye.1
+            );
+        }
+        if let Err(err) = runtime.set_view_size(negotiated_eye, init.fps_num) {
+            eprintln!(
+                "failed to update runtime control file ({}): {err}",
+                runtime.control_file().display()
+            );
+            server.close_session();
+            continue;
+        }
+        active_eye_size = negotiated_eye;
         match &backend {
             NvencBackend::UnixSocket(sock_path) => {
                 let mut nvenc = match NvencClient::connect(sock_path, Duration::from_secs(5)) {

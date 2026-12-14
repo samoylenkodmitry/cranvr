@@ -159,6 +159,17 @@ impl RuntimeLink {
         &self.token
     }
 
+    /// Atomically updates the `BASALT_CONTROL` file with a newly negotiated eye size and refresh
+    /// rate while keeping the same loopback TCP port and session token.
+    pub fn set_view_size(&self, eye_size: (u32, u32), fps: u32) -> io::Result<()> {
+        let tmp = self.control_file.with_extension("tmp");
+        fs::write(
+            &tmp,
+            format!("{} {} {} {} {fps}\n", self.port, self.token, eye_size.0, eye_size.1),
+        )?;
+        fs::rename(&tmp, &self.control_file)
+    }
+
     /// Reports whether a runtime is currently connected.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)

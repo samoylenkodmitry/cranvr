@@ -1792,3 +1792,27 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
     drop(slots);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn runtime_link_set_view_size_atomically_updates_control_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "cranvr-viewsize-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let control = dir.join("control.txt");
+    let (runtime, _rx) = RuntimeLink::start(&control, (1024, 1072), 90).unwrap();
+    let initial = std::fs::read_to_string(&control).unwrap();
+    assert_eq!(initial, format!("{} {} 1024 1072 90\n", runtime.port(), runtime.token()));
+
+    runtime.set_view_size((1024, 1094), 72).unwrap();
+    let updated = std::fs::read_to_string(&control).unwrap();
+    assert_eq!(updated, format!("{} {} 1024 1094 72\n", runtime.port(), runtime.token()));
+    assert!(!control.with_extension("tmp").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
