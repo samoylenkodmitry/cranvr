@@ -18,15 +18,17 @@ use cranvr_nvenc_host::{
         send_slot_clear, send_slot_fd, send_slot_resource, send_slot_unregister, SlotReceiver,
         MAX_SLOTS,
     },
-    stream_server::{run_session_loop, HostConfig, SessionOutcome, StreamServer},
+    stream_server::{
+        accept_one_draining_runtime, run_session_loop, HostConfig, SessionOutcome, StreamServer,
+    },
 };
 use cranvr_proto::{
     identity::Identity,
     link::{ClientLink, Incoming},
     media::FrameReceiver,
     message::{
-        AudioFormat, ClientCaps, ClientDatagram, ClientMsg, Focus, HostDatagram, HostMsg, Tracking,
-        Views,
+        AudioFormat, ClientCaps, ClientDatagram, ClientMsg, Focus, FrameTiming, HandInput,
+        HostDatagram, HostMsg, Input, InputHold, Tracking, Views,
     },
     wire::{Codec, Fov, Motion, Pose},
 };
@@ -2290,5 +2292,339 @@ fn runtime_link_replays_initial_headset_view_config_to_late_connecting_runtime()
     let _ = close_tx.send(());
     client.join().unwrap();
     server.close_session();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nvenc_host_sends_zero_target_display_records_frame_timing_and_deduplicates_stop_haptics() {
+    let dir = std::env::temp_dir().join(format!(
+        "cranvr-timing-haptics-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl_path = dir.join("ctrl.txt");
+    let slot_sock = dir.join("slots.sock");
+
+    let host_id = Identity::generate().unwrap();
+    let host_pub = host_id.public_key();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        tcp_media: true,
+        ..HostConfig::default()
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    let (runtime, rx) = RuntimeLink::start(&ctrl_path, (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let mut rt_sock = connect_runtime_client(&runtime);
+    let slots = SlotReceiver::bind(&slot_sock).unwrap();
+
+    let (client_sock, worker_sock) = UnixStream::pair().unwrap();
+    let worker = spawn_mock_nvenc_worker(worker_sock);
+    let mut nvenc = NvencClient::from_stream(client_sock, Duration::from_secs(2)).unwrap();
+    let dmabuf = std::fs::File::open("/dev/null").unwrap();
+    send_slot_fd(
+        &slot_sock,
+        NvencSlot {
+            slot_id: 0,
+            pitch: 8192,
+            mem_size: 8192 * 1024,
+            offset: 0,
+        },
+        dmabuf.as_raw_fd(),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !slots.has_slot(0) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slots.has_slot(0));
+
+    let (haptics_tx, haptics_rx) = std::sync::mpsc::channel();
+    let (meta_tx, meta_rx) = std::sync::mpsc::channel();
+    let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+
+    let client = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+
+        // Send controller input and two headset FrameTiming reports.
+        link.duplex
+            .send_datagram(&ClientDatagram::InputHold(InputHold {
+                input: Input {
+                    sample_time: 1_000_000_000,
+                    hands: [HandInput::default(), HandInput::default()],
+                },
+                held: [false, false],
+            }))
+            .unwrap();
+        link.duplex
+            .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+                stream: 0,
+                frame: 0,
+                tracking_sample: 1_000_000_000,
+                received: 1_010_000_000,
+                decode_end: 1_015_500_000, // 5.5 ms decode
+                picked: 1_016_000_000,
+                display_time: 1_030_000_000, // 30.0 ms pose-to-display
+                next_display_time: 1_041_111_111,
+            }))
+            .unwrap();
+        link.duplex
+            .send_datagram(&ClientDatagram::FrameTiming(FrameTiming {
+                stream: 0,
+                frame: 1,
+                tracking_sample: 2_000_000_000,
+                received: 2_010_000_000,
+                decode_end: 2_014_000_000, // 4.0 ms decode
+                picked: 2_015_000_000,
+                display_time: 2_020_000_000, // 20.0 ms pose-to-display
+                next_display_time: 2_031_111_111,
+            }))
+            .unwrap();
+
+        let mut framer = FrameReceiver::new();
+        let mut got_meta = false;
+        let mut got_haptics = 0usize;
+        let _ = link.duplex.read_tcp(|inc| match inc {
+            Incoming::Media(shard) => {
+                if let Ok(Some(unit)) = framer.push(shard, 0) {
+                    if !got_meta {
+                        got_meta = true;
+                        let _ = meta_tx.send((unit.meta.tracking_sample, unit.meta.target_display));
+                    }
+                }
+            }
+            Incoming::Datagram(HostDatagram::Haptics(h)) => {
+                let _ = haptics_tx.send((h.hand, h.amplitude));
+                got_haptics += 1;
+                if got_haptics >= 3 {
+                    link.duplex.close();
+                }
+            }
+            Incoming::Control(HostMsg::Bye) => link.duplex.close(),
+            _ => {}
+        });
+        let _ = close_rx.recv_timeout(Duration::from_secs(2));
+    });
+
+    let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    nvenc.init(init).unwrap();
+    let mut synced = [0u64; MAX_SLOTS];
+    slots.sync_to_nvenc(&mut nvenc, &mut synced).unwrap();
+
+    // Verify target_display == 0 while tracking_sample is preserved verbatim.
+    let expected_sample_ns = 9_876_543_210u64;
+    server
+        .encode_and_send_slot(&mut nvenc, 0, [Pose::IDENTITY, Pose::IDENTITY], expected_sample_ns)
+        .unwrap();
+    let (got_sample, got_target) = meta_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(got_sample, expected_sample_ns);
+    assert_eq!(got_target, 0, "unplanned game frames must set target_display=0");
+
+    // Send: duplicate initial zero stop (dropped), active pulse (sent),
+    // first stop after active (sent), and two duplicate stops (dropped).
+    let send_haptic = |sock: &mut TcpStream, hand: u32, amp: f32| {
+        let mut p = Vec::with_capacity(20);
+        p.extend_from_slice(&hand.to_le_bytes());
+        p.extend_from_slice(&10_000_000u64.to_le_bytes());
+        p.extend_from_slice(&160.0f32.to_le_bytes());
+        p.extend_from_slice(&amp.to_le_bytes());
+        let mut msg = Vec::new();
+        append_message(&mut msg, 12, &p);
+        sock.write_all(&msg).unwrap();
+    };
+    send_haptic(&mut rt_sock, 1, 0.0); // already quiet -> dropped
+    send_haptic(&mut rt_sock, 1, 0.75); // active -> forwarded
+    send_haptic(&mut rt_sock, 1, 0.0); // first stop after active -> forwarded
+    send_haptic(&mut rt_sock, 1, 0.0); // duplicate stop -> dropped
+    send_haptic(&mut rt_sock, 1, f32::NAN); // NaN stop while quiet -> dropped
+    send_haptic(&mut rt_sock, 1, 0.5); // second active -> forwarded
+
+    let mut forwarded = Vec::new();
+    let h_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while forwarded.len() < 3 && std::time::Instant::now() < h_deadline {
+        if let Ok(GameEvent::Haptic(h)) = rx.recv_timeout(Duration::from_millis(50)) {
+            server.send_haptic(h).unwrap();
+            forwarded.push(h);
+        }
+    }
+    assert_eq!(forwarded.len(), 3, "only active + first stop + second active must forward");
+    assert!((forwarded[0].amplitude - 0.75).abs() < 1e-6);
+    assert_eq!(forwarded[1].amplitude, 0.0);
+    assert!((forwarded[2].amplitude - 0.5).abs() < 1e-6);
+
+    for expected_amp in [0.75f32, 0.0, 0.5] {
+        let (hand, amp) = haptics_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(hand, 1);
+        assert!((amp - expected_amp).abs() < 1e-6);
+    }
+
+    let stats_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut stats = server.stats();
+    while (stats.timing_samples < 2 || stats.input_events < 1)
+        && std::time::Instant::now() < stats_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+        stats = server.stats();
+    }
+    assert_eq!(stats.input_events, 1);
+    assert_eq!(stats.haptics_sent, 3);
+    assert_eq!(stats.timing_samples, 2);
+    assert_eq!(stats.last_decode_us, 4_000);
+    assert_eq!(stats.last_pose_to_display_us, 20_000);
+    assert_eq!(stats.min_pose_to_display_us, 20_000);
+    assert_eq!(stats.max_pose_to_display_us, 30_000);
+    assert_eq!(stats.mean_pose_to_display_us, 25_000);
+
+    server.close_session();
+    let _ = close_tx.send(());
+    client.join().unwrap();
+    drop(nvenc);
+    let _ = worker.join();
+    drop(rt_sock);
+    drop(slots);
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn accept_one_draining_runtime_retires_frames_during_disconnect_and_resumes_on_reconnect() {
+    let dir = std::env::temp_dir().join(format!(
+        "cranvr-reconnect-drain-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl_path = dir.join("ctrl.txt");
+    let slot_sock = dir.join("slots.sock");
+
+    let host_id = Identity::generate().unwrap();
+    let host_pub = host_id.public_key();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        tcp_media: true,
+        ..HostConfig::default()
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    let (runtime, mut rx) = RuntimeLink::start(&ctrl_path, (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let slots = SlotReceiver::bind(&slot_sock).unwrap();
+
+    let dmabuf = std::fs::File::open("/dev/null").unwrap();
+    send_slot_fd(
+        &slot_sock,
+        NvencSlot {
+            slot_id: 0,
+            pitch: 8192,
+            mem_size: 8192 * 1024,
+            offset: 0,
+        },
+        dmabuf.as_raw_fd(),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !slots.has_slot(0) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slots.has_slot(0));
+
+    let mut rt_sock = connect_runtime_client(&runtime);
+    let (connect_tx, connect_rx) = std::sync::mpsc::channel::<()>();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<bool>();
+
+    let client2 = thread::spawn(move || {
+        connect_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let mut framer = FrameReceiver::new();
+        let mut saw_config = false;
+        let _ = link.duplex.read_tcp(|inc| match inc {
+            Incoming::Control(HostMsg::DecoderConfig { .. }) => {
+                saw_config = true;
+            }
+            Incoming::Media(shard) => {
+                if let Ok(Some(unit)) = framer.push(shard, 0) {
+                    let _ = frame_tx.send(saw_config && unit.meta.key);
+                    link.duplex.close();
+                }
+            }
+            _ => {}
+        });
+    });
+
+    // Spawn accept_one_draining_runtime on a helper thread so we can push 8 frames (>4 swapchain
+    // slots) while NO headset is connected and verify every single one is retired without stalling.
+    let rt_for_accept = Arc::clone(&runtime);
+    let accept_handle = thread::spawn(move || {
+        let init = accept_one_draining_runtime(&mut server, &rt_for_accept, &mut rx, &slots).unwrap();
+        (server, rx, slots, init)
+    });
+
+    for n in 1..=8u64 {
+        send_runtime_frame(&mut rt_sock, n, ((n - 1) as u32 % 4) * 2);
+        assert_eq!(
+            read_frame_consumed(&mut rt_sock),
+            Some(n),
+            "frame {n} must be retired while waiting for headset reconnect"
+        );
+    }
+
+    // Now connect the reconnecting headset and verify fresh DecoderConfig + IDR delivery for frame 9.
+    connect_tx.send(()).unwrap();
+    let (mut server, rx, slots, init) = accept_handle.join().unwrap();
+
+    let (client_sock, worker_sock) = UnixStream::pair().unwrap();
+    let worker = spawn_mock_nvenc_worker(worker_sock);
+    let mut nvenc = NvencClient::from_stream(client_sock, Duration::from_secs(2)).unwrap();
+    nvenc.init(init).unwrap();
+
+    let loop_rt = Arc::clone(&runtime);
+    let session_handle = thread::spawn(move || {
+        let outcome = run_session_loop(
+            &mut server,
+            &loop_rt,
+            &rx,
+            &slots,
+            &mut nvenc,
+            |client, synced| slots.sync_to_nvenc(client, synced),
+            |_| true,
+        );
+        server.close_session();
+        drop(nvenc);
+        outcome
+    });
+
+    send_runtime_frame(&mut rt_sock, 9, 0);
+    assert_eq!(read_frame_consumed(&mut rt_sock), Some(9));
+    assert!(
+        frame_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "reconnected headset must receive fresh DecoderConfig + IDR keyframe"
+    );
+
+    client2.join().unwrap();
+    let outcome = session_handle.join().unwrap();
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
+    let _ = worker.join();
+    drop(rt_sock);
+    drop(runtime);
     let _ = std::fs::remove_dir_all(&dir);
 }

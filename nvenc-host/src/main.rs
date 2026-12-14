@@ -1,8 +1,8 @@
 //! CLI entry point for `cranvr-nvenc-host`.
 
 use cranvr_nvenc_host::{
-    run_session_loop, AudioReceiver, CranosNvencClient, HostConfig, NvencClient, NvencCodec,
-    NvencSession, RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
+    accept_one_draining_runtime, run_session_loop, AudioReceiver, CranosNvencClient, HostConfig,
+    NvencClient, NvencCodec, NvencSession, RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
 };
 use cranvr_proto::identity::Identity;
 use std::env;
@@ -115,7 +115,7 @@ fn main() {
     let initial_eye_height = eye_height
         .unwrap_or_else(|| ((cfg.eye_width.saturating_mul(1760).saturating_add(840)) / 1680) & !1)
         .max(2);
-    let (runtime, rx) = RuntimeLink::start(
+    let (runtime, mut rx) = RuntimeLink::start(
         &control_file,
         (cfg.eye_width, initial_eye_height),
         cfg.fps.round() as u32,
@@ -136,7 +136,7 @@ fn main() {
 
     let mut active_eye_size = (cfg.eye_width, initial_eye_height);
     loop {
-        let init = match server.accept_one(Some(Arc::clone(&runtime))) {
+        let init = match accept_one_draining_runtime(&mut server, &runtime, &mut rx, &slots) {
             Ok(init) => init,
             Err(err) => {
                 eprintln!("headset accept failed: {err}");
