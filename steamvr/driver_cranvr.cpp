@@ -2092,6 +2092,14 @@ bool Frames::MakeOutputs() {
                 td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
                 useNtHandle = true;
                 cr = device_->CreateTexture2D(&td, nullptr, &slot.eye[0]);
+                if (FAILED(cr)) {
+                    // Some Vulkan ICDs (e.g. Mesa Venus) reject optimal external-memory sharing
+                    // at format query time; fall back to a plain render target exported via the
+                    // GPU-side linear shadow path in libcranvr_vk_layer.so.
+                    td.MiscFlags = 0;
+                    useNtHandle = false;
+                    cr = device_->CreateTexture2D(&td, nullptr, &slot.eye[0]);
+                }
             }
             if (FAILED(cr) ||
                 FAILED(device_->CreateRenderTargetView(slot.eye[0], nullptr, &slot.target[0]))) {
@@ -2114,11 +2122,10 @@ bool Frames::MakeOutputs() {
                     res1->Release();
                 }
                 if (FAILED(hr) || !slot.sharedHandle) {
-                    Log("DXVK gave stereo slot %d no shared NT handle (0x%08lx)", s, static_cast<unsigned long>(hr));
-                    ReleaseOutputs();
-                    return false;
+                    Log("DXVK stereo slot %d has no shared NT handle (0x%08lx); relying on Vulkan layer export",
+                        s, static_cast<unsigned long>(hr));
                 }
-            } else {
+            } else if (td.MiscFlags & D3D11_RESOURCE_MISC_SHARED) {
                 IDXGIResource *res = nullptr;
                 HANDLE legacyHandle = nullptr;
                 HRESULT hr = slot.eye[0]->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&res));
@@ -2127,9 +2134,8 @@ bool Frames::MakeOutputs() {
                     res->Release();
                 }
                 if (FAILED(hr) || !legacyHandle) {
-                    Log("DXVK gave stereo slot %d no shared handle (0x%08lx)", s, static_cast<unsigned long>(hr));
-                    ReleaseOutputs();
-                    return false;
+                    Log("DXVK stereo slot %d has no legacy shared handle (0x%08lx); relying on Vulkan layer export",
+                        s, static_cast<unsigned long>(hr));
                 }
             }
             char tag[32];

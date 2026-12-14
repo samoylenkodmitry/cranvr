@@ -3,14 +3,21 @@
 
 Verifies:
 1. `cranvr_vk_layer.json` manifest validity and symbol exports.
-2. Bind-then-tag tiled (`VK_IMAGE_TILING_OPTIMAL`, `pitch == 0`) export via `OP_REGISTER` + `SCM_RIGHTS`.
-3. Tag-then-bind linear (`VK_IMAGE_TILING_LINEAR`, `pitch > 0`) export via `OP_REGISTER` + `SCM_RIGHTS`.
-4. Slot replacement: destroying an old replaced image does NOT unregister the replacement slot;
-   destroying the active image DOES send `OP_UNREGISTER`.
-5. Negative controls: untagged image, non-exportable image, exportable image bound to non-exportable
-   memory, and out-of-range slot tag (`cranvr_stereo_slot_9`) produce zero socket messages.
-6. `vkDestroyDevice` unregisters remaining active slots cleanly.
-7. Unset `CRANVR_SLOT_SOCKET` runs cleanly as a transparent pass-through.
+2. Bind-then-tag tiled (`VK_IMAGE_TILING_OPTIMAL`, `pitch == 0`) direct export via `OP_REGISTER` + `SCM_RIGHTS`.
+3. Tag-then-bind linear (`VK_IMAGE_TILING_LINEAR`, `pitch > 0`) direct export via `OP_REGISTER` + `SCM_RIGHTS`.
+4. Slot replacement (including DXVK cookie suffix `"cranvr_stereo_slot_0 (11)"`): destroying old
+   replaced image does NOT unregister replacement; destroying active image DOES send `OP_UNREGISTER`.
+5. GPU-only linear shadow export on a non-exportable `VK_IMAGE_TILING_OPTIMAL` image with
+   `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` (without app requesting `VK_KHR_external_memory_fd`):
+   - Frame 1 via `vkCmdClearColorImage` + >32 command buffers (36 CBs) + semaphore/fence ordering ->
+     exported linear `OPAQUE_FD` pixels match exact BGRA clear color when waiting ONLY on caller fence!
+   - Frame 2 via `vkCmdBeginRenderPass` with NO layout barrier between frames -> exported linear
+     `OPAQUE_FD` pixels update to the new render-pass clear color AND source image layout is preserved!
+6. Negative controls: untagged image, out-of-range/extra suffix tags, unsupported format
+   (`VK_FORMAT_R16G16B16A16_SFLOAT`), and non-exportable image lacking `TRANSFER_SRC_BIT` produce
+   zero socket messages.
+7. `vkDestroyDevice` unregisters remaining active slots cleanly and `VK_NULL_HANDLE` destroys are no-ops.
+8. Unset `CRANVR_SLOT_SOCKET` runs cleanly as a transparent pass-through, and delayed listener retry succeeds.
 """
 import json
 import os
@@ -62,7 +69,8 @@ static void set_name(PFN_vkSetDebugUtilsObjectNameEXT fn, VkDevice dev, VkImage 
 }
 
 static void make_image(VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
-                       VkImageTiling tiling, int img_ext, int mem_ext, int defer_bind,
+                       VkFormat fmt, VkImageTiling tiling, VkImageUsageFlags usage,
+                       int img_ext, int mem_ext, int defer_bind,
                        VkImage *out_img, VkDeviceMemory *out_mem) {
     VkExternalMemoryImageCreateInfo emi = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -72,13 +80,13 @@ static void make_image(VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = img_ext ? &emi : NULL,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .format = fmt,
         .extent = { 128, 64, 1 },
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = tiling,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
@@ -171,23 +179,25 @@ int main(void) {
         return 5;
     }
 
+    const VkImageUsageFlags rw = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
     /* Case A: bind-then-tag tiled optimal -> OP_REGISTER slot 0, pitch == 0 */
     VkImage img0_old = VK_NULL_HANDLE;
     VkDeviceMemory mem0_old = VK_NULL_HANDLE;
-    make_image(dev, &mp, VK_IMAGE_TILING_OPTIMAL, 1, 1, 0, &img0_old, &mem0_old);
+    make_image(dev, &mp, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_OPTIMAL, rw, 1, 1, 0, &img0_old, &mem0_old);
     set_name(set_dbg, dev, img0_old, "cranvr_stereo_slot_0");
 
     /* Case B: tag-then-bind linear -> OP_REGISTER slot 1, pitch > 0 */
     VkImage img1 = VK_NULL_HANDLE;
     VkDeviceMemory mem1 = VK_NULL_HANDLE;
-    make_image(dev, &mp, VK_IMAGE_TILING_LINEAR, 1, 1, 1, &img1, &mem1);
+    make_image(dev, &mp, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_LINEAR, rw, 1, 1, 1, &img1, &mem1);
     set_name(set_dbg, dev, img1, "cranvr_stereo_slot_1");
     if (vkBindImageMemory(dev, img1, mem1, 0) != VK_SUCCESS) return 15;
 
     /* Case C: replace slot 0 using DXVK cookie suffix, destroy old (must NOT unregister), destroy new (MUST unregister) */
     VkImage img0_new = VK_NULL_HANDLE;
     VkDeviceMemory mem0_new = VK_NULL_HANDLE;
-    make_image(dev, &mp, VK_IMAGE_TILING_OPTIMAL, 1, 1, 0, &img0_new, &mem0_new);
+    make_image(dev, &mp, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_OPTIMAL, rw, 1, 1, 0, &img0_new, &mem0_new);
     set_name(set_dbg, dev, img0_new, "cranvr_stereo_slot_0 (11)");
     vkDestroyImage(dev, img0_old, NULL);
     vkFreeMemory(dev, mem0_old, NULL);
@@ -195,29 +205,619 @@ int main(void) {
     vkFreeMemory(dev, mem0_new, NULL);
 
     /* Case D: negative controls (must emit ZERO socket messages) */
-    VkImage img_untagged = VK_NULL_HANDLE, img_no_img_ext = VK_NULL_HANDLE, img_no_mem_ext = VK_NULL_HANDLE;
-    VkDeviceMemory mem_untagged = VK_NULL_HANDLE, mem_no_img_ext = VK_NULL_HANDLE, mem_no_mem_ext = VK_NULL_HANDLE;
-    make_image(dev, &mp, VK_IMAGE_TILING_OPTIMAL, 1, 1, 0, &img_untagged, &mem_untagged);
+    VkImage img_untagged = VK_NULL_HANDLE, img_no_tsrc = VK_NULL_HANDLE, img_bad_fmt = VK_NULL_HANDLE;
+    VkDeviceMemory mem_untagged = VK_NULL_HANDLE, mem_no_tsrc = VK_NULL_HANDLE, mem_bad_fmt = VK_NULL_HANDLE;
+    make_image(dev, &mp, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_OPTIMAL, rw, 1, 1, 0, &img_untagged, &mem_untagged);
     set_name(set_dbg, dev, img_untagged, "unrelated_texture");
     set_name(set_dbg, dev, img_untagged, "cranvr_stereo_slot_9");
     set_name(set_dbg, dev, img_untagged, "cranvr_stereo_slot_0_extra");
-    make_image(dev, &mp, VK_IMAGE_TILING_OPTIMAL, 0, 1, 0, &img_no_img_ext, &mem_no_img_ext);
-    set_name(set_dbg, dev, img_no_img_ext, "cranvr_stereo_slot_2");
-    make_image(dev, &mp, VK_IMAGE_TILING_OPTIMAL, 1, 0, 0, &img_no_mem_ext, &mem_no_mem_ext);
-    set_name(set_dbg, dev, img_no_mem_ext, "cranvr_stereo_slot_3");
+
+    /* Non-exportable image lacking TRANSFER_SRC_BIT -> MUST be rejected (not mutated) */
+    make_image(dev, &mp, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, 0, 0, &img_no_tsrc, &mem_no_tsrc);
+    set_name(set_dbg, dev, img_no_tsrc, "cranvr_stereo_slot_2");
+
+    /* Unsupported 64bpp float format -> MUST be rejected */
+    make_image(dev, &mp, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_TILING_OPTIMAL, rw, 1, 1, 0,
+               &img_bad_fmt, &mem_bad_fmt);
+    set_name(set_dbg, dev, img_bad_fmt, "cranvr_stereo_slot_3");
 
     vkDestroyImage(dev, img_untagged, NULL);
     vkFreeMemory(dev, mem_untagged, NULL);
-    vkDestroyImage(dev, img_no_img_ext, NULL);
-    vkFreeMemory(dev, mem_no_img_ext, NULL);
-    vkDestroyImage(dev, img_no_mem_ext, NULL);
-    vkFreeMemory(dev, mem_no_mem_ext, NULL);
+    vkDestroyImage(dev, img_no_tsrc, NULL);
+    vkFreeMemory(dev, mem_no_tsrc, NULL);
+    vkDestroyImage(dev, img_bad_fmt, NULL);
+    vkFreeMemory(dev, mem_bad_fmt, NULL);
 
     /* Case E: leave slot 1 alive until vkDestroyDevice -> MUST unregister slot 1; NULL destroy is a no-op */
     vkDestroyDevice(VK_NULL_HANDLE, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(VK_NULL_HANDLE, NULL);
     vkDestroyInstance(inst, NULL);
+    return 0;
+}
+"""
+
+SHADOW_HARNESS_C = r"""
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <vulkan/vulkan.h>
+
+static int find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits,
+                         VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+        if ((bits & (1u << i)) && (mp->memoryTypes[i].propertyFlags & req) == req) {
+            return (int)i;
+        }
+    }
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+        if (bits & (1u << i)) return (int)i;
+    }
+    return -1;
+}
+
+static void check_vk(VkResult r, const char *what) {
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "%s failed (%d)\n", what, (int)r);
+        exit(20);
+    }
+}
+
+static void readback_imported_pixel(VkPhysicalDevice pdev, const VkPhysicalDeviceMemoryProperties *mp,
+                                    uint32_t qfam, int fd, uint64_t mem_size, uint32_t pitch,
+                                    uint64_t offset, uint32_t w, uint32_t h, uint8_t out_bgra[4]) {
+    /* Create a clean second VkDevice (with CRANVR_SLOT_SOCKET unset via direct import) to read
+     * the exported OPAQUE_FD linear image and verify exact pixel bytes on the GPU. */
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = qfam,
+        .queueCount = 1,
+        .pQueuePriorities = &prio,
+    };
+    const char *exts[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = 1,
+        .ppEnabledExtensionNames = exts,
+    };
+    VkDevice imp_dev = VK_NULL_HANDLE;
+    check_vk(vkCreateDevice(pdev, &dci, NULL, &imp_dev), "imp vkCreateDevice");
+    VkQueue q = VK_NULL_HANDLE;
+    vkGetDeviceQueue(imp_dev, qfam, 0, &q);
+
+    VkExternalMemoryImageCreateInfo emi = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &emi,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .extent = { w, h, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage img = VK_NULL_HANDLE;
+    check_vk(vkCreateImage(imp_dev, &ici, NULL, &img), "imp vkCreateImage");
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(imp_dev, img, &mr);
+    int mt = find_mem_type(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) exit(21);
+
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) exit(22);
+    VkMemoryDedicatedAllocateInfo dai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = img,
+    };
+    VkImportMemoryFdInfoKHR imf = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = &dai,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+        .fd = dup_fd,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &imf,
+        .allocationSize = mem_size,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    check_vk(vkAllocateMemory(imp_dev, &mai, NULL, &mem), "imp vkAllocateMemory");
+    check_vk(vkBindImageMemory(imp_dev, img, mem, 0), "imp vkBindImageMemory");
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)w * h * 4,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    check_vk(vkCreateBuffer(imp_dev, &bci, NULL, &buf), "imp vkCreateBuffer");
+    VkMemoryRequirements bmr;
+    vkGetBufferMemoryRequirements(imp_dev, buf, &bmr);
+    int bmt = find_mem_type(mp, bmr.memoryTypeBits,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (bmt < 0) exit(23);
+    VkMemoryAllocateInfo bmai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = bmr.size,
+        .memoryTypeIndex = (uint32_t)bmt,
+    };
+    VkDeviceMemory bmem = VK_NULL_HANDLE;
+    check_vk(vkAllocateMemory(imp_dev, &bmai, NULL, &bmem), "imp buf alloc");
+    check_vk(vkBindBufferMemory(imp_dev, buf, bmem, 0), "imp buf bind");
+
+    VkCommandPoolCreateInfo pci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = qfam,
+    };
+    VkCommandPool pool = VK_NULL_HANDLE;
+    check_vk(vkCreateCommandPool(imp_dev, &pci, NULL, &pool), "imp pool");
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    check_vk(vkAllocateCommandBuffers(imp_dev, &cbai, &cb), "imp cb");
+    VkCommandBufferBeginInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    check_vk(vkBeginCommandBuffer(cb, &cbi), "imp begin");
+    VkImageMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &bar);
+    VkBufferImageCopy bic = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { w, h, 1 },
+    };
+    vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &bic);
+    VkImageMemoryBarrier bar_back = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, NULL, 0, NULL, 1, &bar_back);
+    check_vk(vkEndCommandBuffer(cb), "imp end");
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cb,
+    };
+    check_vk(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE), "imp submit");
+    check_vk(vkQueueWaitIdle(q), "imp wait");
+
+    void *ptr = NULL;
+    check_vk(vkMapMemory(imp_dev, bmem, 0, (VkDeviceSize)w * h * 4, 0, &ptr), "imp map");
+    const uint8_t *px = (const uint8_t *)ptr + ((h / 2) * w + (w / 2)) * 4;
+    memcpy(out_bgra, px, 4);
+    vkUnmapMemory(imp_dev, bmem);
+
+    (void)pitch;
+    (void)offset;
+    vkDestroyCommandPool(imp_dev, pool, NULL);
+    vkDestroyBuffer(imp_dev, buf, NULL);
+    vkFreeMemory(imp_dev, bmem, NULL);
+    vkDestroyImage(imp_dev, img, NULL);
+    vkFreeMemory(imp_dev, mem, NULL);
+    vkDestroyDevice(imp_dev, NULL);
+}
+
+struct srv_state {
+    int srv_fd;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int reg_count;
+    int unreg_count;
+    int got_fd;
+    uint32_t pitch;
+    uint64_t size;
+    uint64_t offset;
+    int stop;
+};
+
+static void *srv_thread(void *arg) {
+    struct srv_state *st = (struct srv_state *)arg;
+    while (1) {
+        int c = accept(st->srv_fd, NULL, NULL);
+        if (c < 0) break;
+        uint8_t msg[32];
+        struct iovec iov = { .iov_base = msg, .iov_len = sizeof(msg) };
+        union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } cbuf;
+        memset(&cbuf, 0, sizeof(cbuf));
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf.buf;
+        mh.msg_controllen = sizeof(cbuf.buf);
+        ssize_t n = recvmsg(c, &mh, 0);
+        int fd = -1;
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                memcpy(&fd, CMSG_DATA(cm), sizeof(fd));
+            }
+        }
+        uint8_t ack = 0;
+        (void)send(c, &ack, 1, MSG_NOSIGNAL);
+        close(c);
+        if (n == 32) {
+            uint16_t op = 0;
+            uint32_t pitch = 0;
+            uint64_t sz = 0, off = 0;
+            memcpy(&op, msg + 6, 2);
+            memcpy(&pitch, msg + 12, 4);
+            memcpy(&sz, msg + 16, 8);
+            memcpy(&off, msg + 24, 8);
+            pthread_mutex_lock(&st->mu);
+            if (op == 1) {
+                st->reg_count++;
+                if (st->got_fd >= 0) close(st->got_fd);
+                st->got_fd = fd;
+                st->pitch = pitch;
+                st->size = sz;
+                st->offset = off;
+            } else if (op == 2) {
+                st->unreg_count++;
+                if (fd >= 0) close(fd);
+            } else if (fd >= 0) {
+                close(fd);
+            }
+            pthread_cond_broadcast(&st->cv);
+            pthread_mutex_unlock(&st->mu);
+        } else if (fd >= 0) {
+            close(fd);
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    const char *sock_path = argv[1];
+    unlink(sock_path);
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) return 2;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, sock_path, sizeof(sa.sun_path) - 1);
+    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 8) != 0) return 3;
+
+    struct srv_state st;
+    memset(&st, 0, sizeof(st));
+    st.srv_fd = srv;
+    st.got_fd = -1;
+    pthread_mutex_init(&st.mu, NULL);
+    pthread_cond_init(&st.cv, NULL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, srv_thread, &st) != 0) return 3;
+
+    const char *inst_exts[] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "cranvr-shadow-test",
+        .apiVersion = VK_API_VERSION_1_1,
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledExtensionCount = 1,
+        .ppEnabledExtensionNames = inst_exts,
+    };
+    VkInstance inst = VK_NULL_HANDLE;
+    check_vk(vkCreateInstance(&ici, NULL, &inst), "vkCreateInstance");
+    uint32_t pcount = 1;
+    VkPhysicalDevice pdev = VK_NULL_HANDLE;
+    check_vk(vkEnumeratePhysicalDevices(inst, &pcount, &pdev), "vkEnumeratePhysicalDevices");
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+
+    /* Find a graphics queue family */
+    uint32_t qf_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qf_count, NULL);
+    VkQueueFamilyProperties *qfps = calloc(qf_count, sizeof(*qfps));
+    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qf_count, qfps);
+    uint32_t qfam = 0;
+    for (uint32_t i = 0; i < qf_count; i++) {
+        if (qfps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { qfam = i; break; }
+    }
+    free(qfps);
+
+    /* Deliberately do NOT request VK_KHR_external_memory_fd — layer must auto-enable it! */
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = qfam,
+        .queueCount = 1,
+        .pQueuePriorities = &prio,
+    };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = 0,
+    };
+    VkDevice dev = VK_NULL_HANDLE;
+    check_vk(vkCreateDevice(pdev, &dci, NULL, &dev), "vkCreateDevice (no ext_mem_fd)");
+    VkQueue q = VK_NULL_HANDLE;
+    vkGetDeviceQueue(dev, qfam, 0, &q);
+    PFN_vkSetDebugUtilsObjectNameEXT set_dbg =
+        (PFN_vkSetDebugUtilsObjectNameEXT)vkGetInstanceProcAddr(inst, "vkSetDebugUtilsObjectNameEXT");
+    if (!set_dbg) return 4;
+
+    /* Non-exportable OPTIMAL render target with TRANSFER_SRC_BIT -> forces shadow export */
+    const uint32_t W = 128, H = 64;
+    VkImageCreateInfo img_ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .extent = { W, H, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage src_img = VK_NULL_HANDLE;
+    check_vk(vkCreateImage(dev, &img_ci, NULL, &src_img), "src vkCreateImage");
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(dev, src_img, &mr);
+    int mt = find_mem_type(&mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    VkDeviceMemory src_mem = VK_NULL_HANDLE;
+    check_vk(vkAllocateMemory(dev, &mai, NULL, &src_mem), "src vkAllocateMemory");
+    check_vk(vkBindImageMemory(dev, src_img, src_mem, 0), "src vkBindImageMemory");
+
+    VkDebugUtilsObjectNameInfoEXT ni = {
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+        .objectType = VK_OBJECT_TYPE_IMAGE,
+        .objectHandle = (uint64_t)(uintptr_t)src_img,
+        .pObjectName = "cranvr_stereo_slot_0 (42)",
+    };
+    check_vk(set_dbg(dev, &ni), "tag shadow slot 0");
+
+    pthread_mutex_lock(&st.mu);
+    while (st.reg_count < 1) pthread_cond_wait(&st.cv, &st.mu);
+    uint32_t spitch = st.pitch;
+    uint64_t ssize = st.size, soff = st.offset;
+    int shadow_fd = st.got_fd;
+    st.got_fd = -1;
+    pthread_mutex_unlock(&st.mu);
+    if (shadow_fd < 0 || spitch < W * 4 || ssize < (uint64_t)W * H * 4) {
+        fprintf(stderr, "invalid shadow export fd=%d pitch=%u size=%llu\n",
+                shadow_fd, spitch, (unsigned long long)ssize);
+        return 5;
+    }
+
+    VkCommandPoolCreateInfo pci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = qfam,
+    };
+    VkCommandPool pool = VK_NULL_HANDLE;
+    check_vk(vkCreateCommandPool(dev, &pci, NULL, &pool), "vkCreateCommandPool");
+
+    /* Frame 1: 36 command buffers (> 32!) where ONLY CB #35 clears src_img to BGRA (232, 82, 29, 255)
+     * plus signalSemaphore + caller VkFence ordering check! */
+    VkCommandBuffer cbs[36];
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 36,
+    };
+    check_vk(vkAllocateCommandBuffers(dev, &cbai, cbs), "alloc 36 cbs");
+    VkCommandBufferBeginInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    for (int i = 0; i < 35; i++) {
+        check_vk(vkBeginCommandBuffer(cbs[i], &cbi), "begin empty cb");
+        check_vk(vkEndCommandBuffer(cbs[i]), "end empty cb");
+    }
+    check_vk(vkBeginCommandBuffer(cbs[35], &cbi), "begin cb 35");
+    VkImageMemoryBarrier to_dst = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = src_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cbs[35], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &to_dst);
+    VkClearColorValue c1 = { .float32 = { 29.0f / 255.0f, 82.0f / 255.0f, 232.0f / 255.0f, 1.0f } };
+    VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdClearColorImage(cbs[35], src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c1, 1, &rng);
+    VkImageMemoryBarrier to_ca = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = src_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cbs[35], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         0, 0, NULL, 0, NULL, 1, &to_ca);
+    check_vk(vkEndCommandBuffer(cbs[35]), "end cb 35");
+
+    VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphore sem = VK_NULL_HANDLE;
+    check_vk(vkCreateSemaphore(dev, &sci, NULL, &sem), "vkCreateSemaphore");
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence = VK_NULL_HANDLE;
+    check_vk(vkCreateFence(dev, &fci, NULL, &fence), "vkCreateFence");
+
+    VkSubmitInfo si1 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 36,
+        .pCommandBuffers = cbs,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &sem,
+    };
+    check_vk(vkQueueSubmit(q, 1, &si1, fence), "frame 1 submit");
+    /* Wait ONLY on caller fence (proves shadow copy ordered BEFORE caller fence!) */
+    check_vk(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5ULL * 1000000000ULL), "wait frame 1 fence");
+    check_vk(vkResetFences(dev, 1, &fence), "reset fence");
+
+    uint8_t px1[4] = {0};
+    readback_imported_pixel(pdev, &mp, qfam, shadow_fd, ssize, spitch, soff, W, H, px1);
+    if (abs((int)px1[0] - 232) > 2 || abs((int)px1[1] - 82) > 2 || abs((int)px1[2] - 29) > 2) {
+        fprintf(stderr, "Frame 1 pixel mismatch: got BGRA=(%u,%u,%u,%u)\n", px1[0], px1[1], px1[2], px1[3]);
+        return 6;
+    }
+
+    /* Frame 2: vkCmdBeginRenderPass (initialLayout=COLOR_ATTACHMENT_OPTIMAL, finalLayout=COLOR_ATTACHMENT_OPTIMAL)
+     * with ZERO vkCmdPipelineBarrier, waiting on Frame 1's sem! Proves:
+     * (a) Frame 1 preserved src_img's COLOR_ATTACHMENT_OPTIMAL layout,
+     * (b) Frame 1 signaled sem cleanly after shadow copy,
+     * (c) render-pass writes without layout barriers still update the shadow image! */
+    VkImageViewCreateInfo ivci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = src_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    VkImageView view = VK_NULL_HANDLE;
+    check_vk(vkCreateImageView(dev, &ivci, NULL, &view), "vkCreateImageView");
+    VkAttachmentDescription att = {
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    VkAttachmentReference aref = { .attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subp = {
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &aref,
+    };
+    VkRenderPassCreateInfo rpci = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = 1,
+        .pAttachments = &att,
+        .subpassCount = 1,
+        .pSubpasses = &subp,
+    };
+    VkRenderPass rp = VK_NULL_HANDLE;
+    check_vk(vkCreateRenderPass(dev, &rpci, NULL, &rp), "vkCreateRenderPass");
+    VkFramebufferCreateInfo fbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = rp,
+        .attachmentCount = 1,
+        .pAttachments = &view,
+        .width = W,
+        .height = H,
+        .layers = 1,
+    };
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    check_vk(vkCreateFramebuffer(dev, &fbci, NULL, &fb), "vkCreateFramebuffer");
+
+    check_vk(vkResetCommandBuffer(cbs[0], 0), "reset cb0");
+    check_vk(vkBeginCommandBuffer(cbs[0], &cbi), "begin cb0 frame 2");
+    VkClearValue cv = { .color = { .float32 = { 226.0f / 255.0f, 92.0f / 255.0f, 27.0f / 255.0f, 1.0f } } };
+    VkRenderPassBeginInfo rpbi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp,
+        .framebuffer = fb,
+        .renderArea = { { 0, 0 }, { W, H } },
+        .clearValueCount = 1,
+        .pClearValues = &cv,
+    };
+    vkCmdBeginRenderPass(cbs[0], &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass(cbs[0]);
+    check_vk(vkEndCommandBuffer(cbs[0]), "end cb0 frame 2");
+
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo si2 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &sem,
+        .pWaitDstStageMask = &wait_stage,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cbs[0],
+    };
+    check_vk(vkQueueSubmit(q, 1, &si2, fence), "frame 2 submit");
+    check_vk(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5ULL * 1000000000ULL), "wait frame 2 fence");
+
+    uint8_t px2[4] = {0};
+    readback_imported_pixel(pdev, &mp, qfam, shadow_fd, ssize, spitch, soff, W, H, px2);
+    if (abs((int)px2[0] - 27) > 2 || abs((int)px2[1] - 92) > 2 || abs((int)px2[2] - 226) > 2) {
+        fprintf(stderr, "Frame 2 render-pass pixel mismatch: got BGRA=(%u,%u,%u,%u)\n",
+                px2[0], px2[1], px2[2], px2[3]);
+        return 7;
+    }
+
+    close(shadow_fd);
+    vkDestroyFramebuffer(dev, fb, NULL);
+    vkDestroyRenderPass(dev, rp, NULL);
+    vkDestroyImageView(dev, view, NULL);
+    vkDestroyFence(dev, fence, NULL);
+    vkDestroySemaphore(dev, sem, NULL);
+    vkDestroyCommandPool(dev, pool, NULL);
+    vkDestroyImage(dev, src_img, NULL);
+    vkFreeMemory(dev, src_mem, NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(inst, NULL);
+    pthread_mutex_lock(&st.mu);
+    int regs = st.reg_count;
+    int unregs = st.unreg_count;
+    pthread_mutex_unlock(&st.mu);
+    shutdown(srv, SHUT_RDWR);
+    close(srv);
+    pthread_join(th, NULL);
+    unlink(sock_path);
+    if (regs != 1 || unregs != 1) {
+        fprintf(stderr, "shadow reg/unreg mismatch: regs=%d unregs=%d\n", regs, unregs);
+        return 8;
+    }
+    printf("SHADOW_PASS f1=(%u,%u,%u) f2=(%u,%u,%u)\n", px1[2], px1[1], px1[0], px2[2], px2[1], px2[0]);
     return 0;
 }
 """
@@ -326,7 +926,25 @@ def main():
         assert events[3] == (OP_UNREGISTER, 0, 0, 0, 0, 0, False), events[3]
         # 4: slot 1 unregister on vkDestroyDevice
         assert events[4] == (OP_UNREGISTER, 1, 0, 0, 0, 0, False), events[4]
-        assert "lacks exportable FD backing" in res.stderr, res.stderr
+        assert "lacks exportable FD backing and TRANSFER_SRC usage" in res.stderr, res.stderr
+        assert "unsupported format=" in res.stderr, res.stderr
+
+        # GPU-only linear shadow export: pixel-verified across >32 CBs, semaphore+fence ordering,
+        # render-pass write with zero layout barriers, and auto-enabled VK_KHR_external_memory_fd!
+        shadow_c = td_path / "shadow_harness.c"
+        shadow_bin = td_path / "shadow_harness"
+        shadow_c.write_text(SHADOW_HARNESS_C, encoding="utf-8")
+        subprocess.run(
+            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(shadow_c), "-o", str(shadow_bin), "-lvulkan", "-lpthread"],
+            check=True,
+        )
+        shadow_sock = td_path / "shadow.sock"
+        env_shadow = os.environ.copy()
+        env_shadow["VK_ADD_IMPLICIT_LAYER_PATH"] = str(layer_dir)
+        env_shadow["CRANVR_VK_LAYER"] = "1"
+        env_shadow["CRANVR_SLOT_SOCKET"] = str(shadow_sock)
+        sres = subprocess.run([str(shadow_bin), str(shadow_sock)], env=env_shadow, text=True, capture_output=True, check=True)
+        assert "SHADOW_PASS" in sres.stdout, f"unexpected shadow output: {sres.stdout}\n{sres.stderr}"
 
         # Transparent pass-through when CRANVR_SLOT_SOCKET is unset
         env_off = os.environ.copy()
@@ -358,7 +976,7 @@ def main():
             dth.join(timeout=2)
         assert len(delayed_events) == 5, f"delayed listener expected 5 events, got {delayed_events}"
 
-    print("PASS libcranvr_vk_layer.so (tiled+linear export, tag-before-bind, replacement, delayed listener, negative controls, destroy cleanup)")
+    print(f"PASS libcranvr_vk_layer.so (direct tiled+linear, GPU shadow export + render pass + >32 CBs [{sres.stdout.strip()}], negative controls, destroy cleanup)")
 
 
 if __name__ == "__main__":
