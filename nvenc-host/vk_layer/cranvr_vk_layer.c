@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vk_layer.h>
 
@@ -77,6 +78,7 @@ struct dev_dispatch {
     PFN_vkGetMemoryFdKHR get_mem_fd;
     PFN_vkSetDebugUtilsObjectNameEXT set_debug_name;
     pthread_mutex_t mu;
+    pthread_mutex_t slot_io_mu;
     struct tracked_mem *mems;
     struct tracked_img *imgs;
     struct dev_dispatch *next;
@@ -149,28 +151,39 @@ static void encode_slot_msg(uint8_t out[CRANVR_SLOT_MSG_LEN], uint16_t op,
     put_le64(out + 24, offset);
 }
 
-static int connect_slot_socket(const char *path) {
+static int connect_slot_socket(const char *path, bool retry_transient) {
     size_t plen = strlen(path);
     struct sockaddr_un sa;
     if (plen == 0 || plen >= sizeof(sa.sun_path)) return -1;
-    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (s < 0) return -1;
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     memcpy(sa.sun_path, path, plen + 1);
-    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+
+    const int max_attempts = retry_transient ? 10 : 1;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (s < 0) return -1;
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+            return s;
+        }
+        int err = errno;
         close(s);
-        return -1;
+        if (!retry_transient || (err != ENOENT && err != ECONNREFUSED && err != EAGAIN)
+            || attempt + 1 == max_attempts) {
+            return -1;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50L * 1000L * 1000L };
+        nanosleep(&ts, NULL);
     }
-    return s;
+    return -1;
 }
 
 static bool send_slot_register(const char *sock_path, uint32_t slot_id, uint32_t pitch,
                                uint64_t mem_size, uint64_t offset, int fd) {
-    int s = connect_slot_socket(sock_path);
+    int s = connect_slot_socket(sock_path, true);
     if (s < 0) return false;
     uint8_t msg[CRANVR_SLOT_MSG_LEN];
     encode_slot_msg(msg, CRANVR_SLOT_OP_REGISTER, slot_id, pitch, mem_size, offset);
@@ -217,10 +230,10 @@ static bool send_slot_register(const char *sock_path, uint32_t slot_id, uint32_t
     return ok;
 }
 
-static void send_slot_unregister(const char *sock_path, uint32_t slot_id) {
-    if (!sock_path) return;
-    int s = connect_slot_socket(sock_path);
-    if (s < 0) return;
+static bool send_slot_unregister(const char *sock_path, uint32_t slot_id) {
+    if (!sock_path) return false;
+    int s = connect_slot_socket(sock_path, false);
+    if (s < 0) return false;
     uint8_t msg[CRANVR_SLOT_MSG_LEN];
     encode_slot_msg(msg, CRANVR_SLOT_OP_UNREG, slot_id, 0, 0, 0);
     size_t off = 0;
@@ -230,11 +243,20 @@ static void send_slot_unregister(const char *sock_path, uint32_t slot_id) {
         if (wr <= 0) break;
         off += (size_t)wr;
     }
+    bool ok = false;
     if (off == sizeof(msg)) {
-        uint8_t ack = 0;
-        (void)recv(s, &ack, 1, 0);
+        uint8_t ack = 0xFFu;
+        ssize_t rd;
+        do {
+            rd = recv(s, &ack, 1, 0);
+        } while (rd < 0 && errno == EINTR);
+        ok = (rd == 1 && ack == CRANVR_SLOT_STATUS_OK);
     }
     close(s);
+    if (!ok) {
+        fprintf(stderr, "cranvr-vk-layer: unregister slot %u failed on %s\n", slot_id, sock_path);
+    }
+    return ok;
 }
 
 static bool parse_slot_tag(const char *name, uint32_t *out_slot) {
@@ -304,8 +326,11 @@ static VkResult layer_create_image(VkDevice dev, const VkImageCreateInfo *info,
 
 static void layer_destroy_image(VkDevice dev, VkImage img, const VkAllocationCallbacks *alloc) {
     struct dev_dispatch *d = find_dev(dev, false);
-    int32_t unreg_slot = -1;
     if (img != VK_NULL_HANDLE) {
+        /* Serialize slot socket teardown with concurrent replacements so a late
+         * unregister of a previous image cannot race and remove a newly bound slot. */
+        pthread_mutex_lock(&d->slot_io_mu);
+        int32_t unreg_slot = -1;
         pthread_mutex_lock(&d->mu);
         struct tracked_img **p = &d->imgs;
         while (*p && (*p)->img != img) p = &(*p)->next;
@@ -323,9 +348,10 @@ static void layer_destroy_image(VkDevice dev, VkImage img, const VkAllocationCal
             free(dead);
         }
         pthread_mutex_unlock(&d->mu);
-    }
-    if (unreg_slot >= 0) {
-        send_slot_unregister(slot_socket_path(), (uint32_t)unreg_slot);
+        if (unreg_slot >= 0) {
+            (void)send_slot_unregister(slot_socket_path(), (uint32_t)unreg_slot);
+        }
+        pthread_mutex_unlock(&d->slot_io_mu);
     }
     d->destroy_image(dev, img, alloc);
 }
@@ -354,8 +380,9 @@ static VkResult layer_alloc_memory(VkDevice dev, const VkMemoryAllocateInfo *inf
 
 static void layer_free_memory(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *alloc) {
     struct dev_dispatch *d = find_dev(dev, false);
-    int32_t unreg_slot = -1;
     if (mem != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&d->slot_io_mu);
+        int32_t unreg_slot = -1;
         pthread_mutex_lock(&d->mu);
         struct tracked_mem **p = &d->mems;
         while (*p && (*p)->mem != mem) p = &(*p)->next;
@@ -373,9 +400,10 @@ static void layer_free_memory(VkDevice dev, VkDeviceMemory mem, const VkAllocati
             free(dead);
         }
         pthread_mutex_unlock(&d->mu);
-    }
-    if (unreg_slot >= 0) {
-        send_slot_unregister(slot_socket_path(), (uint32_t)unreg_slot);
+        if (unreg_slot >= 0) {
+            (void)send_slot_unregister(slot_socket_path(), (uint32_t)unreg_slot);
+        }
+        pthread_mutex_unlock(&d->slot_io_mu);
     }
     d->free_mem(dev, mem, alloc);
 }
@@ -515,9 +543,11 @@ static void export_tagged_image(struct dev_dispatch *d, VkDevice dev, VkImage im
                 slot_id, (int)r);
         return;
     }
+    pthread_mutex_lock(&d->slot_io_mu);
     bool sent = send_slot_register(sock_path, slot_id, pitch, mem_size, offset, fd);
     close(fd);
     if (!sent) {
+        pthread_mutex_unlock(&d->slot_io_mu);
         fprintf(stderr, "cranvr-vk-layer: failed to register slot %u on %s\n", slot_id, sock_path);
         return;
     }
@@ -538,6 +568,7 @@ static void export_tagged_image(struct dev_dispatch *d, VkDevice dev, VkImage im
         }
     }
     pthread_mutex_unlock(&d->mu);
+    pthread_mutex_unlock(&d->slot_io_mu);
 }
 
 static VkResult layer_set_debug_utils_object_name(VkDevice dev,
@@ -641,6 +672,7 @@ static VkResult layer_create_device(VkPhysicalDevice phys, const VkDeviceCreateI
     d->set_debug_name = (PFN_vkSetDebugUtilsObjectNameEXT)gdpa(*out, "vkSetDebugUtilsObjectNameEXT");
     if (!d->set_debug_name) d->set_debug_name = parent->set_debug_name;
     pthread_mutex_init(&d->mu, NULL);
+    pthread_mutex_init(&d->slot_io_mu, NULL);
 
     pthread_mutex_lock(&g_tables_mu);
     d->next = g_devs;
@@ -654,6 +686,7 @@ static void layer_destroy_device(VkDevice dev, const VkAllocationCallbacks *allo
     if (!d) return;
     bool unreg[CRANVR_MAX_SLOTS];
     memset(unreg, 0, sizeof(unreg));
+    pthread_mutex_lock(&d->slot_io_mu);
     pthread_mutex_lock(&d->mu);
     while (d->imgs) {
         struct tracked_img *im = d->imgs;
@@ -674,9 +707,11 @@ static void layer_destroy_device(VkDevice dev, const VkAllocationCallbacks *allo
     pthread_mutex_unlock(&d->mu);
     const char *sock = slot_socket_path();
     for (uint32_t i = 0; i < CRANVR_MAX_SLOTS; i++) {
-        if (unreg[i]) send_slot_unregister(sock, i);
+        if (unreg[i]) (void)send_slot_unregister(sock, i);
     }
+    pthread_mutex_unlock(&d->slot_io_mu);
     if (d->destroy_device) d->destroy_device(dev, alloc);
+    pthread_mutex_destroy(&d->slot_io_mu);
     pthread_mutex_destroy(&d->mu);
     free(d);
 }

@@ -333,7 +333,30 @@ def main():
         env_off.pop("CRANVR_SLOT_SOCKET", None)
         subprocess.run([str(harness_bin)], env=env_off, text=True, capture_output=True, check=True)
 
-    print("PASS libcranvr_vk_layer.so (tiled+linear export, tag-before-bind, replacement, negative controls, destroy cleanup)")
+        # Delayed listener: socket appears 150ms after harness starts; bounded retry must succeed.
+        delayed_sock = td_path / "delayed.sock"
+        delayed_events = []
+        delayed_stop = threading.Event()
+
+        def start_delayed():
+            import time
+            time.sleep(0.15)
+            run_mock_receiver(delayed_sock, delayed_events, delayed_stop)
+
+        dth = threading.Thread(target=start_delayed, daemon=True)
+        dth.start()
+        try:
+            env_del = os.environ.copy()
+            env_del["VK_ADD_IMPLICIT_LAYER_PATH"] = str(layer_dir)
+            env_del["CRANVR_VK_LAYER"] = "1"
+            env_del["CRANVR_SLOT_SOCKET"] = str(delayed_sock)
+            subprocess.run([str(harness_bin)], env=env_del, text=True, capture_output=True, check=True)
+        finally:
+            delayed_stop.set()
+            dth.join(timeout=2)
+        assert len(delayed_events) == 5, f"delayed listener expected 5 events, got {delayed_events}"
+
+    print("PASS libcranvr_vk_layer.so (tiled+linear export, tag-before-bind, replacement, delayed listener, negative controls, destroy cleanup)")
 
 
 if __name__ == "__main__":
