@@ -18,6 +18,7 @@ enum NvencBackend {
 
 fn main() {
     let mut cfg = HostConfig::default();
+    let mut discovery_port_override: Option<u16> = None;
     let mut eye_height: Option<u32> = None;
     let mut nvenc_sock = PathBuf::from("/run/cranos-nvenc.sock");
     let mut cranos_nvenc_device: Option<PathBuf> = None;
@@ -65,6 +66,16 @@ fn main() {
                     cfg.bind_addr = SocketAddr::from(([0, 0, 0, 0], v));
                 }
             }
+            "--name" => {
+                if let Some(name) = args.next() {
+                    cfg.host_name = name;
+                }
+            }
+            "--discovery-port" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                    discovery_port_override = Some(v);
+                }
+            }
             "--fps" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<f32>().ok()) {
                     cfg.fps = v;
@@ -89,7 +100,7 @@ fn main() {
             "--tcp" => cfg.tcp_media = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
                 );
                 return;
             }
@@ -105,10 +116,26 @@ fn main() {
         None => NvencBackend::UnixSocket(nvenc_sock),
     };
 
+    cfg.discovery_port = match discovery_port_override {
+        Some(0) => None,
+        Some(p) => Some(p),
+        None => Some(cfg.bind_addr.port()),
+    };
+
     let identity = Identity::generate().expect("host identity generation failed");
     let mut server = StreamServer::bind(cfg.clone(), identity).expect("failed to bind host port");
     let addr = server.local_addr().expect("failed to read local address");
     eprintln!("cranvr-nvenc-host listening on {addr}");
+    if let Some(v6_addr) = server.local_ipv6_addr() {
+        eprintln!("cranvr-nvenc-host listening on {v6_addr} (IPv6 / USB cable)");
+    }
+    let (disc_v4, disc_v6) = server.discovery_addrs();
+    if disc_v4.is_some() || disc_v6.is_some() {
+        eprintln!(
+            "cranvr-nvenc-host discovery as {:?} on v4={disc_v4:?} v6={disc_v6:?}",
+            cfg.host_name
+        );
+    }
 
     // Match Quest 3's 1680x1760 eye aspect ratio before any headset connects so a runtime started
     // early allocates stereo textures matching the negotiated NVENC dimensions.

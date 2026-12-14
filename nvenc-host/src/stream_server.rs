@@ -10,9 +10,10 @@ use crate::slot_receiver::{SlotReceiver, MAX_SLOTS};
 use cranvr_common::inputs::*;
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
+    discovery,
     fec::ParityController,
-    identity::Identity,
-    link::{HostLink, HostListener, Incoming, MediaMode},
+    identity::{fingerprint, Identity},
+    link::{HostLink, HostListener, Incoming, MediaMode, Pending},
     media::{FrameMeta, DEFAULT_SHARD_LEN, MAX_SHARD_LEN},
     message::{
         buttons, negotiate, Audio, AudioFormat, ClientDatagram, ClientMsg, Focus, HandInput,
@@ -20,11 +21,12 @@ use cranvr_proto::{
         MAX_AUDIO_BYTES,
     },
     wire::{Codec, Error as ProtoError, Nanos, Pose, Rect},
+    PROTOCOL_VERSION,
 };
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    mpsc::{Receiver, RecvTimeoutError},
+    mpsc::{self, Receiver, RecvTimeoutError},
     Arc, Mutex,
 };
 use std::thread;
@@ -42,6 +44,8 @@ const GAME_EXIT_GRACE: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug)]
 pub struct HostConfig {
     pub bind_addr: SocketAddr,
+    pub host_name: String,
+    pub discovery_port: Option<u16>,
     pub fps: f32,
     pub eye_width: u32,
     pub bitrate_bps: u64,
@@ -54,6 +58,8 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             bind_addr: ([0, 0, 0, 0], 9950).into(),
+            host_name: String::from("CranOS VR"),
+            discovery_port: None,
             fps: 90.0,
             eye_width: 1024,
             bitrate_bps: 80_000_000,
@@ -451,9 +457,131 @@ pub fn run_session_loop<N: NvencSession>(
     outcome
 }
 
+enum Acceptor {
+    Direct(HostListener),
+    Dual {
+        local_v4: SocketAddr,
+        local_v6: SocketAddr,
+        public_key: [u8; 32],
+        rx: Option<Receiver<Result<Pending, ProtoError>>>,
+        stop: Arc<AtomicBool>,
+        handles: Vec<thread::JoinHandle<()>>,
+    },
+}
+
+fn spawn_accept_thread(
+    name: &str,
+    listener: HostListener,
+    tx: mpsc::SyncSender<Result<Pending, ProtoError>>,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let conn = match listener.connecting() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if tx.send(Err(err)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if tx.send(listener.handshake(conn)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()
+}
+
+struct DiscoveryService {
+    v4_addr: Option<SocketAddr>,
+    v6_addr: Option<SocketAddr>,
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl DiscoveryService {
+    fn start(port: u16, tcp_port: u16, public_key: &[u8; 32], host_name: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let answer = discovery::Answer {
+            version: PROTOCOL_VERSION,
+            port: tcp_port,
+            fingerprint: fingerprint(public_key),
+            nonce: 0,
+            name: host_name.to_owned(),
+        };
+        let mut handles = Vec::new();
+        let v4_addr = match discovery::Responder::bind(port) {
+            Ok(responder) => {
+                let addr = responder.local_addr().ok();
+                let stop_c = Arc::clone(&stop);
+                let ans_c = answer.clone();
+                if let Ok(h) = thread::Builder::new()
+                    .name("nvenc-discovery-v4".into())
+                    .spawn(move || responder.run(&stop_c, &ans_c))
+                {
+                    handles.push(h);
+                    addr
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                eprintln!("cranvr-nvenc-host: IPv4 discovery unavailable on UDP port {port}: {err}");
+                None
+            }
+        };
+        let v6_addr = match discovery::Responder::bind_ipv6(port) {
+            Ok(responder) => {
+                let addr = responder.local_addr().ok();
+                let stop_c = Arc::clone(&stop);
+                let ans_c = answer;
+                if let Ok(h) = thread::Builder::new()
+                    .name("nvenc-discovery-v6".into())
+                    .spawn(move || responder.run(&stop_c, &ans_c))
+                {
+                    handles.push(h);
+                    addr
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                eprintln!("cranvr-nvenc-host: IPv6 discovery unavailable on UDP port {port}: {err}");
+                None
+            }
+        };
+        Self {
+            v4_addr,
+            v6_addr,
+            stop,
+            handles,
+        }
+    }
+}
+
+impl Drop for DiscoveryService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Hosts one authenticated Quest headset connection and encodes frames through [`NvencSession`].
 pub struct StreamServer {
-    listener: HostListener,
+    acceptor: Acceptor,
+    discovery: Option<DiscoveryService>,
     config: HostConfig,
     session: Option<Arc<SessionState>>,
     audio_slot: AudioSlot,
@@ -463,11 +591,73 @@ pub struct StreamServer {
 }
 
 impl StreamServer {
-    /// Binds the TCP listener with `identity` and `config`.
+    /// Binds the TCP listener(s) (and optional LAN/USB UDP discovery responders) with `identity`
+    /// and `config`.
+    ///
+    /// When `config.bind_addr` is unspecified IPv4 (`0.0.0.0:port`), an IPv6-only listener on
+    /// `[::]:port` is also bound automatically so headsets on a USB CDC-NCM link-local network
+    /// reach the same server alongside Wi-Fi IPv4 clients.
     pub fn bind(config: HostConfig, identity: Identity) -> Result<Self, StreamError> {
-        let listener = HostListener::bind(config.bind_addr, identity)?;
+        let listener = HostListener::bind(config.bind_addr, identity.clone())?;
+        let local_addr = listener.local_addr()?;
+        let public_key = listener.public_key();
+        let acceptor = if config.bind_addr.ip().is_unspecified() && config.bind_addr.is_ipv4() {
+            match HostListener::bind_ipv6(local_addr.port(), identity) {
+                Ok(v6_listener) => match v6_listener.local_addr() {
+                    Ok(local_v6) => {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let mut handles = Vec::with_capacity(2);
+                        if let Some(h) = spawn_accept_thread(
+                            "nvenc-accept-v4",
+                            listener,
+                            tx.clone(),
+                            Arc::clone(&stop),
+                        ) {
+                            handles.push(h);
+                        }
+                        if let Some(h) = spawn_accept_thread(
+                            "nvenc-accept-v6",
+                            v6_listener,
+                            tx,
+                            Arc::clone(&stop),
+                        ) {
+                            handles.push(h);
+                        }
+                        Acceptor::Dual {
+                            local_v4: local_addr,
+                            local_v6,
+                            public_key,
+                            rx: Some(rx),
+                            stop,
+                            handles,
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "cranvr-nvenc-host: IPv6 listener local_addr failed on port {}: {err}",
+                            local_addr.port()
+                        );
+                        Acceptor::Direct(listener)
+                    }
+                },
+                Err(err) => {
+                    eprintln!(
+                        "cranvr-nvenc-host: IPv6 listener unavailable on port {}: {err}",
+                        local_addr.port()
+                    );
+                    Acceptor::Direct(listener)
+                }
+            }
+        } else {
+            Acceptor::Direct(listener)
+        };
+        let discovery = config.discovery_port.map(|dport| {
+            DiscoveryService::start(dport, local_addr.port(), &public_key, &config.host_name)
+        });
         Ok(Self {
-            listener,
+            acceptor,
+            discovery,
             config,
             session: None,
             audio_slot: AudioSlot::default(),
@@ -482,14 +672,35 @@ impl StreamServer {
         self.audio_slot.clone()
     }
 
-    /// Returns the local TCP socket address of the host listener.
+    /// Returns the primary local TCP socket address of the host listener.
     pub fn local_addr(&self) -> Result<SocketAddr, StreamError> {
-        Ok(self.listener.local_addr()?)
+        match &self.acceptor {
+            Acceptor::Direct(l) => Ok(l.local_addr()?),
+            Acceptor::Dual { local_v4, .. } => Ok(*local_v4),
+        }
+    }
+
+    /// Returns the companion IPv6 TCP listener address when dual-stack mode is active.
+    pub fn local_ipv6_addr(&self) -> Option<SocketAddr> {
+        match &self.acceptor {
+            Acceptor::Direct(l) => l.local_addr().ok().filter(SocketAddr::is_ipv6),
+            Acceptor::Dual { local_v6, .. } => Some(*local_v6),
+        }
+    }
+
+    /// Returns the bound IPv4 and IPv6 UDP discovery responder socket addresses, if enabled.
+    pub fn discovery_addrs(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {
+        self.discovery
+            .as_ref()
+            .map_or((None, None), |d| (d.v4_addr, d.v6_addr))
     }
 
     /// Returns the host's Ed25519 public key.
     pub fn public_key(&self) -> [u8; 32] {
-        self.listener.public_key()
+        match &self.acceptor {
+            Acceptor::Direct(l) => l.public_key(),
+            Acceptor::Dual { public_key, .. } => *public_key,
+        }
     }
 
     /// Accepts one headset connection, negotiates stream parameters, and spawns reader threads.
@@ -500,7 +711,13 @@ impl StreamServer {
         &mut self,
         runtime: Option<Arc<RuntimeLink>>,
     ) -> Result<NvencInit, StreamError> {
-        let pending = self.listener.accept()?;
+        let pending = match &self.acceptor {
+            Acceptor::Direct(l) => l.accept()?,
+            Acceptor::Dual { rx, .. } => match rx.as_ref() {
+                Some(rx) => rx.recv().map_err(|_| StreamError::NoSession)??,
+                None => return Err(StreamError::NoSession),
+            },
+        };
         let wishes = HostWishes {
             eye_width: self.config.eye_width,
             eye_width_unfoveated: self.config.eye_width,
@@ -773,6 +990,29 @@ impl StreamServer {
 impl Drop for StreamServer {
     fn drop(&mut self) {
         self.close_session();
+        if let Acceptor::Dual {
+            local_v4,
+            local_v6,
+            rx,
+            stop,
+            handles,
+            ..
+        } = &mut self.acceptor
+        {
+            stop.store(true, Ordering::Release);
+            drop(rx.take());
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from((Ipv4Addr::LOCALHOST, local_v4.port())),
+                Duration::from_millis(50),
+            );
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from((Ipv6Addr::LOCALHOST, local_v6.port())),
+                Duration::from_millis(50),
+            );
+            for handle in handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
