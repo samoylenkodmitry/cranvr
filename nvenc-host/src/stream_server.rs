@@ -33,6 +33,10 @@ use thiserror::Error;
 
 const PARITY_MIN: f32 = 0.05;
 const PARITY_MAX: f32 = 0.50;
+/// Delay before announcing `HostMsg::GameRuns(false)` after a runtime TCP disconnect so SteamVR's
+/// brief `HostLink::Reconnect()` when a game attaches (~500 ms) does not flash the headset into
+/// passthrough or tear down its swapchains.
+const GAME_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Configuration for [`StreamServer`].
 #[derive(Clone, Debug)]
@@ -133,6 +137,7 @@ struct SessionState {
     latest_tracking: Mutex<Option<Tracking>>,
     force_idr: AtomicBool,
     focused: AtomicBool,
+    game_runs: AtomicBool,
     frame_index: AtomicU32,
     audio_sequence: AtomicU32,
     frames_sent: AtomicU64,
@@ -148,6 +153,16 @@ struct SessionState {
 const _: () = assert!(AUDIO_FRAMES_PER_DATAGRAM * AUDIO_BYTES_PER_FRAME <= MAX_AUDIO_BYTES);
 
 impl SessionState {
+    fn set_game_runs(&self, running: bool) -> Result<(), StreamError> {
+        if self.game_runs.load(Ordering::Acquire) != running {
+            self.link
+                .duplex
+                .send_control(&HostMsg::GameRuns(running))?;
+            self.game_runs.store(running, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn send_audio_pcm(&self, pcm: &[u8]) -> usize {
         if self.link.duplex.is_closed() || !self.focused.load(Ordering::Relaxed) {
             return 0;
@@ -228,14 +243,19 @@ pub enum SessionOutcome {
     NetworkFailed,
 }
 
-/// Waits for a headset connection while continuing to retire incoming runtime frames and clear
-/// destroyed swapchains so SteamVR / VR games never stall on their finite swapchain slots while
-/// waiting for initial connect or headset reconnect.
+/// Waits for a headset connection while continuing to retire incoming runtime frames so SteamVR /
+/// VR games never stall on their finite swapchain slots while waiting for initial connect or
+/// headset reconnect.
+///
+/// Logical `SwapchainDestroyed` events are intentionally not allowed to clear `slots`: SteamVR's
+/// `driver_cranvr` sends `DESTROY_SWAPCHAIN` + `CREATE_SWAPCHAIN` after `HostLink::Reconnect()`
+/// while keeping the same underlying Vulkan output textures alive, and `libcranvr_vk_layer.so`
+/// already unregisters individual slots on actual `vkDestroyImage` / `vkFreeMemory` / device teardown.
 pub fn accept_one_draining_runtime(
     server: &mut StreamServer,
     runtime: &Arc<RuntimeLink>,
     rx: &mut Receiver<GameEvent>,
-    slots: &SlotReceiver,
+    _slots: &SlotReceiver,
 ) -> Result<NvencInit, StreamError> {
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -245,9 +265,6 @@ pub fn accept_one_draining_runtime(
                 match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(GameEvent::Frame(frame)) => {
                         runtime.frame_consumed(frame.number);
-                    }
-                    Ok(GameEvent::SwapchainDestroyed { .. }) => {
-                        slots.clear();
                     }
                     Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -306,12 +323,20 @@ pub fn run_session_loop<N: NvencSession>(
         eprintln!("NVENC slot sync failed: {err}");
         return SessionOutcome::SlotSyncFailed;
     }
+    if runtime.is_connected() {
+        let _ = server.set_game_runs(true);
+    }
     let session_start = Instant::now();
     let mut last_log = session_start;
+    let mut runtime_disconnected_at: Option<Instant> = None;
     let outcome = loop {
         if last_log.elapsed() >= Duration::from_secs(5) {
             log_session_stats("stats", server.stats(), session_start.elapsed());
             last_log = Instant::now();
+        }
+        if runtime_disconnected_at.is_some_and(|at| at.elapsed() >= GAME_EXIT_GRACE) {
+            runtime_disconnected_at = None;
+            let _ = server.set_game_runs(false);
         }
         let event = match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => event,
@@ -321,10 +346,14 @@ pub fn run_session_loop<N: NvencSession>(
                 }
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => break SessionOutcome::Disconnected,
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = server.set_game_runs(false);
+                break SessionOutcome::Disconnected;
+            }
         };
         match event {
             GameEvent::Frame(frame) => {
+                runtime_disconnected_at = None;
                 let mut retired = false;
                 let mut retire_once = || {
                     if !retired {
@@ -395,14 +424,26 @@ pub fn run_session_loop<N: NvencSession>(
                     }
                 }
             }
+            GameEvent::Connected { .. } => {
+                runtime_disconnected_at = None;
+                let _ = server.set_game_runs(true);
+                server.request_keyframe();
+            }
             GameEvent::SwapchainDestroyed { .. } => {
-                slots.clear();
+                // Keep live VRAM slots intact: SteamVR's driver_cranvr re-announces its logical
+                // swapchain ID via DESTROY_SWAPCHAIN + CREATE_SWAPCHAIN after HostLink::Reconnect()
+                // without recreating the underlying Vulkan textures. Only sync real layer unregisters.
                 let _ = sync_slots(nvenc, &mut synced);
             }
             GameEvent::Haptic(haptic) => {
                 let _ = server.send_haptic(haptic);
             }
-            GameEvent::Disconnected => break SessionOutcome::Disconnected,
+            GameEvent::Disconnected => {
+                // Keep the headset session and NVENC alive across runtime reconnects (for example
+                // SteamVR's HostLink::Reconnect() when a game attaches). Announce GameRuns(false)
+                // only after GAME_EXIT_GRACE elapses without a reconnect.
+                runtime_disconnected_at = Some(Instant::now());
+            }
             _ => {}
         }
     };
@@ -502,6 +543,7 @@ impl StreamServer {
             latest_tracking: Mutex::new(None),
             force_idr: AtomicBool::new(true),
             focused: AtomicBool::new(true),
+            game_runs: AtomicBool::new(false),
             frame_index: AtomicU32::new(0),
             audio_sequence: AtomicU32::new(0),
             frames_sent: AtomicU64::new(0),
@@ -516,6 +558,9 @@ impl StreamServer {
 
         if let Some(rt) = &runtime {
             rt.send_view_config(initial_views.fov, initial_views.eye_pose);
+            if rt.is_connected() {
+                state.set_game_runs(true)?;
+            }
         }
         spawn_readers(Arc::clone(&state), runtime);
         self.params = ParameterSets::default();
@@ -613,6 +658,7 @@ impl StreamServer {
             })?;
             state.decoder_configs_sent.fetch_add(1, Ordering::Relaxed);
         }
+        state.set_game_runs(true)?;
 
         let [eye_w, eye_h] = state.link.stream.eye_size;
         let sent = now_ns();
@@ -695,6 +741,16 @@ impl StreamServer {
         self.session
             .as_ref()
             .is_none_or(|state| state.link.duplex.is_closed())
+    }
+
+    /// Notifies the connected headset whether a VR game is actively running so it switches out of
+    /// passthrough and composes the streamed eye scene (or returns to passthrough when stopped).
+    /// Duplicate calls with the current state are ignored.
+    pub fn set_game_runs(&self, running: bool) -> Result<(), StreamError> {
+        self.session
+            .as_ref()
+            .ok_or(StreamError::NoSession)?
+            .set_game_runs(running)
     }
 
     /// Requests an IDR keyframe on the next encoded frame.

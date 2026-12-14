@@ -286,7 +286,12 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
     append_message(&mut msg_buf, 1, &hello);
     rt_client.write_all(&msg_buf).unwrap();
     assert_eq!(read_message(&mut rt_client).unwrap().0, 2); // HELLO_ACK
-    assert_eq!(read_message(&mut rt_client).unwrap().0, 13); // left profile
+    let mut next = read_message(&mut rt_client).unwrap().0;
+    if next == 15 {
+        // Optional cached VIEW_CONFIG replayed when a headset already connected earlier.
+        next = read_message(&mut rt_client).unwrap().0;
+    }
+    assert_eq!(next, 13); // left profile
     assert_eq!(read_message(&mut rt_client).unwrap().0, 13); // right profile
     assert!(matches!(
         rt_events.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -1152,7 +1157,12 @@ fn connect_runtime_client(runtime: &RuntimeLink) -> TcpStream {
     append_message(&mut msg_buf, 1, &hello);
     rt_client.write_all(&msg_buf).unwrap();
     assert_eq!(read_message(&mut rt_client).unwrap().0, 2); // HELLO_ACK
-    assert_eq!(read_message(&mut rt_client).unwrap().0, 13); // left profile
+    let mut next = read_message(&mut rt_client).unwrap().0;
+    if next == 15 {
+        // Optional cached VIEW_CONFIG replayed when a headset already connected earlier.
+        next = read_message(&mut rt_client).unwrap().0;
+    }
+    assert_eq!(next, 13); // left profile
     assert_eq!(read_message(&mut rt_client).unwrap().0, 13); // right profile
     rt_client
 }
@@ -1857,7 +1867,7 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
         .unwrap()
     });
     let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
-    let _client_link = client_handle.join().unwrap();
+    let client_link = client_handle.join().unwrap();
 
     // When the first OP_ENCODE_SLOT arrives, register replacement res_handle 802 on SlotReceiver
     // BEFORE replying STALE_SLOT to the previous encode. The replacement MUST NOT be evicted!
@@ -1951,10 +1961,22 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
     send_runtime_frame(&mut rt_client, 502, 0);
     assert_eq!(read_frame_consumed(&mut rt_client), Some(502));
 
-    // Disconnect runtime cleanly.
+    // Wait for the encoded frame to reach the headset before closing the client link so closing
+    // never races with `send_unit` after early swapchain retirement.
+    let mut framer = FrameReceiver::new();
+    let mut received_frame = false;
+    let _ = client_link.duplex.read_tcp(|inc| {
+        if let Incoming::Media(shard) = inc {
+            if framer.push(shard, 0).ok().flatten().is_some() {
+                received_frame = true;
+                client_link.duplex.close();
+            }
+        }
+    });
+    assert!(received_frame, "headset must receive frame 502");
     drop(rt_client);
     let (outcome, mut server, slots, nvenc) = loop_thr.join().unwrap();
-    assert_eq!(outcome, SessionOutcome::Disconnected);
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
     assert!(slots.has_slot(0));
     assert_eq!(server.stats().frames_sent, 1);
     drop(nvenc);
@@ -2625,6 +2647,249 @@ fn accept_one_draining_runtime_retires_frames_during_disconnect_and_resumes_on_r
     assert_eq!(outcome, SessionOutcome::NetworkFailed);
     let _ = worker.join();
     drop(rt_sock);
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stream_server_announces_game_runs_on_connect_frame_and_runtime_disconnect() {
+    let dir = std::env::temp_dir().join(format!("cranvr-game-runs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl_path = dir.join("ctrl.txt");
+    let slot_sock = dir.join("slots.sock");
+
+    let host_id = Identity::generate().unwrap();
+    let host_pub = host_id.public_key();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        tcp_media: true,
+        ..HostConfig::default()
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    // Part 1: headset connects before runtime, receives GameRuns(true) once runtime connects
+    // (deduplicated across frames), and GameRuns(false) when the runtime disconnects.
+    let (runtime, rx) = RuntimeLink::start(&ctrl_path, (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let slots = SlotReceiver::bind(&slot_sock).unwrap();
+
+    let dmabuf = std::fs::File::open("/dev/null").unwrap();
+    send_slot_fd(
+        &slot_sock,
+        NvencSlot {
+            slot_id: 0,
+            pitch: 8192,
+            mem_size: 8192 * 1024,
+            offset: 0,
+        },
+        dmabuf.as_raw_fd(),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !slots.has_slot(0) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slots.has_slot(0));
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<bool>();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<(u32, bool)>();
+    let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+    let client1 = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = Arc::new(
+            ClientLink::connect(
+                addr,
+                &quest_caps(),
+                &client_id,
+                Some(host_pub),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        );
+        let closer_link = Arc::clone(&link);
+        let closer = thread::spawn(move || {
+            let _ = close_rx.recv();
+            closer_link.duplex.close();
+        });
+        let mut framer = FrameReceiver::new();
+        let _ = link.duplex.read_tcp(|inc| match inc {
+            Incoming::Control(HostMsg::GameRuns(runs)) => {
+                let _ = ev_tx.send(runs);
+            }
+            Incoming::Media(shard) => {
+                if let Ok(Some(unit)) = framer.push(shard, 0) {
+                    let _ = frame_tx.send((unit.meta.frame, unit.meta.key));
+                }
+            }
+            Incoming::Control(HostMsg::Bye) => link.duplex.close(),
+            _ => {}
+        });
+        let _ = closer.join();
+    });
+
+    let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    assert!(
+        ev_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "must not send GameRuns(true) before runtime connects"
+    );
+
+    let (client_sock, worker_sock) = UnixStream::pair().unwrap();
+    let worker = spawn_mock_nvenc_worker(worker_sock);
+    let mut nvenc = NvencClient::from_stream(client_sock, Duration::from_secs(2)).unwrap();
+    nvenc.init(init).unwrap();
+
+    let loop_rt = Arc::clone(&runtime);
+    let session_handle = thread::spawn(move || {
+        let outcome = run_session_loop(
+            &mut server,
+            &loop_rt,
+            &rx,
+            &slots,
+            &mut nvenc,
+            |client, synced| slots.sync_to_nvenc(client, synced),
+            |_| true,
+        );
+        server.close_session();
+        drop(nvenc);
+        (server, slots, outcome)
+    });
+
+    let mut rt_sock = connect_runtime_client(&runtime);
+    assert!(
+        ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "headset must receive GameRuns(true) when runtime connects"
+    );
+    send_runtime_frame(&mut rt_sock, 1, 0);
+    assert_eq!(read_frame_consumed(&mut rt_sock), Some(1));
+    assert_eq!(frame_rx.recv_timeout(Duration::from_secs(3)).unwrap(), (0, true));
+
+    // Simulate SteamVR driver_cranvr's HostLink::Reconnect() when a game attaches: teardown +
+    // immediate TCP reconnect + DESTROY_SWAPCHAIN + CREATE_SWAPCHAIN without re-exporting Vulkan
+    // slots. The headset MUST stay connected without flashing GameRuns(false), slots MUST stay
+    // intact, and the next frame MUST encode cleanly as a fresh IDR keyframe.
+    let mut td_buf = Vec::new();
+    append_message(&mut td_buf, 8, &1u32.to_le_bytes());
+    let _ = rt_sock.write_all(&td_buf);
+    drop(rt_sock);
+    thread::sleep(Duration::from_millis(50));
+    let mut rt_sock2 = connect_runtime_client(&runtime);
+    let mut sc_buf = Vec::new();
+    append_message(&mut sc_buf, 5, &1u64.to_le_bytes()); // DESTROY_SWAPCHAIN(1)
+    let mut create_sc = Vec::new();
+    create_sc.extend_from_slice(&2u64.to_le_bytes());
+    create_sc.extend_from_slice(&1024u32.to_le_bytes());
+    create_sc.extend_from_slice(&1024u32.to_le_bytes());
+    create_sc.extend_from_slice(&87u32.to_le_bytes());
+    create_sc.extend_from_slice(&8u32.to_le_bytes());
+    append_message(&mut sc_buf, 3, &create_sc); // CREATE_SWAPCHAIN(2)
+    rt_sock2.write_all(&sc_buf).unwrap();
+    assert_eq!(read_message(&mut rt_sock2).unwrap().0, 6); // DESTROY_SWAPCHAIN_ACK
+    assert_eq!(read_message(&mut rt_sock2).unwrap().0, 4); // SWAPCHAIN_ACK
+    send_runtime_frame(&mut rt_sock2, 2, 0);
+    assert_eq!(read_frame_consumed(&mut rt_sock2), Some(2));
+    assert_eq!(
+        frame_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        (1, true),
+        "post-reconnect frame must reuse live VRAM slot and emit a fresh IDR keyframe"
+    );
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "brief SteamVR runtime reconnect must not flash GameRuns(false)"
+    );
+
+    // True game exit: disconnecting without reconnecting past GAME_EXIT_GRACE (2s) announces
+    // GameRuns(false) so the headset returns to passthrough while staying connected.
+    drop(rt_sock2);
+    assert!(
+        !ev_rx.recv_timeout(Duration::from_secs(4)).unwrap(),
+        "headset must receive GameRuns(false) after game exit grace period"
+    );
+    close_tx.send(()).unwrap();
+
+    let (mut server, slots, outcome) = session_handle.join().unwrap();
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
+    assert!(slots.has_slot(0), "logical SwapchainDestroyed must not clear live VRAM slots");
+    client1.join().unwrap();
+    let _ = worker.join();
+    assert!(ev_rx.try_recv().is_err(), "unexpected duplicate GameRuns control messages");
+
+    // Part 2: direct encode_and_send_slot without a RuntimeLink still announces GameRuns(true)
+    // once on the first frame so Quest 3 exits passthrough.
+    let (ev2_tx, ev2_rx) = std::sync::mpsc::channel::<bool>();
+    let client2 = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let _ = link.duplex.read_tcp(|inc| match inc {
+            Incoming::Control(HostMsg::GameRuns(runs)) => {
+                let _ = ev2_tx.send(runs);
+            }
+            Incoming::Control(HostMsg::Bye) => link.duplex.close(),
+            _ => {}
+        });
+    });
+
+    let init2 = server.accept_one(None).unwrap();
+    let (client_sock2, worker_sock2) = UnixStream::pair().unwrap();
+    let worker2 = spawn_mock_nvenc_worker(worker_sock2);
+    let mut nvenc2 = NvencClient::from_stream(client_sock2, Duration::from_secs(2)).unwrap();
+    nvenc2.init(init2).unwrap();
+    let mut synced = [0u64; MAX_SLOTS];
+    slots.sync_to_nvenc(&mut nvenc2, &mut synced).unwrap();
+    server
+        .encode_and_send_slot(&mut nvenc2, 0, [Pose::IDENTITY; 2], 1000)
+        .unwrap();
+    server
+        .encode_and_send_slot(&mut nvenc2, 0, [Pose::IDENTITY; 2], 2000)
+        .unwrap();
+    assert!(ev2_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    server.close_session();
+    client2.join().unwrap();
+    assert!(ev2_rx.try_recv().is_err(), "GameRuns(true) must be sent only once per session");
+
+    // Part 3: headset connecting while a runtime is already connected receives GameRuns(true)
+    // immediately on accept_one without waiting for the first frame.
+    let rt_sock3 = connect_runtime_client(&runtime);
+    let (ev3_tx, ev3_rx) = std::sync::mpsc::channel::<bool>();
+    let client3 = thread::spawn(move || {
+        let client_id = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let _ = link.duplex.read_tcp(|inc| match inc {
+            Incoming::Control(HostMsg::GameRuns(runs)) => {
+                let _ = ev3_tx.send(runs);
+            }
+            Incoming::Control(HostMsg::Bye) => link.duplex.close(),
+            _ => {}
+        });
+    });
+    let _init3 = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    assert!(
+        ev3_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "headset connecting while runtime is already active must get GameRuns(true) immediately"
+    );
+    server.close_session();
+    client3.join().unwrap();
+    assert!(ev3_rx.try_recv().is_err());
+
+    drop(rt_sock3);
+    drop(nvenc2);
+    let _ = worker2.join();
+    drop(slots);
     drop(runtime);
     let _ = std::fs::remove_dir_all(&dir);
 }
