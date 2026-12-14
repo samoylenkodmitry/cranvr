@@ -213,8 +213,10 @@ int main(void) {
     vkDestroyImage(dev, img_no_mem_ext, NULL);
     vkFreeMemory(dev, mem_no_mem_ext, NULL);
 
-    /* Case E: leave slot 1 alive until vkDestroyDevice -> MUST unregister slot 1 */
+    /* Case E: leave slot 1 alive until vkDestroyDevice -> MUST unregister slot 1; NULL destroy is a no-op */
+    vkDestroyDevice(VK_NULL_HANDLE, NULL);
     vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(VK_NULL_HANDLE, NULL);
     vkDestroyInstance(inst, NULL);
     return 0;
 }

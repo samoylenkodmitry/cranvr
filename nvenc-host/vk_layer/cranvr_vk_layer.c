@@ -95,6 +95,7 @@ static void *dispatch_key(void *handle) {
 }
 
 static struct inst_dispatch *find_inst(void *handle, bool remove_entry) {
+    if (!handle) return NULL;
     void *key = dispatch_key(handle);
     pthread_mutex_lock(&g_tables_mu);
     struct inst_dispatch **p = &g_insts;
@@ -106,6 +107,7 @@ static struct inst_dispatch *find_inst(void *handle, bool remove_entry) {
 }
 
 static struct dev_dispatch *find_dev(void *handle, bool remove_entry) {
+    if (!handle) return NULL;
     void *key = dispatch_key(handle);
     pthread_mutex_lock(&g_tables_mu);
     struct dev_dispatch **p = &g_devs;
