@@ -2182,28 +2182,29 @@ fn run_session_loop_exits_promptly_when_headset_disconnects_before_first_frame()
     let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
     nvenc.init(init).unwrap();
 
-    let started = std::time::Instant::now();
-    let outcome = run_session_loop(
-        &mut server,
-        &runtime,
-        &rx,
-        &slots,
-        &mut nvenc,
-        |_, _| Ok(()),
-        |c| c.shutdown().is_ok(),
-    );
-    assert_eq!(outcome, SessionOutcome::NetworkFailed);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "run_session_loop hung after idle headset disconnect: {:?}",
-        started.elapsed()
-    );
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let loop_thread = thread::spawn(move || {
+        let outcome = run_session_loop(
+            &mut server,
+            &runtime,
+            &rx,
+            &slots,
+            &mut nvenc,
+            |_, _| Ok(()),
+            |c| c.shutdown().is_ok(),
+        );
+        let _ = done_tx.send(outcome);
+        let _ = nvenc.shutdown();
+        server.close_session();
+    });
 
+    let outcome = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("run_session_loop hung after idle headset disconnect");
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
+
+    loop_thread.join().unwrap();
     client.join().unwrap();
-    let _ = nvenc.shutdown();
-    drop(nvenc);
     let _ = host_mock.join().unwrap();
-    server.close_session();
-    drop(slots);
     let _ = std::fs::remove_dir_all(&dir);
 }
