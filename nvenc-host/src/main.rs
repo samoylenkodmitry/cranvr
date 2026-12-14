@@ -120,6 +120,7 @@ fn main() {
     let slots = SlotReceiver::bind(&slot_sock).expect("failed to bind VRAM slot socket");
     eprintln!("VRAM slot socket: {}", slots.socket_path().display());
 
+    let mut active_eye_size = (cfg.eye_width, initial_eye_height);
     loop {
         let init = match server.accept_one(Some(Arc::clone(&runtime))) {
             Ok(init) => init,
@@ -128,7 +129,22 @@ fn main() {
                 continue;
             }
         };
-        let _ = runtime.set_view_size((init.width / 2, init.height), init.fps_num);
+        let negotiated_eye = (init.width / 2, init.height);
+        if runtime.is_connected() && negotiated_eye != active_eye_size {
+            eprintln!(
+                "warning: connected runtime configured for {}x{} eye but headset negotiated {}x{}; restart runtime or pass --eye-height {}",
+                active_eye_size.0, active_eye_size.1, negotiated_eye.0, negotiated_eye.1, negotiated_eye.1
+            );
+        }
+        if let Err(err) = runtime.set_view_size(negotiated_eye, init.fps_num) {
+            eprintln!(
+                "failed to update runtime control file ({}): {err}",
+                runtime.control_file().display()
+            );
+            server.close_session();
+            continue;
+        }
+        active_eye_size = negotiated_eye;
         match &backend {
             NvencBackend::UnixSocket(sock_path) => {
                 let mut nvenc = match NvencClient::connect(sock_path, Duration::from_secs(5)) {
