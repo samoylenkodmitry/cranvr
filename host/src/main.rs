@@ -288,7 +288,11 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
                 options.foveation = FoveationLevel::parse(&value()).unwrap_or_else(|| usage())
             }
             "--game-scale" => {
-                options.game_scale = value().parse::<f32>().ok().filter(|s| (0.3..=1.0).contains(s)).unwrap_or_else(|| usage())
+                options.game_scale = value()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|s| (game_sizes::MIN_SHARE..=game_sizes::MAX_GAME_SCALE).contains(s))
+                    .unwrap_or_else(|| usage())
             }
             "--no-auto-game-scale" => options.auto_game_scale = false,
             "--strict-rate-control" => options.strict_rate = true,
@@ -446,6 +450,7 @@ fn native_config(
         microphone: options.microphone.then(|| config_dir.join("microphone.pcm")),
         tcp_media: options.tcp,
         codec: options.codec,
+        game_scale: options.game_scale,
         wishes: wishes(options),
     }
 }
@@ -663,7 +668,7 @@ fn main() {
                 let level = if n.foveated { options.foveation } else { FoveationLevel::Off };
                 // Games that start from now on render at the stream's eye size. The file comes before the status
                 // line, so a game that starts at the line gets this size (scripts/e2e.sh starts its program there).
-                let eye = game_eye::scaled([n.eye_width, n.eye_height], options.game_scale);
+                let eye = game_eye::for_stream([n.eye_width, n.eye_height], n.foveated, options.eye_width_given, options.game_scale);
                 if let Err(e) = link.write_control_file(eye, n.fps.round() as u32) {
                     warn!("Game runtime control file: {e}");
                 }
@@ -863,7 +868,7 @@ fn main() {
             Event::GameScale(scale) => {
                 options.game_scale = scale;
                 let eye = match shared.stream.lock().unwrap().as_ref() {
-                    Some(n) => game_eye::scaled([n.eye_width, n.eye_height], scale),
+                    Some(n) => game_eye::for_stream([n.eye_width, n.eye_height], n.foveated, options.eye_width_given, scale),
                     None => game_eye::before_link(&wishes(&options), scale)
                         .map_or(runtime_link::MAX_VIEW, |(eye, _)| eye),
                 };

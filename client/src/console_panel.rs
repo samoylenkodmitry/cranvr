@@ -113,6 +113,13 @@ fn OpenConsole(view: View, state: LinkState) {
         delay(Duration::from_millis(250)).await;
     });
     let _ = tick.get();
+    let now = Instant::now();
+    // Clear a finished request so a later menu update cannot resurrect it and the 250 ms tick stops
+    if let Some(menu) = view.menu.as_ref() {
+        if pending.get_non_reactive().as_ref().is_some_and(|p| p.progress(menu, now) == crate::console::Progress::Done) {
+            pending.set(None);
+        }
+    }
     let shown = page.get();
     let local = Local { link: matches!(state, LinkState::Streaming | LinkState::Connecting), interface: view.interface };
     let no_menu = match state {
@@ -121,7 +128,7 @@ fn OpenConsole(view: View, state: LinkState) {
     };
     let rows = match &shown {
         Shown::Controls(_) | Shown::Edit(_) => Vec::new(),
-        _ => page_model::console_rows(view.menu.as_ref(), &shown, local, no_menu, pending.get().as_ref(), Instant::now()),
+        _ => page_model::console_rows(view.menu.as_ref(), &shown, local, no_menu, pending.get().as_ref(), now),
     };
     let missing_menu_button = view.controls_editable && !view.controls.has_menu_button();
     let (width, height) = match &shown {

@@ -22,8 +22,11 @@ use std::{
 pub const FLOOR: f32 = 0.4;
 /// Minimum share accepted by the OpenXR runtime and SteamVR driver.
 pub const MIN_SHARE: f32 = 0.3;
-/// Maximum share accepted by the OpenXR runtime and SteamVR driver.
+/// Maximum share accepted by the OpenXR runtime and SteamVR driver in `game-sizes.txt`.
 pub const MAX_SHARE: f32 = 1.0;
+/// Maximum global or per-game render scale relative to the headset's recommended eye size.
+/// `1.25` reaches the Quest 3's physical 2064-wide panel (`2064x2162`) under foveated HEVC.
+pub const MAX_GAME_SCALE: f32 = 1.25;
 /// Stats windows (5 s each) required before automatic scaling decides on a run (5 minutes).
 pub const MIN_WINDOWS: usize = 60;
 /// A window below this share of the headset's rate counts as slow.

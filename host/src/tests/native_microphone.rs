@@ -46,6 +46,7 @@ fn the_host_records_the_headset_while_a_game_reads_the_ring() {
         microphone: Some(dir.join("microphone.pcm")),
         tcp_media: false,
         codec: cranvr_common::codec::StreamCodec::Hevc,
+        game_scale: 1.0,
         wishes: HostWishes {
             eye_width: 2064,
             eye_width_unfoveated: 0,

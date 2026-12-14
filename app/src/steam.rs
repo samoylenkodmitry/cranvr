@@ -643,17 +643,24 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a game launch spawned the game or was cancelled before spawning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayStart {
+    Started,
+    Cancelled,
+}
+
 /// Starts a game by its program while Steam runs. A game started by `steam.exe -applaunch`
 /// would get Steam's environment; this one gets the host's control file and its app ID. The ID
 /// comes from the program's launch options, else from the game's Steam manifest. A game with an ID
 /// has a Steam check, so Steam starts first, with the game's cloud files ([`steam_for`]). A game with
 /// none (a program that the user added from a folder, with no ID in its options) starts without Steam.
-pub fn play(game: &Game) -> Result<(), String> {
+pub fn play(game: &Game) -> Result<PlayStart, String> {
     let guard = LaunchGuard::acquire()?;
     play_locked(game, &guard)
 }
 
-fn play_locked(game: &Game, guard: &LaunchGuard) -> Result<(), String> {
+fn play_locked(game: &Game, guard: &LaunchGuard) -> Result<PlayStart, String> {
     require_current_game_support()?;
     let exe = game.exe.clone().ok_or(format!("No program found for {}", game.name))?;
     if let Some(name) = exe.file_name().and_then(|name| name.to_str()) {
@@ -664,13 +671,13 @@ fn play_locked(game: &Game, guard: &LaunchGuard) -> Result<(), String> {
     let program = mac_to_windows(&exe);
     let app_id = steam_id(&program, Some(&game.app_id));
     match &app_id {
-        Some(id) if steam_for(id, || guard.cancelled())? == SteamStart::Cancelled => return Ok(()),
+        Some(id) if steam_for(id, || guard.cancelled())? == SteamStart::Cancelled => return Ok(PlayStart::Cancelled),
         Some(_) => {}
         None if !wine_ready() => return Err("Set up game support first".into()),
         None => {}
     }
     if guard.cancelled() {
-        return Ok(());
+        return Ok(PlayStart::Cancelled);
     }
     let (mut command, run) = game_wine(&program, &game.args, game.engine);
     if let Some(id) = &app_id {
@@ -678,16 +685,17 @@ fn play_locked(game: &Game, guard: &LaunchGuard) -> Result<(), String> {
     }
     // The folder of Steam's launch entry, else the program's own
     command.current_dir(game.working_dir.as_deref().or(exe.parent()).unwrap_or(Path::new("/")));
-    spawn_game(command, run)
+    spawn_game(command, run)?;
+    Ok(PlayStart::Started)
 }
 
 /// Starts any Windows program (a Mac path) with cranvr's environment.
-pub fn run_program(path: &Path) -> Result<(), String> {
+pub fn run_program(path: &Path) -> Result<PlayStart, String> {
     let guard = LaunchGuard::acquire()?;
     run_program_locked(path, &guard)
 }
 
-fn run_program_locked(path: &Path, guard: &LaunchGuard) -> Result<(), String> {
+fn run_program_locked(path: &Path, guard: &LaunchGuard) -> Result<PlayStart, String> {
     if !wine_ready() {
         return Err("Set up game support first".into());
     }
@@ -701,18 +709,19 @@ fn run_program_locked(path: &Path, guard: &LaunchGuard) -> Result<(), String> {
     let app_id = steam_id(&program, backend::steam_app_id(path.parent().unwrap_or(path)).as_deref());
     if let Some(id) = &app_id {
         if steam_for(id, || guard.cancelled())? == SteamStart::Cancelled {
-            return Ok(());
+            return Ok(PlayStart::Cancelled);
         }
     }
     if guard.cancelled() {
-        return Ok(());
+        return Ok(PlayStart::Cancelled);
     }
     let (mut command, run) = game_wine(&program, &[], launch::engine(path));
     if let Some(id) = &app_id {
         command.env("SteamAppId", id).env("SteamGameId", id);
     }
     command.current_dir(path.parent().unwrap_or(Path::new("/")));
-    spawn_game(command, run)
+    spawn_game(command, run)?;
+    Ok(PlayStart::Started)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1060,8 +1069,8 @@ pub fn restart(program: &str) -> Result<(), String> {
     }
     let path = windows_to_mac(program).ok_or(format!("cranvr cannot start {program} again"))?;
     match games().into_iter().find(|game| self::program(game).is_some_and(|own| own.eq_ignore_ascii_case(program))) {
-        Some(game) => play_locked(&game, &guard),
-        None => run_program_locked(&path, &guard),
+        Some(game) => play_locked(&game, &guard).map(drop),
+        None => run_program_locked(&path, &guard).map(drop),
     }
 }
 

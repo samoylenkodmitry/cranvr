@@ -37,6 +37,7 @@ fn the_sound_reaches_the_client_in_datagrams_of_five_milliseconds() {
         microphone: None,
         tcp_media: false,
         codec: cranvr_common::codec::StreamCodec::Hevc,
+        game_scale: 1.0,
         wishes: HostWishes {
             eye_width: 2064,
             eye_width_unfoveated: 0,

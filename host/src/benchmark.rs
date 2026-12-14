@@ -278,6 +278,18 @@ pub fn run(eye: [u32; 2]) -> Result<Report, String> {
     for case in hevc_cases {
         profiles.push(bench_hevc(&mut renderer, &eyes, case)?);
     }
+    let panel = crate::game_eye::scaled(eye, cranvr_common::game_sizes::MAX_GAME_SCALE);
+    let panel_eye = [panel.0 & !7, panel.1 & !1];
+    if panel_eye[0] > eye[0] && panel_eye[1] > eye[1] {
+        let panel_left = synthetic_eye(panel_eye[0] as usize, panel_eye[1] as usize, 0x1357_9BDF)?;
+        let panel_right = synthetic_eye(panel_eye[0] as usize, panel_eye[1] as usize, 0x2468_ACE0)?;
+        let panel_eyes = Eyes { left: &panel_left, right: &panel_right, size: panel_eye };
+        profiles.push(bench_hevc(
+            &mut renderer,
+            &panel_eyes,
+            HevcCase { id: "hevc_panel_medium_10", level: FoveationLevel::Medium, ten_bit: true, slices: 2 },
+        )?);
+    }
     Ok(Report { gpu, profiles })
 }
 
