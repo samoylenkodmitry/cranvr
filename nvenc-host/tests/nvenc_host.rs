@@ -1961,8 +1961,19 @@ fn stale_slot_reply_preserves_replacement_registration_arriving_mid_encode() {
     send_runtime_frame(&mut rt_client, 502, 0);
     assert_eq!(read_frame_consumed(&mut rt_client), Some(502));
 
-    // Close headset cleanly to end the session loop.
-    client_link.duplex.close();
+    // Wait for the encoded frame to reach the headset before closing the client link so closing
+    // never races with `send_unit` after early swapchain retirement.
+    let mut framer = FrameReceiver::new();
+    let mut received_frame = false;
+    let _ = client_link.duplex.read_tcp(|inc| {
+        if let Incoming::Media(shard) = inc {
+            if framer.push(shard, 0).ok().flatten().is_some() {
+                received_frame = true;
+                client_link.duplex.close();
+            }
+        }
+    });
+    assert!(received_frame, "headset must receive frame 502");
     drop(rt_client);
     let (outcome, mut server, slots, nvenc) = loop_thr.join().unwrap();
     assert_eq!(outcome, SessionOutcome::NetworkFailed);
