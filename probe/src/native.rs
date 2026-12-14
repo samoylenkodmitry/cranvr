@@ -76,6 +76,8 @@ pub struct Options {
     pub display_width: Option<u32>,
     /// Where the first display's pictures go (`--save-display`)
     pub save_display: Option<std::path::PathBuf>,
+    /// Optional Annex-B HEVC dump of stream 0 parameter sets and received access units (`--save-hevc`)
+    pub save_hevc: Option<std::path::PathBuf>,
     /// Offer a microphone: while the host asks, the probe sends a click every 500 ms
     pub microphone: bool,
     /// The right hand points at a panel in every other window of its script: its input is the
@@ -181,6 +183,9 @@ struct Counters {
     /// pulses were worth
     haptics_zero: AtomicU64,
     haptics_max_bits: AtomicU32,
+    audio_packets: AtomicU64,
+    audio_frames: AtomicU64,
+    audio_peak: AtomicU32,
 }
 
 /// What the decode thread measured, in ms per frame.
@@ -224,6 +229,8 @@ struct Shared {
     stop: AtomicBool,
     /// The desktop stream and the sound, with `--desktop`
     desktop: Option<Arc<DesktopProbe>>,
+    /// Optional Annex-B HEVC output path for stream 0
+    save_hevc: Option<std::path::PathBuf>,
     /// The displays after the first (see `displays.rs`)
     displays: Arc<DisplaySet>,
     hold_script: bool,
@@ -412,6 +419,7 @@ pub fn run(o: Options) -> i32 {
         stop: AtomicBool::new(false),
         desktop: (o.desktop || o.displays > 1 || o.displays_in_game || o.lift_window.is_some() || !o.probe_windows.is_empty())
             .then(|| DesktopProbe::new(DESKTOP_STREAM, o.save_display.clone())),
+        save_hevc: o.save_hevc.clone(),
         displays: DisplaySet::new(DisplayPlan { wanted: o.displays.max(1), in_game: o.displays_in_game, max_fps: o.display_fps, max_width: o.display_width }),
         hold_script: o.hold_script,
         hold_hands: o.hold_hands,
@@ -562,6 +570,15 @@ pub fn run(o: Options) -> i32 {
         shared.counters.haptics_zero.load(Ordering::Relaxed),
         f32::from_bits(shared.counters.haptics_max_bits.load(Ordering::Relaxed))
     );
+    let audio_pkts = shared.counters.audio_packets.load(Ordering::Relaxed);
+    if audio_pkts > 0 {
+        println!(
+            "probe: audio: {} datagrams, {} stereo frames, peak sample {}",
+            audio_pkts,
+            shared.counters.audio_frames.load(Ordering::Relaxed),
+            shared.counters.audio_peak.load(Ordering::Relaxed)
+        );
+    }
     print_summary(&shared, &r, elapsed, expected);
     // The frames of the host's own scene, in runs: a game's stall must not show one (see `--game-stall` of scripts/e2e.sh)
     if !r.bad_at.is_empty() {
@@ -687,6 +704,17 @@ fn read_loop(shared: &Arc<Shared>, units: &mpsc::Sender<Received>, udp: bool) {
             }
         }
         Incoming::Datagram(HostDatagram::Audio(audio)) => {
+            shared.counters.audio_packets.fetch_add(1, Ordering::Relaxed);
+            shared.counters.audio_frames.fetch_add((audio.pcm.len() / 4) as u64, Ordering::Relaxed);
+            let peak = audio
+                .pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b).unsigned_abs() as u32)
+                .max()
+                .unwrap_or(0);
+            shared.counters.audio_peak.fetch_max(peak, Ordering::Relaxed);
             if let Some(desktop) = &shared.desktop {
                 desktop.on_audio(&audio, &shared.clock);
             }
@@ -1201,6 +1229,15 @@ fn decode_loop(
 ) {
     let (decoded_sender, decoded_receiver) = mpsc::channel::<DecodedFrame>();
     let mut decoder: Option<Decoder> = None;
+    let mut hevc_out = shared.save_hevc.as_ref().and_then(|path| {
+        match std::fs::File::create(path) {
+            Ok(f) => Some(std::io::BufWriter::new(f)),
+            Err(e) => {
+                eprintln!("probe: failed to create {}: {e}", path.display());
+                None
+            }
+        }
+    });
     let mut config_seen = 0;
     let mut last_frame: Option<u32> = None;
     // The headset frame loop starts two periods before the display, as the probe's tracking samples
@@ -1237,6 +1274,9 @@ fn decode_loop(
         if generation != config_seen {
             config_seen = generation;
             decoder = None;
+            if let Some(out) = hevc_out.as_mut() {
+                let _ = std::io::Write::write_all(out, &config);
+            }
             match Decoder::new(&config, points.clone(), decoded_sender.clone()) {
                 Ok(d) => {
                     println!("probe: decoder ready ({} bytes of parameter sets)", config.len());
@@ -1270,6 +1310,9 @@ fn decode_loop(
             continue;
         }
         r.received += 1;
+        if let Some(out) = hevc_out.as_mut() {
+            let _ = std::io::Write::write_all(out, unit.payload());
+        }
         if let Err(e) = d.decode(unit.meta.tracking_sample, unit.payload()) {
             eprintln!("probe: decode: {e}");
             continue;

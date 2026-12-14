@@ -83,6 +83,7 @@ fn usage() -> ! {
          \n  --display-width N  with --desktop: each display's wish asks for at most N pixels across (640 to 8192)\
          \n  --save-display P   with --desktop: write the luma of the first display's first key picture to P-key.pgm\
          \n                     and of its last picture to P-last.pgm, for scripts/sharpness/measure.swift\
+         \n  --save-hevc P      write the eye stream's parameter sets and received HEVC access units to P\
          \n  --identity HEX     64-hex Ed25519 seed for the probe's client key, for pairing tests\
          \n  --stop-file PATH   stop cleanly once PATH exists (instead of waiting for --seconds)\
          \n  --probe-window AT:U,V  at AT seconds ask the host if a liftable window sits at (U, V) on display 1\
@@ -227,6 +228,7 @@ fn main() {
         display_fps: None,
         display_width: None,
         save_display: None,
+        save_hevc: None,
         microphone: false,
         hold_script: false,
         hold_hands: false,
@@ -267,6 +269,7 @@ fn main() {
             "--display-fps" => options.display_fps = Some(value().parse().ok().filter(|fps| (1..=60).contains(fps)).unwrap_or_else(|| usage())),
             "--display-width" => options.display_width = Some(value().parse().ok().filter(|width| (640..=8192).contains(width)).unwrap_or_else(|| usage())),
             "--save-display" => options.save_display = Some(value().into()),
+            "--save-hevc" => options.save_hevc = Some(value().into()),
             "--probe-window" => options.probe_windows.push(parse_at_uv(&value()).unwrap_or_else(|| usage())),
             "--lift-window" => options.lift_window = Some(parse_at_uv(&value()).unwrap_or_else(|| usage())),
             "--focus-window" => options.focus_window = Some(value().parse::<f32>().ok().filter(|at| *at >= 0.0).unwrap_or_else(|| usage())),
