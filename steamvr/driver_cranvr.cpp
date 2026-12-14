@@ -119,6 +119,8 @@ enum : uint64_t {
 
 // DXMT names the IOSurface of a texture under this GUID (BasaltVR's DXMT patch 0001)
 const GUID kIOSurfaceIdGuid = {0xdd807311, 0x529e, 0x4856, {0xa5, 0xc0, 0x48, 0xbe, 0xd2, 0x04, 0x81, 0x29}};
+// Standard D3D11 WKPDID_D3DDebugObjectName GUID (forwarded by DXVK to vkSetDebugUtilsObjectNameEXT)
+const GUID kD3DDebugObjectNameGuid = {0x429b8c22, 0x9188, 0x4b0c, {0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00}};
 
 // The universe of every device of this driver. Its chaperone (below) names the same number.
 constexpr uint64_t kUniverse = 0x6372616e7672ull;
@@ -2003,6 +2005,7 @@ bool Frames::Device() {
 }
 
 void Frames::ReleaseOutputs() {
+    bool hadStereoShared = stereoShared_;
     for (auto &slot : slots_) {
         if (slot.sharedHandle) {
             CloseHandle(slot.sharedHandle);
@@ -2021,12 +2024,16 @@ void Frames::ReleaseOutputs() {
         }
         slot.pending = 0;
     }
+    if (hadStereoShared && context_) {
+        context_->Flush();
+    }
     stereoShared_ = false;
     outWidth_ = outHeight_ = 0;
 }
 
 // The eye images that the host reads: BGRA with sRGB. DXMT backs each eye with an IOSurface;
-// DXVK on Linux/CranOS backs one side-by-side stereo texture per slot with a shared NT handle.
+// DXVK on Linux/CranOS backs one side-by-side stereo texture per slot exported via shared
+// external memory and tagged with WKPDID_D3DDebugObjectName for libcranvr_vk_layer.so.
 bool Frames::MakeOutputs() {
     ReleaseOutputs();
     D3D11_TEXTURE2D_DESC td = {};
@@ -2046,6 +2053,12 @@ bool Frames::MakeOutputs() {
         for (int e = 0; e < 2; e++) {
             if (FAILED(device_->CreateTexture2D(&td, nullptr, &slot.eye[e])) ||
                 FAILED(device_->CreateRenderTargetView(slot.eye[e], nullptr, &slot.target[e]))) {
+                // DXVK strictly enforces D3D11 validation and rejects lone MISC_SHARED_NTHANDLE
+                // with E_INVALIDARG; switch to the DXVK side-by-side stereo shared-texture path.
+                if (s == 0 && e == 0) {
+                    useStereoShared = true;
+                    break;
+                }
                 Log("an eye image of %ux%u was not made", width_, height_);
                 ReleaseOutputs();
                 return false;
@@ -2069,40 +2082,71 @@ bool Frames::MakeOutputs() {
     if (useStereoShared) {
         ReleaseOutputs();
         td.Width = width_ * 2;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        bool useNtHandle = false;
         DWORD pid = GetCurrentProcessId();
         for (int s = 0; s < kSlots; s++) {
             Slot &slot = slots_[s];
-            if (FAILED(device_->CreateTexture2D(&td, nullptr, &slot.eye[0])) ||
+            HRESULT cr = device_->CreateTexture2D(&td, nullptr, &slot.eye[0]);
+            if (FAILED(cr) && s == 0 && !useNtHandle) {
+                td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+                useNtHandle = true;
+                cr = device_->CreateTexture2D(&td, nullptr, &slot.eye[0]);
+            }
+            if (FAILED(cr) ||
                 FAILED(device_->CreateRenderTargetView(slot.eye[0], nullptr, &slot.target[0]))) {
-                Log("a stereo eye image of %ux%u was not made", td.Width, td.Height);
+                Log("a stereo eye image of %ux%u was not made (0x%08lx)", td.Width, td.Height,
+                    static_cast<unsigned long>(cr));
                 ReleaseOutputs();
                 return false;
             }
-            IDXGIResource1 *res1 = nullptr;
-            HRESULT hr = slot.eye[0]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void **>(&res1));
-            if (SUCCEEDED(hr) && res1) {
-                wchar_t name[96];
-                swprintf(name, sizeof name / sizeof name[0], L"Global\\cranvr_stereo_%lu_%d",
-                         static_cast<unsigned long>(pid), s);
-                hr = res1->CreateSharedHandle(nullptr, GENERIC_ALL, name, &slot.sharedHandle);
-                if (FAILED(hr)) {
-                    hr = res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &slot.sharedHandle);
+            if (useNtHandle) {
+                IDXGIResource1 *res1 = nullptr;
+                HRESULT hr = slot.eye[0]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void **>(&res1));
+                if (SUCCEEDED(hr) && res1) {
+                    wchar_t name[96];
+                    swprintf(name, sizeof name / sizeof name[0], L"Global\\cranvr_stereo_%lu_%d",
+                             static_cast<unsigned long>(pid), s);
+                    hr = res1->CreateSharedHandle(nullptr, GENERIC_ALL, name, &slot.sharedHandle);
+                    if (FAILED(hr)) {
+                        hr = res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &slot.sharedHandle);
+                    }
+                    res1->Release();
                 }
-                res1->Release();
+                if (FAILED(hr) || !slot.sharedHandle) {
+                    Log("DXVK gave stereo slot %d no shared NT handle (0x%08lx)", s, static_cast<unsigned long>(hr));
+                    ReleaseOutputs();
+                    return false;
+                }
+            } else {
+                IDXGIResource *res = nullptr;
+                HANDLE legacyHandle = nullptr;
+                HRESULT hr = slot.eye[0]->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&res));
+                if (SUCCEEDED(hr) && res) {
+                    hr = res->GetSharedHandle(&legacyHandle);
+                    res->Release();
+                }
+                if (FAILED(hr) || !legacyHandle) {
+                    Log("DXVK gave stereo slot %d no shared handle (0x%08lx)", s, static_cast<unsigned long>(hr));
+                    ReleaseOutputs();
+                    return false;
+                }
             }
-            if (FAILED(hr) || !slot.sharedHandle) {
-                Log("DXVK gave stereo slot %d no shared NT handle (0x%08lx)", s, static_cast<unsigned long>(hr));
-                ReleaseOutputs();
-                return false;
-            }
+            char tag[32];
+            snprintf(tag, sizeof tag, "cranvr_stereo_slot_%d", s);
+            slot.eye[0]->SetPrivateData(kD3DDebugObjectNameGuid, static_cast<UINT>(strlen(tag)), tag);
             slot.surface[0] = static_cast<uint32_t>(s + 1);
             slot.surface[1] = static_cast<uint32_t>(s + 1);
+        }
+        if (context_) {
+            context_->Flush();
         }
         stereoShared_ = true;
         outWidth_ = width_;
         outHeight_ = height_;
-        Log("stereo shared eye images ready: %d frames of %ux%u (DXVK shared NT handles, pid %lu)",
-            kSlots, td.Width, td.Height, static_cast<unsigned long>(pid));
+        Log("stereo shared eye images ready: %d frames of %ux%u (DXVK %s, pid %lu)",
+            kSlots, td.Width, td.Height, useNtHandle ? "shared NT handles" : "shared handles",
+            static_cast<unsigned long>(pid));
         return true;
     }
 
