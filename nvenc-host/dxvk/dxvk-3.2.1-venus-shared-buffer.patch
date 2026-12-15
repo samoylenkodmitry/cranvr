@@ -153,10 +153,29 @@ index 141dc72..1f78b57 100644
          if (!ConvertRuntimeDescriptor(query.PrivateRuntimeDataSize, d3dkmt, &desc))
            return E_INVALIDARG;
 diff --git a/src/d3d11/d3d11_resource.cpp b/src/d3d11/d3d11_resource.cpp
-index 8f2bc99..6947f61 100644
+index 8f2bc99..3d3906f 100644
 --- a/src/d3d11/d3d11_resource.cpp
 +++ b/src/d3d11/d3d11_resource.cpp
-@@ -222,8 +222,30 @@ namespace dxvk {
+@@ -114,6 +114,10 @@ namespace dxvk {
+     D3D11CommonTexture* texture = GetCommonTexture(m_resource);
+     Rc<DxvkDevice> dxvkDevice = m_device->GetDXVKDevice();
+ 
++    auto keyedMutex = texture->GetImage()->getKeyedMutex();
++    if (keyedMutex && !keyedMutex->isOwned())
++      return DXGI_ERROR_INVALID_CALL;
++
+     {
+       D3D11ImmediateContext* context = m_device->GetContext();
+       D3D10Multithread& multithread = context->GetMultithread();
+@@ -126,7 +130,6 @@ namespace dxvk {
+       context->WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll, D3D11_MAP_READ_WRITE, 0);
+     }
+ 
+-    auto keyedMutex = texture->GetImage()->getKeyedMutex();
+     if (keyedMutex)
+       return keyedMutex->ReleaseSync(Key);
+ 
+@@ -222,8 +225,30 @@ namespace dxvk {
  
    HRESULT STDMETHODCALLTYPE D3D11DXGIResource::GetSharedHandle(
            HANDLE*                 pSharedHandle) {
@@ -188,7 +207,7 @@ index 8f2bc99..6947f61 100644
          (texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
        return E_INVALIDARG;
  
-@@ -296,9 +318,12 @@ namespace dxvk {
+@@ -296,9 +321,12 @@ namespace dxvk {
            LPCWSTR                 lpName,
            HANDLE*                 pHandle) {
      auto texture = GetCommonTexture(m_resource);
@@ -203,7 +222,7 @@ index 8f2bc99..6947f61 100644
        return E_INVALIDARG;
  
      OBJECT_ATTRIBUTES attr = { };
-@@ -321,13 +346,23 @@ namespace dxvk {
+@@ -321,13 +349,23 @@ namespace dxvk {
          attr.Attributes = OBJ_CASE_INSENSITIVE;
      }
  
@@ -233,7 +252,7 @@ index 8f2bc99..6947f61 100644
        return S_OK;
      }
  
-@@ -336,7 +371,9 @@ namespace dxvk {
+@@ -336,7 +374,9 @@ namespace dxvk {
      if (lpName)
        Logger::warn("Naming shared resources not supported");
  
@@ -424,6 +443,25 @@ index b3d9254..824f00e 100644
      }
  
      D3DKMT_RELEASEKEYEDMUTEX release = { };
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index 5dac215..d63df7f 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -385,6 +385,14 @@ namespace dxvk {
+       return m_fence;
+     }
+ 
++    /**
++     * \brief Checks whether this process currently owns the keyed mutex
++     * \returns \c true if acquired and not yet released
++     */
++    bool isOwned() const {
++      return m_owned.load(std::memory_order_acquire);
++    }
++
+     /**
+      * \brief Try to acquire the keyed mutex
+      * \returns DXGI_ERROR_INVALID_CALL if owned already or on error
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
 index 31c1164..9018994 100644
 --- a/src/dxvk/dxvk_memory.cpp
