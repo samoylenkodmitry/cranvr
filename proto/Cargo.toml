@@ -10,14 +10,38 @@ cranvr-common.workspace = true
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 reed-solomon-simd = "3"
-socket2 = { version = "0.6", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 # Both sides sign their half of the handshake with a key that they generated
 ed25519-dalek = "3"
 sha2 = "0.11"
-# The session's keys: an X25519 exchange, HKDF to split it and ChaCha20-Poly1305 to seal each packet.
+# The session's keys: an X25519 exchange, HKDF to split it and AES-256-GCM to seal each packet.
 # These crates and ed25519-dalek share one generation of `digest` and `curve25519-dalek`.
 x25519-dalek = "3"
 hkdf = "0.13"
 zeroize = "1"
-ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
+ring = { version = "0.17.14", default-features = false, features = ["alloc"], optional = true }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["checked-decode"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"], optional = true }
+getrandom = { version = "0.4", optional = true }
+
+[features]
+default = ["std-link", "ring-crypto"]
+std-link = ["dep:socket2"]
+ring-crypto = ["dep:ring"]
+pure-crypto = ["dep:aes-gcm", "dep:getrandom"]
+
+[[test]]
+name = "discovery"
+required-features = ["std-link"]
+
+[[test]]
+name = "link"
+required-features = ["std-link"]
+
+[[test]]
+name = "secure"
+required-features = ["std-link"]
+
+[[test]]
+name = "tracking"
+required-features = ["std-link"]

@@ -35,11 +35,13 @@ pub mod discovery;
 pub mod eac;
 pub mod fec;
 pub mod identity;
+#[cfg(feature = "std-link")]
 pub mod link;
 pub mod media;
 pub mod message;
 pub mod motion;
 pub mod secure;
+pub mod session;
 pub mod tracking;
 pub mod wire;
 

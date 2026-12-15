@@ -244,3 +244,31 @@ fn capture_source_and_crop_subject_roundtrip() {
     );
     assert_eq!(parse_crop_subject(Some("1,0.5,0.5,0.501,0.501")), None);
 }
+
+#[test]
+fn mp4_writer_muxes_in_memory_without_filesystem() {
+    let cursor = std::io::Cursor::new(Vec::<u8>::new());
+    let mut writer =
+        cranvr_host_core::Mp4Writer::new(cursor, 128, 64, 60, Mp4VideoCodec::Hevc).expect("new");
+    let mut idr = Vec::new();
+    idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
+    idr.extend_from_slice(&[
+        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x78,
+    ]);
+    idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72]);
+    idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03]);
+    writer.push_video_annex_b(0, &idr).expect("push idr");
+    writer
+        .push_audio_s16le(&vec![0u8; 480 * 4])
+        .expect("push audio");
+    let (summary, cursor) = writer.finish().expect("finish in-memory mp4");
+    assert_eq!(summary.video_frames, 1);
+    assert_eq!(summary.audio_frames, 480);
+    let bytes = cursor.into_inner();
+    assert!(bytes.windows(4).any(|w| w == b"ftyp"));
+    assert!(bytes.windows(4).any(|w| w == b"mdat"));
+    assert!(bytes.windows(4).any(|w| w == b"moov"));
+    assert!(bytes.windows(4).any(|w| w == b"hvcC"));
+    assert!(bytes.windows(4).any(|w| w == b"ipcm"));
+}

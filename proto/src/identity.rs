@@ -22,6 +22,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+#[cfg(not(feature = "pure-crypto"))]
 use std::{fs::File, io::Read};
 
 /// The length of a seed and of a public key in bytes
@@ -88,11 +89,17 @@ pub fn format_code(code: u32) -> String {
     format!("{first} {second}")
 }
 
-/// Random bytes from the system, for seeds and challenges. macOS, Linux and Android all have
-/// `/dev/urandom`.
+/// Random bytes from the system, for seeds and challenges.
 pub fn random_bytes() -> std::io::Result<[u8; KEY_LEN]> {
     let mut bytes = [0u8; KEY_LEN];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    #[cfg(feature = "pure-crypto")]
+    {
+        getrandom::fill(&mut bytes).map_err(|err| std::io::Error::other(err.to_string()))?;
+    }
+    #[cfg(not(feature = "pure-crypto"))]
+    {
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    }
     Ok(bytes)
 }
 
