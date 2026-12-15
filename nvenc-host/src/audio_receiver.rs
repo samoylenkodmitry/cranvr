@@ -39,6 +39,13 @@ pub struct AudioReceiver {
 impl AudioReceiver {
     /// Binds a Unix `SOCK_DGRAM` socket at `path` and spawns the forwarding thread.
     pub fn bind(path: impl AsRef<Path>, slot: AudioSlot) -> io::Result<Self> {
+        Self::forward(path, move |pcm| slot.send_pcm(pcm))
+    }
+
+    pub(crate) fn forward(
+        path: impl AsRef<Path>,
+        mut send_pcm: impl FnMut(&[u8]) -> usize + Send + 'static,
+    ) -> io::Result<Self> {
         let socket_path = path.as_ref().to_path_buf();
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
@@ -62,7 +69,7 @@ impl AudioReceiver {
                         Ok(n) if n >= AUDIO_BYTES_PER_FRAME => {
                             dgs_bg.fetch_add(1, Ordering::Relaxed);
                             let aligned = n - (n % AUDIO_BYTES_PER_FRAME);
-                            let sent = slot.send_pcm(&buf[..aligned]);
+                            let sent = send_pcm(&buf[..aligned]);
                             if sent > 0 {
                                 frames_bg.fetch_add(sent as u64, Ordering::Relaxed);
                             }

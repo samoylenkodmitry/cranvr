@@ -7,12 +7,13 @@
 //! exchanges bounded binary `"CNVG"` frames with CranOS over a raw-mode `virtio-console` device.
 //! CranOS verifies `ClientGrant` ownership and immutable `resource_incarnation`, returns a
 //! monotonic `slot_generation` per bind, forwards `OP_NVENC_*` to the GPU-service micro-VM, and
-//! streams complete verified Annex-B frames back to the guest.
+//! routes verified Annex B frames either to this guest or directly to the host VR session.
 
 use crate::nvenc_client::{
     EncodeOutput, NvencError, NvencInit, NvencSession, NvencSlot, FLAG_FORCE_IDR, MAX_BITSTREAM,
     MAX_SLOTS,
 };
+use cranos_runtime::nvenc_bridge::{GUEST_OP_ENCODE_TO_VR_BUS, NVENC_FLAG_SUBMIT_VR_BUS};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -94,6 +95,10 @@ impl RawDeviceIo {
     pub fn from_file(file: File, timeout: Duration) -> io::Result<Self> {
         configure_raw_tty(file.as_raw_fd())?;
         Ok(Self { file, timeout, deadline: None })
+    }
+
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, timeout: self.timeout, deadline: None })
     }
 
     fn effective_deadline(&self) -> Instant {
@@ -224,6 +229,11 @@ impl CranosNvencClient<RawDeviceIo> {
     }
 }
 
+enum Delivery<'a> {
+    Guest(&'a mut Vec<u8>),
+    Host { frame: &'a crate::GameFrame, target_display_ns: u64 },
+}
+
 impl<T: CranosTransport> CranosNvencClient<T> {
     /// Wraps an arbitrary byte stream and immediately runs the `OP_HELLO` identity handshake.
     pub fn from_io(io: T) -> Result<Self, NvencError> {
@@ -336,6 +346,144 @@ impl<T: CranosTransport> CranosNvencClient<T> {
             max_slots,
             max_bitstream_bytes,
             nvenc_available,
+        })
+    }
+
+    /// The host keeps the compressed frame and returns only completion metadata.
+    pub fn encode_to_vr_bus(
+        &mut self,
+        frame: &crate::GameFrame,
+        target_display_ns: u64,
+        force_idr: bool,
+    ) -> Result<EncodeOutput, NvencError> {
+        self.encode(frame.slot(), frame.number, force_idr, Delivery::Host { frame, target_display_ns })
+    }
+
+    fn encode(
+        &mut self,
+        slot_id: u32,
+        frame_index: u64,
+        force_idr: bool,
+        delivery: Delivery<'_>,
+    ) -> Result<EncodeOutput, NvencError> {
+        if slot_id >= self.effective_max_slots() {
+            return Err(NvencError::InvalidSlot(slot_id));
+        }
+        let slot_gen = self.slot_generations[slot_id as usize];
+        if slot_gen == 0 {
+            return Err(NvencError::InvalidSlot(slot_id));
+        }
+        let mut payload = [0u8; 96];
+        let mut flags = if force_idr { FLAG_FORCE_IDR } else { 0 };
+        let (opcode, size) = match &delivery {
+            Delivery::Guest(_) => (OP_ENCODE_SLOT, 24),
+            Delivery::Host { frame, target_display_ns } => {
+                flags |= NVENC_FLAG_SUBMIT_VR_BUS;
+                payload[24..32].copy_from_slice(&frame.tracking_ns.to_le_bytes());
+                payload[32..40].copy_from_slice(&target_display_ns.to_le_bytes());
+                for (eye, bytes) in frame.eye_poses().iter().zip(payload[40..].as_chunks_mut::<28>().0) {
+                    let pose = eye.orientation.iter().chain(&eye.position);
+                    for (v, dst) in pose.zip(bytes.as_chunks_mut::<4>().0) {
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                (GUEST_OP_ENCODE_TO_VR_BUS, 96)
+            }
+        };
+        payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
+        payload[4..8].copy_from_slice(&flags.to_le_bytes());
+        payload[8..16].copy_from_slice(&slot_gen.to_le_bytes());
+        payload[16..24].copy_from_slice(&frame_index.to_le_bytes());
+
+        self.with_rpc_deadline(|this| {
+            let seq = this.send_req(opcode, &payload[..size])?;
+            let max_bs = this.max_bitstream_limit();
+
+            let mut hdr = [0u8; CRANOS_NVENC_HDR_LEN];
+            if let Err(err) = this.io.read_exact(&mut hdr) {
+                this.invalidate();
+                return Err(NvencError::Io(err));
+            }
+            let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
+            let reply_op = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+            let status = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            let payload_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let reply_seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+
+            if magic != CRANOS_NVENC_GUEST_MAGIC
+                || version != CRANOS_NVENC_GUEST_VERSION
+                || reply_op != opcode
+                || reply_seq != seq
+            {
+                this.invalidate();
+                return Err(NvencError::Malformed("CranOS NVENC encode reply header mismatch"));
+            }
+            if status != 0 {
+                if payload_len > ENCODE_RESP_LEN + MAX_BITSTREAM {
+                    this.invalidate();
+                    return Err(NvencError::Malformed("CranOS NVENC error encode payload exceeds limit"));
+                }
+                if payload_len > 0 {
+                    let mut discard = vec![0u8; payload_len];
+                    if let Err(err) = this.io.read_exact(&mut discard) {
+                        this.invalidate();
+                        return Err(NvencError::Io(err));
+                    }
+                }
+                if status == STATUS_STALE_SLOT {
+                    // STALE_SLOT: clear cached generation; direct resource handles require fresh
+                    // producer registration while owned DMA-BUF fds may re-resolve and rebind.
+                    this.slot_generations[slot_id as usize] = 0;
+                    return Err(NvencError::StaleSlot(slot_id));
+                }
+                // CranOS can report a worker timeout in a valid reply. Only a known rejection
+                // proves the slot is free. Keep the transport open for the shutdown fence.
+                return Err(match status {
+                    STATUS_INVALID | STATUS_BUSY | STATUS_CAPACITY => {
+                        NvencError::WorkerStatus { opcode, status }
+                    }
+                    _ => NvencError::EncodeUnconfirmed { status },
+                });
+            }
+            if !(ENCODE_RESP_LEN..=ENCODE_RESP_LEN + max_bs).contains(&payload_len) {
+                this.invalidate();
+                return Err(NvencError::Malformed("CranOS NVENC invalid encode reply length"));
+            }
+
+            let mut resp = [0u8; ENCODE_RESP_LEN];
+            if let Err(err) = this.io.read_exact(&mut resp) {
+                this.invalidate();
+                return Err(NvencError::Io(err));
+            }
+            let out_frame_index = u64::from_le_bytes(resp[0..8].try_into().unwrap());
+            let bitstream_bytes = u32::from_le_bytes(resp[8..12].try_into().unwrap()) as usize;
+            let encode_us = u32::from_le_bytes(resp[12..16].try_into().unwrap());
+            let picture_type = u32::from_le_bytes(resp[16..20].try_into().unwrap());
+            if out_frame_index != frame_index
+                || bitstream_bytes == 0
+                || bitstream_bytes > max_bs
+                || match delivery {
+                    Delivery::Guest(_) => payload_len != ENCODE_RESP_LEN + bitstream_bytes,
+                    Delivery::Host { .. } => payload_len != ENCODE_RESP_LEN,
+                }
+            {
+                this.invalidate();
+                return Err(NvencError::Malformed("CranOS NVENC invalid encode metadata"));
+            }
+            if let Delivery::Guest(out) = delivery {
+                out.resize(bitstream_bytes, 0);
+                if let Err(err) = this.io.read_exact(out) {
+                    this.invalidate();
+                    return Err(NvencError::Io(err));
+                }
+            }
+            Ok(EncodeOutput {
+                frame_index: out_frame_index,
+                encode_us,
+                picture_type,
+                bitstream_bytes,
+            })
         })
     }
 
@@ -452,103 +600,7 @@ impl<T: CranosTransport> NvencSession for CranosNvencClient<T> {
         force_idr: bool,
         bitstream_out: &mut Vec<u8>,
     ) -> Result<EncodeOutput, NvencError> {
-        if slot_id >= self.effective_max_slots() {
-            return Err(NvencError::InvalidSlot(slot_id));
-        }
-        let slot_gen = self.slot_generations[slot_id as usize];
-        if slot_gen == 0 {
-            return Err(NvencError::InvalidSlot(slot_id));
-        }
-        let mut payload = [0u8; 24];
-        payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
-        payload[4..8].copy_from_slice(&(if force_idr { FLAG_FORCE_IDR } else { 0 }).to_le_bytes());
-        payload[8..16].copy_from_slice(&slot_gen.to_le_bytes());
-        payload[16..24].copy_from_slice(&frame_index.to_le_bytes());
-
-        self.with_rpc_deadline(|this| {
-            let seq = this.send_req(OP_ENCODE_SLOT, &payload)?;
-            let max_bs = this.max_bitstream_limit();
-
-            let mut hdr = [0u8; CRANOS_NVENC_HDR_LEN];
-            if let Err(err) = this.io.read_exact(&mut hdr) {
-                this.invalidate();
-                return Err(NvencError::Io(err));
-            }
-            let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-            let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
-            let opcode = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
-            let status = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-            let payload_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-            let reply_seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-
-            if magic != CRANOS_NVENC_GUEST_MAGIC
-                || version != CRANOS_NVENC_GUEST_VERSION
-                || opcode != OP_ENCODE_SLOT
-                || reply_seq != seq
-            {
-                this.invalidate();
-                return Err(NvencError::Malformed("CranOS NVENC encode reply header mismatch"));
-            }
-            if status != 0 {
-                if payload_len > ENCODE_RESP_LEN + MAX_BITSTREAM {
-                    this.invalidate();
-                    return Err(NvencError::Malformed("CranOS NVENC error encode payload exceeds limit"));
-                }
-                if payload_len > 0 {
-                    let mut discard = vec![0u8; payload_len];
-                    if let Err(err) = this.io.read_exact(&mut discard) {
-                        this.invalidate();
-                        return Err(NvencError::Io(err));
-                    }
-                }
-                if status == STATUS_STALE_SLOT {
-                    // STALE_SLOT: clear cached generation; direct resource handles require fresh
-                    // producer registration while owned DMA-BUF fds may re-resolve and rebind.
-                    this.slot_generations[slot_id as usize] = 0;
-                    return Err(NvencError::StaleSlot(slot_id));
-                }
-                // CranOS can report a worker timeout in a valid reply. Only a known rejection
-                // proves the slot is free. Keep the transport open for the shutdown fence.
-                return Err(match status {
-                    STATUS_INVALID | STATUS_BUSY | STATUS_CAPACITY => {
-                        NvencError::WorkerStatus { opcode, status }
-                    }
-                    _ => NvencError::EncodeUnconfirmed { status },
-                });
-            }
-            if !(ENCODE_RESP_LEN..=ENCODE_RESP_LEN + max_bs).contains(&payload_len) {
-                this.invalidate();
-                return Err(NvencError::Malformed("CranOS NVENC invalid encode reply length"));
-            }
-
-            let mut resp = [0u8; ENCODE_RESP_LEN];
-            if let Err(err) = this.io.read_exact(&mut resp) {
-                this.invalidate();
-                return Err(NvencError::Io(err));
-            }
-            let out_frame_index = u64::from_le_bytes(resp[0..8].try_into().unwrap());
-            let bitstream_bytes = u32::from_le_bytes(resp[8..12].try_into().unwrap()) as usize;
-            let encode_us = u32::from_le_bytes(resp[12..16].try_into().unwrap());
-            let picture_type = u32::from_le_bytes(resp[16..20].try_into().unwrap());
-            if out_frame_index != frame_index
-                || bitstream_bytes == 0
-                || bitstream_bytes != payload_len - ENCODE_RESP_LEN
-            {
-                this.invalidate();
-                return Err(NvencError::Malformed("CranOS NVENC invalid encode metadata"));
-            }
-            bitstream_out.resize(bitstream_bytes, 0);
-            if let Err(err) = this.io.read_exact(bitstream_out) {
-                this.invalidate();
-                return Err(NvencError::Io(err));
-            }
-            Ok(EncodeOutput {
-                frame_index: out_frame_index,
-                encode_us,
-                picture_type,
-                bitstream_bytes,
-            })
-        })
+        self.encode(slot_id, frame_index, force_idr, Delivery::Guest(bitstream_out))
     }
 
     fn unregister_slot(&mut self, slot_id: u32) -> Result<(), NvencError> {

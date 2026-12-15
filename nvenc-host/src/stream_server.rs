@@ -405,19 +405,12 @@ pub fn run_session_loop<N: NvencSession>(
                     retire_once();
                     break SessionOutcome::SlotSyncFailed;
                 }
-                let slot = frame.views.first().map_or(0, |v| (v.image_index / 2) % 4);
+                let slot = frame.slot();
                 if !slots.has_slot(slot) {
                     retire_once();
                     continue;
                 }
-                let poses = [
-                    frame.views.first().map_or(Pose::IDENTITY, |v| v.pose),
-                    frame
-                        .views
-                        .get(1)
-                        .or(frame.views.first())
-                        .map_or(Pose::IDENTITY, |v| v.pose),
-                ];
+                let poses = frame.eye_poses();
                 match server.encode_and_send_slot_with_release(
                     nvenc,
                     slot,
@@ -1295,17 +1288,7 @@ fn handle_incoming(
                 *state.latest_tracking.lock().unwrap() = Some(t);
                 state.tracking_samples.fetch_add(1, Ordering::Relaxed);
                 if let Some(rt) = runtime {
-                    let mask =
-                        u32::from(t.left_grip.is_some()) | (u32::from(t.right_grip.is_some()) << 1);
-                    rt.send_tracking_batch(
-                        t.sample_time,
-                        Some(&t.head),
-                        [
-                            t.left_grip.as_ref().map(|g| (g, t.left_aim.as_ref())),
-                            t.right_grip.as_ref().map(|g| (g, t.right_aim.as_ref())),
-                        ],
-                        mask,
-                    );
+                    forward_tracking(rt, &t);
                 }
             }
             ClientDatagram::InputHold(hold) => {
@@ -1365,7 +1348,21 @@ fn handle_incoming(
     }
 }
 
-fn forward_input(rt: &RuntimeLink, input: &Input, held: [bool; 2]) {
+pub(crate) fn forward_tracking(rt: &RuntimeLink, t: &Tracking) {
+    let mask =
+        u32::from(t.left_grip.is_some()) | (u32::from(t.right_grip.is_some()) << 1);
+    rt.send_tracking_batch(
+        t.sample_time,
+        Some(&t.head),
+        [
+            t.left_grip.as_ref().map(|g| (g, t.left_aim.as_ref())),
+            t.right_grip.as_ref().map(|g| (g, t.right_aim.as_ref())),
+        ],
+        mask,
+    );
+}
+
+pub(crate) fn forward_input(rt: &RuntimeLink, input: &Input, held: [bool; 2]) {
     let rest = HandInput::default();
     let left = if held[0] { &rest } else { &input.hands[0] };
     let right = if held[1] { &rest } else { &input.hands[1] };

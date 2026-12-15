@@ -64,6 +64,17 @@ pub struct GameFrame {
     pub views: Vec<FrameView>,
 }
 
+impl GameFrame {
+    pub(crate) fn slot(&self) -> u32 {
+        self.views.first().map_or(0, |v| (v.image_index / 2) % 4)
+    }
+
+    pub(crate) fn eye_poses(&self) -> [Pose; 2] {
+        let left = self.views.first().map_or(Pose::IDENTITY, |v| v.pose);
+        [left, self.views.get(1).map_or(left, |v| v.pose)]
+    }
+}
+
 /// Haptic pulse requested by the running game.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GameHaptic {

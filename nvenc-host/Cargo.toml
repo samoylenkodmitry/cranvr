@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cranos-runtime = { git = "https://github.com/samoylenkodmitry/cranos.git", rev = "1760188b6a50e1b468b809af1b3eec4f93bc636a", version = "0.1.0" }
 cranvr-common.workspace = true
 cranvr-host-core.workspace = true
 cranvr-proto.workspace = true

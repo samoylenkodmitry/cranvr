@@ -1153,12 +1153,16 @@ fn stream_server_and_slot_receiver_deliver_large_frame_over_cranos_nvenc() {
 }
 
 fn connect_runtime_client(runtime: &RuntimeLink) -> TcpStream {
-    let mut rt_client = TcpStream::connect(("127.0.0.1", runtime.port())).unwrap();
+    connect_runtime_at(runtime.port(), runtime.token())
+}
+
+fn connect_runtime_at(port: u16, token: &str) -> TcpStream {
+    let mut rt_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     rt_client
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let mut hello = PROTOCOL_VERSION.to_le_bytes().to_vec();
-    hello.extend_from_slice(runtime.token().as_bytes());
+    hello.extend_from_slice(token.as_bytes());
     hello.extend_from_slice(&1u64.to_le_bytes());
     hello.extend_from_slice(&9u16.to_le_bytes());
     hello.extend_from_slice(b"BeatSaber");
@@ -3110,3 +3114,6 @@ fn persistent_identity_file_keeps_host_key_stable_across_restarts_and_fails_clos
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "vr_bus/mod.rs"]
+mod vr_bus;
