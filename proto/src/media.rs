@@ -387,6 +387,7 @@ struct ClosedUnit {
     expected: u32,
     received: u32,
     first_at: Nanos,
+    is_key_frame: bool,
     all_data_seen: bool,
     accounted: bool,
 }
@@ -397,6 +398,7 @@ impl ClosedUnit {
         expected: 0,
         received: 0,
         first_at: 0,
+        is_key_frame: false,
         all_data_seen: false,
         accounted: true,
     };
@@ -547,7 +549,7 @@ impl FrameReceiver {
         self.counters.packets_received += received;
         self.counters.units_lost += 1;
         self.lost.push(LostUnit { stream: h.stream, frame: h.frame, slice: h.slice });
-        self.close(ClosedUnit { key, expected: packets, received, first_at, all_data_seen: false, accounted: true });
+        self.close(ClosedUnit { key, expected: packets, received, first_at, is_key_frame: false, all_data_seen: false, accounted: true });
     }
 
     /// Restores the missing data packets of a slot from its parity. It returns how many.
@@ -584,7 +586,6 @@ impl FrameReceiver {
             self.counters.packets_expected += packets;
             self.counters.packets_received += received.min(packets);
         }
-        self.close(ClosedUnit { key, expected: packets, received: received.min(packets), first_at, all_data_seen, accounted });
         self.counters.units_complete += 1;
         self.counters.units_recovered += u32::from(recovered > 0);
         self.counters.packets_recovered += recovered as u32;
@@ -593,6 +594,8 @@ impl FrameReceiver {
             let meta: FrameMeta = decode(buf.get(2..2 + meta_len)?).ok()?;
             Some((meta, 2 + meta_len))
         })();
+        let is_key_frame = parsed.as_ref().is_some_and(|(meta, _)| meta.key);
+        self.close(ClosedUnit { key, expected: packets, received: received.min(packets), first_at, is_key_frame, all_data_seen, accounted });
         match parsed {
             Some((meta, payload_start)) => Some(Received { meta, packets_recovered: recovered, first_packet: first_at, completed: now, buf, payload_start }),
             None => {
@@ -621,8 +624,18 @@ impl FrameReceiver {
         }
     }
 
-    /// The units given up since the last call. The client asks the host for a key frame.
+    /// Losses that still need a key frame. The report counts every lost unit.
     pub fn take_lost(&mut self) -> Vec<LostUnit> {
+        // An incomplete unit can expire after a later key frame has restored
+        // the same slice. Only search the recent history when a loss occurs.
+        self.lost.retain(|lost| {
+            !self.closed.iter().any(|unit| {
+                let frame = unit.key as u32;
+                unit.is_key_frame
+                    && unit.key == unit_key(lost.stream, lost.slice, frame)
+                    && (frame.wrapping_sub(lost.frame) as i32) > 0
+            })
+        });
         std::mem::take(&mut self.lost)
     }
 

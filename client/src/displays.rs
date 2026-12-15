@@ -645,10 +645,9 @@ impl Displays {
         }
     }
 
-    /// A picture of a display or crop stream is lost: the next one waits for a key frame.
+    /// The decoder checks continuity when the next picture arrives.
     pub fn on_lost(&self, stream: u8, frame: u32) {
-        if let Some(slot) = stream_slot(stream).map(|i| &self.slots[i]) {
-            slot.inner.lock().unwrap().waiting_key = true;
+        if stream_slot(stream).is_some() {
             self.request_key_frame(stream, frame);
         }
     }

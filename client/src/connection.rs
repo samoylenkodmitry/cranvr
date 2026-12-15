@@ -614,8 +614,6 @@ struct Shared<'a> {
     period_ns: AtomicU64,
     receiver: Mutex<FrameReceiver>,
     clock: Mutex<ClockSync>,
-    /// Each slice waits for a key frame at the start and after a lost frame
-    waiting_key: [AtomicBool; 2],
     last_key_request: Mutex<Instant>,
     counters: Counters,
     totals: Mutex<Totals>,
@@ -638,12 +636,6 @@ struct Shared<'a> {
 impl Shared<'_> {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
-    }
-
-    fn set_all_waiting_key(&self) {
-        for flag in &self.waiting_key {
-            flag.store(true, Ordering::Relaxed);
-        }
     }
 
     fn request_key_frame(&self, frame: u32) {
@@ -755,7 +747,6 @@ fn session_with(
         period_ns: AtomicU64::new(0),
         receiver: Mutex::new(FrameReceiver::new()),
         clock: Mutex::new(ClockSync::new()),
-        waiting_key: [AtomicBool::new(true), AtomicBool::new(true)],
         last_key_request: Mutex::new(Instant::now() - KEY_REQUEST_GAP),
         counters: Counters::default(),
         totals: Mutex::new(Totals::default()),
@@ -929,7 +920,6 @@ fn on_media(s: &Shared<'_>, packet: &[u8], units: &mpsc::Sender<Received>) {
 /// have their own.
 fn on_lost(s: &Shared<'_>, lost: &[LostUnit]) {
     if let Some(first) = lost.iter().find(|unit| unit.stream == 0) {
-        s.set_all_waiting_key();
         s.request_key_frame(first.frame);
     }
     for unit in lost.iter().filter(|unit| is_panel_stream(unit.stream)) {
@@ -1040,6 +1030,8 @@ struct Decode<'s, 'a> {
     layout: StreamLayout,
     last_pts_us: [u64; 2],
     last_frame: [Option<u32>; 2],
+    /// A loss notification can race a recovery key. Only the decoder changes this state.
+    waiting_key: [bool; 2],
     /// Maps recent wire frame numbers to the shared Cranpose `metadata` across sibling slices
     frame_meta: VecDeque<(u32, u64)>,
     /// Holds a key frame's parameter sets and its bytes together
@@ -1069,6 +1061,7 @@ fn decode_loop(s: &Shared<'_>, units: &mpsc::Receiver<Received>) {
         layout,
         last_pts_us: [0; 2],
         last_frame: [None; 2],
+        waiting_key: [true; 2],
         frame_meta: VecDeque::with_capacity(16),
         scratch: Vec::new(),
         retry_at: None,
@@ -1133,7 +1126,7 @@ impl Decode<'_, '_> {
             let handle = StreamFrames::Compressed { frames: frames.clone(), stats: stats.clone() };
             *s.decoder_frames.lock().unwrap() = Some(handle.clone());
             self.eac = Some((frames, stats, EacMirror::new()));
-            s.set_all_waiting_key();
+            self.waiting_key.fill(true);
             s.request_key_frame(self.last_frame[0].unwrap_or(0));
             self.last_pts_us = [0; 2];
             self.last_frame = [None; 2];
@@ -1232,7 +1225,7 @@ impl Decode<'_, '_> {
                     };
                     *s.decoder_frames.lock().unwrap() = Some(frames.clone());
                     self.decoders = decoders;
-                    s.set_all_waiting_key();
+                    self.waiting_key.fill(true);
                     s.request_key_frame(self.last_frame[0].unwrap_or(0));
                     self.last_pts_us = [0; 2];
                     self.last_frame = [None; 2];
@@ -1294,7 +1287,7 @@ impl Decode<'_, '_> {
                 *s.decoder_frames.lock().unwrap() = Some(frames.clone());
                 self.decoders = decoders;
                 // Each decoder starts at a key frame
-                s.set_all_waiting_key();
+                self.waiting_key.fill(true);
                 s.request_key_frame(self.last_frame[0].unwrap_or(0));
                 self.last_pts_us = [0; 2];
                 self.last_frame = [None; 2];
@@ -1341,11 +1334,11 @@ impl Decode<'_, '_> {
         let in_order = self.last_frame[slice_idx].is_none_or(|last| meta.frame == last.wrapping_add(1));
         self.last_frame[slice_idx] = Some(meta.frame);
         if meta.key {
-            s.waiting_key[slice_idx].store(false, Ordering::Relaxed);
+            self.waiting_key[slice_idx] = false;
         } else if !in_order {
-            s.set_all_waiting_key();
+            self.waiting_key.fill(true);
         }
-        if !meta.key && s.waiting_key[slice_idx].load(Ordering::Relaxed) {
+        if !meta.key && self.waiting_key[slice_idx] {
             s.request_key_frame(meta.frame);
             return;
         }
@@ -1449,7 +1442,7 @@ impl Decode<'_, '_> {
                 if let UnpackError::Malformed(why) = err {
                     log::warn!("EAC frame {} rejected: {why}", meta.frame);
                 }
-                s.set_all_waiting_key();
+                self.waiting_key.fill(true);
                 s.request_key_frame(meta.frame);
             }
         }
@@ -1497,7 +1490,7 @@ impl Decode<'_, '_> {
             if !matches!(e, DecoderError::Full) {
                 log::warn!("the decoder refused frame {} slice {slice_idx}: {e}", meta.frame);
             }
-            s.set_all_waiting_key();
+            self.waiting_key.fill(true);
             s.request_key_frame(meta.frame);
             return false;
         }
