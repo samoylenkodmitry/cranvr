@@ -1,0 +1,552 @@
+//! Guest-only VR transport. The runtime talks to the local game on loopback.
+//! The bare-metal host owns the headset connection and all encoded video.
+
+use crate::{
+    stream_server::{forward_input, forward_tracking},
+    AudioReceiver, CranosNvencClient, GameEvent, GameFrame, NvencCodec, NvencError, NvencFormat,
+    NvencInit, NvencSession, RawDeviceIo, RuntimeError, RuntimeLink, SlotReceiver,
+    AUDIO_BYTES_PER_FRAME, MAX_SLOTS,
+};
+use cranos_runtime::{
+    nvenc_bridge::GUEST_STATUS_BUSY,
+    vr_bus::{
+        frame_len, AudioFormat, BusError, Codec, GameAttach, Message, SessionState, HEADER_BYTES,
+        MAX_AUDIO_BYTES, MAX_PAYLOAD,
+    },
+};
+use cranvr_proto::{
+    message::{Input, InputHold, Tracking, Views},
+    wire,
+};
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Encoder(#[from] NvencError),
+    #[error(transparent)]
+    Bus(#[from] BusError),
+    #[error(transparent)]
+    Packet(#[from] wire::Error),
+}
+
+pub struct VrBusClient<'a> {
+    pub bus: &'a Path,
+    pub nvenc: &'a Path,
+    pub drm: &'a Path,
+    pub control: &'a Path,
+    pub slots: &'a Path,
+    pub audio: Option<&'a Path>,
+}
+
+struct Writer {
+    io: RawDeviceIo,
+    bytes: Vec<u8>,
+    audio_sequence: u32,
+    active: bool,
+    failed: bool,
+}
+
+impl Writer {
+    fn send(&mut self, msg: Message<'_>) -> Result<(), Error> {
+        if self.failed {
+            return Err(BusError::InvalidState.into());
+        }
+        msg.encode(&mut self.bytes)?;
+        self.io
+            .write_all(&self.bytes)
+            .inspect_err(|_| self.failed = true)?;
+        Ok(())
+    }
+
+    fn audio(&mut self, pcm: &[u8]) -> usize {
+        if !self.active {
+            return 0;
+        }
+        let mut sent = 0;
+        for data in pcm.chunks(MAX_AUDIO_BYTES) {
+            let sequence = self.audio_sequence;
+            if self
+                .send(Message::GameAudio {
+                    format: AudioFormat::Pcm16,
+                    sequence,
+                    data,
+                })
+                .is_err()
+            {
+                break;
+            }
+            self.audio_sequence = sequence.wrapping_add(1);
+            sent += data.len() / AUDIO_BYTES_PER_FRAME;
+        }
+        sent
+    }
+}
+
+// An encoder can be several tracking samples behind the headset. A missed
+// match leaves the frame unscheduled on the headset's clock.
+struct Headset {
+    session: SessionState,
+    revision: u64,
+    epoch: u64,
+    timings: [(u64, u64); 64],
+    next: usize,
+}
+impl Headset {
+    fn target(&self, sample: u64) -> u64 {
+        self.timings
+            .iter()
+            .find(|t| t.0 == sample && sample != 0)
+            .map_or(0, |t| t.1)
+    }
+}
+
+struct Reader {
+    io: RawDeviceIo,
+    bytes: [u8; HEADER_BYTES + MAX_PAYLOAD],
+}
+
+impl Reader {
+    fn read(&mut self) -> Result<Message<'_>, Error> {
+        self.io.read_exact(&mut self.bytes[..1])?;
+        // Only a timeout before the first byte means an idle stream.
+        let partial = |e: io::Error| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "partial CVRB message")
+            } else {
+                e
+            }
+        };
+        self.io
+            .read_exact(&mut self.bytes[1..HEADER_BYTES])
+            .map_err(partial)?;
+        let n = frame_len(&self.bytes[..HEADER_BYTES])?;
+        self.io
+            .read_exact(&mut self.bytes[HEADER_BYTES..n])
+            .map_err(partial)?;
+        Ok(Message::decode_host(&self.bytes[..n])?)
+    }
+
+    fn track(
+        &mut self,
+        runtime: &RuntimeLink,
+        headset: &Mutex<Headset>,
+        idr: &AtomicBool,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
+        let mut focused = {
+            let h = headset.lock().unwrap();
+            h.session.connected && h.session.focus
+        };
+        while !stop.load(Ordering::Acquire) {
+            let msg = match self.read() {
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => continue,
+                result => result?,
+            };
+            match msg {
+                Message::SessionState(s) => {
+                    let next = s.connected && s.focus;
+                    if focused && !next {
+                        forward_input(runtime, &Input::default(), [true; 2]);
+                    }
+                    if !focused && next {
+                        idr.store(true, Ordering::Release);
+                    }
+                    focused = next;
+                    let mut h = headset.lock().unwrap();
+                    if s != (SessionState {
+                        focus: s.focus,
+                        ..h.session
+                    }) {
+                        h.epoch = h.epoch.wrapping_add(1);
+                        h.timings.fill((0, 0));
+                    }
+                    h.session = s;
+                    h.revision = h.revision.wrapping_add(1);
+                }
+                Message::RequestIdr => idr.store(true, Ordering::Release),
+                Message::Tracking(data) if focused => {
+                    let t: Tracking = wire::decode(data)?;
+                    {
+                        let mut h = headset.lock().unwrap();
+                        let i = h.next;
+                        h.timings[i] = (t.sample_time, t.display_time);
+                        h.next = (i + 1) % h.timings.len();
+                    }
+                    forward_tracking(runtime, &t);
+                }
+                Message::InputHold(data) if focused => {
+                    let hold: InputHold = wire::decode(data)?;
+                    forward_input(runtime, &hold.input, hold.held);
+                }
+                Message::Views(data) => {
+                    let v: Views = wire::decode(data)?;
+                    runtime.send_view_config(v.fov, v.eye_pose);
+                }
+                Message::HelloAck => return Err(BusError::InvalidState.into()),
+                // BasaltVR v9 has no floor, recenter or microphone sink.
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Encoder {
+    client: CranosNvencClient,
+    synced: [u64; MAX_SLOTS],
+}
+impl Encoder {
+    fn open(path: &Path, state: SessionState) -> Result<Self, Error> {
+        let mut client = CranosNvencClient::open_device(path, Duration::from_secs(5))?;
+        let bitrate = state.max_bitrate_mbps * 1_000_000;
+        client.init(NvencInit {
+            width: state.eye_w * 2,
+            height: state.eye_h,
+            fps_num: state.fps,
+            fps_den: 1,
+            bitrate_bps: bitrate,
+            max_bitrate_bps: bitrate,
+            codec: match state.codec {
+                Codec::Hevc => NvencCodec::Hevc,
+                Codec::H264 => NvencCodec::H264,
+            },
+            format: NvencFormat::Bgra8,
+        })?;
+        Ok(Self {
+            client,
+            synced: [0; MAX_SLOTS],
+        })
+    }
+
+    fn submit(
+        &mut self,
+        runtime: &RuntimeLink,
+        slots: &SlotReceiver,
+        drm: &Path,
+        frame: &GameFrame,
+        target: u64,
+        idr: &AtomicBool,
+    ) -> Result<(), Error> {
+        if let Err(e) = slots.sync_to_cranos_nvenc(&mut self.client, drm, &mut self.synced) {
+            runtime.frame_consumed(frame.number);
+            return Err(e.into());
+        }
+        if !slots.has_slot(frame.slot()) {
+            runtime.frame_consumed(frame.number);
+            return Ok(());
+        }
+        match self
+            .client
+            .encode_to_vr_bus(frame, target, idr.swap(false, Ordering::AcqRel))
+        {
+            Ok(_) => {}
+            Err(NvencError::StaleSlot(slot)) => {
+                slots.invalidate_resource_slot(slot, self.synced[slot as usize]);
+                idr.store(true, Ordering::Release);
+            }
+            Err(
+                NvencError::InvalidSlot(_)
+                | NvencError::WorkerStatus {
+                    status: GUEST_STATUS_BUSY,
+                    ..
+                },
+            ) => {
+                idr.store(true, Ordering::Release);
+            }
+            Err(e) => {
+                // A timeout can leave the GPU reading this slot. Require a
+                // teardown fence before allowing the producer to overwrite it.
+                if matches!(e, NvencError::WorkerStatus { .. }) || self.client.shutdown().is_ok() {
+                    runtime.frame_consumed(frame.number);
+                }
+                return Err(e.into());
+            }
+        }
+        runtime.frame_consumed(frame.number);
+        Ok(())
+    }
+}
+
+enum Attachment {
+    Waiting {
+        revision: u64,
+        sent: std::time::Instant,
+    },
+    Streaming(Encoder),
+}
+
+struct Game<'a> {
+    runtime: &'a RuntimeLink,
+    slots: SlotReceiver,
+    output: Arc<Mutex<Writer>>,
+    headset: &'a Mutex<Headset>,
+    idr: &'a AtomicBool,
+    app: Option<String>,
+    swapchain: Option<(u32, u32)>,
+    epoch: u64,
+    attachment: Option<Attachment>,
+    devices: &'a VrBusClient<'a>,
+}
+
+impl Game<'_> {
+    fn detach(&mut self) -> Result<(), Error> {
+        if let Some(old) = self.attachment.take() {
+            let signal = {
+                let mut writer = self.output.lock().unwrap();
+                writer.active = false;
+                writer.send(Message::GameDetach)
+            };
+            if let Attachment::Streaming(mut encoder) = old {
+                encoder.client.shutdown()?;
+            }
+            signal?;
+        }
+        Ok(())
+    }
+
+    fn update(&mut self) -> Result<(), Error> {
+        let (state, epoch, revision) = {
+            let h = self.headset.lock().unwrap();
+            (h.session, h.epoch, h.revision)
+        };
+        if epoch != self.epoch {
+            self.detach()?;
+            self.epoch = epoch;
+            if state.connected {
+                self.runtime
+                    .set_view_size((state.eye_w, state.eye_h), state.fps)?;
+            }
+        }
+        let Some(app) = self.app.as_ref().filter(|_| state.connected) else {
+            return Ok(());
+        };
+        // A running driver keeps its textures across headset reconnects. Its
+        // swapchain determines the surface extent, even for a new headset.
+        let (eye_w, eye_h) = self.swapchain.unwrap_or((state.eye_w, state.eye_h));
+        let state = SessionState {
+            eye_w,
+            eye_h,
+            ..state
+        };
+        match &self.attachment {
+            None => {
+                let attach = GameAttach {
+                    name: app.clone(),
+                    eye_w: state.eye_w,
+                    eye_h: state.eye_h,
+                    fps: state.fps,
+                    codec: state.codec,
+                };
+                let mut writer = self.output.lock().unwrap();
+                writer.audio_sequence = 0;
+                writer.send(Message::GameAttach(&attach))?;
+                self.attachment = Some(Attachment::Waiting {
+                    revision,
+                    sent: std::time::Instant::now(),
+                });
+            }
+            Some(Attachment::Waiting {
+                revision: before,
+                sent,
+            }) => {
+                // CNVG and CVRB have independent queues. The host echoes the
+                // session state only after enabling delivery for this grant.
+                if revision != *before {
+                    let encoder = Encoder::open(self.devices.nvenc, state)?;
+                    self.attachment = Some(Attachment::Streaming(encoder));
+                    self.idr.store(true, Ordering::Release);
+                    self.output.lock().unwrap().active = state.focus;
+                } else if sent.elapsed() >= Duration::from_secs(5) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "CranOS game attachment timed out",
+                    )
+                    .into());
+                }
+            }
+            Some(Attachment::Streaming(_)) => {
+                let mut writer = self.output.lock().unwrap();
+                if writer.failed {
+                    return Err(BusError::InvalidState.into());
+                }
+                writer.active = state.focus;
+            }
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: GameEvent) -> Result<(), Error> {
+        match event {
+            GameEvent::Connected { app_name } => {
+                self.detach()?;
+                self.swapchain = None;
+                self.app = Some(
+                    if app_name.is_empty()
+                        || app_name.len() > 128
+                        || app_name.chars().any(char::is_control)
+                    {
+                        String::from("OpenVR")
+                    } else {
+                        app_name
+                    },
+                );
+            }
+            GameEvent::Disconnected => {
+                self.app = None;
+                self.detach()?;
+            }
+            GameEvent::SwapchainCreated { width, height, .. } => {
+                let requested = self.headset.lock().unwrap().session;
+                let previous = self
+                    .swapchain
+                    .replace((width, height))
+                    .unwrap_or((requested.eye_w, requested.eye_h));
+                if previous != (width, height) {
+                    self.detach()?;
+                }
+            }
+            GameEvent::Frame(frame) => {
+                let target = {
+                    let h = self.headset.lock().unwrap();
+                    (h.epoch == self.epoch && h.session.focus && h.session.connected)
+                        .then(|| h.target(frame.tracking_ns))
+                };
+                if let (Some(Attachment::Streaming(encoder)), Some(target)) =
+                    (&mut self.attachment, target)
+                {
+                    encoder.submit(
+                        self.runtime,
+                        &self.slots,
+                        self.devices.drm,
+                        &frame,
+                        target,
+                        self.idr,
+                    )?;
+                } else {
+                    self.runtime.frame_consumed(frame.number);
+                }
+            }
+            GameEvent::Haptic(pulse) => {
+                let mut w = self.output.lock().unwrap();
+                if w.active
+                    && pulse.hand < 2
+                    && pulse.frequency_hz.is_finite()
+                    && pulse.amplitude.is_finite()
+                {
+                    w.send(Message::Haptic {
+                        hand: pulse.hand as u8,
+                        duration_s: Duration::from_nanos(pulse.duration_ns)
+                            .as_secs_f32()
+                            .min(10.),
+                        freq: pulse.frequency_hz.clamp(0., 20000.),
+                        amplitude: pulse.amplitude.clamp(0., 1.),
+                    })?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, events: Receiver<GameEvent>, reader: &mut Reader) -> Result<(), Error> {
+        let stop = AtomicBool::new(false);
+        // Keep tracking live while CNVG waits for an encode or teardown fence.
+        // The reader owns only the headset state and the runtime's output.
+        let headset = self.headset;
+        let runtime = self.runtime;
+        let idr = self.idr;
+        thread::scope(|scope| {
+            let input = scope.spawn(|| reader.track(runtime, headset, idr, &stop));
+            let outcome = (|| {
+                while !input.is_finished() {
+                    self.update()?;
+                    match events.recv_timeout(Duration::from_millis(10)) {
+                        Ok(event) => self.event(event)?,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                Ok::<_, Error>(())
+            })();
+            stop.store(true, Ordering::Release);
+            let result = input.join().unwrap();
+            let detached = self.detach();
+            outcome.and(result).and(detached)
+        })
+    }
+}
+
+impl VrBusClient<'_> {
+    /// Negotiates the host state before the launcher observes the runtime
+    /// control file. An offline headset uses the launcher's fallback size.
+    pub fn run(self, initial_eye: (u32, u32), initial_fps: u32) -> Result<(), Error> {
+        let io = RawDeviceIo::open(self.bus, Duration::from_secs(3))?;
+        let mut reader = Reader {
+            io: io.try_clone()?,
+            bytes: [0; HEADER_BYTES + MAX_PAYLOAD],
+        };
+        let mut writer = Writer {
+            io,
+            bytes: Vec::with_capacity(HEADER_BYTES + 5 + MAX_AUDIO_BYTES),
+            active: false,
+            failed: false,
+            audio_sequence: 0,
+        };
+        writer.send(Message::Hello)?;
+        if reader.read()? != Message::HelloAck {
+            return Err(BusError::InvalidState.into());
+        }
+        let Message::SessionState(session) = reader.read()? else {
+            return Err(BusError::InvalidState.into());
+        };
+        let (eye, fps) = if session.connected {
+            ((session.eye_w, session.eye_h), session.fps)
+        } else {
+            (initial_eye, initial_fps)
+        };
+        let output = Arc::new(Mutex::new(writer));
+        let _audio = self
+            .audio
+            .map(|path| {
+                let sink = Arc::clone(&output);
+                AudioReceiver::forward(path, move |pcm| sink.lock().unwrap().audio(pcm))
+            })
+            .transpose()?;
+        let (runtime, events) = RuntimeLink::start(self.control, eye, fps)?;
+        let mut game = Game {
+            runtime: &runtime,
+            slots: SlotReceiver::bind(self.slots)?,
+            output,
+            headset: &Mutex::new(Headset {
+                session,
+                epoch: 0,
+                revision: 0,
+                timings: [(0, 0); 64],
+                next: 0,
+            }),
+            idr: &AtomicBool::new(true),
+            app: None,
+            swapchain: None,
+            epoch: 0,
+            attachment: None,
+            devices: &self,
+        };
+        game.run(events, &mut reader)
+    }
+}

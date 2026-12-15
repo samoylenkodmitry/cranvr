@@ -41,6 +41,29 @@ A game replaces the scene while it runs. The headset's Room setting (in its cons
 
 The headset's Interface setting decides how the hand menu and the console draw: 3D (the default) or Flat. It is a row of the console's Headset page and of the headset's page in the Mac's app. In 3D the hand menu and the console's Stream page are Cranpose holograms (`SpatialHologram`, #111): the controls float as objects of glowing glass with no panel behind them. The words stay on a panel at full resolution. On the Stream page each choice shows its value by the form of its objects. The refresh rate is an arc with a tick for each rate and a crystal knob. The bitrate is a row of gems. The chosen gem is larger and stands in a beam. Foveated encoding is a row of flowers whose petals grow from a bud at Off. The game's render size is a row of cubes that grow. The game's anti-aliasing is a crystal between two arrows. A toggle is a capsule whose lit half slides to the chosen side. The page rises out of a projector with a cone of light in 420 ms. Two ribbons and a field of sparks stand beside it. The ball of the hand menu is a still crystal. The other pages of the console are trays of 3D geometry with light and shadows under the words (`SpatialTray`). The headset's Theme setting picks the colors of the 3D menus: Cyan, or Amber with violet glass and a gold chosen option. In passthrough a faint dark glass stands behind each line of words. The title row of the hand menu has a switch "3D". One press there gives the flat menus back. A closed menu composes no hologram and no tray. While a game runs and no controller model shows, the flat ball stands in for the crystal, so the closed menu adds nothing to the game's frame. On a Quest 3 with a stream at 120 Hz and no controller model in view, the Stream page as a hologram took 2.57 ms of the app's GPU and 1.49 ms of the compositor. The same page flat took 1.02 ms and 0.91 ms. The open hand menu took 2.96 ms and 1.72 ms as a hologram, and 1.00 ms and 1.12 ms flat. While a controller model shows, the page adds 0.7 ms and the menu 0.8 ms of the app's GPU. The closed menu costs the same in both interfaces. The frame rate stayed at 120 Hz, with at most one second at 119 in a case of 4 s, in both interfaces (`scripts/ui3d-budget.sh`). The launch argument `interface` (`3d` or `flat`) decides for one launch. The launch argument `theme` (`cyan` or `amber`) picks the colors for one launch.
 
+## CranOS game guest
+
+The Linux binary accepts `--cranos-vr-bus DEVICE` with a distinct
+`--cranos-nvenc-device DEVICE`. The image launcher resolves the two console
+paths. CranOS owns discovery and headset pairing. The guest only listens on
+loopback for the game driver and uses local Unix sockets for the Vulkan layer
+and optional stereo PCM. The guest starts without a headset and waits for a
+connected session before requesting game delivery.
+
+The host confirms each game attachment on CVRB before the encoder opens.
+The driver can reuse its existing eye textures after a reconnect. The guest
+sends their dimensions in the attachment. Each CNVG operation 7 carries the
+rendered poses and the timestamp of the tracking sample. CranOS retains the
+encoded video. The guest returns the texture to the game after completion.
+An uncertain completion requires a successful encoder shutdown first.
+
+The following command exercises the Linux executable with two pseudo-terminals
+and the CranOS runtime. The test supplies a simulated GPU response.
+
+```sh
+cargo test --release -p cranvr-nvenc-host --test nvenc_host vr_bus
+```
+
 ## Test without a headset
 
 ```bash

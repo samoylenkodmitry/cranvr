@@ -22,6 +22,7 @@ fn main() {
     let mut discovery_port_override: Option<u16> = None;
     let mut eye_height: Option<u32> = None;
     let mut nvenc_sock = PathBuf::from("/run/cranos-nvenc.sock");
+    let mut vr_bus: Option<PathBuf> = None;
     let mut cranos_nvenc_device: Option<PathBuf> = None;
     let mut drm_node = PathBuf::from("/dev/dri/renderD128");
     let mut slot_sock = PathBuf::from("/tmp/cranvr-slots.sock");
@@ -37,6 +38,12 @@ fn main() {
                 if let Some(p) = args.next() {
                     nvenc_sock = PathBuf::from(p);
                 }
+            }
+            "--cranos-vr-bus" => {
+                vr_bus = Some(args.next().map(PathBuf::from).unwrap_or_else(|| {
+                    eprintln!("--cranos-vr-bus requires a device path");
+                    std::process::exit(2)
+                }));
             }
             "--cranos-nvenc-device" => {
                 if let Some(p) = args.next() {
@@ -109,7 +116,7 @@ fn main() {
             "--desktop-only" => desktop_only = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--identity-file PATH] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp] [--desktop-only]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--cranos-vr-bus PATH] [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--identity-file PATH] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp] [--desktop-only]"
                 );
                 return;
             }
@@ -118,6 +125,31 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    // Match Quest 3's 1680x1760 eye aspect ratio before any headset connects so a runtime started
+    // early allocates stereo textures matching the negotiated NVENC dimensions.
+    let initial_eye_height = eye_height
+        .unwrap_or_else(|| ((cfg.eye_width.saturating_mul(1760).saturating_add(840)) / 1680) & !1)
+        .max(2);
+    if let Some(bus) = vr_bus {
+        let Some(device) = cranos_nvenc_device.as_deref().filter(|p| *p != bus && !desktop_only) else {
+            eprintln!("--cranos-vr-bus requires a separate --cranos-nvenc-device and game mode");
+            std::process::exit(2);
+        };
+        let client = cranvr_nvenc_host::vr_bus_client::VrBusClient {
+            bus: &bus,
+            nvenc: device,
+            drm: &drm_node,
+            control: &control_file,
+            slots: &slot_sock,
+            audio: audio_sock.as_deref(),
+        };
+        if let Err(err) = client.run((cfg.eye_width, initial_eye_height), cfg.fps.round() as u32) {
+            eprintln!("CranOS VR bus failed: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let backend = match cranos_nvenc_device {
@@ -169,11 +201,6 @@ fn main() {
         }
     }
 
-    // Match Quest 3's 1680x1760 eye aspect ratio before any headset connects so a runtime started
-    // early allocates stereo textures matching the negotiated NVENC dimensions.
-    let initial_eye_height = eye_height
-        .unwrap_or_else(|| ((cfg.eye_width.saturating_mul(1760).saturating_add(840)) / 1680) & !1)
-        .max(2);
     let (runtime, mut rx) = RuntimeLink::start(
         &control_file,
         (cfg.eye_width, initial_eye_height),

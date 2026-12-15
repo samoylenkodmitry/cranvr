@@ -13,6 +13,7 @@ pub mod nvenc_desktop_encoder;
 pub mod runtime_link;
 pub mod slot_receiver;
 pub mod stream_server;
+pub mod vr_bus_client;
 
 pub use annex_b::{CodecKind, ParameterSets, SplitResult};
 pub use audio_receiver::{
