@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "vt", "proto", "host", "nvenc-host", "probe", "app"]
+members = ["common", "vt", "proto", "host-core", "host", "nvenc-host", "probe", "app"]
 resolver = "2"
 
 [workspace.package]
@@ -14,6 +14,7 @@ log = "0.4"
 cranvr-vt = { path = "vt" }
 cranvr-common = { path = "common" }
 cranvr-proto = { path = "proto" }
+cranvr-host-core = { path = "host-core" }
 
 # Cranpose's wgpu forks at the revision that the app and the client pin. That Cranpose needs fork
 # versions that crates.io gets only with Cranpose's next release.

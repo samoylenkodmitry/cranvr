@@ -1,4 +1,5 @@
 use super::*;
+use cranvr_host_core::window_geometry::clip_to_display;
 
 fn display(stream: u8, x: f64, y: f64, w: f64, h: f64, pixels: [u32; 2]) -> DisplayRect {
     DisplayRect { stream, display_id: u32::from(stream), bounds: Rect { x, y, w, h }, pixels }

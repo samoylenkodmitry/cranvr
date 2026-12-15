@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 cranvr-vt.workspace = true
 cranvr-proto.workspace = true
+cranvr-host-core.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 glam.workspace = true

@@ -1,4 +1,6 @@
 use super::*;
+use cranvr_host_core::cutout::{cut_with_budget, MAX_CUTOUT_DIM, MAX_CUTOUT_PNG_BYTES};
+use cranvr_proto::message::MAX_CUTOUT_POINTS;
 
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));

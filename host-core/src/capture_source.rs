@@ -1,0 +1,66 @@
+//! Shared capture-source selection and display crop parsing for cranvr hosts and UI.
+
+use serde::{Deserialize, Serialize};
+
+/// Source that captures screenshots and video recordings for a cranvr host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSource {
+    /// Picks USB-debugging headset capture when available and falls back to direct host capture.
+    #[default]
+    Auto,
+    /// Captures the headset compositor view over USB debugging.
+    HeadsetAdb,
+    /// Captures the headset view over the encrypted link through Android screen sharing.
+    HeadsetScreenShare,
+    /// Captures the game eye or host display directly on the host with zero headset load.
+    HostDirect,
+}
+
+impl CaptureSource {
+    /// Returns the wire key stored in settings and sent in console requests.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HeadsetAdb => "headset_adb",
+            Self::HeadsetScreenShare => "headset_screen_share",
+            Self::HostDirect => "mac",
+        }
+    }
+
+    /// Parses a wire key from settings or a console request.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "auto" => Some(Self::Auto),
+            "headset_adb" => Some(Self::HeadsetAdb),
+            "headset_screen_share" => Some(Self::HeadsetScreenShare),
+            "mac" | "host" | "host_direct" => Some(Self::HostDirect),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `"stream,u0,v0,u1,v1"` sent by the headset cutout overlay in `Record crop` mode.
+pub fn parse_crop_subject(subject: Option<&str>) -> Option<(u8, [f32; 4])> {
+    let mut parts = subject?.split(',');
+    let stream = parts.next()?.trim().parse::<u8>().ok()?;
+    let mut bounds = [0.0f32; 4];
+    for slot in &mut bounds {
+        let value = parts.next()?.trim().parse::<f32>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value.clamp(0.0, 1.0);
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let u0 = bounds[0].min(bounds[2]);
+    let v0 = bounds[1].min(bounds[3]);
+    let u1 = bounds[0].max(bounds[2]);
+    let v1 = bounds[1].max(bounds[3]);
+    if (u1 - u0) < 0.01 || (v1 - v0) < 0.01 {
+        return None;
+    }
+    Some((stream, [u0, v0, u1, v1]))
+}

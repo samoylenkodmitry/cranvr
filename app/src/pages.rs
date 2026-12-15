@@ -1971,23 +1971,7 @@ fn run(settings: &mut Settings, model: &Model, id: &str, subject: Option<&str>) 
 
 /// Parses `"stream,u0,v0,u1,v1"` sent by `CutoutOverlay` in `Record crop` mode.
 fn parse_crop_subject(subject: Option<&str>) -> Option<(u8, [f32; 4])> {
-    let mut parts = subject?.split(',');
-    let stream = parts.next()?.trim().parse::<u8>().ok()?;
-    let mut bounds = [0.0f32; 4];
-    for slot in &mut bounds {
-        let value = parts.next()?.trim().parse::<f32>().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
-        *slot = value.clamp(0.0, 1.0);
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    if (bounds[2] - bounds[0]).abs() < 0.01 || (bounds[3] - bounds[1]).abs() < 0.01 {
-        return None;
-    }
-    Some((stream, bounds))
+    cranvr_host_core::parse_crop_subject(subject)
 }
 
 #[cfg(test)]

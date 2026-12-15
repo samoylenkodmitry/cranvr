@@ -1,0 +1,21 @@
+//! Platform-independent host logic shared by the Mac host (`cranvr-host`) and the Linux/CranOS
+//! host (`cranvr-nvenc-host`).
+
+pub mod capture_source;
+pub mod client_capture;
+pub mod cutout;
+pub mod mp4_mux;
+pub mod window_geometry;
+
+pub use capture_source::{parse_crop_subject, CaptureSource};
+pub use client_capture::{CaptureNotice, ClientCaptureReceiver};
+pub use cutout::{
+    cut_from_bgra, cut_from_nv12, cut_from_packed, cut_with_budget, encode_png_rgba,
+    free_output_path, local_timestamp, movies_dir, save_bgra_png, save_packed_png, save_png,
+    screenshots_dir, CutoutOutput, PackedImage, PixelFormat, MAX_CUTOUT_DIM, MAX_CUTOUT_PNG_BYTES,
+};
+pub use mp4_mux::{Mp4Muxer, Mp4Summary, Mp4VideoCodec};
+pub use window_geometry::{
+    clip_to_display, crop_rect_for_capture, format_title, is_liftable, locate_window, pick_at,
+    ClippedBounds, DisplayRect, Rect, WindowInfo, MAX_LIFT_WIDTH_FRACTION, MIN_LIFT_POINTS,
+};

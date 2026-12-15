@@ -1,12 +1,18 @@
 [package]
 name = "cranvr-nvenc-host"
-description = "Streams NVENC frames from Linux or CranOS to a headset with cranvr's protocol"
+description = "Streams NVENC frames, host desktop panels, cutouts and recordings from Linux or CranOS to a headset with cranvr's protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 cranvr-common.workspace = true
+cranvr-host-core.workspace = true
 cranvr-proto.workspace = true
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
 thiserror = "2"
+
+[dev-dependencies]
+png = "0.18.1"
