@@ -32,7 +32,7 @@ pub use desktop_stream::DesktopSession;
 pub use identity_file::load_or_create_identity;
 pub use nvenc_client::{
     EncodeOutput, NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
-    NvencSlot, OP_ENCODE_SHM_SLOT, OP_REGISTER_SHM_SLOT,
+    NvencSlot, OP_CLOSE_SESSION, OP_ENCODE_SHM_SLOT, OP_REGISTER_SHM_SLOT,
 };
 pub use nvenc_desktop_encoder::NvencDesktopEncoder;
 pub use runtime_link::{GameEvent, GameFrame, GameHaptic, RuntimeError, RuntimeLink};

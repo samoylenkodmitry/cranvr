@@ -22,6 +22,8 @@ const OP_SHUTDOWN: u16 = 4;
 const OP_REGISTER_SLOT: u16 = 5;
 const OP_ENCODE_SLOT: u16 = 6;
 const OP_UNREGISTER_SLOT: u16 = 7;
+/// Closes this client's NVENC session without signaling the multi-session worker daemon to exit.
+pub const OP_CLOSE_SESSION: u16 = 8;
 /// Registers a reusable host-RAM shared-memory buffer FD (`memfd`/tmpfile) in one slot for
 /// desktop or window-crop encoding without copying raw pixels over the control socket.
 pub const OP_REGISTER_SHM_SLOT: u16 = 10;
@@ -290,6 +292,14 @@ impl NvencClient {
         let seq = self.send_req(OP_RECONFIGURE, &payload, None)?;
         let mut empty = Vec::new();
         self.recv_reply(OP_RECONFIGURE, seq, 0, &mut empty)?;
+        Ok(())
+    }
+
+    /// Closes this client's NVENC session without terminating the shared worker daemon.
+    pub fn close_session(&mut self) -> Result<(), NvencError> {
+        let seq = self.send_req(OP_CLOSE_SESSION, &[], None)?;
+        let mut empty = Vec::new();
+        self.recv_reply(OP_CLOSE_SESSION, seq, 0, &mut empty)?;
         Ok(())
     }
 

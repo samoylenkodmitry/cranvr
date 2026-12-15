@@ -1051,7 +1051,7 @@ fn nvenc_desktop_encoder_crops_and_streams_through_shm_slot() {
     assert_eq!(init_format, Some(1), "Rgbx8 maps to NvencFormat::Rgba8 (1)");
     assert_eq!(
         ops,
-        vec![1, OP_REGISTER_SHM_SLOT, 3, OP_ENCODE_SHM_SLOT, 7, 4]
+        vec![1, OP_REGISTER_SHM_SLOT, 3, OP_ENCODE_SHM_SLOT, 7, 8]
     );
     assert_eq!(captured_pixels.len(), 4 * 2 * 4);
     // First pixel of crop (x=2, y=1): [20, 20, 0xAA, 0xFF].

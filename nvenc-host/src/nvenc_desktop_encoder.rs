@@ -33,7 +33,7 @@ struct ActiveShmSession {
 impl Drop for ActiveShmSession {
     fn drop(&mut self) {
         let _ = self.client.unregister_slot(SHM_SLOT_ID);
-        let _ = self.client.shutdown();
+        let _ = self.client.close_session();
     }
 }
 
