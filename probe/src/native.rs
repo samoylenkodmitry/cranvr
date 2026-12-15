@@ -217,8 +217,6 @@ struct Shared {
     /// The time at which the probe's head had no turn. The head's pose is a function of time
     /// since then: it turns at a constant rate about the vertical axis.
     pose_origin: u64,
-    /// Frames wait for a key frame at the start and after a lost unit
-    waiting_key: AtomicBool,
     last_key_request: Mutex<Instant>,
     /// The decoder config and how many times it came
     config: Mutex<(u64, Vec<u8>)>,
@@ -409,7 +407,6 @@ pub fn run(o: Options) -> i32 {
         clock: Mutex::new(ClockSync::new()),
         sent_poses: Mutex::new(VecDeque::new()),
         pose_origin: now_ns(),
-        waiting_key: AtomicBool::new(true),
         last_key_request: Mutex::new(Instant::now() - KEY_REQUEST_GAP),
         config: Mutex::new((0, Vec::new())),
         counters: Counters::default(),
@@ -901,7 +898,6 @@ fn on_media(shared: &Shared, packet: &[u8], units: &mpsc::Sender<Received>) {
 /// Asks for a key frame of the stream that lost a unit.
 fn on_lost(shared: &Shared, lost: &[cranvr_proto::media::LostUnit]) {
     if let Some(first) = lost.iter().find(|l| l.stream == 0) {
-        shared.waiting_key.store(true, Ordering::Relaxed);
         shared.request_key_frame(first.frame);
     }
     for unit in lost.iter().filter(|l| l.stream != 0) {
@@ -1241,6 +1237,8 @@ fn decode_loop(
         }
     });
     let mut config_seen = 0;
+    // Only the decoder knows which gaps a subsequent key frame has repaired.
+    let mut waiting_key = true;
     let mut last_frame: Option<u32> = None;
     // The headset frame loop starts two periods before the display, as the probe's tracking samples
     // say with their display times
@@ -1283,7 +1281,7 @@ fn decode_loop(
                 Ok(d) => {
                     println!("probe: decoder ready ({} bytes of parameter sets)", config.len());
                     decoder = Some(d);
-                    shared.waiting_key.store(true, Ordering::Relaxed);
+                    waiting_key = true;
                 }
                 Err(e) => eprintln!("probe: decoder: {e}"),
             }
@@ -1297,11 +1295,11 @@ fn decode_loop(
         let in_order = last_frame.is_none_or(|last| unit.meta.frame == last.wrapping_add(1));
         last_frame = Some(unit.meta.frame);
         if unit.meta.key {
-            shared.waiting_key.store(false, Ordering::Relaxed);
+            waiting_key = false;
         } else if !in_order {
-            shared.waiting_key.store(true, Ordering::Relaxed);
+            waiting_key = true;
         }
-        if !unit.meta.key && shared.waiting_key.load(Ordering::Relaxed) {
+        if !unit.meta.key && waiting_key {
             // A frame that refers to one the decoder never saw: ask for a key frame
             r.waiting_for_key += 1;
             shared.request_key_frame(unit.meta.frame);

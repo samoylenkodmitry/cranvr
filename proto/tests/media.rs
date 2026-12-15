@@ -385,3 +385,46 @@ fn parity_controller_cancels_adjacent_split_frame_surplus_without_carrying_stale
     c.on_report(&report(3000, 2950, 0));
     assert!(c.parity_count(120) > floor, "real loss after quiet report must raise parity");
 }
+
+#[test]
+fn a_late_loss_still_counts_but_does_not_request_another_recovery_key() {
+    // The old unit can expire before or after the key completes. The application
+    // can collect the loss after both events in either case.
+    for (missing, key) in [(8, 10), (u32::MAX, 0)] {
+        for expire_first in [false, true] {
+            let mut receiver = FrameReceiver::new();
+            let damaged = packets(&meta(missing), &[1; 4096], 0.0);
+            assert!(push_all(&mut receiver, &damaged[..1]).is_empty());
+            if expire_first {
+                receiver.expire(12, 10);
+            }
+            let mut recovery = meta(key);
+            recovery.key = true;
+            assert_eq!(push_all(&mut receiver, &packets(&recovery, &[2; 12], 0.0)).len(), 1);
+            receiver.expire(30, 10);
+            assert_eq!(receiver.take_report().units_lost, 1);
+            assert!(receiver.take_lost().is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_a_newer_key_in_the_same_stream_and_slice_repairs_a_gap() {
+    for (stream, slice, frame, key) in [(1, 0, 10, true), (0, 1, 10, true), (0, 0, 7, true), (0, 0, 10, false)] {
+        let mut receiver = FrameReceiver::new();
+        let damaged = packets(&meta(8), &[1; 4096], 0.0);
+        assert!(push_all(&mut receiver, &damaged[..1]).is_empty());
+        let mut next = meta(frame);
+        next.stream = stream;
+        next.slice = slice;
+        next.key = key;
+        if slice == 1 {
+            next.slices.push(next.slices[0]);
+        }
+        assert_eq!(push_all(&mut receiver, &packets(&next, &[2; 12], 0.0)).len(), 1);
+        receiver.expire(30, 10);
+        let lost = receiver.take_lost();
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].frame, lost[0].stream, lost[0].slice), (8, 0, 0));
+    }
+}

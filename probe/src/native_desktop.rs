@@ -252,7 +252,6 @@ impl DesktopProbe {
 
     /// The receiver lost a unit of the desktop stream.
     pub fn on_lost(&self, link: &ClientLink, frame: u32) {
-        self.waiting_key.store(true, Ordering::Relaxed);
         self.request_key_frame(link, frame);
     }
 
