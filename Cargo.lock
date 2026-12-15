@@ -1245,6 +1245,7 @@ dependencies = [
  "cranpose-testing",
  "cranpose-ui-graphics",
  "cranvr-common",
+ "cranvr-host-core",
  "dispatch2",
  "libc",
  "local-ip-address",
@@ -1272,6 +1273,7 @@ version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
  "cranvr-common",
+ "cranvr-host-core",
  "cranvr-proto",
  "cranvr-vt",
  "dispatch2",
@@ -1295,12 +1297,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "cranvr-nvenc-host"
+name = "cranvr-host-core"
 version = "0.1.0"
 dependencies = [
  "cranvr-common",
  "cranvr-proto",
  "libc",
+ "log",
+ "png",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cranvr-nvenc-host"
+version = "0.1.0"
+dependencies = [
+ "cranvr-common",
+ "cranvr-host-core",
+ "cranvr-proto",
+ "libc",
+ "png",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

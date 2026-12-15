@@ -1,9 +1,9 @@
 //! CLI entry point for `cranvr-nvenc-host`.
 
 use cranvr_nvenc_host::{
-    accept_one_draining_runtime, load_or_create_identity, run_session_loop, AudioReceiver,
-    CranosNvencClient, HostConfig, NvencClient, NvencCodec, NvencSession, RuntimeLink,
-    SessionOutcome, SlotReceiver, StreamServer,
+    accept_one_draining_runtime, load_or_create_identity, run_desktop_only_loop, run_session_loop,
+    AudioReceiver, CranosNvencClient, HostConfig, NvencClient, NvencCodec, NvencSession,
+    RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
 };
 use cranvr_proto::identity::Identity;
 use std::env;
@@ -28,6 +28,7 @@ fn main() {
     let mut control_file = PathBuf::from("/tmp/cranvr-control.txt");
     let mut audio_sock: Option<PathBuf> = None;
     let mut identity_file: Option<PathBuf> = None;
+    let mut desktop_only = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -105,9 +106,10 @@ fn main() {
             }
             "--h264" => cfg.codec = NvencCodec::H264,
             "--tcp" => cfg.tcp_media = true,
+            "--desktop-only" => desktop_only = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--identity-file PATH] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--identity-file PATH] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp] [--desktop-only]"
                 );
                 return;
             }
@@ -150,6 +152,23 @@ fn main() {
         );
     }
 
+    let _audio = audio_sock.as_deref().map(|path| {
+        let rx = AudioReceiver::bind(path, server.audio_slot())
+            .expect("failed to bind audio PCM socket");
+        eprintln!("audio PCM socket: {}", rx.socket_path().display());
+        rx
+    });
+
+    if desktop_only {
+        loop {
+            if let Err(err) = server.accept_one(None) {
+                eprintln!("headset accept failed: {err}");
+                continue;
+            }
+            run_desktop_only_loop(&mut server);
+        }
+    }
+
     // Match Quest 3's 1680x1760 eye aspect ratio before any headset connects so a runtime started
     // early allocates stereo textures matching the negotiated NVENC dimensions.
     let initial_eye_height = eye_height
@@ -163,13 +182,6 @@ fn main() {
     .expect("failed to start BasaltVR runtime link");
     let runtime = Arc::new(runtime);
     eprintln!("runtime control file: {}", runtime.control_file().display());
-
-    let _audio = audio_sock.as_deref().map(|path| {
-        let rx = AudioReceiver::bind(path, server.audio_slot())
-            .expect("failed to bind audio PCM socket");
-        eprintln!("audio PCM socket: {}", rx.socket_path().display());
-        rx
-    });
 
     let slots = SlotReceiver::bind(&slot_sock).expect("failed to bind VRAM slot socket");
     eprintln!("VRAM slot socket: {}", slots.socket_path().display());

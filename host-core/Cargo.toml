@@ -1,0 +1,16 @@
+[package]
+name = "cranvr-host-core"
+description = "Platform-independent capture, cutout, window geometry and MP4 muxing shared by cranvr hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranvr-common.workspace = true
+cranvr-proto.workspace = true
+libc = "0.2"
+log.workspace = true
+png = "0.18.1"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+thiserror = "2"

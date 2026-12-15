@@ -2,6 +2,10 @@
 
 use crate::annex_b::{inspect_access_unit, CodecKind, ParameterSets};
 use crate::audio_receiver::{AUDIO_BYTES_PER_FRAME, AUDIO_FRAMES_PER_DATAGRAM, AUDIO_SAMPLE_RATE};
+use crate::capture_controller::{CaptureController, EncodedVideoUnit};
+use crate::console_menu::{handle_console_request, send_menu, send_menu_status, ConsoleStatus};
+use crate::desktop_backend::{DesktopBackend, MicrophoneSink};
+use crate::desktop_stream::DesktopSession;
 use crate::nvenc_client::{
     EncodeOutput, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
 };
@@ -160,6 +164,12 @@ struct SessionState {
     haptics_sent: AtomicU64,
     last_encode_us: AtomicU32,
     timing: Mutex<TimingStats>,
+    capture: Arc<CaptureController>,
+    desktop: Mutex<Option<DesktopSession>>,
+    backend: Option<Arc<dyn DesktopBackend>>,
+    mic_sink: Option<Arc<dyn MicrophoneSink>>,
+    mic_wanted: AtomicBool,
+    client_mic_capable: bool,
 }
 
 const _: () = assert!(AUDIO_FRAMES_PER_DATAGRAM * AUDIO_BYTES_PER_FRAME <= MAX_AUDIO_BYTES);
@@ -176,6 +186,7 @@ impl SessionState {
     }
 
     fn send_audio_pcm(&self, pcm: &[u8]) -> usize {
+        self.capture.on_audio_pcm(pcm);
         if self.link.duplex.is_closed() || !self.focused.load(Ordering::Relaxed) {
             return 0;
         }
@@ -345,9 +356,23 @@ pub fn run_session_loop<N: NvencSession>(
     let mut runtime_disconnected_at: Option<Instant> = None;
     let outcome = loop {
         if last_log.elapsed() >= Duration::from_secs(5) {
-            log_session_stats("stats", server.stats(), session_start.elapsed());
+            let stats = server.stats();
+            log_session_stats("stats", stats, session_start.elapsed());
+            let secs = session_start.elapsed().as_secs_f64().max(0.001) as f32;
+            let fps = stats.frames_sent as f32 / secs;
+            server.send_menu_status(&ConsoleStatus {
+                refresh: server.config.fps,
+                fps,
+                game_fps: fps,
+                latency_ms: (stats.timing_samples > 0)
+                    .then_some(stats.last_pose_to_display_us as f32 / 1000.0),
+                mbps: None,
+                mbps_set: Some(server.config.bitrate_bps as f32 / 1_000_000.0),
+                game: None,
+            });
             last_log = Instant::now();
         }
+        server.poll_microphone_wish();
         if runtime_disconnected_at.is_some_and(|at| at.elapsed() >= GAME_EXIT_GRACE) {
             runtime_disconnected_at = None;
             let _ = server.set_game_runs(false);
@@ -463,6 +488,29 @@ pub fn run_session_loop<N: NvencSession>(
     };
     log_session_stats("session_end", server.stats(), session_start.elapsed());
     outcome
+}
+
+/// Runs one connected headset session without a VR game runtime (virtual desktop, lifted windows,
+/// cutouts, recording, screenshots and microphone only) until the headset disconnects.
+pub fn run_desktop_only_loop(server: &mut StreamServer) {
+    let mut last_status = Instant::now();
+    while !server.is_session_closed() {
+        server.poll_microphone_wish();
+        if last_status.elapsed() >= Duration::from_secs(1) {
+            server.send_menu_status(&ConsoleStatus {
+                refresh: server.config.fps,
+                fps: 0.0,
+                game_fps: 0.0,
+                latency_ms: None,
+                mbps: None,
+                mbps_set: Some(server.config.bitrate_bps as f32 / 1_000_000.0),
+                game: None,
+            });
+            last_status = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    server.close_session();
 }
 
 enum Acceptor {
@@ -593,6 +641,8 @@ pub struct StreamServer {
     config: HostConfig,
     session: Option<Arc<SessionState>>,
     audio_slot: AudioSlot,
+    desktop_backend: Option<Arc<dyn DesktopBackend>>,
+    mic_sink: Option<Arc<dyn MicrophoneSink>>,
     params: ParameterSets,
     param_scratch: Vec<u8>,
     bitstream_buf: Vec<u8>,
@@ -669,10 +719,52 @@ impl StreamServer {
             config,
             session: None,
             audio_slot: AudioSlot::default(),
+            desktop_backend: None,
+            mic_sink: None,
             params: ParameterSets::default(),
             param_scratch: Vec::with_capacity(256),
             bitstream_buf: Vec::with_capacity(256 * 1024),
         })
+    }
+
+    /// Attaches a host desktop backend serving virtual desktop panels, lifted windows, cutouts,
+    /// pointer/keyboard injection, hand menu catalog pages and media directories.
+    pub fn set_desktop_backend(&mut self, backend: Arc<dyn DesktopBackend>) {
+        self.desktop_backend = Some(backend);
+    }
+
+    /// Attaches a sink for 48 kHz mono Quest microphone PCM datagrams.
+    pub fn set_microphone_sink(&mut self, sink: Arc<dyn MicrophoneSink>) {
+        self.mic_sink = Some(sink);
+    }
+
+    /// Returns the capture controller of the active headset session, if connected.
+    pub fn capture_controller(&self) -> Option<Arc<CaptureController>> {
+        self.session.as_ref().map(|s| Arc::clone(&s.capture))
+    }
+
+    /// Syncs the headset microphone recording wish (`HostMsg::Microphone`) with the attached sink.
+    pub fn poll_microphone_wish(&self) {
+        let Some(state) = self.session.as_ref() else {
+            return;
+        };
+        if !state.client_mic_capable {
+            return;
+        }
+        let Some(sink) = state.mic_sink.as_ref() else {
+            return;
+        };
+        let wanted = sink.is_wanted();
+        if state.mic_wanted.swap(wanted, Ordering::AcqRel) != wanted {
+            let _ = state.link.duplex.send_control(&HostMsg::Microphone(wanted));
+        }
+    }
+
+    /// Sends an updated `HostMsg::MenuStatus` snapshot for the headset console.
+    pub fn send_menu_status(&self, status: &ConsoleStatus) {
+        if let Some(state) = self.session.as_ref() {
+            send_menu_status(&state.link, status);
+        }
     }
 
     /// Returns the shared audio slot kept synchronized with the active headset session.
@@ -760,7 +852,46 @@ impl StreamServer {
             DEFAULT_SHARD_LEN
         };
         let initial_views = pending.caps.views;
+        let screen_capture_cap = pending.caps.screen_capture;
+        let media_sync_cap = pending.caps.media_sync;
+        let client_mic_capable = pending.caps.microphone;
         let link = Arc::new(pending.accept(stream.clone(), mode, shard)?);
+        let capture = Arc::new(CaptureController::new(
+            Arc::clone(&link),
+            self.desktop_backend.clone(),
+            screen_capture_cap,
+            media_sync_cap,
+        ));
+        capture.send_initial_state();
+        let desktop = self.desktop_backend.as_ref().map(|backend| {
+            DesktopSession::start(
+                Arc::clone(&link),
+                Arc::clone(backend),
+                Arc::clone(&capture),
+                self.config.codec,
+            )
+        });
+        send_menu(&link, self.desktop_backend.as_deref(), &capture, None);
+        send_menu_status(
+            &link,
+            &ConsoleStatus {
+                refresh: stream.refresh_hz,
+                fps: 0.0,
+                game_fps: 0.0,
+                latency_ms: None,
+                mbps: None,
+                mbps_set: Some(stream.bitrate_bps as f32 / 1_000_000.0),
+                game: None,
+            },
+        );
+        let initial_mic_wanted = client_mic_capable
+            && self
+                .mic_sink
+                .as_ref()
+                .is_some_and(|sink| sink.is_wanted());
+        if initial_mic_wanted {
+            let _ = link.duplex.send_control(&HostMsg::Microphone(true));
+        }
         let state = Arc::new(SessionState {
             link: Arc::clone(&link),
             parity: Mutex::new(ParityController::new(PARITY_MIN, PARITY_MAX)),
@@ -780,6 +911,12 @@ impl StreamServer {
             haptics_sent: AtomicU64::new(0),
             last_encode_us: AtomicU32::new(0),
             timing: Mutex::new(TimingStats::default()),
+            capture,
+            desktop: Mutex::new(desktop),
+            backend: self.desktop_backend.clone(),
+            mic_sink: self.mic_sink.clone(),
+            mic_wanted: AtomicBool::new(initial_mic_wanted),
+            client_mic_capable,
         });
 
         if let Some(rt) = &runtime {
@@ -888,6 +1025,16 @@ impl StreamServer {
 
         let [eye_w, eye_h] = state.link.stream.eye_size;
         let sent = now_ns();
+        state.capture.on_encoded_video(EncodedVideoUnit {
+            stream: 0,
+            pts_ns: sent,
+            width: eye_w * 2,
+            height: eye_h,
+            fps: state.link.stream.refresh_hz.round().max(1.0) as u32,
+            codec: codec_kind,
+            keyframe: split.keyframe,
+            annex_b: &self.bitstream_buf,
+        });
         let meta = FrameMeta {
             stream: 0,
             frame: frame_num,
@@ -990,10 +1137,15 @@ impl StreamServer {
         }
     }
 
-    /// Closes the active headset session.
+    /// Closes the active headset session, releasing held desktop inputs and finalizing any active
+    /// recording cleanly.
     pub fn close_session(&mut self) {
         self.audio_slot.set(None);
         if let Some(state) = self.session.take() {
+            if let Some(mut desktop) = state.desktop.lock().unwrap().take() {
+                desktop.stop();
+            }
+            state.capture.shutdown();
             let _ = state.link.duplex.send_control(&HostMsg::Bye);
             state.link.duplex.close();
         }
@@ -1064,12 +1216,18 @@ fn handle_incoming(
             ClientMsg::RequestKeyFrame { stream: 0, .. } => {
                 state.force_idr.store(true, Ordering::Release);
             }
+            ClientMsg::RequestKeyFrame { stream, .. } => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.request_keyframe(stream);
+                }
+            }
             ClientMsg::Focus(focus) => {
-                state
-                    .focused
-                    .store(focus == Focus::Focused, Ordering::Relaxed);
-                if focus == Focus::Focused {
+                let is_focused = focus == Focus::Focused;
+                state.focused.store(is_focused, Ordering::Relaxed);
+                if is_focused {
                     state.force_idr.store(true, Ordering::Release);
+                } else if let Some(backend) = state.backend.as_ref() {
+                    backend.release_inputs();
                 }
             }
             ClientMsg::Views(views) => {
@@ -1077,7 +1235,57 @@ fn handle_incoming(
                     rt.send_view_config(views.fov, views.eye_pose);
                 }
             }
+            ClientMsg::DisplayWish { stream, wish } => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.on_display_wish(stream, wish);
+                }
+            }
+            ClientMsg::Window(req) => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.on_window_request(req);
+                }
+            }
+            ClientMsg::ScreenCutout(req) => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.on_screen_cutout(req);
+                }
+            }
+            ClientMsg::KeyText(text) => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.on_key_text(&text);
+                }
+            }
+            ClientMsg::Key { code, modifiers } => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.on_key(code, modifiers);
+                }
+            }
+            ClientMsg::Console(raw) => {
+                let game_runs = state.game_runs.load(Ordering::Acquire);
+                let desktop_guard = state.desktop.lock().unwrap();
+                let kf_stream = handle_console_request(
+                    &state.link,
+                    &raw,
+                    state.backend.as_deref(),
+                    desktop_guard.as_ref(),
+                    &state.capture,
+                    game_runs,
+                );
+                if let Some(stream) = kf_stream {
+                    if stream == 0 {
+                        state.force_idr.store(true, Ordering::Release);
+                    } else if let Some(desktop) = desktop_guard.as_ref() {
+                        desktop.request_keyframe(stream);
+                    }
+                }
+            }
+            ClientMsg::ClientCapture(event) => {
+                state.capture.on_client_capture(event);
+            }
             ClientMsg::Bye => {
+                if let Some(backend) = state.backend.as_ref() {
+                    backend.release_inputs();
+                }
                 state.link.duplex.close();
             }
             _ => {}
@@ -1104,6 +1312,16 @@ fn handle_incoming(
                 state.input_events.fetch_add(1, Ordering::Relaxed);
                 if let Some(rt) = runtime {
                     forward_input(rt, &hold.input, hold.held);
+                }
+            }
+            ClientDatagram::DisplayMouse { stream, mouse } => {
+                if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
+                    desktop.on_mouse(stream, mouse);
+                }
+            }
+            ClientDatagram::Microphone(mic) => {
+                if let Some(sink) = state.mic_sink.as_ref() {
+                    sink.push_pcm(mic.captured, mic.sequence, &mic.pcm);
                 }
             }
             ClientDatagram::FrameTiming(ft) => {

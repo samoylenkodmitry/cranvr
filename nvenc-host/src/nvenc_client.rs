@@ -22,6 +22,13 @@ const OP_SHUTDOWN: u16 = 4;
 const OP_REGISTER_SLOT: u16 = 5;
 const OP_ENCODE_SLOT: u16 = 6;
 const OP_UNREGISTER_SLOT: u16 = 7;
+/// Closes this client's NVENC session without signaling the multi-session worker daemon to exit.
+pub const OP_CLOSE_SESSION: u16 = 8;
+/// Registers a reusable host-RAM shared-memory buffer FD (`memfd`/tmpfile) in one slot for
+/// desktop or window-crop encoding without copying raw pixels over the control socket.
+pub const OP_REGISTER_SHM_SLOT: u16 = 10;
+/// Encodes a previously registered host-RAM shared-memory slot via `cuMemcpyHtoD` + NVENC.
+pub const OP_ENCODE_SHM_SLOT: u16 = 11;
 
 pub(crate) const FLAG_FORCE_IDR: u32 = 1 << 0;
 
@@ -220,6 +227,42 @@ impl NvencClient {
         self.recv_encode_reply(OP_ENCODE_FD, seq, bitstream_out)
     }
 
+    /// Registers a reusable host-RAM shared-memory file descriptor in `slot.slot_id` for linear
+    /// desktop or cropped window encoding.
+    pub fn register_shm_slot(&mut self, slot: NvencSlot, fd: RawFd) -> Result<(), NvencError> {
+        if slot.slot_id >= MAX_SLOTS {
+            return Err(NvencError::InvalidSlot(slot.slot_id));
+        }
+        let mut payload = [0u8; 24];
+        payload[0..4].copy_from_slice(&slot.slot_id.to_le_bytes());
+        payload[4..8].copy_from_slice(&slot.pitch.to_le_bytes());
+        payload[8..16].copy_from_slice(&slot.mem_size.to_le_bytes());
+        payload[16..24].copy_from_slice(&slot.offset.to_le_bytes());
+        let seq = self.send_req(OP_REGISTER_SHM_SLOT, &payload, Some(fd))?;
+        let mut empty = Vec::new();
+        self.recv_reply(OP_REGISTER_SHM_SLOT, seq, 0, &mut empty)?;
+        Ok(())
+    }
+
+    /// Encodes a previously registered host-RAM shared-memory slot into `bitstream_out`.
+    pub fn encode_shm_slot(
+        &mut self,
+        slot_id: u32,
+        frame_index: u64,
+        force_idr: bool,
+        bitstream_out: &mut Vec<u8>,
+    ) -> Result<EncodeOutput, NvencError> {
+        if slot_id >= MAX_SLOTS {
+            return Err(NvencError::InvalidSlot(slot_id));
+        }
+        let mut payload = [0u8; 16];
+        payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
+        payload[4..8].copy_from_slice(&(if force_idr { FLAG_FORCE_IDR } else { 0 }).to_le_bytes());
+        payload[8..16].copy_from_slice(&frame_index.to_le_bytes());
+        let seq = self.send_req(OP_ENCODE_SHM_SLOT, &payload, None)?;
+        self.recv_encode_reply(OP_ENCODE_SHM_SLOT, seq, bitstream_out)
+    }
+
     /// Releases a cached VRAM swapchain slot in the worker.
     pub fn unregister_slot(&mut self, slot_id: u32) -> Result<(), NvencError> {
         if slot_id >= MAX_SLOTS {
@@ -249,6 +292,14 @@ impl NvencClient {
         let seq = self.send_req(OP_RECONFIGURE, &payload, None)?;
         let mut empty = Vec::new();
         self.recv_reply(OP_RECONFIGURE, seq, 0, &mut empty)?;
+        Ok(())
+    }
+
+    /// Closes this client's NVENC session without terminating the shared worker daemon.
+    pub fn close_session(&mut self) -> Result<(), NvencError> {
+        let seq = self.send_req(OP_CLOSE_SESSION, &[], None)?;
+        let mut empty = Vec::new();
+        self.recv_reply(OP_CLOSE_SESSION, seq, 0, &mut empty)?;
         Ok(())
     }
 
