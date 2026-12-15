@@ -25,10 +25,14 @@
 //! keeps the cable's interface as its scope, so the client connects over the cable.
 
 use crate::{
-    identity::{random_bytes, FINGERPRINT_LEN},
+    identity::FINGERPRINT_LEN,
     PROTOCOL_VERSION,
 };
+#[cfg(feature = "std-link")]
+use crate::identity::random_bytes;
+#[cfg(feature = "std-link")]
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(feature = "std-link")]
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
@@ -49,6 +53,7 @@ pub const QUERY_LEN: usize = 80;
 /// The bytes of an answer before its name
 const ANSWER_HEAD: usize = 4 + 1 + 2 + 2 + FINGERPRINT_LEN + 8 + 1;
 /// How often a search repeats its query
+#[cfg(feature = "std-link")]
 const ASK_EVERY: Duration = Duration::from_millis(250);
 
 fn read_u16(bytes: &[u8], at: usize) -> u16 {
@@ -146,13 +151,34 @@ impl Answer {
             name: clean_name(std::str::from_utf8(name).ok()?),
         })
     }
+    /// Builds a discovery reply packet if `query_bytes` holds a valid client [`Query`].
+    pub fn reply_to(
+        query_bytes: &[u8],
+        port: u16,
+        fingerprint: [u8; FINGERPRINT_LEN],
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        let query = Query::parse(query_bytes)?;
+        Some(
+            Self {
+                version: PROTOCOL_VERSION,
+                port,
+                fingerprint,
+                nonce: query.nonce,
+                name: name.to_owned(),
+            }
+            .to_bytes(),
+        )
+    }
 }
 
 /// The host's end: a socket that answers queries.
+#[cfg(feature = "std-link")]
 pub struct Responder {
     socket: UdpSocket,
 }
 
+#[cfg(feature = "std-link")]
 impl Responder {
     /// Listens for queries on `port` on every IPv4 address. Another responder on the same port, such
     /// as a second host on this Mac, may share it. Port 0 picks a free one, for tests.
@@ -206,6 +232,7 @@ impl Responder {
 }
 
 /// A host that answered.
+#[cfg(feature = "std-link")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     /// The address that the answer came from. The client connects to its address. An IPv6
@@ -214,6 +241,7 @@ pub struct Found {
     pub answer: Answer,
 }
 
+#[cfg(feature = "std-link")]
 impl Found {
     /// The address and port to connect to: the sender's address, with its scope, at the answer's port
     pub fn socket_addr(&self) -> SocketAddr {
@@ -224,12 +252,14 @@ impl Found {
 }
 
 /// The client's end: a socket that sends queries and collects the answers.
+#[cfg(feature = "std-link")]
 pub struct Finder {
     socket: UdpSocket,
     nonce: u64,
     targets: Vec<SocketAddr>,
 }
 
+#[cfg(feature = "std-link")]
 impl Finder {
     /// A finder that asks each of `targets`. [`broadcast_targets`] gives the usual ones.
     pub fn new(targets: Vec<SocketAddr>) -> io::Result<Self> {
@@ -277,6 +307,7 @@ impl Finder {
 /// Where a client asks: every host on the network by the limited broadcast address, the hosts on
 /// the client's own /24 network by its directed broadcast address (some networks drop the first),
 /// and this machine, for a flat window beside the host.
+#[cfg(feature = "std-link")]
 pub fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
     let mut targets = vec![SocketAddr::from((Ipv4Addr::BROADCAST, port))];
     if let Some(IpAddr::V4(own)) = own_address() {
@@ -291,6 +322,7 @@ pub fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
 
 /// The address that this machine uses for the default route. A UDP socket that connects sends
 /// nothing: the system only picks the route.
+#[cfg(feature = "std-link")]
 fn own_address() -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
@@ -299,11 +331,13 @@ fn own_address() -> Option<IpAddr> {
 
 /// Asks `targets` for `wait`, repeating the query, and returns the hosts that answered, each once
 /// by address and port.
+#[cfg(feature = "std-link")]
 pub fn find(targets: Vec<SocketAddr>, wait: Duration) -> io::Result<Vec<Found>> {
     Ok(find_with(&Finder::new(targets)?, wait))
 }
 
 /// Asks with `finder` for `wait` as [`find`] does.
+#[cfg(feature = "std-link")]
 pub fn find_with(finder: &Finder, wait: Duration) -> Vec<Found> {
     let deadline = Instant::now() + wait;
     let mut found: Vec<Found> = Vec::new();

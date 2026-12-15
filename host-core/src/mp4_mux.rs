@@ -48,11 +48,9 @@ struct AudioChunk {
 }
 
 /// Streams hardware-encoded Annex-B video units and optional 48 kHz s16le stereo PCM chunks into
-/// an atomic `.mp4` file.
-pub struct Mp4Muxer {
-    final_path: PathBuf,
-    tmp_path: PathBuf,
-    writer: Option<BufWriter<File>>,
+/// any `Write + Seek` sink (such as an in-memory `Cursor<Vec<u8>>` or buffered file).
+pub struct Mp4Writer<W: Write + Seek> {
+    writer: Option<W>,
     mdat_start: u64,
     write_pos: u64,
     codec: Mp4VideoCodec,
@@ -65,13 +63,12 @@ pub struct Mp4Muxer {
     video_samples: Vec<VideoSample>,
     audio_chunks: Vec<AudioChunk>,
     total_audio_frames: u64,
-    finished: bool,
 }
 
-impl Mp4Muxer {
-    /// Creates a temporary file beside `out` and writes the initial `ftyp` and `mdat` headers.
-    pub fn create(
-        out: &Path,
+impl<W: Write + Seek> Mp4Writer<W> {
+    /// Writes the initial `ftyp` and 64-bit `mdat` headers into `writer`.
+    pub fn new(
+        mut writer: W,
         width: u32,
         height: u32,
         default_fps: u32,
@@ -80,22 +77,6 @@ impl Mp4Muxer {
         if width < 2 || height < 2 {
             return Err("MP4 dimensions must be at least 2x2.".into());
         }
-        if let Some(dir) = out.parent() {
-            fs::create_dir_all(dir)
-                .map_err(|e| format!("Could not create recording directory: {e}"))?;
-        }
-        let name = out
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cranvr-recording.mp4");
-        let tmp_path = out
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!(".{name}.tmp"));
-        let file = File::create(&tmp_path)
-            .map_err(|e| format!("Could not create recording file: {e}"))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-
         let mut ftyp = Vec::with_capacity(32);
         put_box(&mut ftyp, *b"ftyp", |b| {
             b.extend_from_slice(b"mp42");
@@ -109,7 +90,6 @@ impl Mp4Muxer {
             .write_all(&ftyp)
             .map_err(|e| format!("Could not write ftyp box: {e}"))?;
         let mdat_start = ftyp.len() as u64;
-        // 64-bit extended size mdat header so recordings above 4 GiB stay valid.
         let mut mdat_hdr = [0u8; 16];
         mdat_hdr[0..4].copy_from_slice(&1u32.to_be_bytes());
         mdat_hdr[4..8].copy_from_slice(b"mdat");
@@ -118,10 +98,7 @@ impl Mp4Muxer {
             .write_all(&mdat_hdr)
             .map_err(|e| format!("Could not write mdat header: {e}"))?;
         let write_pos = mdat_start + 16;
-
         Ok(Self {
-            final_path: out.to_path_buf(),
-            tmp_path,
             writer: Some(writer),
             mdat_start,
             write_pos,
@@ -135,7 +112,6 @@ impl Mp4Muxer {
             video_samples: Vec::new(),
             audio_chunks: Vec::new(),
             total_audio_frames: 0,
-            finished: false,
         })
     }
 
@@ -250,8 +226,8 @@ impl Mp4Muxer {
         Ok(())
     }
 
-    /// Finalizes `mdat`, writes `moov`, flushes to disk and atomically renames into place.
-    pub fn finish(mut self) -> Result<Mp4Summary, String> {
+    /// Finalizes `mdat`, writes `moov`, flushes, and returns `(Mp4Summary, writer)`.
+    pub fn finish(mut self) -> Result<(Mp4Summary, W), String> {
         if self.video_samples.is_empty() {
             return Err("No video frames were recorded.".into());
         }
@@ -273,29 +249,21 @@ impl Mp4Muxer {
             .write_all(&moov)
             .map_err(|e| format!("Could not write moov box: {e}"))?;
         writer
-            .flush()
-            .map_err(|e| format!("Could not flush MP4 writer: {e}"))?;
-
-        let mut file = writer
-            .into_inner()
-            .map_err(|e| format!("Could not finalize buffered writer: {e}"))?;
-        file.seek(SeekFrom::Start(self.mdat_start + 8))
-            .and_then(|_| file.write_all(&mdat_size.to_be_bytes()))
-            .and_then(|_| file.flush())
+            .seek(SeekFrom::Start(self.mdat_start + 8))
+            .and_then(|_| writer.write_all(&mdat_size.to_be_bytes()))
+            .and_then(|_| writer.flush())
             .map_err(|e| format!("Could not patch mdat size: {e}"))?;
-        drop(file);
 
-        fs::rename(&self.tmp_path, &self.final_path)
-            .map_err(|e| format!("Could not finalize MP4 file: {e}"))?;
-        self.finished = true;
-
-        Ok(Mp4Summary {
-            width: self.width,
-            height: self.height,
-            video_frames: self.video_samples.len() as u64,
-            audio_frames: self.total_audio_frames,
-            duration_ms: total_ms,
-        })
+        Ok((
+            Mp4Summary {
+                width: self.width,
+                height: self.height,
+                video_frames: self.video_samples.len() as u64,
+                audio_frames: self.total_audio_frames,
+                duration_ms: total_ms,
+            },
+            writer,
+        ))
     }
 
     fn build_moov(
@@ -592,12 +560,79 @@ impl Mp4Muxer {
     }
 }
 
+/// Atomic `.mp4` file wrapper over [`Mp4Writer<BufWriter<File>>`].
+pub struct Mp4Muxer {
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    inner: Option<Mp4Writer<BufWriter<File>>>,
+    finished: bool,
+}
+
+impl Mp4Muxer {
+    /// Creates a temporary file beside `out` and writes the initial `ftyp` and `mdat` headers.
+    pub fn create(
+        out: &Path,
+        width: u32,
+        height: u32,
+        default_fps: u32,
+        codec: Mp4VideoCodec,
+    ) -> Result<Self, String> {
+        if let Some(dir) = out.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Could not create recording directory: {e}"))?;
+        }
+        let name = out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cranvr-recording.mp4");
+        let tmp_path = out
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".{name}.tmp"));
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("Could not create recording file: {e}"))?;
+        let writer = BufWriter::with_capacity(256 * 1024, file);
+        let inner = Mp4Writer::new(writer, width, height, default_fps, codec)?;
+        Ok(Self {
+            final_path: out.to_path_buf(),
+            tmp_path,
+            inner: Some(inner),
+            finished: false,
+        })
+    }
+
+    /// Appends one Annex-B HEVC or H.264 access unit at monotonic timestamp `pts_ns`.
+    pub fn push_video_annex_b(&mut self, pts_ns: u64, annex_b: &[u8]) -> Result<(), String> {
+        self.inner
+            .as_mut()
+            .ok_or("MP4 writer already closed.")?
+            .push_video_annex_b(pts_ns, annex_b)
+    }
+
+    /// Appends interleaved 48 kHz 16-bit little-endian stereo PCM bytes.
+    pub fn push_audio_s16le(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.inner
+            .as_mut()
+            .ok_or("MP4 writer already closed.")?
+            .push_audio_s16le(pcm)
+    }
+
+    /// Finalizes `mdat`, writes `moov`, flushes to disk and atomically renames into place.
+    pub fn finish(mut self) -> Result<Mp4Summary, String> {
+        let inner = self.inner.take().ok_or("MP4 writer already closed.")?;
+        let (summary, writer) = inner.finish()?;
+        drop(writer);
+        fs::rename(&self.tmp_path, &self.final_path)
+            .map_err(|e| format!("Could not finalize MP4 file: {e}"))?;
+        self.finished = true;
+        Ok(summary)
+    }
+}
+
 impl Drop for Mp4Muxer {
     fn drop(&mut self) {
         if !self.finished {
-            if let Some(mut writer) = self.writer.take() {
-                let _ = writer.flush();
-            }
+            drop(self.inner.take());
             let _ = fs::remove_file(&self.tmp_path);
         }
     }

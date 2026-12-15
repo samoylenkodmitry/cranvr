@@ -29,6 +29,7 @@ use crate::{
     wire::{Error, PacketBuf},
 };
 use hkdf::Hkdf;
+#[cfg(feature = "ring-crypto")]
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,9 +58,14 @@ const COMMIT_LABEL: &[u8] = b"cranvr approval commitment v5";
 /// What the approval code's hash starts with
 const APPROVAL_LABEL: &[u8] = b"cranvr approval code v5";
 
+#[cfg(not(any(feature = "ring-crypto", feature = "pure-crypto")))]
+compile_error!("cranvr-proto requires either the `ring-crypto` or `pure-crypto` feature");
+
 /// One key for one direction of one path.
+#[cfg(feature = "ring-crypto")]
 pub struct Cipher(LessSafeKey);
 
+#[cfg(feature = "ring-crypto")]
 impl Cipher {
     pub fn new(key: &[u8; KEY_LEN]) -> Self {
         let unbound = UnboundKey::new(&AES_256_GCM, key).expect("32-byte AES-256-GCM key");
@@ -90,6 +96,52 @@ impl Cipher {
         let (counter, rest) = packet.split_at_mut(COUNTER_LEN);
         let counter = u64::from_le_bytes(counter.try_into().expect("eight bytes"));
         let content = self.0.open_in_place(Self::nonce(counter), Aad::empty(), rest).map_err(|_| Error::Crypto("tag"))?;
+        Ok((counter, content))
+    }
+}
+
+/// Pure-Rust AES-256-GCM cipher (with hardware AES-NI on x86-64) for targets without `ring`.
+#[cfg(all(not(feature = "ring-crypto"), feature = "pure-crypto"))]
+pub struct Cipher(aes_gcm::Aes256Gcm);
+
+#[cfg(all(not(feature = "ring-crypto"), feature = "pure-crypto"))]
+impl Cipher {
+    pub fn new(key: &[u8; KEY_LEN]) -> Self {
+        use aes_gcm::KeyInit;
+        Self(aes_gcm::Aes256Gcm::new(key.into()))
+    }
+
+    fn nonce(counter: u64) -> aes_gcm::Nonce<aes_gcm::aead::consts::U12> {
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&counter.to_le_bytes());
+        *aes_gcm::Nonce::from_slice(&nonce)
+    }
+
+    /// Encrypts `content` in place and returns the tag.
+    pub(crate) fn seal_in_place(&self, counter: u64, content: &mut [u8]) -> Result<[u8; TAG_LEN], Error> {
+        use aes_gcm::AeadInPlace;
+        let tag = self
+            .0
+            .encrypt_in_place_detached(&Self::nonce(counter), &[], content)
+            .map_err(|_| Error::Crypto("seal"))?;
+        tag.as_slice().try_into().map_err(|_| Error::Crypto("seal"))
+    }
+
+    /// Opens `packet` (the counter, the encrypted content, the tag) in place. It returns the
+    /// counter and the content. The counter is not checked here.
+    fn open_in_place<'a>(&self, packet: &'a mut [u8]) -> Result<(u64, &'a mut [u8]), Error> {
+        use aes_gcm::AeadInPlace;
+        if packet.len() < OVERHEAD {
+            return Err(Error::Crypto("short packet"));
+        }
+        let (counter, rest) = packet.split_at_mut(COUNTER_LEN);
+        let counter = u64::from_le_bytes(counter.try_into().expect("eight bytes"));
+        let content_len = rest.len() - TAG_LEN;
+        let (content, tag_bytes) = rest.split_at_mut(content_len);
+        let tag = aes_gcm::Tag::from_slice(tag_bytes);
+        self.0
+            .decrypt_in_place_detached(&Self::nonce(counter), &[], content, tag)
+            .map_err(|_| Error::Crypto("tag"))?;
         Ok((counter, content))
     }
 }

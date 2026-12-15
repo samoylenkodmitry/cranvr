@@ -14,7 +14,7 @@ pub use cutout::{
     free_output_path, local_timestamp, movies_dir, save_bgra_png, save_packed_png, save_png,
     screenshots_dir, CutoutOutput, PackedImage, PixelFormat, MAX_CUTOUT_DIM, MAX_CUTOUT_PNG_BYTES,
 };
-pub use mp4_mux::{Mp4Muxer, Mp4Summary, Mp4VideoCodec};
+pub use mp4_mux::{Mp4Muxer, Mp4Summary, Mp4VideoCodec, Mp4Writer};
 pub use window_geometry::{
     clip_to_display, crop_rect_for_capture, format_title, is_liftable, locate_window, pick_at,
     ClippedBounds, DisplayRect, Rect, WindowInfo, MAX_LIFT_WIDTH_FRACTION, MIN_LIFT_POINTS,

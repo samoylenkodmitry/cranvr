@@ -7,10 +7,15 @@ license.workspace = true
 
 [dependencies]
 cranvr-common.workspace = true
-cranvr-proto.workspace = true
-libc = "0.2"
+cranvr-proto = { path = "../proto", default-features = false }
+libc = { version = "0.2", optional = true }
 log.workspace = true
 png = "0.18.1"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 thiserror = "2"
+
+[features]
+default = ["std-fs"]
+std-fs = ["dep:libc", "cranvr-proto/std-link", "cranvr-proto/ring-crypto"]
+pure-crypto = ["cranvr-proto/pure-crypto"]
