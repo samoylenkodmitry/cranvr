@@ -3,6 +3,7 @@
 pub mod annex_b;
 pub mod audio_receiver;
 pub mod cranos_nvenc;
+pub mod identity_file;
 pub mod nvenc_client;
 pub mod runtime_link;
 pub mod slot_receiver;
@@ -17,6 +18,7 @@ pub use cranos_nvenc::{
     resolve_virtgpu_res_handle, CranosNvencClient, CranosNvencHello, CranosTransport, RawDeviceIo,
     STATUS_STALE_SLOT,
 };
+pub use identity_file::load_or_create_identity;
 pub use nvenc_client::{
     EncodeOutput, NvencClient, NvencCodec, NvencError, NvencFormat, NvencInit, NvencSession,
     NvencSlot,

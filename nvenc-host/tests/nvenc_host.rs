@@ -3052,3 +3052,61 @@ fn dual_stack_server_streams_over_ipv6_and_answers_v4_v6_discovery() {
     drop(slots);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistent_identity_file_keeps_host_key_stable_across_restarts_and_fails_closed_on_corruption() {
+    use cranvr_nvenc_host::load_or_create_identity;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("cranvr-identity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key_path = dir.join("nested").join("host-identity.txt");
+
+    let first = load_or_create_identity(&key_path).expect("initial identity creation");
+    let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "identity file must be user-only 0600");
+
+    let second = load_or_create_identity(&key_path).expect("reload persisted identity");
+    assert_eq!(first.public_key(), second.public_key());
+
+    // A paired client pinning the first boot's public key must connect seamlessly to a restarted
+    // StreamServer that reloads the same identity file.
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        discovery_port: None,
+        ..HostConfig::default()
+    };
+    let mut server = StreamServer::bind(cfg, second).unwrap();
+    let addr = server.local_addr().unwrap();
+    let pinned_pub = first.public_key();
+    let client_thr = thread::spawn(move || {
+        let cid = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &cid,
+            Some(pinned_pub),
+            Duration::from_secs(3),
+        )
+        .expect("paired client must trust restarted server with persisted identity");
+        link.duplex.close();
+    });
+    let _ = server.accept_one(None).expect("server accept");
+    server.close_session();
+    client_thr.join().unwrap();
+    drop(server);
+
+    // Corrupting the file must fail closed instead of silently generating a new key.
+    std::fs::write(&key_path, "not-a-valid-hex-seed\n").unwrap();
+    let err = load_or_create_identity(&key_path)
+        .err()
+        .expect("corrupt identity file must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        std::fs::read_to_string(&key_path).unwrap(),
+        "not-a-valid-hex-seed\n",
+        "corrupt identity file must not be overwritten"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
