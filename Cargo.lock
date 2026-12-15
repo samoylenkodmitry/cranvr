@@ -748,7 +748,7 @@ dependencies = [
 [[package]]
 name = "cranos-runtime"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/cranos.git?rev=22c9684ef282e1aee06613179aff4f9057ca9e68#22c9684ef282e1aee06613179aff4f9057ca9e68"
+source = "git+https://github.com/samoylenkodmitry/cranos.git?rev=1760188b6a50e1b468b809af1b3eec4f93bc636a#1760188b6a50e1b468b809af1b3eec4f93bc636a"
 dependencies = [
  "libm",
  "sha2 0.10.9",
