@@ -1,8 +1,9 @@
 //! CLI entry point for `cranvr-nvenc-host`.
 
 use cranvr_nvenc_host::{
-    accept_one_draining_runtime, run_session_loop, AudioReceiver, CranosNvencClient, HostConfig,
-    NvencClient, NvencCodec, NvencSession, RuntimeLink, SessionOutcome, SlotReceiver, StreamServer,
+    accept_one_draining_runtime, load_or_create_identity, run_session_loop, AudioReceiver,
+    CranosNvencClient, HostConfig, NvencClient, NvencCodec, NvencSession, RuntimeLink,
+    SessionOutcome, SlotReceiver, StreamServer,
 };
 use cranvr_proto::identity::Identity;
 use std::env;
@@ -26,6 +27,7 @@ fn main() {
     let mut slot_sock = PathBuf::from("/tmp/cranvr-slots.sock");
     let mut control_file = PathBuf::from("/tmp/cranvr-control.txt");
     let mut audio_sock: Option<PathBuf> = None;
+    let mut identity_file: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -71,6 +73,11 @@ fn main() {
                     cfg.host_name = name;
                 }
             }
+            "--identity-file" => {
+                if let Some(p) = args.next() {
+                    identity_file = Some(PathBuf::from(p));
+                }
+            }
             "--discovery-port" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     discovery_port_override = Some(v);
@@ -100,7 +107,7 @@ fn main() {
             "--tcp" => cfg.tcp_media = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
+                    "usage: cranvr-nvenc-host [--nvenc-socket PATH | --cranos-nvenc-device PATH [--drm-node PATH]] [--slot-socket PATH] [--control-file PATH] [--audio-socket PATH] [--port N] [--name NAME] [--identity-file PATH] [--discovery-port N] [--fps N] [--eye-width N] [--eye-height N] [--mbps N] [--h264] [--tcp]"
                 );
                 return;
             }
@@ -122,7 +129,13 @@ fn main() {
         None => Some(cfg.bind_addr.port()),
     };
 
-    let identity = Identity::generate().expect("host identity generation failed");
+    let identity = match identity_file.as_deref() {
+        Some(path) => load_or_create_identity(path).unwrap_or_else(|err| {
+            eprintln!("failed to load or create host identity {}: {err}", path.display());
+            std::process::exit(1);
+        }),
+        None => Identity::generate().expect("host identity generation failed"),
+    };
     let mut server = StreamServer::bind(cfg.clone(), identity).expect("failed to bind host port");
     let addr = server.local_addr().expect("failed to read local address");
     eprintln!("cranvr-nvenc-host listening on {addr}");
