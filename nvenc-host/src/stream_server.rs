@@ -73,7 +73,12 @@ impl Default for HostConfig {
 /// Counters and headset-reported latency stats captured for one active streaming session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStats {
+    /// Encoded frames submitted to the link. UDP can refuse individual packets.
     pub frames_sent: u64,
+    /// Data and parity packets for those frames, including refused sends.
+    pub media_packets: u64,
+    /// Local UDP send refusals across the session, including audio and control.
+    pub udp_refused: u64,
     pub keyframes_sent: u64,
     pub decoder_configs_sent: u64,
     pub tracking_samples: u64,
@@ -147,6 +152,7 @@ struct SessionState {
     frame_index: AtomicU32,
     audio_sequence: AtomicU32,
     frames_sent: AtomicU64,
+    media_packets: AtomicU64,
     keyframes_sent: AtomicU64,
     decoder_configs_sent: AtomicU64,
     tracking_samples: AtomicU64,
@@ -287,10 +293,12 @@ fn log_session_stats(tag: &str, stats: SessionStats, elapsed: Duration) {
     let secs = elapsed.as_secs_f64().max(0.001);
     let fps = stats.frames_sent as f64 / secs;
     eprintln!(
-        "nvenc-host {tag}: frames={} fps={:.1} encode_us={} tracking={} inputs={} haptics={} timing_n={} decode_ms={:.2} pose_to_display_ms={:.2}/{:.2}/{:.2}",
+        "nvenc-host {tag}: frames={} fps={:.1} encode_us={} media_packets={} udp_refused={} tracking={} inputs={} haptics={} timing_n={} decode_ms={:.2} pose_to_display_ms={:.2}/{:.2}/{:.2}",
         stats.frames_sent,
         fps,
         stats.last_encode_us,
+        stats.media_packets,
+        stats.udp_refused,
         stats.tracking_samples,
         stats.input_events,
         stats.haptics_sent,
@@ -764,6 +772,7 @@ impl StreamServer {
             frame_index: AtomicU32::new(0),
             audio_sequence: AtomicU32::new(0),
             frames_sent: AtomicU64::new(0),
+            media_packets: AtomicU64::new(0),
             keyframes_sent: AtomicU64::new(0),
             decoder_configs_sent: AtomicU64::new(0),
             tracking_samples: AtomicU64::new(0),
@@ -898,7 +907,9 @@ impl StreamServer {
             }],
         };
         let parity = state.parity.lock().unwrap().clone();
-        state.link.send_unit(&meta, &self.bitstream_buf, &parity)?;
+        let sent = state.link.send_unit(&meta, &self.bitstream_buf, &parity)?;
+        let packets = u64::from(sent.data_packets) + u64::from(sent.parity_packets);
+        state.media_packets.fetch_add(packets, Ordering::Relaxed);
         state.frames_sent.fetch_add(1, Ordering::Relaxed);
         if split.keyframe {
             state.keyframes_sent.fetch_add(1, Ordering::Relaxed);
@@ -920,6 +931,8 @@ impl StreamServer {
         let timing = *state.timing.lock().unwrap();
         SessionStats {
             frames_sent: state.frames_sent.load(Ordering::Relaxed),
+            media_packets: state.media_packets.load(Ordering::Relaxed),
+            udp_refused: state.link.duplex.dropped_sends(),
             keyframes_sent: state.keyframes_sent.load(Ordering::Relaxed),
             decoder_configs_sent: state.decoder_configs_sent.load(Ordering::Relaxed),
             tracking_samples: state.tracking_samples.load(Ordering::Relaxed),

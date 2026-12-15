@@ -657,8 +657,10 @@ struct DecodeResults {
     size: (usize, usize),
     /// What the model of the headset's queue did with the frames (see `compositor.rs`)
     queue: compositor::Counts,
-    /// Frames dropped before the decoder: they were not key frames and no key frame came yet
-    skipped: u64,
+    /// Complete units discarded before decoding, with one reason per unit.
+    no_decoder: u64,
+    waiting_for_key: u64,
+    invalid_slices: u64,
     /// Frames whose eye poses equal the head pose that the probe sent plus the eye offset, frames
     /// whose poses differ, and frames whose sample the probe no longer knew
     poses_ok: u64,
@@ -1287,7 +1289,7 @@ fn decode_loop(
             }
         }
         let Some(d) = decoder.as_mut() else {
-            r.skipped += 1;
+            r.no_decoder += 1;
             continue;
         };
         // The host numbers its frames one by one. A gap means that a unit never came, so the next
@@ -1301,12 +1303,12 @@ fn decode_loop(
         }
         if !unit.meta.key && shared.waiting_key.load(Ordering::Relaxed) {
             // A frame that refers to one the decoder never saw: ask for a key frame
-            r.skipped += 1;
+            r.waiting_for_key += 1;
             shared.request_key_frame(unit.meta.frame);
             continue;
         }
         if unit.meta.slices.len() != 1 {
-            r.skipped += 1;
+            r.invalid_slices += 1;
             continue;
         }
         r.received += 1;
@@ -1473,7 +1475,11 @@ fn print_summary(shared: &Shared, r: &DecodeResults, seconds: f32, expected: u64
     println!(
         "probe: native: {:.1} frames per second decoded, {} skipped before the decoder (of about {expected} expected)",
         r.decoded as f32 / seconds,
-        r.skipped
+        r.no_decoder + r.waiting_for_key + r.invalid_slices
+    );
+    println!(
+        "probe: skipped before decoding: no_decoder={} waiting_for_key={} invalid_slices={}",
+        r.no_decoder, r.waiting_for_key, r.invalid_slices
     );
     println!(
         "probe: native: the headset's queue of 3 frames showed {:.1} frames a second, skipped {:.1} and repeated {:.1} (headset frames that showed the last picture again); {:.1}% of {} frames came after the headset frame of their own display point",

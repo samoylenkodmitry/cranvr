@@ -25,7 +25,7 @@ use cranvr_nvenc_host::{
 use cranvr_proto::{
     identity::Identity,
     link::{ClientLink, Incoming},
-    media::FrameReceiver,
+    media::{FrameReceiver, MediaHeader},
     message::{
         AudioFormat, ClientCaps, ClientDatagram, ClientMsg, Focus, FrameTiming, HandInput,
         HostDatagram, HostMsg, Input, InputHold, Tracking, Views,
@@ -360,9 +360,13 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
 
         let mut receiver = FrameReceiver::new();
         let mut received_frames = Vec::new();
+        let mut media_packets = 0;
         let _ = tcp_link.duplex.read_udp(|inc| {
             if let Incoming::Media(pkt) = inc {
                 if let Ok(Some(unit)) = receiver.push(pkt, 1_000_000) {
+                    // The receiver may finish a frame before its parity packets arrive.
+                    let (header, _) = MediaHeader::parse(pkt).unwrap();
+                    media_packets += u64::from(header.data_count) + u64::from(header.parity_count);
                     received_frames.push((unit.meta.frame, unit.meta.key, unit.payload().to_vec()));
                     if received_frames.len() == 1 {
                         // Ask host for a keyframe on the next frame.
@@ -379,7 +383,7 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
         });
         let _ = tcp_handle.join();
         let cfg = got_config.lock().unwrap().take();
-        (cfg, received_frames)
+        (cfg, received_frames, media_packets)
     });
 
     let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
@@ -417,7 +421,7 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
         .encode_and_send_slot(&mut nvenc, 0, [Pose::IDENTITY; 2], 799_000)
         .unwrap();
 
-    let (decoder_cfg, frames) = client_thread.join().unwrap();
+    let (decoder_cfg, frames, media_packets) = client_thread.join().unwrap();
     let cfg_bytes = decoder_cfg.expect("host must send HEVC VPS/SPS/PPS DecoderConfig");
     assert!(!cfg_bytes.is_empty());
     assert_eq!(frames.len(), 3);
@@ -428,6 +432,8 @@ fn stream_server_delivers_encrypted_fec_hevc_and_bridges_tracking_to_runtime() {
 
     let stats = server.stats();
     assert_eq!(stats.frames_sent, 3);
+    assert_eq!(stats.media_packets, media_packets);
+    assert_eq!(stats.udp_refused, 0);
     assert_eq!(stats.keyframes_sent, 2);
     assert_eq!(stats.decoder_configs_sent, 1);
 
