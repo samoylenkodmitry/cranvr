@@ -1027,7 +1027,7 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
             // A test hand that the headset tracks comes with each sample, as a headset's hands do
             if let Some(hands) = crate::test_input::hands(&t) {
                 if let Some(mut tracked) = sanitized(Tracked::Hands(hands)) {
-                    raise_to_host_room(&mut tracked, session.floor.lock().unwrap().unwrap_or(0.0));
+                    raise_to_host_room(&mut tracked, *session.floor.lock().unwrap());
                     shared.emit(Event::Tracked(tracked));
                 }
             }
@@ -1059,7 +1059,7 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
             let replaced = matches!(tracked, Tracked::Hands(_)) && crate::test_input::replaces_hands();
             if session.wished(&tracked) && !replaced {
                 if let Some(mut tracked) = sanitized(tracked) {
-                    raise_to_host_room(&mut tracked, session.floor.lock().unwrap().unwrap_or(0.0));
+                    raise_to_host_room(&mut tracked, *session.floor.lock().unwrap());
                     shared.emit(Event::Tracked(tracked));
                 }
             }
@@ -1114,14 +1114,15 @@ fn handle(shared: &Shared, session: &Session, incoming: Incoming<'_, HostSide>) 
         }
         Incoming::Control(ClientMsg::Views(v)) => shared.emit(Event::Views(views_config(&v))),
         Incoming::Control(ClientMsg::Bye) => session.stop(),
-        Incoming::Control(ClientMsg::Floor(height)) if height.is_finite() => {
-            let mut floor = session.floor.lock().unwrap();
-            if floor.is_none_or(|known| (known - height).abs() > 0.005) {
-                info!("Native protocol: the headset's floor lies {:.2} m {} its origin", height.abs(), if height < 0.0 { "below" } else { "above" });
+        Incoming::Control(ClientMsg::Floor(height)) => {
+            if let Some(cal) = cranvr_proto::space::FloorCalibration::from_wire(height) {
+                let mut floor = session.floor.lock().unwrap();
+                if floor.floor_y().is_none_or(|known| (known - height).abs() > 0.005) {
+                    info!("Native protocol: the headset's floor lies {:.2} m {} its origin", height.abs(), if height < 0.0 { "below" } else { "above" });
+                }
+                *floor = cal;
             }
-            *floor = Some(height);
         }
-        Incoming::Control(ClientMsg::Floor(_)) => {}
         Incoming::Control(ClientMsg::Console(request)) => shared.emit(Event::Console(request)),
         Incoming::Control(ClientMsg::HeadsetPage(page)) => {
             if !crate::status::headset_page(&page) {
@@ -1159,9 +1160,11 @@ fn views_config(views: &ProtoViews) -> ViewsConfig {
 
 /// The pose in the headset's room: the host's scene put the room up by `floor` (see `device_motion`),
 /// so the pose goes down again.
-fn proto_pose(p: &RoomPose, floor: f32) -> ProtoPose {
-    let [x, y, z] = p.position.to_array();
-    ProtoPose { orientation: p.orientation.to_array(), position: [x, y + floor, z] }
+fn proto_pose(p: &RoomPose, floor: cranvr_proto::space::FloorCalibration) -> ProtoPose {
+    floor.lower_pose(ProtoPose {
+        orientation: p.orientation.to_array(),
+        position: p.position.to_array(),
+    })
 }
 
 /// A pose is not moved further than this. A wrong clock estimate or a pause of the client would
@@ -1201,14 +1204,15 @@ fn device_of(t: &Tracking, device: Device, pose: HandPose) -> Option<Motion> {
 /// height 0, so the room moves up by the height of the floor below its origin. `floor` is 0 until
 /// the client says where its floor is. The poses of the controllers are the headset's own: the host
 /// adds no offset to them.
-fn device_motion(motion: Motion, floor: f32) -> DeviceMotion {
+fn device_motion(motion: Motion, floor: cranvr_proto::space::FloorCalibration) -> DeviceMotion {
+    let raised = floor.raise_motion(motion);
     DeviceMotion {
         pose: RoomPose {
-            orientation: Quat::from_array(motion.pose.orientation),
-            position: Vec3::from_array(motion.pose.position) - Vec3::new(0.0, floor, 0.0),
+            orientation: Quat::from_array(raised.pose.orientation),
+            position: Vec3::from_array(raised.pose.position),
         },
-        linear_velocity: Vec3::from_array(motion.linear_velocity),
-        angular_velocity: Vec3::from_array(motion.angular_velocity),
+        linear_velocity: Vec3::from_array(raised.linear_velocity),
+        angular_velocity: Vec3::from_array(raised.angular_velocity),
     }
 }
 
@@ -1279,22 +1283,8 @@ fn sanitized(tracked: Tracked) -> Option<Tracked> {
 
 /// The datagram's data with its poses in the host's room: the floor goes to height 0, as for the head
 /// and the controllers (see `device_motion`).
-fn raise_to_host_room(tracked: &mut Tracked, floor: f32) {
-    let lower = |position: &mut [f32; 3]| position[1] -= floor;
-    match tracked {
-        Tracked::Hands(hands) => {
-            for hand in [&mut hands.left, &mut hands.right].into_iter().flatten() {
-                lower(&mut hand.root.pose.position);
-            }
-        }
-        Tracked::Body(body) => lower(&mut body.root.pose.position),
-        Tracked::Eyes(eyes) => {
-            if let Some(gaze) = &mut eyes.gaze {
-                lower(&mut gaze.position);
-            }
-        }
-        Tracked::Face(_) => {}
-    }
+fn raise_to_host_room(tracked: &mut Tracked, floor: cranvr_proto::space::FloorCalibration) {
+    floor.raise_tracked(tracked);
 }
 
 /// The newest tracking samples of a session.
@@ -1668,7 +1658,7 @@ struct Session {
     /// Accumulated sent bytes across slices of the current frame `(frame_index, bytes)` for peak reporting
     frame_bytes: Mutex<(u32, usize)>,
     /// The height of the headset's floor in its room, once the client says it
-    floor: Mutex<Option<f32>>,
+    floor: Mutex<cranvr_proto::space::FloorCalibration>,
     /// How much of the headset the app has. A client that never says is focused.
     focus: Mutex<FocusState>,
     /// The video frames that the session sent, to tell what a pause cost
@@ -1720,7 +1710,7 @@ impl Session {
                 crate::ltr::LtrTracker::default(),
             ]),
             frame_bytes: Mutex::new((u32::MAX, 0)),
-            floor: Mutex::new(None),
+            floor: Mutex::new(cranvr_proto::space::FloorCalibration::Uncalibrated),
             focus: Mutex::new(FocusState { focus: Focus::Focused, since: Instant::now(), frames_at: 0 }),
             frames_sent: AtomicU64::new(0),
             offered: Mutex::new(Features::NONE),
@@ -2031,7 +2021,7 @@ impl Native {
         if let Some(seconds) = target.and_then(|target| horizon_seconds(t.display_time, target)) {
             motion.pose = extrapolate(&motion, seconds);
         }
-        let floor = session.floor.lock().unwrap().unwrap_or(0.0);
+        let floor = *session.floor.lock().unwrap();
         Some(device_motion(motion, floor))
     }
 }
@@ -2223,7 +2213,7 @@ impl Headset for Native {
             }
         };
         let parity = session.parity.lock().unwrap().clone();
-        let floor = session.floor.lock().unwrap().unwrap_or(0.0);
+        let floor = *session.floor.lock().unwrap();
         // A test of the bitrate's control drops the frames that a slower link would drop. Such a frame
         // counts as sent and never reaches the headset, as a lost one.
         let lost = !crate::test_bitrate::passes_cap(frame.slices.iter().map(|s| s.data.len()).sum());

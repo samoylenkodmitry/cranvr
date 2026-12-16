@@ -16,7 +16,8 @@ use cranos_runtime::{
 };
 use cranvr_proto::{
     message::{Input, InputHold, Tracking, Views},
-    wire,
+    space::RoomTracker,
+    wire::{self, Pose},
 };
 use std::{
     io::{self, Read, Write},
@@ -98,21 +99,26 @@ impl Writer {
     }
 }
 
+struct FrameWireMeta {
+    target: u64,
+    eye_poses: [Pose; 2],
+}
+
 // An encoder can be several tracking samples behind the headset. A missed
-// match leaves the frame unscheduled on the headset's clock.
+// match leaves the frame unscheduled on the headset's clock. Each sample also
+// records its floor calibration so late frames invert across recentering.
 struct Headset {
     session: SessionState,
     revision: u64,
     epoch: u64,
-    timings: [(u64, u64); 64],
-    next: usize,
+    room: RoomTracker<64>,
 }
 impl Headset {
-    fn target(&self, sample: u64) -> u64 {
-        self.timings
-            .iter()
-            .find(|t| t.0 == sample && sample != 0)
-            .map_or(0, |t| t.1)
+    fn frame_wire_meta(&self, sample: u64, standing_eyes: Option<[Pose; 2]>) -> FrameWireMeta {
+        FrameWireMeta {
+            target: self.room.target_display(sample),
+            eye_poses: self.room.lower_frame_eye_poses(sample, standing_eyes),
+        }
     }
 }
 
@@ -169,26 +175,28 @@ impl Reader {
                     }
                     focused = next;
                     let mut h = headset.lock().unwrap();
+                    let was_connected = h.session.connected;
+                    if !s.connected || (!was_connected && s.connected) {
+                        h.room.reset();
+                    }
                     if s != (SessionState {
                         focus: s.focus,
                         ..h.session
                     }) {
                         h.epoch = h.epoch.wrapping_add(1);
-                        h.timings.fill((0, 0));
+                        h.room.clear_samples();
                     }
                     h.session = s;
                     h.revision = h.revision.wrapping_add(1);
                 }
+                Message::Floor(y) => {
+                    headset.lock().unwrap().room.set_floor(y);
+                }
                 Message::RequestIdr => idr.store(true, Ordering::Release),
                 Message::Tracking(data) if focused => {
                     let t: Tracking = wire::decode(data)?;
-                    {
-                        let mut h = headset.lock().unwrap();
-                        let i = h.next;
-                        h.timings[i] = (t.sample_time, t.display_time);
-                        h.next = (i + 1) % h.timings.len();
-                    }
-                    forward_tracking(runtime, &t);
+                    let standing = headset.lock().unwrap().room.on_tracking(&t);
+                    forward_tracking(runtime, &standing);
                 }
                 Message::InputHold(data) if focused => {
                     let hold: InputHold = wire::decode(data)?;
@@ -199,7 +207,7 @@ impl Reader {
                     runtime.send_view_config(v.fov, v.eye_pose);
                 }
                 Message::HelloAck => return Err(BusError::InvalidState.into()),
-                // BasaltVR v9 has no floor, recenter or microphone sink.
+                // BasaltVR v9 has no recenter or microphone sink.
                 _ => {}
             }
         }
@@ -240,7 +248,7 @@ impl Encoder {
         slots: &SlotReceiver,
         drm: &Path,
         frame: &GameFrame,
-        target: u64,
+        meta: FrameWireMeta,
         idr: &AtomicBool,
     ) -> Result<(), Error> {
         if let Err(e) = slots.sync_to_cranos_nvenc(&mut self.client, drm, &mut self.synced) {
@@ -251,10 +259,12 @@ impl Encoder {
             runtime.frame_consumed(frame.number);
             return Ok(());
         }
-        match self
-            .client
-            .encode_to_vr_bus(frame, target, idr.swap(false, Ordering::AcqRel))
-        {
+        match self.client.encode_to_vr_bus(
+            frame,
+            meta.eye_poses,
+            meta.target,
+            idr.swap(false, Ordering::AcqRel),
+        ) {
             Ok(_) => {}
             Err(NvencError::StaleSlot(slot)) => {
                 slots.invalidate_resource_slot(slot, self.synced[slot as usize]);
@@ -422,20 +432,20 @@ impl Game<'_> {
                 }
             }
             GameEvent::Frame(frame) => {
-                let target = {
+                let wire_meta = {
                     let h = self.headset.lock().unwrap();
                     (h.epoch == self.epoch && h.session.focus && h.session.connected)
-                        .then(|| h.target(frame.tracking_ns))
+                        .then(|| h.frame_wire_meta(frame.tracking_ns, frame.submitted_eye_poses()))
                 };
-                if let (Some(Attachment::Streaming(encoder)), Some(target)) =
-                    (&mut self.attachment, target)
+                if let (Some(Attachment::Streaming(encoder)), Some(meta)) =
+                    (&mut self.attachment, wire_meta)
                 {
                     encoder.submit(
                         self.runtime,
                         &self.slots,
                         self.devices.drm,
                         &frame,
-                        target,
+                        meta,
                         self.idr,
                     )?;
                 } else {
@@ -537,8 +547,7 @@ impl VrBusClient<'_> {
                 session,
                 epoch: 0,
                 revision: 0,
-                timings: [(0, 0); 64],
-                next: 0,
+                room: RoomTracker::new(),
             }),
             idr: &AtomicBool::new(true),
             app: None,

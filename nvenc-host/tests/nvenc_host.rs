@@ -1180,29 +1180,52 @@ fn connect_runtime_at(port: u16, token: &str) -> TcpStream {
     rt_client
 }
 
-fn send_runtime_frame(rt_client: &mut TcpStream, frame_number: u64, image_index: u32) {
+fn f32_le(bytes: &[u8]) -> f32 {
+    f32::from_le_bytes(bytes.try_into().unwrap())
+}
+
+fn send_runtime_frame_with_eyes(
+    rt_client: &mut TcpStream,
+    frame_number: u64,
+    tracking_ns: u64,
+    image_index: u32,
+    eye_pos: Option<[[f32; 3]; 2]>,
+) {
     // BasaltVR v9 FRAME_READY (kind 7):
-    // [u64 frame_number][u64 display_time_ns][u64 tracking_ns][u32 view_count=2]
-    // then 2 views * (u64 swapchain_id, u32 image_index, u32 array_index, 4*i32 rect, 11*f32)
+    // [u64 frame_number][u64 display_time_ns][u64 tracking_ns][u32 view_count]
+    // then views * (u64 swapchain_id, u32 image_index, u32 array_index, 4*i32 rect, 11*f32)
     let mut payload = Vec::new();
     payload.extend_from_slice(&frame_number.to_le_bytes());
-    payload.extend_from_slice(&(frame_number * 11_111 + 5_000).to_le_bytes());
-    payload.extend_from_slice(&(frame_number * 11_111).to_le_bytes());
-    payload.extend_from_slice(&2u32.to_le_bytes());
-    for eye in 0..2u32 {
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&(image_index + eye).to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        for r in [0i32, 0, 1024, 1024] {
-            payload.extend_from_slice(&r.to_le_bytes());
-        }
-        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 1.65, 0.0, -0.8, 0.8, 0.8, -0.8] {
-            payload.extend_from_slice(&f.to_le_bytes());
+    payload.extend_from_slice(&(tracking_ns + 5_000).to_le_bytes());
+    payload.extend_from_slice(&tracking_ns.to_le_bytes());
+    let views = eye_pos.map_or(0u32, |_| 2);
+    payload.extend_from_slice(&views.to_le_bytes());
+    if let Some(positions) = eye_pos {
+        for (eye, [x, y, z]) in positions.into_iter().enumerate() {
+            payload.extend_from_slice(&1u64.to_le_bytes());
+            payload.extend_from_slice(&(image_index + eye as u32).to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            for r in [0i32, 0, 1024, 1024] {
+                payload.extend_from_slice(&r.to_le_bytes());
+            }
+            for f in [0.0f32, 0.0, 0.0, 1.0, x, y, z, -0.8, 0.8, 0.8, -0.8] {
+                payload.extend_from_slice(&f.to_le_bytes());
+            }
         }
     }
     let mut wire = Vec::new();
     append_message(&mut wire, 7, &payload);
     rt_client.write_all(&wire).unwrap();
+}
+
+fn send_runtime_frame(rt_client: &mut TcpStream, frame_number: u64, image_index: u32) {
+    send_runtime_frame_with_eyes(
+        rt_client,
+        frame_number,
+        frame_number * 11_111,
+        image_index,
+        Some([[0.0, 1.65, 0.0], [0.0, 1.65, 0.0]]),
+    );
 }
 
 fn read_frame_consumed(rt_client: &mut TcpStream) -> Option<u64> {
@@ -3112,6 +3135,273 @@ fn persistent_identity_file_keeps_host_key_stable_across_restarts_and_fails_clos
         "corrupt identity file must not be overwritten"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stream_server_floor_calibration_raises_poses_inverts_late_frames_and_resets_on_reconnect() {
+    use cranvr_proto::space::FloorCalibration;
+
+    let dir = std::env::temp_dir().join(format!("cranvr-stream-floor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (runtime, rt_events) =
+        RuntimeLink::start(dir.join("control.txt"), (1024, 1024), 90).unwrap();
+    let runtime = Arc::new(runtime);
+    let mut rt_client = connect_runtime_at(runtime.port(), runtime.token());
+    assert!(matches!(
+        rt_events.recv_timeout(Duration::from_secs(2)).unwrap(),
+        GameEvent::Connected { .. }
+    ));
+
+    let slot_sock = dir.join("slots.sock");
+    let slots = SlotReceiver::bind(&slot_sock).unwrap();
+    let dev_null = std::fs::File::open("/dev/null").unwrap();
+    send_slot_fd(
+        &slot_sock,
+        NvencSlot {
+            slot_id: 0,
+            pitch: 2048 * 4,
+            mem_size: 2048 * 1024 * 4,
+            offset: 0,
+        },
+        dev_null.as_raw_fd(),
+    )
+    .unwrap();
+    while !slots.has_slot(0) {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let host_id = Identity::generate().unwrap();
+    let cfg = HostConfig {
+        bind_addr: ([127, 0, 0, 1], 0).into(),
+        fps: 90.0,
+        eye_width: 1024,
+        bitrate_bps: 80_000_000,
+        codec: NvencCodec::Hevc,
+        tcp_media: true,
+        audio: false,
+        ..HostConfig::default()
+    };
+    let mut server = StreamServer::bind(cfg, host_id).unwrap();
+    let addr = server.local_addr().unwrap();
+    let host_pub = server.public_key();
+
+    let (s1_tx, s1_rx) = std::sync::mpsc::channel::<()>();
+    let (recenter_tx, recenter_rx) = std::sync::mpsc::channel::<()>();
+    let (s2_tx, s2_rx) = std::sync::mpsc::channel::<()>();
+    let mk_motion = |y: f32| Motion {
+        pose: Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, y, 0.0],
+        },
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+    };
+
+    let client_thr = thread::spawn(move || {
+        let cid = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &cid,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        link.duplex
+            .send_control(&ClientMsg::Floor(-1.62))
+            .unwrap();
+        s1_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        link.duplex
+            .send_datagram(&ClientDatagram::Tracking(Tracking {
+                sample_time: 100_000,
+                display_time: 107_000,
+                head: mk_motion(0.03),
+                left_grip: Some(mk_motion(-0.40)),
+                right_grip: Some(mk_motion(-0.35)),
+                left_aim: Some(mk_motion(-0.32)),
+                right_aim: Some(mk_motion(-0.28)),
+            }))
+            .unwrap();
+
+        recenter_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        link.duplex
+            .send_control(&ClientMsg::Floor(-1.10))
+            .unwrap();
+        s2_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        link.duplex
+            .send_datagram(&ClientDatagram::Tracking(Tracking {
+                sample_time: 200_000,
+                display_time: 207_000,
+                head: mk_motion(0.02),
+                left_grip: None,
+                right_grip: None,
+                left_aim: None,
+                right_aim: None,
+            }))
+            .unwrap();
+
+        let mut receiver = FrameReceiver::new();
+        let mut eye_poses = Vec::new();
+        let _ = link.duplex.read_tcp(|inc| {
+            if let Incoming::Media(pkt) = inc {
+                if let Ok(Some(unit)) = receiver.push(pkt, 1_000_000) {
+                    eye_poses.push(unit.meta.eye_poses);
+                    if eye_poses.len() >= 3 {
+                        link.duplex.close();
+                    }
+                }
+            }
+        });
+        eye_poses
+    });
+
+    let init = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    let (nv_client_sock, nv_worker_sock) = UnixStream::pair().unwrap();
+    let nv_worker = spawn_mock_nvenc_worker(nv_worker_sock);
+    let mut nvenc = NvencClient::from_stream(nv_client_sock, Duration::from_secs(2)).unwrap();
+    nvenc.init(init).unwrap();
+
+    // Relative IPD in initial VIEW_CONFIG must not shift.
+    let (vc_kind, vc) = read_message(&mut rt_client).unwrap();
+    assert_eq!(vc_kind, 15);
+    assert!((f32_le(&vc[0..4]) - 0.064).abs() < 1e-5);
+
+    let wait_floor = |srv: &StreamServer, expected: FloorCalibration| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while srv.floor_calibration() != expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected:?}, got {:?}",
+                srv.floor_calibration()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_floor(&server, FloorCalibration::Calibrated(-1.62));
+    s1_tx.send(()).unwrap();
+
+    // Sample 1 with Floor(-1.62): head=1.65, grips=1.22/1.27, aims=1.30/1.34.
+    let mut saw_head = None;
+    let mut saw_grips = [None; 2];
+    let mut saw_aims = [None; 2];
+    for _ in 0..4 {
+        let (k, p) = read_message(&mut rt_client).unwrap();
+        match k {
+            9 => saw_head = Some(f32_le(&p[28..32])),
+            18 => {
+                let hand = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+                saw_grips[hand] = Some(f32_le(&p[36..40]));
+                saw_aims[hand] = Some(f32_le(&p[88..92]));
+            }
+            16 => {}
+            other => panic!("unexpected runtime msg {other}"),
+        }
+    }
+    assert!((saw_head.unwrap() - 1.65).abs() < 1e-4, "{saw_head:?}");
+    assert!((saw_grips[0].unwrap() - 1.22).abs() < 1e-4, "{saw_grips:?}");
+    assert!((saw_grips[1].unwrap() - 1.27).abs() < 1e-4, "{saw_grips:?}");
+    assert!((saw_aims[0].unwrap() - 1.30).abs() < 1e-4, "{saw_aims:?}");
+    assert!((saw_aims[1].unwrap() - 1.34).abs() < 1e-4, "{saw_aims:?}");
+
+    // Trigger floor update to -1.10 and sample 2 BEFORE submitting sample 1's late frame.
+    recenter_tx.send(()).unwrap();
+    wait_floor(&server, FloorCalibration::Calibrated(-1.10));
+    s2_tx.send(()).unwrap();
+    let (k2, p2) = read_message(&mut rt_client).unwrap();
+    assert_eq!(k2, 9);
+    assert!((f32_le(&p2[28..32]) - 1.12).abs() < 1e-4);
+    assert_eq!(read_message(&mut rt_client).unwrap().0, 16);
+
+    // Queue late frame (s1), new frame (s2), and missing-view frame (None) through run_session_loop.
+    send_runtime_frame_with_eyes(
+        &mut rt_client,
+        1,
+        100_000,
+        0,
+        Some([[-0.032, 1.65, 0.0], [0.032, 1.65, 0.0]]),
+    );
+    send_runtime_frame_with_eyes(
+        &mut rt_client,
+        2,
+        200_000,
+        0,
+        Some([[-0.032, 1.12, 0.0], [0.032, 1.12, 0.0]]),
+    );
+    send_runtime_frame_with_eyes(&mut rt_client, 3, 200_000, 0, None);
+
+    let outcome = run_session_loop(
+        &mut server,
+        &runtime,
+        &rt_events,
+        &slots,
+        &mut nvenc,
+        |enc, synced| slots.sync_to_nvenc(enc, synced),
+        |enc| enc.shutdown().is_ok(),
+    );
+    assert_eq!(outcome, SessionOutcome::NetworkFailed);
+    for expected in [1u64, 2, 3] {
+        assert_eq!(read_frame_consumed(&mut rt_client), Some(expected));
+    }
+
+    let eye_poses = client_thr.join().unwrap();
+    assert_eq!(eye_poses.len(), 3);
+    // Late frame for sample 1 uses original -1.62 -> 1.65 + (-1.62) = 0.03.
+    assert!((eye_poses[0][0].position[1] - 0.03).abs() < 1e-4, "{:?}", eye_poses[0]);
+    assert!((eye_poses[0][1].position[1] - 0.03).abs() < 1e-4, "{:?}", eye_poses[0]);
+    // Sample 2 uses updated -1.10 -> 1.12 + (-1.10) = 0.02.
+    assert!((eye_poses[1][0].position[1] - 0.02).abs() < 1e-4, "{:?}", eye_poses[1]);
+    // Missing views must remain Pose::IDENTITY without shifting by floor.
+    assert_eq!(eye_poses[2], [Pose::IDENTITY; 2]);
+
+    server.close_session();
+    nvenc.shutdown().unwrap();
+    let _ = nv_worker.join().unwrap();
+
+    // Reconnect without Floor -> calibration must reset to Uncalibrated (y=0.11 stays 0.11).
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let client_thr2 = thread::spawn(move || {
+        let cid = Identity::generate().unwrap();
+        let link = ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &cid,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        link.duplex
+            .send_datagram(&ClientDatagram::Tracking(Tracking {
+                sample_time: 300_000,
+                display_time: 307_000,
+                head: mk_motion(0.11),
+                left_grip: None,
+                right_grip: None,
+                left_aim: None,
+                right_aim: None,
+            }))
+            .unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        link.duplex.close();
+    });
+    let _ = server.accept_one(Some(Arc::clone(&runtime))).unwrap();
+    assert_eq!(server.floor_calibration(), FloorCalibration::Uncalibrated);
+    let head_y_after_reconnect = loop {
+        let (k, p) = read_message(&mut rt_client).unwrap();
+        if k == 9 {
+            break f32_le(&p[28..32]);
+        }
+    };
+    assert!(
+        (head_y_after_reconnect - 0.11).abs() < 1e-4,
+        "floor must reset on reconnect, got {head_y_after_reconnect}"
+    );
+    let _ = done_tx.send(());
+    server.close_session();
+    client_thr2.join().unwrap();
+    drop(server);
+    drop(slots);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

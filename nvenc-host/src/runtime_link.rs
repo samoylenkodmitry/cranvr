@@ -69,9 +69,9 @@ impl GameFrame {
         self.views.first().map_or(0, |v| (v.image_index / 2) % 4)
     }
 
-    pub(crate) fn eye_poses(&self) -> [Pose; 2] {
-        let left = self.views.first().map_or(Pose::IDENTITY, |v| v.pose);
-        [left, self.views.get(1).map_or(left, |v| v.pose)]
+    pub(crate) fn submitted_eye_poses(&self) -> Option<[Pose; 2]> {
+        let left = self.views.first()?.pose;
+        Some([left, self.views.get(1).map_or(left, |v| v.pose)])
     }
 }
 
