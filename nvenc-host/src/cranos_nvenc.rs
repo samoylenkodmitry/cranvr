@@ -231,7 +231,11 @@ impl CranosNvencClient<RawDeviceIo> {
 
 enum Delivery<'a> {
     Guest(&'a mut Vec<u8>),
-    Host { frame: &'a crate::GameFrame, target_display_ns: u64 },
+    Host {
+        frame: &'a crate::GameFrame,
+        eye_poses: [cranvr_proto::wire::Pose; 2],
+        target_display_ns: u64,
+    },
 }
 
 impl<T: CranosTransport> CranosNvencClient<T> {
@@ -353,10 +357,20 @@ impl<T: CranosTransport> CranosNvencClient<T> {
     pub fn encode_to_vr_bus(
         &mut self,
         frame: &crate::GameFrame,
+        eye_poses: [cranvr_proto::wire::Pose; 2],
         target_display_ns: u64,
         force_idr: bool,
     ) -> Result<EncodeOutput, NvencError> {
-        self.encode(frame.slot(), frame.number, force_idr, Delivery::Host { frame, target_display_ns })
+        self.encode(
+            frame.slot(),
+            frame.number,
+            force_idr,
+            Delivery::Host {
+                frame,
+                eye_poses,
+                target_display_ns,
+            },
+        )
     }
 
     fn encode(
@@ -377,11 +391,15 @@ impl<T: CranosTransport> CranosNvencClient<T> {
         let mut flags = if force_idr { FLAG_FORCE_IDR } else { 0 };
         let (opcode, size) = match &delivery {
             Delivery::Guest(_) => (OP_ENCODE_SLOT, 24),
-            Delivery::Host { frame, target_display_ns } => {
+            Delivery::Host {
+                frame,
+                eye_poses,
+                target_display_ns,
+            } => {
                 flags |= NVENC_FLAG_SUBMIT_VR_BUS;
                 payload[24..32].copy_from_slice(&frame.tracking_ns.to_le_bytes());
                 payload[32..40].copy_from_slice(&target_display_ns.to_le_bytes());
-                for (eye, bytes) in frame.eye_poses().iter().zip(payload[40..].as_chunks_mut::<28>().0) {
+                for (eye, bytes) in eye_poses.iter().zip(payload[40..].as_chunks_mut::<28>().0) {
                     let pose = eye.orientation.iter().chain(&eye.position);
                     for (v, dst) in pose.zip(bytes.as_chunks_mut::<4>().0) {
                         dst.copy_from_slice(&v.to_le_bytes());

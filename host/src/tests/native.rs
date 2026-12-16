@@ -306,7 +306,7 @@ fn a_hand_has_a_grip_pose_and_an_aim_pose_that_the_host_does_not_offset() {
         let given = device_of(&sample, device, pose);
         assert_eq!(given, expected, "{device:?} {pose:?}");
         // Only the floor moves a pose: the orientation and the velocities stay as the headset gave them
-        let hand = device_motion(given.unwrap(), 0.0);
+        let hand = device_motion(given.unwrap(), cranvr_proto::space::FloorCalibration::Uncalibrated);
         let sent = expected.unwrap();
         assert_eq!(hand.pose.orientation, Quat::from_array(sent.pose.orientation));
         assert_eq!(hand.pose.position, Vec3::from_array(sent.pose.position));
@@ -320,7 +320,7 @@ fn a_hand_has_a_grip_pose_and_an_aim_pose_that_the_host_does_not_offset() {
     // The head has one pose
     assert_eq!(device_of(&sample, Device::Head, HandPose::Aim), Some(sample.head));
     // The floor lowers every pose by its height
-    let head = device_motion(sample.head, 0.3);
+    let head = device_motion(sample.head, cranvr_proto::space::FloorCalibration::Calibrated(0.3));
     assert!((head.pose.position - Vec3::new(0.0, 1.3, 0.0)).length() < 1e-6);
 }
 

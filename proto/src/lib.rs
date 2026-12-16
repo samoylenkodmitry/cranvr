@@ -42,6 +42,7 @@ pub mod message;
 pub mod motion;
 pub mod secure;
 pub mod session;
+pub mod space;
 pub mod tracking;
 pub mod wire;
 

@@ -24,6 +24,7 @@ use cranvr_proto::{
         Haptics, HostDatagram, HostMsg, HostWishes, Input, Pong, RejectReason, Tracking,
         MAX_AUDIO_BYTES,
     },
+    space::{FloorCalibration, RoomTracker},
     wire::{Codec, Error as ProtoError, Nanos, Pose, Rect},
     PROTOCOL_VERSION,
 };
@@ -149,6 +150,7 @@ struct SessionState {
     link: Arc<HostLink>,
     parity: Mutex<ParityController>,
     clock: Mutex<ClockSync>,
+    room: Mutex<RoomTracker<64>>,
     latest_tracking: Mutex<Option<Tracking>>,
     force_idr: AtomicBool,
     focused: AtomicBool,
@@ -410,7 +412,7 @@ pub fn run_session_loop<N: NvencSession>(
                     retire_once();
                     continue;
                 }
-                let poses = frame.eye_poses();
+                let poses = server.lower_frame_eye_poses(frame.tracking_ns, frame.submitted_eye_poses());
                 match server.encode_and_send_slot_with_release(
                     nvenc,
                     slot,
@@ -889,6 +891,7 @@ impl StreamServer {
             link: Arc::clone(&link),
             parity: Mutex::new(ParityController::new(PARITY_MIN, PARITY_MAX)),
             clock: Mutex::new(ClockSync::new()),
+            room: Mutex::new(RoomTracker::new()),
             latest_tracking: Mutex::new(None),
             force_idr: AtomicBool::new(true),
             focused: AtomicBool::new(true),
@@ -1057,10 +1060,36 @@ impl StreamServer {
         Ok(Some(out))
     }
 
-    /// Returns the most recent tracking sample received from the connected headset.
+    /// Returns the most recent tracking sample received from the connected headset (wire space).
     pub fn latest_tracking(&self) -> Option<Tracking> {
         let state = self.session.as_ref()?;
         *state.latest_tracking.lock().unwrap()
+    }
+
+    /// Returns the active session's floor calibration state.
+    pub fn floor_calibration(&self) -> FloorCalibration {
+        self.session
+            .as_ref()
+            .map_or(FloorCalibration::Uncalibrated, |state| {
+                state.room.lock().unwrap().calibration()
+            })
+    }
+
+    /// Lowers a submitted standing-room frame's eye poses back into headset wire space using the
+    /// calibration bound to `tracking_sample` (leaving missing views unshifted).
+    pub fn lower_frame_eye_poses(
+        &self,
+        tracking_sample: Nanos,
+        standing_eyes: Option<[Pose; 2]>,
+    ) -> [Pose; 2] {
+        let Some(state) = self.session.as_ref() else {
+            return standing_eyes.unwrap_or([Pose::IDENTITY, Pose::IDENTITY]);
+        };
+        state
+            .room
+            .lock()
+            .unwrap()
+            .lower_frame_eye_poses(tracking_sample, standing_eyes)
     }
 
     /// Returns session counters and headset-reported latency stats for the active connection.
@@ -1228,6 +1257,9 @@ fn handle_incoming(
                     rt.send_view_config(views.fov, views.eye_pose);
                 }
             }
+            ClientMsg::Floor(y) => {
+                state.room.lock().unwrap().set_floor(y);
+            }
             ClientMsg::DisplayWish { stream, wish } => {
                 if let Some(desktop) = state.desktop.lock().unwrap().as_ref() {
                     desktop.on_display_wish(stream, wish);
@@ -1286,9 +1318,10 @@ fn handle_incoming(
         Incoming::Datagram(dg) => match dg {
             ClientDatagram::Tracking(t) => {
                 *state.latest_tracking.lock().unwrap() = Some(t);
+                let standing = state.room.lock().unwrap().on_tracking(&t);
                 state.tracking_samples.fetch_add(1, Ordering::Relaxed);
                 if let Some(rt) = runtime {
-                    forward_tracking(rt, &t);
+                    forward_tracking(rt, &standing);
                 }
             }
             ClientDatagram::InputHold(hold) => {
