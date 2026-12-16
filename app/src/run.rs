@@ -135,6 +135,9 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
             Effect::TellGameScale(scale) => {
                 backend::tell_host_game_scale(scale);
             }
+            Effect::TellAudioOutput(output) => {
+                backend::tell_host_audio_output(output);
+            }
             Effect::PermissionSettings(permission) => permission.open_settings(),
             Effect::OpenSteam => {
                 // Steam may need seconds to start: keep the window responsive

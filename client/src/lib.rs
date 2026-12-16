@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 
 mod audio;
+mod capture_frame;
 mod connection;
 mod console;
 mod console_panel;

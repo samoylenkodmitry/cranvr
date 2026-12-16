@@ -49,7 +49,7 @@ mkdir -p ${program:h} ${home}/wine/prefix/drive_c/Games/Other
 : > ${home}/wine/prefix/drive_c/Games/Other/other.exe
 # The entries that the walk may change stand in the file, so the check shows their change. A save
 # writes every other entry too, with its standard value.
-print "{\"desktop\": false, \"game_audio\": false, \"game_msaa_limit\": 2, \"connection\": \"Automatic\", \"microphone\": \"Headset\", \"wine\": {\"mac_window\": false}, \"headset_room\": null, \"headset_volume\": null, \"launch\": {}, \"added_games\": [{\"name\": \"Fake\", \"program\": \"${program}\"}]}" > ${home}/app.json
+print "{\"desktop\": false, \"audio_output\": \"mac_only\", \"game_msaa_limit\": 2, \"connection\": \"Automatic\", \"microphone\": \"Headset\", \"wine\": {\"mac_window\": false}, \"headset_room\": null, \"headset_volume\": null, \"launch\": {}, \"added_games\": [{\"name\": \"Fake\", \"program\": \"${program}\"}]}" > ${home}/app.json
 cp ${home}/app.json ${work}/app.before.json
 # The app's input stays open for the run, so the run presses the window's buttons too
 rm -f ${work}/input

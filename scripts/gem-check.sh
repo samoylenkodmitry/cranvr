@@ -31,7 +31,7 @@ records=${work}/recordings
 mkdir -p ${home} ${records}
 videos=/sdcard/Oculus/VideoShots
 # The owner's stream settings: 200 Mbps with no foveation
-print '{"fps": 120, "mbps": 200, "foveation_level": "Off", "desktop": false, "game_audio": true, "hand_controllers": false, "microphone": "Headset", "connection": "Automatic", "launch": {}}' > ${home}/app.json
+print '{"fps": 120, "mbps": 200, "foveation_level": "Off", "desktop": false, "audio_output": "both", "hand_controllers": false, "microphone": "Headset", "connection": "Automatic", "launch": {}}' > ${home}/app.json
 app="" game=""
 before=(${(f)"$(${adb_cmd} shell ls ${videos} 2> /dev/null | tr -d '\r')"})
 finish() {

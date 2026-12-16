@@ -2028,7 +2028,7 @@ mod tests {
         settings.desktop = true;
         settings.virtual_display = None;
         settings.unscale_displays = false;
-        settings.game_audio = true;
+        settings.audio_output = cranvr_common::audio::AudioOutput::Both;
         settings.launch.entry(windows.clone()).or_default().openvr = Some(launch::OpenVr::SteamVr);
         settings.save();
         backend::start_host(&settings).expect("host starts");

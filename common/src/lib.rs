@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod codec;
 pub mod controls;
 pub mod foveation;

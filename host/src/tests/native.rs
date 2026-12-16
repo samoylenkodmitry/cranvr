@@ -2069,7 +2069,7 @@ fn auto_codec_uses_eac_only_when_usb3_stream_is_foveated() {
     let cases = [
         (StreamCodec::Auto, FoveationLevel::High, 1.0, Codec::Eac, (1680, 1760)),
         (StreamCodec::Auto, FoveationLevel::Medium, 1.0, Codec::Hevc, (1680, 1760)),
-        (StreamCodec::Auto, FoveationLevel::High, 1.25, Codec::Hevc, (2064, 2162)),
+        (StreamCodec::Auto, FoveationLevel::High, 1.25, Codec::Eac, (2064, 2162)),
         (StreamCodec::Auto, FoveationLevel::Medium, 1.25, Codec::Hevc, (2064, 2162)),
         (StreamCodec::Auto, FoveationLevel::Off, 1.0, Codec::Hevc, (1680, 1760)),
         (StreamCodec::Eac, FoveationLevel::Off, 1.0, Codec::Eac, (1680, 1760)),

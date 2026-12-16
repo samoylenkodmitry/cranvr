@@ -406,9 +406,9 @@ fn format_summary(settings: &RecommendedSettings, eac_active: bool) -> String {
     };
     let fov_label = match settings.foveation_level {
         FoveationLevel::Off => "Foveation off",
-        FoveationLevel::Low => "Low foveation",
-        FoveationLevel::Medium => "Medium foveation",
-        FoveationLevel::High => "High foveation",
+        FoveationLevel::Low => "Light foveation",
+        FoveationLevel::Medium => "Balanced foveation",
+        FoveationLevel::High => "Strong foveation",
     };
     let msaa = if settings.game_msaa_limit == 0 {
         "Game MSAA"
@@ -585,7 +585,7 @@ pub fn choose(report: &BenchmarkReport, link: &LinkSnapshot) -> Recommendation {
     }
     if let Some(p) = hevc_high_10.or(hevc_high_8) {
         let depth = if p.ten_bit { "10-bit" } else { "8-bit" };
-        perf_parts.push(format!("HEVC High {depth} {:.0} fps ({:.1} ms)", p.max_fps, p.encode_ms));
+        perf_parts.push(format!("HEVC Strong {depth} {:.0} fps ({:.1} ms)", p.max_fps, p.encode_ms));
     }
     if !perf_parts.is_empty() {
         notes.push(format!("{gpu_name}: {}.", perf_parts.join(" · ")));

@@ -182,7 +182,7 @@ fn run_tap(ending: &AtomicBool, times: &Mutex<Times>) {
     let (changed, change) = mpsc::channel();
     game_audio::watch_default_output(changed.clone());
     while !ending.load(Ordering::Relaxed) {
-        let capture = match game_audio::Capture::start(changed.clone(), to_writer) {
+        let capture = match game_audio::Capture::start(changed.clone(), false, to_writer) {
             Ok(capture) => {
                 times.lock().unwrap().tap_starts += 1;
                 capture

@@ -4,7 +4,7 @@ use crate::{
     launch::{GameOptions, WineOptions},
     usb::Connection,
 };
-use cranvr_common::{codec::StreamCodec, controls::Controls, foveation::FoveationLevel, game_sizes};
+use cranvr_common::{audio::AudioOutput, codec::StreamCodec, controls::Controls, foveation::FoveationLevel, game_sizes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -125,8 +125,8 @@ pub struct Settings {
     /// How the stream reaches the headset: by the USB cable when the headset is plugged into
     /// this Mac, or by Wi-Fi, or by the cable only (see usb.rs)
     pub connection: Connection,
-    /// The headset plays this Mac's sound
-    pub game_audio: bool,
+    /// Where Mac and game sound plays while a headset is active
+    pub audio_output: AudioOutput,
     /// The desktop view shows a virtual display made for the headset, of this size in points;
     /// None (the default) shows the Mac's main display, as it is
     pub virtual_display: Option<(u32, u32)>,
@@ -195,7 +195,7 @@ impl Default for Settings {
             game: String::new(),
             autostart: true,
             connection: Connection::Automatic,
-            game_audio: true,
+            audio_output: AudioOutput::default(),
             virtual_display: None,
             vr_main_display: false,
             window_in_vr: false,
@@ -1311,6 +1311,15 @@ pub fn tell_host_game_scale(scale: f32) {
     }
 }
 
+/// Tells the running host the active audio output route live without restarting the host.
+pub fn tell_host_audio_output(output: AudioOutput) {
+    let line = format!("audio_output {}\n", output.name());
+    let mut input = HOST_INPUT.lock().unwrap();
+    if let Some(input) = input.as_mut() {
+        let _ = input.write_all(line.as_bytes()).and_then(|()| input.flush());
+    }
+}
+
 /// Returns true when the currently running host was started at panel scale (`> 1.0`).
 pub fn active_host_panel_scale() -> bool {
     host_running() && ACTIVE_HOST_PANEL_SCALE.load(Ordering::Acquire)
@@ -1393,9 +1402,7 @@ fn host_args(settings: &Settings, config_dir: &Path, test: bool, fps_override: O
         args.push("--ten-bit".into());
     }
     args.extend(["--codec", settings.stream_codec.name()].map(OsString::from));
-    if !settings.game_audio {
-        args.push("--no-game-audio".into());
-    }
+    args.extend(["--audio-output", settings.audio_output.name()].map(OsString::from));
     args.extend(["--game-scale", &game_scale.to_string()].map(OsString::from));
     if !settings.auto_game_scale {
         args.push("--no-auto-game-scale".into());
@@ -1981,7 +1988,7 @@ mod tests {
         let args = host_options(&Settings::default());
         assert_eq!(
             args,
-            ["--status", "--fps", "120", "--mbps", "100", "--config-dir", "/cfg", "--foveation", "high", "--codec", "auto", "--game-scale", "0.7", "--desktop", "--desktop-fps", "30"]
+            ["--status", "--fps", "120", "--mbps", "100", "--config-dir", "/cfg", "--foveation", "high", "--codec", "auto", "--audio-output", "both", "--game-scale", "0.7", "--desktop", "--desktop-fps", "30"]
         );
         let eac_args = host_options(&Settings { stream_codec: cranvr_common::codec::StreamCodec::Eac, ..Default::default() });
         assert!(eac_args.windows(2).any(|w| w == ["--codec", "eac"]));
@@ -2046,7 +2053,7 @@ mod tests {
     fn the_settings_reach_the_host() {
         let quiet = Settings {
             foveation_level: FoveationLevel::Off,
-            game_audio: false,
+            audio_output: AudioOutput::MacOnly,
             auto_game_scale: false,
             hand_controllers: false,
             virtual_display: Some((1920, 1080)),
@@ -2054,7 +2061,7 @@ mod tests {
             ..Default::default()
         };
         let args = host_options(&quiet);
-        for wanted in ["off", "--no-game-audio", "--no-auto-game-scale", "--no-hand-controllers", "--virtual-display", "1920x1080", "--no-cable"] {
+        for wanted in ["off", "--audio-output", "mac_only", "--no-auto-game-scale", "--no-hand-controllers", "--virtual-display", "1920x1080", "--no-cable"] {
             assert!(args.contains(&wanted.to_string()), "{wanted} in {args:?}");
         }
         assert!(!args.contains(&"--vr-main-display".to_string()));

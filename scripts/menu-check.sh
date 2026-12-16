@@ -41,7 +41,7 @@ rm -f ${work}/input
 mkfifo ${work}/input
 # The host's input stays open for the run, so the host reads each line that the run writes
 exec 3<>${work}/input
-${root}/target/release/cranvr-host --status --config-dir ${work}/config --native-port ${port} --trust-all --no-game-audio --no-microphone < ${work}/input > ${work}/host.out 2> ${work}/host.log &
+${root}/target/release/cranvr-host --status --config-dir ${work}/config --native-port ${port} --trust-all --audio-output mac_only --no-microphone < ${work}/input > ${work}/host.out 2> ${work}/host.log &
 host=$!
 ${adb_cmd} logcat -c
 ${adb_cmd} logcat -v time > ${work}/logcat.txt 2>&1 &

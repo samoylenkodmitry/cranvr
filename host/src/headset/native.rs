@@ -34,7 +34,7 @@ use crate::{
     session::Negotiated,
     status,
 };
-use cranvr_common::{codec::StreamCodec, foveation::FoveationConfig};
+use cranvr_common::{audio::AudioOutput, codec::StreamCodec, foveation::FoveationConfig};
 use cranvr_common::inputs::*;
 use cranvr_proto::{
     clock::{now_ns, ClockSync},
@@ -483,6 +483,9 @@ fn apply_command(
         Command::GameScale(scale) => {
             headset.set_game_scale(scale);
         }
+        Command::AudioOutput(output) => {
+            headset.set_audio_output(output);
+        }
     }
 }
 
@@ -517,6 +520,8 @@ enum Command {
     MacRecordStop,
     /// Update the live game render scale (`0.3..=1.0`) in `runtime-control.txt` without restart
     GameScale(f32),
+    /// Update live audio output routing without restart
+    AudioOutput(AudioOutput),
 }
 
 #[derive(serde::Deserialize)]
@@ -590,6 +595,7 @@ fn parse_command(line: &str) -> Option<Command> {
                 return None;
             }
         }
+        "audio_output" => Command::AudioOutput(AudioOutput::parse(words.next()?)?),
         _ => return None,
     };
     words.next().is_none().then_some(command)
@@ -767,10 +773,39 @@ fn ask_user(config: &Config, shared: &Arc<Shared>, mut pending: Pending, name: &
 /// How often a waiting approval looks for the user's answer and for the client's departure
 const APPROVAL_POLL: Duration = Duration::from_millis(100);
 
-/// Maximum raw EAC-NV12 byte rate (bytes/s) that stays within Quest 3's USB 3 NCM link budget.
-/// Fits `1600x736` (`883 KB`) at 120 Hz (`106 MB/s`) and switches wider foveation or panel-size
-/// 120 Hz streams to HEVC automatically instead of saturating USB 3.
-const MAX_AUTO_EAC_RAW_BYTES_PER_SEC: f64 = 115_000_000.0;
+/// Maximum raw EAC-NV12 byte rate (bytes/s) that stays within Quest 3's USB 3 link budget.
+/// Fits `1600x736` (`883 KB`, `106 MB/s`) and `1984x896` (`1.33 MB`, `160 MB/s`, ~557 Mbps LZ4
+/// compressed live) at 120 Hz, and switches wider foveation or unfoveated 120 Hz streams to HEVC
+/// automatically instead of saturating USB 3.
+const MAX_AUTO_EAC_RAW_BYTES_PER_SEC: f64 = 165_000_000.0;
+
+/// Resolves the wired USB link speed in kbps for a connecting headset. Uses the speed reported by
+/// the client when present (USB NCM), and falls back to macOS IOKit `IOUSBHostDevice` speed when
+/// connected over `adb reverse` (`cable = true`, `link_kbps = None`).
+fn resolve_usb_link_kbps(cable: bool, reported: Option<u32>, client_name: &str) -> Option<u32> {
+    if !cable {
+        return None;
+    }
+    if reported.is_some() {
+        return reported;
+    }
+    #[cfg(not(test))]
+    {
+        let detected = crate::usb_speed::headset_usb_kbps(client_name);
+        if let Some(kbps) = detected {
+            info!(
+                "Native protocol: detected wired USB speed for {client_name} as {:.2} Gbps via macOS IOKit",
+                f64::from(kbps) / 1_000_000.0
+            );
+        }
+        detected
+    }
+    #[cfg(test)]
+    {
+        let _ = client_name;
+        None
+    }
+}
 
 fn eac_fits_auto_budget(wishes: &HostWishes, caps: &cranvr_proto::message::ClientCaps) -> bool {
     let mut probe = wishes.clone();
@@ -798,12 +833,13 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
         pending.reject(RejectReason::Busy);
         return;
     }
+    let resolved_link_kbps = resolve_usb_link_kbps(pending.caps.cable, pending.caps.link_kbps, name);
     let mut wishes = crate::game_eye::stream_wishes_for_scale(&config.wishes, &pending.caps, config.game_scale);
     let allow_eac = match config.codec {
         StreamCodec::Hevc => false,
         StreamCodec::Auto => {
             pending.caps.cable
-                && pending.caps.link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS)
+                && resolved_link_kbps.is_some_and(|kbps| kbps >= MIN_USB3_KBPS)
                 && wishes.foveation.is_some()
                 && pending.caps.foveation
                 && eac_fits_auto_budget(&wishes, &pending.caps)
@@ -832,7 +868,7 @@ fn start_session(config: &Config, shared: &Arc<Shared>, pending: Pending, name: 
         (MediaMode::Udp, DEFAULT_SHARD_LEN)
     };
     let link_caps = LinkCaps {
-        link_kbps: pending.caps.link_kbps,
+        link_kbps: resolved_link_kbps,
         supports_eac: pending.caps.codecs.contains(&Codec::Eac),
         supports_foveation: pending.caps.foveation,
         refresh_rates: pending.caps.refresh_rates.clone(),
@@ -2449,6 +2485,10 @@ impl Headset for Native {
 
     fn set_game_scale(&self, scale: f32) {
         self.shared.emit(Event::GameScale(scale));
+    }
+
+    fn set_audio_output(&self, output: AudioOutput) {
+        self.shared.emit(Event::AudioOutput(output));
     }
 
     fn set_game_screen(&self, screen: Option<GameScreen>) {

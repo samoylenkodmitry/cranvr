@@ -1436,7 +1436,7 @@ fi
 audio_line=$(grep -h "probe: audio:" "${work}/probe.log" 2>/dev/null || true)
 if grep -qh "Game audio: cranvr may not record" "${work}/host.log" "${work}/host.out" 2>/dev/null; then
     print "The Mac's sound was not checked: the app that started this run may not record the system sound"
-elif [[ ${audio_line} =~ '([0-9.]+) s of sound in' ]] && (( ! ${host_args[(Ie)--no-game-audio]} )); then
+elif [[ ${audio_line} =~ '([0-9.]+) s of sound in' ]] && ! [[ " ${host_args[*]} " == *" --audio-output mac_only "* ]] && ! [[ " ${host_args[*]} " == *" --audio-output muted "* ]]; then
     extra+=(audio_seconds=${match[1]})
 fi
 if [[ ${client} == quest ]]; then

@@ -109,14 +109,20 @@ fn the_tap_description_leaves_out_the_host() {
     let own = own_processes();
     // A test uses Core Audio here first, which gives it a process object
     assert_eq!(own.len(), 1, "{own:?}");
-    let (description, uuid) = tap_description(&own).unwrap();
+    let (description, uuid) = tap_description(&own, false).unwrap();
     let processes: Retained<NSArray<NSNumber>> = unsafe { msg_send![&*description, processes] };
     assert_eq!(processes.iter().map(|n| n.as_u32()).collect::<Vec<_>>(), own);
     let exclusive: Bool = unsafe { msg_send![&*description, isExclusive] };
     let private: Bool = unsafe { msg_send![&*description, isPrivate] };
     let mono: Bool = unsafe { msg_send![&*description, isMono] };
+    let unmuted_behavior: isize = unsafe { msg_send![&*description, isMuted] };
     assert!(exclusive.as_bool() && private.as_bool() && !mono.as_bool());
+    assert_eq!(unmuted_behavior, super::TAP_UNMUTED);
     let name: Retained<NSString> = unsafe { msg_send![&*description, name] };
     assert_eq!(name.to_string(), "cranvr game sound");
     assert_eq!(uuid.UUIDString().len(), 36);
+
+    let (muted_desc, _) = tap_description(&own, true).unwrap();
+    let muted_behavior: isize = unsafe { msg_send![&*muted_desc, isMuted] };
+    assert_eq!(muted_behavior, super::TAP_MUTED_WHEN_TAPPED);
 }

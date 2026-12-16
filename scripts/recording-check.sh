@@ -53,7 +53,7 @@ host_log=${home}/host.log recordings_log=${home}/recordings.log
 free_file=${work}/free-disk cable_file=${work}/cable-out
 print 100000000000 > ${free_file}
 rm -f ${cable_file}
-print '{"fps": 120, "mbps": 200, "foveation_level": "High", "game_scale": 0.7, "desktop": false, "game_audio": true, "hand_controllers": false, "microphone": "Headset", "connection": "Automatic", "recording_microphone": false, "launch": {}}' > ${home}/app.json
+print '{"fps": 120, "mbps": 200, "foveation_level": "High", "game_scale": 0.7, "desktop": false, "audio_output": "both", "hand_controllers": false, "microphone": "Headset", "connection": "Automatic", "recording_microphone": false, "launch": {}}' > ${home}/app.json
 # The game's sound: 30 s of silence from the app's start, then each file of SOUNDS
 sound=${work}/test-sound.wav
 inputs=(-f lavfi -i "anullsrc=r=48000:cl=stereo:d=1")
