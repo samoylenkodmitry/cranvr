@@ -375,8 +375,8 @@ applies these patches and builds both parts.
   tags them `"cranvr_stereo_slot_0..3"` via `WKPDID_D3DDebugObjectName` for `libcranvr_vk_layer.so`.
 - Native 1:1 views pack directly via zero-shader `CopySubresourceRegion`; scaled views use a lazy
   `d3dcompiler_47.dll` fullscreen-triangle blit shader (handling both `Texture2D` and `Texture2DArray`
-  with exact sRGB re-encoding, cached SRVs per swapchain, and complete D3D11 immediate-context state
-  save/restore).
+  with half-texel subrectangle UV clamping to prevent bilinear border bleed, exact sRGB re-encoding,
+  cached SRVs per swapchain, and complete D3D11 immediate-context state save/restore).
 
 ## patches/dxmt
 
