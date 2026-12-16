@@ -356,6 +356,28 @@ applies these patches and builds both parts.
 - `openglExportSwapchain` implements `XR_CRANVR_skybox` for OpenGL sessions. Teardown finishes GPU work and deletes the
   GL textures. It then releases every `winemetal.dll` Metal texture so IOSurfaces free cleanly.
 
+`0030-dxvk-stereo-slots.patch`
+
+- Adds an opt-in Direct3D 11 DXVK stereo-slot handoff gated on `CRANVR_DXVK_SLOTS=1` (inactive when
+  `DXMT_BASALT_IOSURFACE=1` is set, leaving macOS DXMT sessions unchanged). This lets OpenXR and
+  OpenComposite games under Wine + DXVK on Linux/CranOS stream directly through `libcranvr_vk_layer.so`
+  and `cranvr-nvenc-host` without SteamVR (`vrserver.exe` / `vrcompositor.exe`).
+- `probeD3D11Sharing` verifies `ID3D11Device5`, `ID3D11DeviceContext4`, D3D11 fences, and a plain
+  `B8G8R8A8_UNORM` texture without DXMT's lone `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` probe that DXVK
+  rejects.
+- Game swapchains stay plain private D3D11 textures with `D3D11_BIND_SHADER_RESOURCE` and no per-slice
+  IOSurface export textures. Session creation registers a single logical stereo swapchain (`id = 1`,
+  `count = 8`) matching `cranvr-nvenc-host`'s 4-slot `(image_index / 2) % 4` layout. Per-game swapchain
+  destruction drains in-flight frames without destroying the session's logical stereo swapchain.
+- On first frame submission, `dxvkPrepareStereoFrame` allocates 4 side-by-side stereo textures
+  (`2 * eyeWidth x eyeHeight`, `DXGI_FORMAT_B8G8R8A8_UNORM`), falling back from `MISC_SHARED` to
+  `MISC_SHARED_NTHANDLE | MISC_SHARED_KEYEDMUTEX` to `MiscFlags = 0` (Mesa Venus linear shadow), and
+  tags them `"cranvr_stereo_slot_0..3"` via `WKPDID_D3DDebugObjectName` for `libcranvr_vk_layer.so`.
+- Native 1:1 views pack directly via zero-shader `CopySubresourceRegion`; scaled views use a lazy
+  `d3dcompiler_47.dll` fullscreen-triangle blit shader (handling both `Texture2D` and `Texture2DArray`
+  with half-texel subrectangle UV clamping to prevent bilinear border bleed, exact sRGB re-encoding,
+  cached SRVs per swapchain, and complete D3D11 immediate-context state save/restore).
+
 ## patches/dxmt
 
 `0005-public-atomic-for-new-metal-compiler.patch`: DXMT 0.80 calls a private Metal builtin
