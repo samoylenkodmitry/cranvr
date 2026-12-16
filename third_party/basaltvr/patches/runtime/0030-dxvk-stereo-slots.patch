@@ -1,0 +1,1176 @@
+diff --git i/runtime/pe/control.cpp w/runtime/pe/control.cpp
+index 71ab596..df719a4 100644
+--- i/runtime/pe/control.cpp
++++ w/runtime/pe/control.cpp
+@@ -7,6 +7,8 @@
+ #include "runtime.hpp"
+ 
+ #include <d3d11_4.h>
++#include <d3dcompiler.h>
++#include <dxgi1_2.h>
+ 
+ #include <cmath>
+ #include <cstdarg>
+@@ -14,6 +16,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cwchar>
+ 
+ #include "basalt_control_protocol.h"
+ #include "pose_math.hpp"
+@@ -28,6 +31,12 @@ using basalt::quaternionRotate;
+ // (runtime/dxmt-fork). {DD807311-529E-4856-A5C0-48BED2048129}
+ constexpr GUID kBasaltIOSurfaceIdGuid = {
+     0xdd807311, 0x529e, 0x4856, {0xa5, 0xc0, 0x48, 0xbe, 0xd2, 0x04, 0x81, 0x29}};
++// WKPDID_D3DDebugObjectName {429B8C22-9188-4B0C-8742-ACB0BF85C200}, read by DXVK to set
++// vkSetDebugUtilsObjectNameEXT for libcranvr_vk_layer.so slot export.
++constexpr GUID kD3DDebugObjectNameGuid = {
++    0x429b8c22, 0x9188, 0x4b0c, {0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00}};
++constexpr uint32_t kDxvkStereoSlots = 4;
++constexpr uint64_t kDxvkLogicalSwapchainId = 1;
+ 
+ constexpr DWORD kSocketTimeoutMilliseconds = 5000;
+ constexpr DWORD kFenceWaitMilliseconds = 10000;
+@@ -322,12 +331,25 @@ void release(Interface*& object) {
+     }
+ }
+ 
+-bool basaltGateEnabled() {
++bool dxmtGateEnabled() {
+     char value[8]{};
+     const DWORD length = GetEnvironmentVariableA("DXMT_BASALT_IOSURFACE", value, sizeof(value));
+     return length == 1 && value[0] == '1';
+ }
+ 
++bool dxvkSlotsEnabled() {
++    if (dxmtGateEnabled()) {
++        return false;
++    }
++    char value[8]{};
++    const DWORD length = GetEnvironmentVariableA("CRANVR_DXVK_SLOTS", value, sizeof(value));
++    return length == 1 && value[0] == '1';
++}
++
++bool basaltGateEnabled() {
++    return dxmtGateEnabled() || dxvkSlotsEnabled();
++}
++
+ XrTime monotonicTime() {
+     LARGE_INTEGER counter{};
+     LARGE_INTEGER frequency{};
+@@ -1508,8 +1530,10 @@ void adapterDescription(ID3D11Device* device, char* buffer, size_t capacity) {
+     adapter->Release();
+ }
+ 
+-// The frame handoff of a Direct3D 11 session: a D3D11 fence on the immediate context. A two-slice
+-// swapchain's slice goes into its IOSurface texture with CopySubresourceRegion.
++// The frame handoff of a Direct3D 11 session: a D3D11 fence on the immediate context. Under DXMT,
++// a two-slice swapchain's slice goes into its IOSurface texture with CopySubresourceRegion. Under
++// CRANVR_DXVK_SLOTS=1, submitted eyes are packed side-by-side into four tagged stereo textures
++// ("cranvr_stereo_slot_0..3") exported by libcranvr_vk_layer.so to cranvr-nvenc-host.
+ struct D3D11FrameSync {
+     basalt::FrameSync base;
+     ID3D11DeviceContext4* context;
+@@ -1519,8 +1543,486 @@ struct D3D11FrameSync {
+     ID3D11Fence* syncFence;
+     HANDLE syncEvent;
+     uint64_t syncValue;
++    // cranvr: DXVK side-by-side stereo slot state (unused on macOS DXMT)
++    bool dxvkSlots;
++    ID3D11Device* device;
++    uint32_t eyeWidth;
++    uint32_t eyeHeight;
++    bool slotsReady;
++    ID3D11Texture2D* slots[kDxvkStereoSlots];
++    ID3D11RenderTargetView* slotRtvs[kDxvkStereoSlots];
++    HANDLE slotHandles[kDxvkStereoSlots];
++    bool blitReady;
++    bool blitFailed;
++    ID3D11VertexShader* blitVs;
++    ID3D11PixelShader* blitPs2d;
++    ID3D11PixelShader* blitPsArray;
++    ID3D11Buffer* blitConstants;
++    ID3D11SamplerState* blitSampler;
++    ID3D11RasterizerState* blitRasterizer;
++    ID3D11BlendState* blitBlend;
++    ID3D11DepthStencilState* blitDepthStencil;
+ };
+ 
++struct DxvkBlitConstants {
++    float uvRect[4];
++    float flags[4];
++};
++
++constexpr char kDxvkBlitVsSource[] =
++    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
++    "VSOut main(uint id : SV_VertexID) {\n"
++    "    VSOut o;\n"
++    "    o.uv = float2((id << 1) & 2, id & 2);\n"
++    "    o.pos = float4(o.uv.x * 2.0 - 1.0, 1.0 - o.uv.y * 2.0, 0.0, 1.0);\n"
++    "    return o;\n"
++    "}\n";
++
++constexpr char kDxvkBlitPs2dSource[] =
++    "cbuffer BlitCB : register(b0) { float4 uvRect; float4 flags; };\n"
++    "Texture2D srcTex : register(t0);\n"
++    "SamplerState srcSamp : register(s0);\n"
++    "float3 linearToSrgb(float3 c) {\n"
++    "    c = saturate(c);\n"
++    "    float3 lo = c * 12.92;\n"
++    "    float3 hi = 1.055 * pow(max(c, 1e-12), 1.0 / 2.4) - 0.055;\n"
++    "    return lerp(lo, hi, step(0.0031308, c));\n"
++    "}\n"
++    "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
++    "    float2 s = uvRect.xy + uv * uvRect.zw;\n"
++    "    float4 c = srcTex.Sample(srcSamp, s);\n"
++    "    if (flags.x > 0.5) { c.rgb = linearToSrgb(c.rgb); }\n"
++    "    return float4(c.rgb, 1.0);\n"
++    "}\n";
++
++constexpr char kDxvkBlitPsArraySource[] =
++    "cbuffer BlitCB : register(b0) { float4 uvRect; float4 flags; };\n"
++    "Texture2DArray srcTex : register(t0);\n"
++    "SamplerState srcSamp : register(s0);\n"
++    "float3 linearToSrgb(float3 c) {\n"
++    "    c = saturate(c);\n"
++    "    float3 lo = c * 12.92;\n"
++    "    float3 hi = 1.055 * pow(max(c, 1e-12), 1.0 / 2.4) - 0.055;\n"
++    "    return lerp(lo, hi, step(0.0031308, c));\n"
++    "}\n"
++    "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
++    "    float2 s = uvRect.xy + uv * uvRect.zw;\n"
++    "    float4 c = srcTex.Sample(srcSamp, float3(s, 0.0));\n"
++    "    if (flags.x > 0.5) { c.rgb = linearToSrgb(c.rgb); }\n"
++    "    return float4(c.rgb, 1.0);\n"
++    "}\n";
++
++void releaseDxvkBlitPipeline(D3D11FrameSync* d3d) {
++    release(d3d->blitDepthStencil);
++    release(d3d->blitBlend);
++    release(d3d->blitRasterizer);
++    release(d3d->blitSampler);
++    release(d3d->blitConstants);
++    release(d3d->blitPsArray);
++    release(d3d->blitPs2d);
++    release(d3d->blitVs);
++    d3d->blitReady = false;
++}
++
++void releaseDxvkStereoSlots(D3D11FrameSync* d3d) {
++    for (uint32_t s = 0; s < kDxvkStereoSlots; ++s) {
++        release(d3d->slotRtvs[s]);
++        release(d3d->slots[s]);
++        if (d3d->slotHandles[s] != nullptr) {
++            CloseHandle(d3d->slotHandles[s]);
++            d3d->slotHandles[s] = nullptr;
++        }
++    }
++    d3d->slotsReady = false;
++}
++
++bool dxvkEnsureStereoSlots(D3D11FrameSync* d3d) {
++    if (d3d->slotsReady) {
++        return true;
++    }
++    if (d3d->device == nullptr || d3d->eyeWidth == 0 || d3d->eyeHeight == 0) {
++        return false;
++    }
++
++    D3D11_TEXTURE2D_DESC td{};
++    td.Width = d3d->eyeWidth * 2u;
++    td.Height = d3d->eyeHeight;
++    td.MipLevels = 1;
++    td.ArraySize = 1;
++    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    td.SampleDesc.Count = 1;
++    td.Usage = D3D11_USAGE_DEFAULT;
++    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++
++    bool useNtHandle = false;
++    const char* shareMode = "shared";
++    const DWORD pid = GetCurrentProcessId();
++    for (uint32_t s = 0; s < kDxvkStereoSlots; ++s) {
++        HRESULT hr = d3d->device->CreateTexture2D(&td, nullptr, &d3d->slots[s]);
++        if (FAILED(hr) && s == 0 && !useNtHandle) {
++            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++            useNtHandle = true;
++            shareMode = "shared-nt";
++            hr = d3d->device->CreateTexture2D(&td, nullptr, &d3d->slots[s]);
++            if (FAILED(hr)) {
++                // Some Vulkan ICDs (e.g. Mesa Venus) reject optimal external-memory sharing at
++                // format query time; fall back to a plain render target exported via the GPU-side
++                // linear shadow path in libcranvr_vk_layer.so.
++                td.MiscFlags = 0;
++                useNtHandle = false;
++                shareMode = "vk-layer-shadow";
++                hr = d3d->device->CreateTexture2D(&td, nullptr, &d3d->slots[s]);
++            }
++        }
++        if (FAILED(hr) || d3d->slots[s] == nullptr ||
++            FAILED(d3d->device->CreateRenderTargetView(d3d->slots[s], nullptr, &d3d->slotRtvs[s]))) {
++            basalt::note(
++                "Basalt OpenXR: DXVK stereo slot %u (%ux%u) creation failed (0x%08lx)\n",
++                s, td.Width, td.Height, static_cast<unsigned long>(hr));
++            releaseDxvkStereoSlots(d3d);
++            return false;
++        }
++        if (useNtHandle) {
++            IDXGIResource1* res1 = nullptr;
++            if (SUCCEEDED(d3d->slots[s]->QueryInterface(
++                    IID_IDXGIResource1, reinterpret_cast<void**>(&res1))) &&
++                res1 != nullptr) {
++                wchar_t name[96]{};
++                std::swprintf(
++                    name, sizeof(name) / sizeof(name[0]),
++                    L"Global\\cranvr_openxr_stereo_%lu_%u",
++                    static_cast<unsigned long>(pid), s);
++                if (FAILED(res1->CreateSharedHandle(nullptr, GENERIC_ALL, name, &d3d->slotHandles[s]))) {
++                    (void)res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &d3d->slotHandles[s]);
++                }
++                res1->Release();
++            }
++        } else if ((td.MiscFlags & D3D11_RESOURCE_MISC_SHARED) != 0) {
++            IDXGIResource* res = nullptr;
++            if (SUCCEEDED(d3d->slots[s]->QueryInterface(
++                    IID_IDXGIResource, reinterpret_cast<void**>(&res))) &&
++                res != nullptr) {
++                HANDLE legacyHandle = nullptr;
++                (void)res->GetSharedHandle(&legacyHandle);
++                res->Release();
++            }
++        }
++        char tag[32]{};
++        std::snprintf(tag, sizeof(tag), "cranvr_stereo_slot_%u", s);
++        (void)d3d->slots[s]->SetPrivateData(
++            kD3DDebugObjectNameGuid, static_cast<UINT>(std::strlen(tag)), tag);
++    }
++    d3d->context->Flush();
++    d3d->slotsReady = true;
++    basalt::note(
++        "Basalt OpenXR: DXVK stereo slots ready: %u frames of %ux%u (%s)\n",
++        kDxvkStereoSlots, td.Width, td.Height, shareMode);
++    return true;
++}
++
++bool dxvkCompileShader(
++    pD3DCompile compile,
++    const char* source,
++    size_t sourceLength,
++    const char* target,
++    ID3DBlob** outBlob) {
++    ID3DBlob* errors = nullptr;
++    const HRESULT hr = compile(
++        source, sourceLength, nullptr, nullptr, nullptr, "main", target,
++        0, 0, outBlob, &errors);
++    release(errors);
++    return SUCCEEDED(hr) && *outBlob != nullptr;
++}
++
++bool dxvkEnsureBlitPipeline(D3D11FrameSync* d3d) {
++    if (d3d->blitReady) {
++        return true;
++    }
++    if (d3d->blitFailed || d3d->device == nullptr) {
++        return false;
++    }
++    HMODULE compiler = GetModuleHandleA("d3dcompiler_47.dll");
++    if (compiler == nullptr) {
++        compiler = LoadLibraryA("d3dcompiler_47.dll");
++    }
++    if (compiler == nullptr) {
++        basalt::note("Basalt OpenXR: d3dcompiler_47.dll unavailable for scaled DXVK stereo blit\n");
++        d3d->blitFailed = true;
++        return false;
++    }
++    pD3DCompile compile = nullptr;
++    const FARPROC proc = GetProcAddress(compiler, "D3DCompile");
++    if (proc == nullptr) {
++        basalt::note("Basalt OpenXR: D3DCompile missing from d3dcompiler_47.dll\n");
++        d3d->blitFailed = true;
++        return false;
++    }
++    static_assert(sizeof(compile) == sizeof(proc));
++    std::memcpy(&compile, &proc, sizeof(proc));
++
++    ID3DBlob* vsBlob = nullptr;
++    ID3DBlob* ps2dBlob = nullptr;
++    ID3DBlob* psArrayBlob = nullptr;
++    bool ok = dxvkCompileShader(compile, kDxvkBlitVsSource, sizeof(kDxvkBlitVsSource) - 1, "vs_4_0", &vsBlob) &&
++              dxvkCompileShader(compile, kDxvkBlitPs2dSource, sizeof(kDxvkBlitPs2dSource) - 1, "ps_4_0", &ps2dBlob) &&
++              dxvkCompileShader(compile, kDxvkBlitPsArraySource, sizeof(kDxvkBlitPsArraySource) - 1, "ps_4_0", &psArrayBlob);
++    if (ok) {
++        ok = SUCCEEDED(d3d->device->CreateVertexShader(
++                 vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &d3d->blitVs)) &&
++             SUCCEEDED(d3d->device->CreatePixelShader(
++                 ps2dBlob->GetBufferPointer(), ps2dBlob->GetBufferSize(), nullptr, &d3d->blitPs2d)) &&
++             SUCCEEDED(d3d->device->CreatePixelShader(
++                 psArrayBlob->GetBufferPointer(), psArrayBlob->GetBufferSize(), nullptr, &d3d->blitPsArray));
++    }
++    release(psArrayBlob);
++    release(ps2dBlob);
++    release(vsBlob);
++
++    if (ok) {
++        D3D11_BUFFER_DESC cbDesc{};
++        cbDesc.ByteWidth = sizeof(DxvkBlitConstants);
++        cbDesc.Usage = D3D11_USAGE_DEFAULT;
++        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++        ok = SUCCEEDED(d3d->device->CreateBuffer(&cbDesc, nullptr, &d3d->blitConstants));
++    }
++    if (ok) {
++        D3D11_SAMPLER_DESC sampDesc{};
++        sampDesc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
++        sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
++        ok = SUCCEEDED(d3d->device->CreateSamplerState(&sampDesc, &d3d->blitSampler));
++    }
++    if (ok) {
++        D3D11_RASTERIZER_DESC rsDesc{};
++        rsDesc.FillMode = D3D11_FILL_SOLID;
++        rsDesc.CullMode = D3D11_CULL_NONE;
++        rsDesc.DepthClipEnable = FALSE;
++        rsDesc.ScissorEnable = FALSE;
++        ok = SUCCEEDED(d3d->device->CreateRasterizerState(&rsDesc, &d3d->blitRasterizer));
++    }
++    if (ok) {
++        D3D11_BLEND_DESC blendDesc{};
++        blendDesc.RenderTarget[0].BlendEnable = FALSE;
++        blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
++        ok = SUCCEEDED(d3d->device->CreateBlendState(&blendDesc, &d3d->blitBlend));
++    }
++    if (ok) {
++        D3D11_DEPTH_STENCIL_DESC dssDesc{};
++        dssDesc.DepthEnable = FALSE;
++        dssDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
++        dssDesc.StencilEnable = FALSE;
++        ok = SUCCEEDED(d3d->device->CreateDepthStencilState(&dssDesc, &d3d->blitDepthStencil));
++    }
++    if (!ok) {
++        releaseDxvkBlitPipeline(d3d);
++        d3d->blitFailed = true;
++        basalt::note("Basalt OpenXR: failed to initialize scaled DXVK stereo blit pipeline\n");
++        return false;
++    }
++    d3d->blitReady = true;
++    return true;
++}
++
++void releaseClassInstances(ID3D11ClassInstance** instances, UINT count) {
++    for (UINT index = 0; index < count; ++index) {
++        release(instances[index]);
++    }
++}
++
++bool dxvkBlitEye(
++    D3D11FrameSync* d3d,
++    uint32_t slot,
++    uint32_t eye,
++    const basalt::D3D11SwapchainViewTexture& src,
++    const XrRect2Di& rect) {
++    if (!dxvkEnsureBlitPipeline(d3d) || src.srv == nullptr || src.width == 0 || src.height == 0) {
++        return false;
++    }
++    ID3D11DeviceContext4* ctx = d3d->context;
++
++    // Save every D3D11 context slot touched by the blit so game state caches stay intact.
++    ID3D11RenderTargetView* prevRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
++    ID3D11DepthStencilView* prevDsv = nullptr;
++    ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, &prevDsv);
++    ID3D11BlendState* prevBlend = nullptr;
++    float prevBlendFactor[4]{};
++    UINT prevSampleMask = 0;
++    ctx->OMGetBlendState(&prevBlend, prevBlendFactor, &prevSampleMask);
++    ID3D11DepthStencilState* prevDss = nullptr;
++    UINT prevStencilRef = 0;
++    ctx->OMGetDepthStencilState(&prevDss, &prevStencilRef);
++    ID3D11RasterizerState* prevRs = nullptr;
++    ctx->RSGetState(&prevRs);
++    D3D11_VIEWPORT prevVps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
++    UINT prevVpCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
++    ctx->RSGetViewports(&prevVpCount, prevVps);
++    ID3D11InputLayout* prevIl = nullptr;
++    ctx->IAGetInputLayout(&prevIl);
++    D3D11_PRIMITIVE_TOPOLOGY prevTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
++    ctx->IAGetPrimitiveTopology(&prevTopo);
++    ID3D11VertexShader* prevVs = nullptr;
++    ID3D11ClassInstance* prevVsInst[256]{};
++    UINT prevVsInstCount = 256;
++    ctx->VSGetShader(&prevVs, prevVsInst, &prevVsInstCount);
++    ID3D11PixelShader* prevPs = nullptr;
++    ID3D11ClassInstance* prevPsInst[256]{};
++    UINT prevPsInstCount = 256;
++    ctx->PSGetShader(&prevPs, prevPsInst, &prevPsInstCount);
++    ID3D11GeometryShader* prevGs = nullptr;
++    ID3D11ClassInstance* prevGsInst[256]{};
++    UINT prevGsInstCount = 256;
++    ctx->GSGetShader(&prevGs, prevGsInst, &prevGsInstCount);
++    ID3D11HullShader* prevHs = nullptr;
++    ID3D11ClassInstance* prevHsInst[256]{};
++    UINT prevHsInstCount = 256;
++    ctx->HSGetShader(&prevHs, prevHsInst, &prevHsInstCount);
++    ID3D11DomainShader* prevDs = nullptr;
++    ID3D11ClassInstance* prevDsInst[256]{};
++    UINT prevDsInstCount = 256;
++    ctx->DSGetShader(&prevDs, prevDsInst, &prevDsInstCount);
++    ID3D11Buffer* prevPsCb = nullptr;
++    ctx->PSGetConstantBuffers(0, 1, &prevPsCb);
++    ID3D11ShaderResourceView* prevPsSrv = nullptr;
++    ctx->PSGetShaderResources(0, 1, &prevPsSrv);
++    ID3D11SamplerState* prevPsSamp = nullptr;
++    ctx->PSGetSamplers(0, 1, &prevPsSamp);
++
++    DxvkBlitConstants constants{};
++    constants.uvRect[0] = static_cast<float>(rect.offset.x) / static_cast<float>(src.width);
++    constants.uvRect[1] = static_cast<float>(rect.offset.y) / static_cast<float>(src.height);
++    constants.uvRect[2] = static_cast<float>(rect.extent.width) / static_cast<float>(src.width);
++    constants.uvRect[3] = static_cast<float>(rect.extent.height) / static_cast<float>(src.height);
++    constants.flags[0] = src.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? 1.0f : 0.0f;
++    ctx->UpdateSubresource(d3d->blitConstants, 0, nullptr, &constants, 0, 0);
++
++    const float blendFactor[4]{};
++    D3D11_VIEWPORT vp{};
++    vp.TopLeftX = static_cast<float>(eye * d3d->eyeWidth);
++    vp.TopLeftY = 0.0f;
++    vp.Width = static_cast<float>(d3d->eyeWidth);
++    vp.Height = static_cast<float>(d3d->eyeHeight);
++    vp.MinDepth = 0.0f;
++    vp.MaxDepth = 1.0f;
++
++    ctx->OMSetRenderTargets(1, &d3d->slotRtvs[slot], nullptr);
++    ctx->OMSetBlendState(d3d->blitBlend, blendFactor, 0xffffffffu);
++    ctx->OMSetDepthStencilState(d3d->blitDepthStencil, 0);
++    ctx->RSSetState(d3d->blitRasterizer);
++    ctx->RSSetViewports(1, &vp);
++    ctx->IASetInputLayout(nullptr);
++    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    ctx->VSSetShader(d3d->blitVs, nullptr, 0);
++    ctx->PSSetShader(src.arraySize > 1 ? d3d->blitPsArray : d3d->blitPs2d, nullptr, 0);
++    ctx->GSSetShader(nullptr, nullptr, 0);
++    ctx->HSSetShader(nullptr, nullptr, 0);
++    ctx->DSSetShader(nullptr, nullptr, 0);
++    ctx->PSSetConstantBuffers(0, 1, &d3d->blitConstants);
++    ctx->PSSetSamplers(0, 1, &d3d->blitSampler);
++    ctx->PSSetShaderResources(0, 1, &src.srv);
++    ctx->Draw(3, 0);
++
++    ID3D11ShaderResourceView* nullSrv = nullptr;
++    ctx->PSSetShaderResources(0, 1, &nullSrv);
++    ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
++    ctx->OMSetBlendState(prevBlend, prevBlendFactor, prevSampleMask);
++    ctx->OMSetDepthStencilState(prevDss, prevStencilRef);
++    ctx->RSSetState(prevRs);
++    ctx->RSSetViewports(prevVpCount, prevVps);
++    ctx->IASetInputLayout(prevIl);
++    ctx->IASetPrimitiveTopology(prevTopo);
++    ctx->VSSetShader(prevVs, prevVsInst, prevVsInstCount);
++    ctx->PSSetShader(prevPs, prevPsInst, prevPsInstCount);
++    ctx->GSSetShader(prevGs, prevGsInst, prevGsInstCount);
++    ctx->HSSetShader(prevHs, prevHsInst, prevHsInstCount);
++    ctx->DSSetShader(prevDs, prevDsInst, prevDsInstCount);
++    ctx->PSSetConstantBuffers(0, 1, &prevPsCb);
++    ctx->PSSetShaderResources(0, 1, &prevPsSrv);
++    ctx->PSSetSamplers(0, 1, &prevPsSamp);
++
++    for (ID3D11RenderTargetView*& rtv : prevRtvs) {
++        release(rtv);
++    }
++    release(prevDsv);
++    release(prevBlend);
++    release(prevDss);
++    release(prevRs);
++    release(prevIl);
++    release(prevVs);
++    releaseClassInstances(prevVsInst, prevVsInstCount);
++    release(prevPs);
++    releaseClassInstances(prevPsInst, prevPsInstCount);
++    release(prevGs);
++    releaseClassInstances(prevGsInst, prevGsInstCount);
++    release(prevHs);
++    releaseClassInstances(prevHsInst, prevHsInstCount);
++    release(prevDs);
++    releaseClassInstances(prevDsInst, prevDsInstCount);
++    release(prevPsCb);
++    release(prevPsSrv);
++    release(prevPsSamp);
++    return true;
++}
++
++bool dxvkPrepareStereoFrame(
++    basalt::FrameSync* sync,
++    uint64_t frameNumber,
++    basalt::ControlFrameView* views,
++    uint32_t viewCount) {
++    auto* d3d = reinterpret_cast<D3D11FrameSync*>(sync);
++    if (d3d == nullptr || views == nullptr || viewCount == 0 || viewCount > kMaxFrameViews) {
++        return false;
++    }
++    if (!dxvkEnsureStereoSlots(d3d)) {
++        return false;
++    }
++    // kPendingFrameCapacity (3) < kDxvkStereoSlots (4), and xrWaitFrame's frame budget guarantees
++    // frame N-4 has already received FRAME_CONSUMED before frame N enters prepareFrame.
++    const uint32_t slot = static_cast<uint32_t>((frameNumber - 1) % kDxvkStereoSlots);
++    for (uint32_t eye = 0; eye < viewCount; ++eye) {
++        const XrRect2Di& rect = views[eye].rect;
++        const bool directCopy =
++            rect.extent.width == static_cast<int32_t>(d3d->eyeWidth) &&
++            rect.extent.height == static_cast<int32_t>(d3d->eyeHeight);
++        basalt::D3D11SwapchainViewTexture src{};
++        if (!basalt::acquireD3D11SwapchainViewTexture(d3d->device, views[eye], !directCopy, &src)) {
++            return false;
++        }
++        bool ok = false;
++        if (directCopy) {
++            D3D11_BOX box{};
++            box.left = static_cast<UINT>(rect.offset.x);
++            box.top = static_cast<UINT>(rect.offset.y);
++            box.front = 0;
++            box.right = static_cast<UINT>(rect.offset.x + rect.extent.width);
++            box.bottom = static_cast<UINT>(rect.offset.y + rect.extent.height);
++            box.back = 1;
++            d3d->context->CopySubresourceRegion(
++                d3d->slots[slot], 0, eye * d3d->eyeWidth, 0, 0,
++                src.texture, D3D11CalcSubresource(0, src.arraySlice, 1), &box);
++            ok = true;
++        } else {
++            ok = dxvkBlitEye(d3d, slot, eye, src, rect);
++        }
++        release(src.srv);
++        release(src.texture);
++        if (!ok) {
++            return false;
++        }
++    }
++    for (uint32_t eye = 0; eye < viewCount; ++eye) {
++        views[eye].swapchainId = kDxvkLogicalSwapchainId;
++        views[eye].imageIndex = slot * 2u + eye;
++        views[eye].imageArrayIndex = 0;
++        views[eye].rect = {
++            {0, 0},
++            {static_cast<int32_t>(d3d->eyeWidth), static_cast<int32_t>(d3d->eyeHeight)}};
++    }
++    return true;
++}
++
+ bool d3d11PrepareView(basalt::FrameSync* sync, basalt::ControlFrameView* view) {
+     return basalt::prepareSwapchainViewForExport(reinterpret_cast<D3D11FrameSync*>(sync)->context, view);
+ }
+@@ -1541,6 +2043,9 @@ bool d3d11Wait(basalt::FrameSync* sync, uint64_t frameNumber, DWORD milliseconds
+ bool d3d11ExportSwapchain(
+     basalt::FrameSync* sync, XrSwapchain swapchain, uint32_t imageIndex, uint32_t arraySize) {
+     auto* d3d = reinterpret_cast<D3D11FrameSync*>(sync);
++    if (d3d->dxvkSlots) {
++        return false;
++    }
+     if (arraySize > 1) {
+         for (uint32_t slice = 0; slice < arraySize; ++slice) {
+             basalt::ControlFrameView view{};
+@@ -1563,6 +2068,9 @@ bool d3d11ExportSwapchain(
+ 
+ void d3d11Destroy(basalt::FrameSync* sync) {
+     auto* d3d = reinterpret_cast<D3D11FrameSync*>(sync);
++    releaseDxvkBlitPipeline(d3d);
++    releaseDxvkStereoSlots(d3d);
++    release(d3d->device);
+     if (d3d->syncEvent != nullptr) {
+         CloseHandle(d3d->syncEvent);
+     }
+@@ -1578,9 +2086,14 @@ basalt::FrameSync* makeD3D11FrameSync(
+     ID3D11Fence* fence,
+     HANDLE event,
+     ID3D11Fence* syncFence,
+-    HANDLE syncEvent) {
++    HANDLE syncEvent,
++    bool dxvkSlots,
++    ID3D11Device* device,
++    uint32_t eyeWidth,
++    uint32_t eyeHeight) {
+     auto* d3d = static_cast<D3D11FrameSync*>(std::calloc(1, sizeof(D3D11FrameSync)));
+     if (d3d == nullptr) {
++        release(device);
+         CloseHandle(syncEvent);
+         release(syncFence);
+         CloseHandle(event);
+@@ -1588,12 +2101,23 @@ basalt::FrameSync* makeD3D11FrameSync(
+         release(context);
+         return nullptr;
+     }
+-    d3d->base = {d3d11PrepareView, d3d11Signal, d3d11Wait, d3d11ExportSwapchain, d3d11Destroy};
++    d3d->base = {
++        d3d11PrepareView,
++        d3d11Signal,
++        d3d11Wait,
++        d3d11ExportSwapchain,
++        d3d11Destroy,
++        dxvkSlots ? dxvkPrepareStereoFrame : nullptr,
++    };
+     d3d->context = context;
+     d3d->fence = fence;
+     d3d->event = event;
+     d3d->syncFence = syncFence;
+     d3d->syncEvent = syncEvent;
++    d3d->dxvkSlots = dxvkSlots;
++    d3d->device = device;
++    d3d->eyeWidth = eyeWidth;
++    d3d->eyeHeight = eyeHeight;
+     return &d3d->base;
+ }
+ 
+@@ -1683,6 +2207,10 @@ uint32_t queryTextureIOSurfaceId(ID3D11Texture2D* texture) {
+     return id;
+ }
+ 
++bool controlDxvkSlotsEnabled() {
++    return dxvkSlotsEnabled();
++}
++
+ // cranvr: the mailbox messages that wait for a daemon. OpenComposite restarts its session at the game's first frame, and
+ // the connection to the daemon ends with the old session: a message of the gap waits for the new connection. The
+ // newest messages wait, the oldest go when more come.
+@@ -1718,7 +2246,8 @@ void sendHeldMailboxMessagesLocked(SOCKET socket) {
+ }
+ 
+ void controlSessionCreated(XrSession session, ID3D11Device* device) {
+-    if (!basaltGateEnabled() || !probeSessionIOSurface(device)) {
++    const bool dxvkSlots = dxvkSlotsEnabled();
++    if (!basaltGateEnabled() || (!dxvkSlots && !probeSessionIOSurface(device))) {
+         return;
+     }
+ 
+@@ -1767,10 +2296,30 @@ void controlSessionCreated(XrSession session, ID3D11Device* device) {
+         return;
+     }
+ 
++    uint32_t eyeWidth = kMaxViewWidth;
++    uint32_t eyeHeight = kMaxViewHeight;
++    if (dxvkSlots) {
++        controlConfiguredViewSize(&eyeWidth, &eyeHeight);
++        device->AddRef();
++    }
+     char renderer[kMaxRendererLength]{};
+     adapterDescription(device, renderer, sizeof(renderer));
+     controlSessionCreatedWith(
+-        session, makeD3D11FrameSync(context4, fence, fenceEvent, syncFence, syncEvent), renderer);
++        session,
++        makeD3D11FrameSync(
++            context4, fence, fenceEvent, syncFence, syncEvent,
++            dxvkSlots, dxvkSlots ? device : nullptr, eyeWidth, eyeHeight),
++        renderer);
++    if (dxvkSlots && controlActive(session)) {
++        constexpr uint32_t kDxvkSurfaceIds[kDxvkStereoSlots * 2] = {1, 1, 2, 2, 3, 3, 4, 4};
++        controlRegisterSwapchain(
++            reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(kDxvkLogicalSwapchainId)),
++            eyeWidth,
++            eyeHeight,
++            DXGI_FORMAT_B8G8R8A8_UNORM,
++            kDxvkSurfaceIds,
++            kDxvkStereoSlots * 2);
++    }
+ }
+ 
+ void controlSessionCreatedWith(XrSession session, FrameSync* sync, const char* rendererName) {
+@@ -2232,8 +2781,12 @@ void controlUnregisterSwapchain(XrSwapchain swapchain) {
+         return;
+     }
+ 
++    const uint64_t swapchainId = reinterpret_cast<uintptr_t>(swapchain);
++    if (dxvkSlotsEnabled() && swapchainId != kDxvkLogicalSwapchainId) {
++        return;
++    }
++
+     uint8_t payload[8];
+-    const uint64_t swapchainId = reinterpret_cast<uintptr_t>(swapchain);
+     std::memcpy(payload, &swapchainId, sizeof(swapchainId));
+     uint8_t ack[8]{};
+     size_t ackLength = 0;
+@@ -2271,18 +2824,29 @@ void controlFrameReady(
+         return;
+     }
+ 
++    const uint64_t frameNumber = gNextFrameNumber;
+     ControlFrameView preparedViews[kMaxFrameViews]{};
+     for (uint32_t index = 0; index < viewCount; ++index) {
+         preparedViews[index] = views[index];
+-        if (!gFrameSync->prepareView(gFrameSync, &preparedViews[index])) {
++    }
++    if (gFrameSync->prepareFrame != nullptr) {
++        if (!gFrameSync->prepareFrame(gFrameSync, frameNumber, preparedViews, viewCount)) {
+             DisconnectState state = beginDisconnectLocked();
+             ReleaseSRWLockExclusive(&gControlLock);
+             finishDisconnect(state, false);
+             return;
+         }
++    } else {
++        for (uint32_t index = 0; index < viewCount; ++index) {
++            if (!gFrameSync->prepareView(gFrameSync, &preparedViews[index])) {
++                DisconnectState state = beginDisconnectLocked();
++                ReleaseSRWLockExclusive(&gControlLock);
++                finishDisconnect(state, false);
++                return;
++            }
++        }
+     }
+-
+-    const uint64_t frameNumber = gNextFrameNumber++;
++    ++gNextFrameNumber;
+     PendingFrame* slot = nullptr;
+     if (gPendingCount == kPendingFrameCapacity) {
+         // xrWaitFrame's budget bounds unconsumed frames to the ring capacity,
+diff --git i/runtime/pe/control.hpp w/runtime/pe/control.hpp
+index 69fce85..5b3e560 100644
+--- i/runtime/pe/control.hpp
++++ w/runtime/pe/control.hpp
+@@ -25,6 +25,11 @@ void note(const char* format, ...);
+ // Queries the Basalt DXMT fork's IOSurfaceID for a texture; 0 when absent.
+ uint32_t queryTextureIOSurfaceId(ID3D11Texture2D* texture);
+ 
++// cranvr: true when DXVK side-by-side stereo slot handoff is active (CRANVR_DXVK_SLOTS=1
++// without DXMT_BASALT_IOSURFACE=1), targeting Linux/CranOS with libcranvr_vk_layer.so and
++// cranvr-nvenc-host instead of macOS DXMT IOSurfaces.
++bool controlDxvkSlotsEnabled();
++
+ struct ControlFrameView;
+ 
+ // cranvr: the GPU side of the frame handoff of one session. The runtime sends a frame to the
+@@ -44,6 +49,10 @@ struct FrameSync {
+     bool (*exportSwapchain)(FrameSync* sync, XrSwapchain swapchain, uint32_t imageIndex, uint32_t arraySize);
+     // Frees the sync and what it holds; null is no sync
+     void (*destroy)(FrameSync* sync);
++    // cranvr: optional whole-frame preparation (used by DXVK side-by-side stereo slots). When
++    // non-null, called instead of per-view prepareView with all submitted views and frameNumber.
++    bool (*prepareFrame)(
++        FrameSync* sync, uint64_t frameNumber, ControlFrameView* views, uint32_t viewCount);
+ };
+ 
+ inline void destroyFrameSync(FrameSync* sync) {
+@@ -293,6 +302,24 @@ bool prepareSwapchainViewForExport(
+     ID3D11DeviceContext* context,
+     ControlFrameView* view);
+ 
++// cranvr: resolves a submitted Direct3D 11 swapchain view to its source texture and optional
++// cached shader resource view for DXVK side-by-side stereo slot composition. Returned COM
++// pointers are AddRef'd; the caller must Release them.
++struct D3D11SwapchainViewTexture {
++    ID3D11Texture2D* texture = nullptr;
++    ID3D11ShaderResourceView* srv = nullptr;
++    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t arraySize = 0;
++    uint32_t arraySlice = 0;
++};
++bool acquireD3D11SwapchainViewTexture(
++    ID3D11Device* device,
++    const ControlFrameView& view,
++    bool needSrv,
++    D3D11SwapchainViewTexture* out);
++
+ // Queues FrameReady: signals the session fence with a monotonic frame
+ // number on the caller's thread (must be the xrEndFrame thread, which owns
+ // the immediate context per XR_KHR_D3D11_enable), and a waiter thread sends
+diff --git i/runtime/pe/graphics.cpp w/runtime/pe/graphics.cpp
+index 29702d1..0d95333 100644
+--- i/runtime/pe/graphics.cpp
++++ w/runtime/pe/graphics.cpp
+@@ -4,7 +4,7 @@
+ 
+ #include <windows.h>
+ 
+-#include <d3d11_1.h>
++#include <d3d11_4.h>
+ #include <dxgi1_2.h>
+ 
+ #include <cstdint>
+@@ -105,6 +105,50 @@ HRESULT probeD3D11Sharing(LUID* luid) {
+         return result;
+     }
+ 
++    if (basalt::controlDxvkSlotsEnabled()) {
++        // DXVK strictly enforces D3D11 validation and rejects lone MISC_SHARED_NTHANDLE
++        // without KEYEDMUTEX, and Mesa Venus rejects optimal external handles at format query
++        // time. Verify only what the DXVK stereo-slot handoff needs: D3D11.4 fences and a plain
++        // BGRA8 render-target/SRV texture.
++        ID3D11Device5* device5 = nullptr;
++        ID3D11DeviceContext4* context4 = nullptr;
++        ID3D11Fence* fence = nullptr;
++        ID3D11Texture2D* probeTexture = nullptr;
++        result = device->QueryInterface(IID_ID3D11Device5, reinterpret_cast<void**>(&device5));
++        if (SUCCEEDED(result)) {
++            result = context->QueryInterface(
++                IID_ID3D11DeviceContext4, reinterpret_cast<void**>(&context4));
++        }
++        if (SUCCEEDED(result)) {
++            result = device5->CreateFence(
++                0, D3D11_FENCE_FLAG_NONE, IID_ID3D11Fence, reinterpret_cast<void**>(&fence));
++        }
++        if (SUCCEEDED(result)) {
++            D3D11_TEXTURE2D_DESC probeDesc{};
++            probeDesc.Width = kWidth;
++            probeDesc.Height = kHeight;
++            probeDesc.MipLevels = 1;
++            probeDesc.ArraySize = 1;
++            probeDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++            probeDesc.SampleDesc.Count = 1;
++            probeDesc.Usage = D3D11_USAGE_DEFAULT;
++            probeDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++            probeDesc.MiscFlags = 0;
++            result = device->CreateTexture2D(&probeDesc, nullptr, &probeTexture);
++        }
++        release(probeTexture);
++        release(fence);
++        release(context4);
++        release(device5);
++        release(device1);
++        release(context);
++        release(device);
++        if (SUCCEEDED(result)) {
++            *luid = description.AdapterLuid;
++        }
++        return result;
++    }
++
+     D3D11_TEXTURE2D_DESC sharedDescription{};
+     sharedDescription.Width = kWidth;
+     sharedDescription.Height = kHeight;
+diff --git i/runtime/pe/opengl.cpp w/runtime/pe/opengl.cpp
+index 87700e4..74147d9 100644
+--- i/runtime/pe/opengl.cpp
++++ w/runtime/pe/opengl.cpp
+@@ -639,7 +639,7 @@ basalt::FrameSync* makeOpenGLFrameSync(basalt::OpenGLSession* session) {
+     if (sync == nullptr) {
+         return nullptr;
+     }
+-    sync->base = {openglPrepareView, openglSignal, openglWait, openglExportSwapchain, openglDestroy};
++    sync->base = {openglPrepareView, openglSignal, openglWait, openglExportSwapchain, openglDestroy, nullptr};
+     sync->session = session;
+     sync->next = 1;
+     for (OpenGLFrameSlot& slot : sync->slots) {
+diff --git i/runtime/pe/swapchain.cpp w/runtime/pe/swapchain.cpp
+index 930366b..e051e8f 100644
+--- i/runtime/pe/swapchain.cpp
++++ w/runtime/pe/swapchain.cpp
+@@ -55,12 +55,15 @@ struct SwapchainRecord {
+     // frame fence is signalled so the native daemon can map it zero-copy.
+     // Indexed by image * arraySize + slice.
+     std::array<ID3D11Texture2D*, basalt::kMaxExportTextures> exportTextures{};
++    // cranvr: lazily created SRVs per (image, slice) for scaled DXVK stereo-slot blits.
++    std::array<ID3D11ShaderResourceView*, basalt::kMaxExportTextures> blitSrvs{};
+     std::array<ImageState, kSwapchainImageCount> imageStates{};
+     uint32_t imageCount = 0;
+     uint32_t nextAcquireIndex = 0;
+     uint32_t width = 0;
+     uint32_t height = 0;
+     uint32_t arraySize = 0;
++    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+     bool everReleased = false;
+     uint32_t lastReleasedIndex = 0;
+     // cranvr: the images of an OpenGL or Vulkan session's swapchain; null for Direct3D 11
+@@ -116,6 +119,13 @@ void releaseExportTextures(
+     }
+ }
+ 
++void releaseBlitSrvs(
++    std::array<ID3D11ShaderResourceView*, basalt::kMaxExportTextures>& srvs) {
++    for (ID3D11ShaderResourceView*& srv : srvs) {
++        release(srv);
++    }
++}
++
+ SwapchainRecord* findSwapchainLocked(XrSwapchain swapchain) {
+     for (SwapchainRecord& record : gSwapchains) {
+         if (record.handle == swapchain) {
+@@ -169,6 +179,7 @@ XrResult registerExternalSwapchain(
+     available->width = createInfo->width;
+     available->height = createInfo->height;
+     available->arraySize = createInfo->arraySize;
++    available->format = static_cast<DXGI_FORMAT>(createInfo->format);
+     available->everReleased = false;
+     available->lastReleasedIndex = 0;
+     *swapchain = available->handle;
+@@ -347,6 +358,7 @@ XrResult XRAPI_CALL createSwapchain(
+         return XR_ERROR_HANDLE_INVALID;
+     }
+ 
++    const bool dxvkSlots = controlDxvkSlotsEnabled();
+     D3D11_TEXTURE2D_DESC description{};
+     description.Width = createInfo->width;
+     description.Height = createInfo->height;
+@@ -355,11 +367,14 @@ XrResult XRAPI_CALL createSwapchain(
+     description.Format = static_cast<DXGI_FORMAT>(createInfo->format);
+     description.SampleDesc.Count = createInfo->sampleCount;
+     description.Usage = D3D11_USAGE_DEFAULT;
+-    description.BindFlags = bindFlagsForUsage(createInfo->usageFlags);
+-    // A simple swapchain image is exported directly. A texture array cannot
+-    // be IOSurface-backed, so it remains private and receives per-slice
+-    // export textures below.
+-    description.MiscFlags = createInfo->arraySize == 1
++    description.BindFlags = bindFlagsForUsage(createInfo->usageFlags) |
++        (dxvkSlots ? static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE) : 0u);
++    // A simple swapchain image is exported directly under DXMT. A texture array
++    // cannot be IOSurface-backed, so it remains private and receives per-slice
++    // export textures below. Under DXVK stereo slots, game swapchains stay
++    // plain private D3D11 textures and are copied/blitted into the session's
++    // four tagged side-by-side stereo slots in xrEndFrame.
++    description.MiscFlags = (!dxvkSlots && createInfo->arraySize == 1)
+         ? D3D11_RESOURCE_MISC_SHARED_NTHANDLE : 0;
+ 
+     std::array<ID3D11Texture2D*, kSwapchainImageCount> textures{};
+@@ -371,7 +386,7 @@ XrResult XRAPI_CALL createSwapchain(
+             break;
+         }
+     }
+-    if (SUCCEEDED(result) && createInfo->arraySize > 1) {
++    if (SUCCEEDED(result) && !dxvkSlots && createInfo->arraySize > 1) {
+         D3D11_TEXTURE2D_DESC exportDescription = description;
+         exportDescription.ArraySize = 1;
+         exportDescription.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+@@ -428,12 +443,13 @@ XrResult XRAPI_CALL createSwapchain(
+     available->width = createInfo->width;
+     available->height = createInfo->height;
+     available->arraySize = createInfo->arraySize;
++    available->format = static_cast<DXGI_FORMAT>(createInfo->format);
+     available->everReleased = false;
+     available->lastReleasedIndex = 0;
+     *swapchain = available->handle;
+     ReleaseSRWLockExclusive(&gSwapchainLock);
+ 
+-    if (controlActive(session)) {
++    if (!dxvkSlots && controlActive(session)) {
+         std::array<uint32_t, basalt::kMaxExportTextures> iosurfaceIds{};
+         bool allBacked = true;
+         for (uint32_t image = 0; image < imageCount; ++image) {
+@@ -466,6 +482,7 @@ XrResult XRAPI_CALL destroySwapchain(XrSwapchain swapchain) {
+ 
+     std::array<ID3D11Texture2D*, kSwapchainImageCount> textures{};
+     std::array<ID3D11Texture2D*, basalt::kMaxExportTextures> exportTextures{};
++    std::array<ID3D11ShaderResourceView*, basalt::kMaxExportTextures> blitSrvs{};
+     AcquireSRWLockExclusive(&gSwapchainLock);
+     SwapchainRecord* record = findSwapchainLocked(swapchain);
+     if (record == nullptr) {
+@@ -474,15 +491,18 @@ XrResult XRAPI_CALL destroySwapchain(XrSwapchain swapchain) {
+     }
+     textures = record->textures;
+     exportTextures = record->exportTextures;
++    blitSrvs = record->blitSrvs;
+     OpenGLSwapchainImages* openglImages = record->opengl;
+     VulkanSwapchainImages* vulkanImages = record->vulkan;
+     record->textures.fill(nullptr);
+     record->exportTextures.fill(nullptr);
++    record->blitSrvs.fill(nullptr);
+     *record = {};
+     ReleaseSRWLockExclusive(&gSwapchainLock);
+     // The daemon holds IOSurface retains until this ack (or disconnect), so
+     // the textures may only be released afterwards.
+     controlUnregisterSwapchain(swapchain);
++    releaseBlitSrvs(blitSrvs);
+     releaseTextures(textures);
+     releaseExportTextures(exportTextures);
+     destroyOpenGLSwapchainImages(openglImages);
+@@ -720,6 +740,104 @@ bool prepareSwapchainViewForExport(
+     return true;
+ }
+ 
++bool acquireD3D11SwapchainViewTexture(
++    ID3D11Device* device,
++    const ControlFrameView& view,
++    bool needSrv,
++    D3D11SwapchainViewTexture* out) {
++    if (out == nullptr || view.imageIndex >= kSwapchainImageCount) {
++        return false;
++    }
++    *out = {};
++    const XrSwapchain swapchain =
++        reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(view.swapchainId));
++    ID3D11Texture2D* texture = nullptr;
++    ID3D11ShaderResourceView* srv = nullptr;
++    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t arraySize = 0;
++    uint32_t flatIndex = 0;
++
++    AcquireSRWLockShared(&gSwapchainLock);
++    const SwapchainRecord* record = findSwapchainLocked(swapchain);
++    if (record == nullptr || record->opengl != nullptr || record->vulkan != nullptr ||
++        view.imageIndex >= record->imageCount || view.imageArrayIndex >= record->arraySize) {
++        ReleaseSRWLockShared(&gSwapchainLock);
++        return false;
++    }
++    texture = record->textures[view.imageIndex];
++    if (texture == nullptr) {
++        ReleaseSRWLockShared(&gSwapchainLock);
++        return false;
++    }
++    flatIndex = view.imageIndex * record->arraySize + view.imageArrayIndex;
++    format = record->format;
++    width = record->width;
++    height = record->height;
++    arraySize = record->arraySize;
++    texture->AddRef();
++    if (needSrv && flatIndex < record->blitSrvs.size() && record->blitSrvs[flatIndex] != nullptr) {
++        srv = record->blitSrvs[flatIndex];
++        srv->AddRef();
++    }
++    ReleaseSRWLockShared(&gSwapchainLock);
++
++    if (needSrv && srv == nullptr) {
++        if (device == nullptr || flatIndex >= basalt::kMaxExportTextures) {
++            texture->Release();
++            return false;
++        }
++        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
++        srvDesc.Format = format;
++        if (arraySize > 1) {
++            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
++            srvDesc.Texture2DArray.MostDetailedMip = 0;
++            srvDesc.Texture2DArray.MipLevels = 1;
++            srvDesc.Texture2DArray.FirstArraySlice = view.imageArrayIndex;
++            srvDesc.Texture2DArray.ArraySize = 1;
++        } else {
++            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++            srvDesc.Texture2D.MostDetailedMip = 0;
++            srvDesc.Texture2D.MipLevels = 1;
++        }
++        ID3D11ShaderResourceView* created = nullptr;
++        if (FAILED(device->CreateShaderResourceView(texture, &srvDesc, &created)) ||
++            created == nullptr) {
++            texture->Release();
++            return false;
++        }
++        AcquireSRWLockExclusive(&gSwapchainLock);
++        SwapchainRecord* mutableRecord = findSwapchainLocked(swapchain);
++        if (mutableRecord != nullptr &&
++            view.imageIndex < mutableRecord->imageCount &&
++            mutableRecord->textures[view.imageIndex] == texture &&
++            flatIndex < mutableRecord->blitSrvs.size()) {
++            if (mutableRecord->blitSrvs[flatIndex] == nullptr) {
++                mutableRecord->blitSrvs[flatIndex] = created;
++                created->AddRef();
++                srv = created;
++            } else {
++                srv = mutableRecord->blitSrvs[flatIndex];
++                srv->AddRef();
++                created->Release();
++            }
++        } else {
++            srv = created;
++        }
++        ReleaseSRWLockExclusive(&gSwapchainLock);
++    }
++
++    out->texture = texture;
++    out->srv = srv;
++    out->format = format;
++    out->width = width;
++    out->height = height;
++    out->arraySize = arraySize;
++    out->arraySlice = view.imageArrayIndex;
++    return true;
++}
++
+ bool openglSwapchainViewForExport(
+     ControlFrameView* view,
+     OpenGLSwapchainImages** images,
+@@ -782,6 +900,10 @@ void invalidateSwapchainForSession(XrSession session) {
+         std::array<ID3D11Texture2D*, basalt::kMaxExportTextures>,
+         kMaxSwapchains>
+         exportTextures{};
++    std::array<
++        std::array<ID3D11ShaderResourceView*, basalt::kMaxExportTextures>,
++        kMaxSwapchains>
++        blitSrvs{};
+     std::array<XrSwapchain, kMaxSwapchains> handles{};
+     std::array<OpenGLSwapchainImages*, kMaxSwapchains> openglImages{};
+     std::array<VulkanSwapchainImages*, kMaxSwapchains> vulkanImages{};
+@@ -791,12 +913,14 @@ void invalidateSwapchainForSession(XrSession session) {
+         if (record.session == session) {
+             textures[textureSetCount] = record.textures;
+             exportTextures[textureSetCount] = record.exportTextures;
++            blitSrvs[textureSetCount] = record.blitSrvs;
+             handles[textureSetCount] = record.handle;
+             openglImages[textureSetCount] = record.opengl;
+             vulkanImages[textureSetCount] = record.vulkan;
+             ++textureSetCount;
+             record.textures.fill(nullptr);
+             record.exportTextures.fill(nullptr);
++            record.blitSrvs.fill(nullptr);
+             record = {};
+         }
+     }
+@@ -805,6 +929,7 @@ void invalidateSwapchainForSession(XrSession session) {
+         // Session teardown has already closed the control connection, making
+         // this a no-op there; it matters on other invalidation orderings.
+         controlUnregisterSwapchain(handles[index]);
++        releaseBlitSrvs(blitSrvs[index]);
+         releaseTextures(textures[index]);
+         releaseExportTextures(exportTextures[index]);
+         destroyOpenGLSwapchainImages(openglImages[index]);
+diff --git i/runtime/pe/vulkan.cpp w/runtime/pe/vulkan.cpp
+index 4e81790..be1941a 100644
+--- i/runtime/pe/vulkan.cpp
++++ w/runtime/pe/vulkan.cpp
+@@ -599,7 +599,7 @@ basalt::FrameSync* makeVulkanFrameSync(basalt::VulkanSession* session) {
+     if (sync == nullptr) {
+         return nullptr;
+     }
+-    sync->base = {vulkanPrepareView, vulkanSignal, vulkanWait, vulkanExportSwapchain, vulkanDestroy};
++    sync->base = {vulkanPrepareView, vulkanSignal, vulkanWait, vulkanExportSwapchain, vulkanDestroy, nullptr};
+     sync->session = session;
+     sync->next = 1;
+     auto poolInfo = vkStruct<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+diff --git i/runtime/tests/d3d11_runtime_smoke.cpp w/runtime/tests/d3d11_runtime_smoke.cpp
+index 59fb132..1d39b33 100644
+--- i/runtime/tests/d3d11_runtime_smoke.cpp
++++ w/runtime/tests/d3d11_runtime_smoke.cpp
+@@ -34,6 +34,15 @@ bool expectBasaltIOSurface() {
+     return value != nullptr && std::strcmp(value, "1") == 0;
+ }
+ 
++bool expectDxvkSlots() {
++    const char* dxmt = std::getenv("DXMT_BASALT_IOSURFACE");
++    if (dxmt != nullptr && std::strcmp(dxmt, "1") == 0) {
++        return false;
++    }
++    const char* value = std::getenv("CRANVR_DXVK_SLOTS");
++    return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
+ // When the harness provides a control daemon (BASALT_CONTROL set), the
+ // runtime reports shouldRender, reaches VISIBLE/FOCUSED, and lets
+ // xrSyncActions/haptics succeed; headless it must behave exactly as before.
+@@ -2248,6 +2257,7 @@ int main(int argc, char** argv) {
+         return failHresult("QueryInterface(ID3D11Device1)", hr);
+     }
+ 
++    const bool dxvkSlots = expectDxvkSlots();
+     for (const XrSwapchainImageD3D11KHR& image : images) {
+         if (image.texture == nullptr) {
+             hr = E_POINTER;
+@@ -2255,16 +2265,22 @@ int main(int argc, char** argv) {
+         }
+         D3D11_TEXTURE2D_DESC description{};
+         image.texture->GetDesc(&description);
++        const bool miscOk = dxvkSlots
++            ? description.MiscFlags == 0
++            : (description.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
+         if (description.Width != swapchainInfo.width ||
+             description.Height != swapchainInfo.height ||
+             description.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+             description.Usage != D3D11_USAGE_DEFAULT ||
+             (description.BindFlags & D3D11_BIND_RENDER_TARGET) == 0 ||
+             (description.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 ||
+-            (description.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) == 0) {
++            !miscOk) {
+             hr = E_FAIL;
+             break;
+         }
++        if (dxvkSlots) {
++            continue;
++        }
+ 
+         IDXGIResource1* resource = nullptr;
+         hr = image.texture->QueryInterface(
