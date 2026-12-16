@@ -62,7 +62,7 @@ trap finish EXIT
 guardian_traps
 guardian_pause ${adb_cmd} || { print -u2 "Cannot read Guardian's value on the Quest"; exit 1; }
 # The entries that the walk changes stand in the file, so the check shows any change that stayed
-print '{"fps": 120, "mbps": 100, "foveation_level": "Medium", "game_scale": 0.7, "game_msaa_limit": 2, "unscale_displays": true, "hand_controllers": true, "autostart": true, "desktop": true, "game_audio": false, "connection": "Automatic", "microphone": "Headset", "wine": {"mac_window": false}, "headset_room": "scene", "headset_volume": 150, "headset_interface": null, "headset_theme": null, "launch": {}}' > ${home}/app.json
+print '{"fps": 120, "mbps": 100, "foveation_level": "Medium", "game_scale": 0.7, "game_msaa_limit": 2, "unscale_displays": true, "hand_controllers": true, "autostart": true, "desktop": true, "audio_output": "mac_only", "connection": "Automatic", "microphone": "Headset", "wine": {"mac_window": false}, "headset_room": "scene", "headset_volume": 150, "headset_interface": null, "headset_theme": null, "launch": {}}' > ${home}/app.json
 cp ${home}/app.json ${work}/app.before.json
 print "cut starts $(date +%T)"
 CRANVR_HOME=${home} CRANVR_RECORDINGS=${records} CRANVR_NATIVE_PORT=${port} CRANVR_TEST_TRUST_ALL=1 CRANVR_TEST_LOOPBACK=1 \

@@ -47,11 +47,13 @@ mod test_bitrate;
 mod test_input;
 mod test_sound;
 mod tracking;
+mod usb_speed;
 mod virtual_display;
 mod wav;
 mod window_list;
 
 use cranvr_common::{
+    audio::AudioOutput,
     codec::StreamCodec,
     foveation::{Foveation, FoveationLevel},
     game_sizes,
@@ -147,7 +149,7 @@ impl Default for Views {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cranvr-host [--native-port PORT] [--fps 72|80|90|120, default 120] [--eye-width PIXELS] [--mbps N] [--trust-all] [--approve-loopback] [--no-cable] [--discovery-port N] [--loopback] [--no-display-lock] [--tcp] [--foveation off|low|medium|high] [--game-scale F] [--no-auto-game-scale] [--strict-rate-control] [--ten-bit] [--no-game-audio] [--no-microphone] [--no-hand-controllers] [--desktop] [--desktop-fps N] [--virtual-display WxH] [--vr-main-display] [--pointer-pitch DEG] [--screen-in-view] [--no-desktop-layer] [--config-dir DIR] [--status]\n\
+        "usage: cranvr-host [--native-port PORT] [--fps 72|80|90|120, default 120] [--eye-width PIXELS] [--mbps N] [--trust-all] [--approve-loopback] [--no-cable] [--discovery-port N] [--loopback] [--no-display-lock] [--tcp] [--foveation off|low|medium|high] [--game-scale F] [--no-auto-game-scale] [--strict-rate-control] [--ten-bit] [--audio-output headset_only|both|mac_only|muted] [--no-microphone] [--no-hand-controllers] [--desktop] [--desktop-fps N] [--virtual-display WxH] [--vr-main-display] [--pointer-pitch DEG] [--screen-in-view] [--no-desktop-layer] [--config-dir DIR] [--status]\n\
          \n  --native-port N   the TCP port to listen on (default 9950)\
          \n  --trust-all       accept any client on the network without a pairing (for tests)\
          \n  --approve-loopback  ask for approval for unknown clients on 127.0.0.1 too (for pairing tests)\
@@ -179,7 +181,8 @@ fn usage() -> ! {
          \n                    frame at a time; slower per frame on an M5 (6.1 ms against 3.6 to 5.0)\
          \n  --ten-bit         encode eye frames in 10-bit HEVC (Main10) instead of 8-bit (Main)\
          \n  --codec MODE      eye stream codec: auto, hevc, or eac (default auto)\
-         \n  --no-game-audio   do not send this Mac's sound to the headset (it needs Screen Recording)\
+         \n  --audio-output MODE  where Mac and game sound plays while a headset is active:\
+         \n                    headset_only, both (default), mac_only, or muted\
          \n  --no-microphone   keep no ring of the headset's microphone for games (microphone.pcm in the\
          \n                    config dir), so the headset never records\
          \n  --no-hand-controllers  a game without hand tracking gets no controllers made of the headset's\
@@ -231,7 +234,7 @@ fn default_options() -> Options {
         strict_rate: false,
         ten_bit: false,
         codec: StreamCodec::Auto,
-        game_audio: true,
+        audio_output: AudioOutput::default(),
         microphone: true,
         unscale_displays: true,
         hand_controllers: true,
@@ -307,7 +310,9 @@ fn parse_args() -> (Options, DesktopOptions, PathBuf) {
                     .filter(|s| (1..=2).contains(s))
                     .unwrap_or_else(|| usage())
             }
-            "--no-game-audio" => options.game_audio = false,
+            "--audio-output" => {
+                options.audio_output = AudioOutput::parse(&value()).unwrap_or_else(|| usage());
+            }
             "--no-microphone" => options.microphone = false,
             "--keep-display-modes" => options.unscale_displays = false,
             "--no-hand-controllers" => options.hand_controllers = false,
@@ -342,57 +347,208 @@ fn default_eye_width(foveation: bool, fps: u32) -> u32 {
     }
 }
 
-/// Starts the capture of the Mac's sound in the background. It waits for the System Audio
-/// Recording permission, which the app asks for. It starts again on a new output device.
-fn start_game_audio() {
+#[derive(Clone, Copy)]
+struct AudioState {
+    output: AudioOutput,
+    connected: bool,
+    paused: bool,
+    device_gen: u64,
+}
+
+impl AudioState {
+    fn tap_active(self) -> bool {
+        self.connected && !self.paused && self.output.needs_tap()
+    }
+}
+
+/// Coordinates the background Core Audio process tap with headset connection, focus, and live
+/// audio-routing changes so Mac speakers never mute while no headset is active.
+#[derive(Clone)]
+struct AudioRoute {
+    inner: Arc<(Mutex<AudioState>, Condvar)>,
+}
+
+impl AudioRoute {
+    fn new(output: AudioOutput) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(AudioState {
+                    output,
+                    connected: false,
+                    paused: false,
+                    device_gen: 0,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn set_output(&self, output: AudioOutput) {
+        let mut state = self.inner.0.lock().unwrap();
+        if state.output != output {
+            state.output = output;
+            self.inner.1.notify_all();
+        }
+    }
+
+    fn set_connected(&self, connected: bool) {
+        let mut state = self.inner.0.lock().unwrap();
+        if state.connected != connected || (!connected && state.paused) {
+            state.connected = connected;
+            if !connected {
+                state.paused = false;
+            }
+            self.inner.1.notify_all();
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut state = self.inner.0.lock().unwrap();
+        if state.paused != paused {
+            state.paused = paused;
+            self.inner.1.notify_all();
+        }
+    }
+
+    fn note_device_change(&self) {
+        let mut state = self.inner.0.lock().unwrap();
+        state.device_gen = state.device_gen.wrapping_add(1);
+        self.inner.1.notify_all();
+    }
+}
+
+fn discard_audio(_pcm: &[u8]) {}
+
+/// Runs the Mac's sound capture in the background according to [`AudioRoute`]. Waits for the
+/// System Audio Recording permission when needed, activates the tap only while a headset is
+/// connected and focused, and switches mute/stream modes live without restarting the host.
+fn start_game_audio(route: AudioRoute) {
     use cranvr_common::system_audio::{self, Access};
     thread::Builder::new()
         .name("game-audio".into())
-        .spawn(|| {
+        .spawn(move || {
             // A test's made-up sound needs no permission and no tap
             if test_sound::configured().is_some() {
-                info!("Game audio: the test sound of CRANVR_TEST_SOUND plays in place of the tap");
-                status::emit(json!({"type": "audio", "ok": true}));
-                if let Err(e) = test_sound::run(headset::native::audio::send, &std::sync::atomic::AtomicBool::new(false)) {
-                    warn!("Game audio: {e}");
+                if route.inner.0.lock().unwrap().output.sends_to_headset() {
+                    info!("Game audio: the test sound of CRANVR_TEST_SOUND plays in place of the tap");
+                    status::emit(json!({"type": "audio", "ok": true}));
+                    if let Err(e) = test_sound::run(headset::native::audio::send, &AtomicBool::new(false)) {
+                        warn!("Game audio: {e}");
+                    }
                 }
                 return;
             }
-            let mut told = None;
-            loop {
-                let access = system_audio::access();
-                if access == Access::Granted {
-                    break;
-                }
-                if told != Some(access) {
-                    let message = "cranvr may not record this Mac's sound: allow System Audio Recording for cranvr";
-                    warn!("Game audio: {message} (the permission reads {access:?}); the capture starts once it is allowed");
-                    status::emit(json!({"type": "audio", "ok": false, "message": message}));
-                    told = Some(access);
-                }
-                thread::sleep(Duration::from_secs(1));
-            }
-            let (changed, change) = std::sync::mpsc::channel();
+            let (changed, change) = mpsc::channel();
             game_audio::watch_default_output(changed.clone());
+            let device_route = route.clone();
+            thread::Builder::new()
+                .name("game-audio-devices".into())
+                .spawn(move || {
+                    while change.recv().is_ok() {
+                        device_route.note_device_change();
+                    }
+                })
+                .ok();
+            let mut last_status: Option<Result<(), String>> = None;
+            let mut emit_status = |next: Result<(), String>| {
+                if last_status.as_ref() != Some(&next) {
+                    match &next {
+                        Ok(()) => status::emit(json!({"type": "audio", "ok": true})),
+                        Err(message) => status::emit(json!({"type": "audio", "ok": false, "message": message})),
+                    }
+                    last_status = Some(next);
+                }
+            };
+            let mut told_access = None;
             loop {
-                match game_audio::Capture::start(changed.clone(), headset::native::audio::send) {
+                let snap = *route.inner.0.lock().unwrap();
+                if !snap.output.needs_tap() {
+                    emit_status(Ok(()));
+                    let guard = route.inner.0.lock().unwrap();
+                    drop(route.inner.1.wait_while(guard, |s| s.output == snap.output).unwrap());
+                    continue;
+                }
+                let access = system_audio::access();
+                if access != Access::Granted {
+                    let message = "cranvr may not record this Mac's sound: allow System Audio Recording for cranvr";
+                    if told_access != Some(access) {
+                        warn!("Game audio: {message} (the permission reads {access:?}); the capture starts once it is allowed");
+                        told_access = Some(access);
+                    }
+                    emit_status(Err(message.into()));
+                    let guard = route.inner.0.lock().unwrap();
+                    let _ = route
+                        .inner
+                        .1
+                        .wait_timeout_while(guard, Duration::from_secs(1), |s| s.output == snap.output)
+                        .unwrap();
+                    continue;
+                }
+                told_access = None;
+                if !snap.tap_active() {
+                    emit_status(Ok(()));
+                    let guard = route.inner.0.lock().unwrap();
+                    drop(
+                        route
+                            .inner
+                            .1
+                            .wait_while(guard, |s| !s.tap_active() && s.output == snap.output)
+                            .unwrap(),
+                    );
+                    continue;
+                }
+                let mute_mac = snap.output.mutes_mac();
+                let sink: fn(&[u8]) = if snap.output.sends_to_headset() {
+                    headset::native::audio::send
+                } else {
+                    discard_audio
+                };
+                match game_audio::Capture::start(changed.clone(), mute_mac, sink) {
                     Ok(capture) => {
-                        info!("Game audio: capturing this Mac's sound for the headset with a Core Audio tap: {}", capture.summary);
-                        status::emit(json!({"type": "audio", "ok": true}));
-                        // The capture runs until the output device changes
-                        change.recv().ok();
+                        info!(
+                            "Game audio: route {} (mac speakers {}): {}",
+                            snap.output.name(),
+                            if mute_mac { "muted" } else { "audible" },
+                            capture.summary
+                        );
+                        emit_status(Ok(()));
+                        let guard = route.inner.0.lock().unwrap();
+                        let guard = route
+                            .inner
+                            .1
+                            .wait_while(guard, |s| {
+                                s.tap_active() && s.output == snap.output && s.device_gen == snap.device_gen
+                            })
+                            .unwrap();
+                        let after = *guard;
+                        drop(guard);
                         drop(capture);
+                        if after.device_gen != snap.device_gen && after.tap_active() && after.output == snap.output {
+                            // Coalesce bursty output-device notifications without delaying disconnect or mode switches.
+                            let guard = route.inner.0.lock().unwrap();
+                            let _ = route
+                                .inner
+                                .1
+                                .wait_timeout_while(guard, Duration::from_millis(500), |s| {
+                                    s.tap_active() && s.output == snap.output
+                                })
+                                .unwrap();
+                            info!("Game audio: the output device changed: the capture starts again");
+                        }
                     }
                     Err(e) => {
                         warn!("Game audio: {e}; the capture tries again when the output device changes");
-                        status::emit(json!({"type": "audio", "ok": false, "message": e}));
-                        change.recv().ok();
+                        emit_status(Err(e));
+                        let guard = route.inner.0.lock().unwrap();
+                        let _ = route
+                            .inner
+                            .1
+                            .wait_timeout_while(guard, Duration::from_secs(2), |s| {
+                                s.tap_active() && s.output == snap.output && s.device_gen == snap.device_gen
+                            })
+                            .unwrap();
                     }
                 }
-                // A change often comes as several messages: one start serves them all
-                thread::sleep(Duration::from_millis(500));
-                while change.try_recv().is_ok() {}
-                info!("Game audio: the output device changed: the capture starts again");
             }
         })
         .ok();
@@ -446,7 +602,7 @@ fn native_config(
         cable: Arc::new(AtomicBool::new(options.cable)),
         display_lock: options.display_lock,
         desktop,
-        audio: options.game_audio,
+        audio: options.audio_output.sends_to_headset(),
         microphone: options.microphone.then(|| config_dir.join("microphone.pcm")),
         tcp_media: options.tcp,
         codec: options.codec,
@@ -529,9 +685,8 @@ fn main() {
     std::fs::create_dir_all(&config_dir).expect("config dir");
     status::set_menu_file(config_dir.join("vr-menu.json"));
     logger::init(&config_dir.join("crash_log.txt"));
-    if options.game_audio {
-        start_game_audio();
-    }
+    let audio_route = AudioRoute::new(options.audio_output);
+    start_game_audio(audio_route.clone());
     // The headset shows the desktop as a panel (headset/native/desktop.rs)
     let desktop_panel = desktop.enabled && desktop.layer;
     let layer: Arc<desktop_layer::LayerState> = Arc::default();
@@ -652,6 +807,7 @@ fn main() {
             Event::Connected { stream: negotiated, ip: client_ip, cable, screen_capture, media_sync, caps } => {
                 watch.connected();
                 console.connected();
+                audio_route.set_connected(true);
                 info!("Headset address: {client_ip}");
                 if let Some(problem) = network::check_route(client_ip) {
                     warn!("{}", problem["message"].as_str().unwrap_or_default());
@@ -709,6 +865,7 @@ fn main() {
                 info!("Headset disconnected");
                 pose_gaps::reset();
                 console.disconnected();
+                audio_route.set_connected(false);
                 game_predictor.reset();
                 game_was_connected = false;
                 if let Some(display) = virtual_display.as_mut().filter(|d| d.is_main()) {
@@ -829,6 +986,7 @@ fn main() {
             Event::Focus(focus) => {
                 let paused = !focus.is_focused();
                 shared.paused.store(paused, Ordering::Relaxed);
+                audio_route.set_paused(paused);
                 if paused {
                     // The first frame after the return must render for a pose of that moment, not for
                     // the last one before the pause
@@ -878,6 +1036,11 @@ fn main() {
                 } else {
                     info!("Game render size updated to {:.0}% ({}x{} per eye at {fps} Hz)", scale * 100.0, eye.0, eye.1);
                 }
+            }
+            Event::AudioOutput(output) => {
+                options.audio_output = output;
+                audio_route.set_output(output);
+                info!("Audio output updated to {}", output.name());
             }
         }
     }

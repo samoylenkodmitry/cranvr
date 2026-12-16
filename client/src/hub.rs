@@ -1182,6 +1182,14 @@ impl Hub {
         self.console.lock().unwrap().view()
     }
 
+    /// Active capture framing derived from the host menu's `capture_source`, game state, and
+    /// negotiated stream eye size.
+    pub fn capture_framing(&self) -> crate::capture_frame::CaptureFraming {
+        let (source, game_running) = self.console.lock().unwrap().capture_source_and_game();
+        let eye = self.snapshot.lock().unwrap().stream.as_ref().map(|s| s.eye);
+        crate::capture_frame::CaptureFraming::from_host(source.as_deref(), game_running, eye)
+    }
+
     /// One frame of the headset's input for the buttons of the controllers (see `controls.rs`).
     /// Returns the headset actions that fired in this frame. The console opens or closes here. The
     /// UI takes the other actions with `take_fires`.

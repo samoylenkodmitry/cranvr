@@ -23,6 +23,7 @@
 //! `record_gem=false` forces them off for benchmarks).
 
 use crate::{
+    capture_frame::{should_show_viewfinder, CaptureFrame, CaptureTarget},
     console::Theme,
     hand_menu::{self, HandState},
     hologram_ui, hover,
@@ -54,6 +55,9 @@ const NOTE_TIME: Duration = Duration::from_secs(3);
 /// How long a ray must rest on a gem before its hover label panel mounts, so fast swings across
 /// the left wrist during a game do not create and destroy an OpenXR panel swapchain.
 const HOVER_LABEL_DELAY: Duration = Duration::from_millis(250);
+/// How long the framing viewfinder stays hidden after pressing a capture gem so the border is
+/// unmounted well before the host or headset snaps a photo or starts recording.
+const CAPTURE_HIDE_COOLDOWN: Duration = Duration::from_millis(2500);
 /// How often the gems look at the Mac's state
 const POLL: Duration = Duration::from_millis(250);
 
@@ -198,6 +202,8 @@ pub fn RecordGem(state: HandState, theme: Theme) {
     let shot_hovered = rememberMutableStateOf(|| false);
     // Debounced hover target for the tooltip panel so a brief swing graze mounts no panel
     let label_gem = rememberMutableStateOf(|| None::<HoverGem>);
+    // Non-zero sequence hides the framing viewfinder immediately after a capture press
+    let suppress_frame = rememberMutableStateOf(|| 0u32);
     let hovered_gem = if shot_hovered.get() {
         Some(HoverGem::Screenshot)
     } else if rec_hovered.get() {
@@ -212,6 +218,16 @@ pub fn RecordGem(state: HandState, theme: Theme) {
                 label_gem.set(Some(gem));
             }
             None => label_gem.set(None),
+        }
+    });
+    let suppress_seq = suppress_frame.get();
+    LaunchedEffect(suppress_seq, async move |_| {
+        if suppress_seq == 0 {
+            return;
+        }
+        delay(CAPTURE_HIDE_COOLDOWN).await;
+        if suppress_frame.get_non_reactive() == suppress_seq {
+            suppress_frame.set(0);
         }
     });
     // A new note of the Mac shows. The note that was there when the gems came into view does not.
@@ -258,6 +274,24 @@ pub fn RecordGem(state: HandState, theme: Theme) {
     });
     let glass = hologram_ui::colors(theme).glass;
     let shot_idle = screenshot_idle_color(theme);
+    let hovered_label = label_gem.get();
+    let framing = hovered_label.map_or(
+        crate::capture_frame::CaptureFraming::Widescreen16x9,
+        |_| hub().capture_framing(),
+    );
+    let hovered_target = hovered_label.map(|gem| match gem {
+        HoverGem::Screenshot => CaptureTarget::Screenshot,
+        HoverGem::Record => CaptureTarget::Record,
+    });
+    let viewfinder_target = should_show_viewfinder(
+        hovered_target,
+        suppress_seq != 0,
+        capturing,
+        running,
+        screenshot_blocked(screenshot.get().as_ref()).is_some(),
+        blocked(recording.get().as_ref()).is_some(),
+    );
+    CaptureFrame(viewfinder_target, framing, theme);
     key(anchor, move || {
         let (target, at, turn) = place(anchor);
         let shot_at = [at[0] + SHOT_OFFSET_X, at[1], at[2]];
@@ -284,7 +318,7 @@ pub fn RecordGem(state: HandState, theme: Theme) {
                         let shot_cur = screenshot.get();
                         let shot_look = screenshot_look(shot_cur.as_ref(), shot_hov, shot_idle);
                         SpatialGem(
-                            move || press_screenshot(screenshot, note),
+                            move || press_screenshot(screenshot, note, label_gem, suppress_frame),
                             Modifier::empty().width(GEM).height(GEM).then(hover::hover_modifier(hover::SCREENSHOT_GEM)),
                             true,
                             shot_look.color,
@@ -305,7 +339,7 @@ pub fn RecordGem(state: HandState, theme: Theme) {
                             log::info!("the gem's look: hovered {}, the Mac's state {:?} (running, blocked), color {red:.2} {green:.2} {blue:.2}", named.0, named.1);
                         });
                         SpatialGem(
-                            move || press(recording, note),
+                            move || press(recording, note, label_gem, suppress_frame),
                             Modifier::empty().width(GEM).height(GEM).then(hover::hover_modifier(hover::GEM)),
                             true,
                             look.color,
@@ -316,8 +350,16 @@ pub fn RecordGem(state: HandState, theme: Theme) {
                 );
             });
             let display_text = note.get().map(|(text, _)| text).or_else(|| match label_gem.get() {
-                Some(HoverGem::Screenshot) => Some(if capturing { "Capturing..." } else { "Screenshot" }.into()),
-                Some(HoverGem::Record) => Some(if running { "Stop recording" } else { "Record" }.into()),
+                Some(HoverGem::Screenshot) => Some(if capturing {
+                    "Capturing...".into()
+                } else {
+                    format!("Screenshot ({})", framing.short_label())
+                }),
+                Some(HoverGem::Record) => Some(if running {
+                    "Stop recording".into()
+                } else {
+                    format!("Record ({})", framing.short_label())
+                }),
                 None => None,
             });
             if let Some(text) = display_text {
@@ -357,8 +399,20 @@ fn show(note: MutableState<Option<(String, u32)>>, text: String) {
     note.set(Some((text, id)));
 }
 
+/// Immediately hides the framing viewfinder after a capture press.
+fn hide_viewfinder(label_gem: MutableState<Option<HoverGem>>, suppress_frame: MutableState<u32>) {
+    label_gem.set(None);
+    let next = suppress_frame.get_non_reactive().wrapping_add(1).max(1);
+    suppress_frame.set(next);
+}
+
 /// A press on the recorder gem: the reason why nothing can happen now, or the request to the Mac.
-fn press(recording: MutableState<Option<Recording>>, note: MutableState<Option<(String, u32)>>) {
+fn press(
+    recording: MutableState<Option<Recording>>,
+    note: MutableState<Option<(String, u32)>>,
+    label_gem: MutableState<Option<HoverGem>>,
+    suppress_frame: MutableState<u32>,
+) {
     let current = recording.get_non_reactive();
     match blocked(current.as_ref()) {
         Some(why) => {
@@ -366,6 +420,7 @@ fn press(recording: MutableState<Option<Recording>>, note: MutableState<Option<(
             show(note, why);
         }
         None => {
+            hide_viewfinder(label_gem, suppress_frame);
             let running = current.is_some_and(|state| state.running);
             log::info!("the gem {} the recording", if running { "stops" } else { "starts" });
             show(note, if running { "Stopping..." } else { "Starting..." }.into());
@@ -375,7 +430,12 @@ fn press(recording: MutableState<Option<Recording>>, note: MutableState<Option<(
 }
 
 /// A press on the screenshoter gem: the reason why nothing can happen now, or the capture request.
-fn press_screenshot(screenshot: MutableState<Option<Screenshot>>, note: MutableState<Option<(String, u32)>>) {
+fn press_screenshot(
+    screenshot: MutableState<Option<Screenshot>>,
+    note: MutableState<Option<(String, u32)>>,
+    label_gem: MutableState<Option<HoverGem>>,
+    suppress_frame: MutableState<u32>,
+) {
     let current = screenshot.get_non_reactive();
     match screenshot_blocked(current.as_ref()) {
         Some(why) => {
@@ -383,6 +443,7 @@ fn press_screenshot(screenshot: MutableState<Option<Screenshot>>, note: MutableS
             show(note, why);
         }
         None => {
+            hide_viewfinder(label_gem, suppress_frame);
             log::info!("the screenshot gem captures a headset photo");
             show(note, "Capturing...".into());
             hub().take_screenshot();

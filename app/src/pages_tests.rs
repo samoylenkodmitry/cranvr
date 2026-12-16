@@ -84,7 +84,7 @@ fn every_stream_setting_shows_its_value_and_a_request_changes_it_in_the_settings
     assert_eq!((out.changed, out.restart), (false, false));
     // A value that the setting does not offer, and a setting that does not exist, change nothing
     let before = settings.clone();
-    for request in [Request::set("fps", "100"), Request::set("game_audio", "maybe"), Request::set("volume", "200"), Request::run("format.disk")] {
+    for request in [Request::set("fps", "100"), Request::set("audio_output", "maybe"), Request::set("volume", "200"), Request::run("format.disk")] {
         let out = apply(&mut settings, &model_with(games.to_vec()), &request);
         assert!(out.refused.is_some() && !out.changed, "{request:?}");
     }
@@ -1134,4 +1134,51 @@ fn stream_page_tests_and_applies_extra_reaction_and_extra_clarity_presets() {
     assert_eq!((out.changed, out.restart), (true, false));
     assert_eq!(out.effects, vec![Effect::SyncGameSizes, Effect::TellGameScale(0.85)]);
     assert_eq!(settings.game_msaa_limit, 2);
+}
+
+#[test]
+fn audio_output_switches_mac_muting_live_and_restarts_only_when_headset_audio_toggles() {
+    use cranvr_common::audio::AudioOutput;
+    let mut settings = Settings::default();
+    let model = Model::default();
+
+    // Sound page exposes all 4 routing choices.
+    let sound = page(&pages(&settings, &model), SOUND).clone();
+    let Some(Item::Choice(choice)) = sound.find("audio_output", None) else {
+        panic!("expected audio_output choice on Sound page");
+    };
+    let values: Vec<&str> = choice.options.iter().map(|opt| opt.value.as_str()).collect();
+    assert_eq!(values, ["headset_only", "both", "mac_only", "muted"]);
+    assert_eq!(choice.value, "both");
+
+    // Switching Both -> HeadsetOnly keeps headset audio on, so it applies live without restart.
+    let out = apply(&mut settings, &model, &Request::set("audio_output", "headset_only"));
+    assert_eq!((out.changed, out.restart), (true, false));
+    assert_eq!(out.effects, vec![Effect::TellAudioOutput(AudioOutput::HeadsetOnly)]);
+    assert_eq!(settings.audio_output, AudioOutput::HeadsetOnly);
+
+    // Switching HeadsetOnly -> MacOnly turns headset audio off, so the host restarts cleanly.
+    let out = apply(&mut settings, &model, &Request::set("audio_output", "mac_only"));
+    assert_eq!((out.changed, out.restart), (true, true));
+    assert!(out.effects.is_empty());
+    assert_eq!(settings.audio_output, AudioOutput::MacOnly);
+
+    // Switching MacOnly -> Muted keeps headset audio off, so Mac muting applies live without restart.
+    let out = apply(&mut settings, &model, &Request::set("audio_output", "muted"));
+    assert_eq!((out.changed, out.restart), (true, false));
+    assert_eq!(out.effects, vec![Effect::TellAudioOutput(AudioOutput::Muted)]);
+    assert_eq!(settings.audio_output, AudioOutput::Muted);
+}
+
+#[test]
+fn edge_foveation_labels_explain_the_speed_vs_edge_detail_tradeoff() {
+    let settings = Settings::default();
+    let model = Model::default();
+    let stream = page(&pages(&settings, &model), STREAM).clone();
+    let Some(Item::Choice(choice)) = stream.find("foveation_level", None) else {
+        panic!("expected foveation_level choice on Stream page");
+    };
+    assert_eq!(choice.label, "Edge foveation");
+    let labels: Vec<&str> = choice.options.iter().map(|opt| opt.label.as_str()).collect();
+    assert_eq!(labels, ["Off (uniform)", "Light (wide)", "Balanced", "Strong (fast)"]);
 }

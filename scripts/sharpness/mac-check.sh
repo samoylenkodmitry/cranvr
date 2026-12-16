@@ -38,7 +38,7 @@ for tool in show measure; do
 done
 print "the virtual display starts $(date +%T)"
 CRANVR_POINTER_DRY_RUN=1 CRANVR_DESKTOP_CURSOR_IN_VIDEO=0 ${root}/target/release/cranvr-host --status --native-port ${port} \
-    --config-dir ${work}/host --trust-all --tcp --loopback --no-game-audio --desktop --virtual-display 1920x1080 > ${work}/host.out 2>&1 &
+    --config-dir ${work}/host --trust-all --tcp --loopback --audio-output mac_only --desktop --virtual-display 1920x1080 > ${work}/host.out 2>&1 &
 host=$!
 display=""
 for i in {1..40}; do

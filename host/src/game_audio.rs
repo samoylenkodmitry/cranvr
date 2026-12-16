@@ -341,16 +341,24 @@ fn object<T: Message>(value: Retained<T>) -> Retained<AnyObject> {
     unsafe { Retained::cast_unchecked(value) }
 }
 
+/// `CATapMuteBehavior` constants from Apple's Core Audio (`CATapDescription.h`).
+/// `CATapUnmuted` keeps Mac speakers audible; `CATapMutedWhenTapped` mutes Mac speakers only while
+/// the private aggregate device runs, so macOS restores output automatically on stop or crash.
+const TAP_UNMUTED: isize = 0;
+const TAP_MUTED_WHEN_TAPPED: isize = 2;
+
 /// The description of a stereo tap of every process but `excluded`, visible to this process alone,
 /// with its UUID. Making it needs no permission: the tap itself does.
-fn tap_description(excluded: &[AudioObjectID]) -> Result<(Retained<AnyObject>, Retained<NSUUID>), String> {
+fn tap_description(excluded: &[AudioObjectID], mute_mac: bool) -> Result<(Retained<AnyObject>, Retained<NSUUID>), String> {
     let class = AnyClass::get(c"CATapDescription").ok_or("macOS lacks Core Audio taps (macOS 14.2 or later has them)")?;
     let excluded: Vec<Retained<NSNumber>> = excluded.iter().copied().map(NSNumber::new_u32).collect();
     let excluded = NSArray::from_retained_slice(&excluded);
+    let mute_behavior = if mute_mac { TAP_MUTED_WHEN_TAPPED } else { TAP_UNMUTED };
     unsafe {
         let description: Retained<AnyObject> = msg_send![msg_send![class, alloc], initStereoGlobalTapButExcludeProcesses: &*excluded];
         let _: () = msg_send![&*description, setName: &*NSString::from_str("cranvr game sound")];
         let _: () = msg_send![&*description, setPrivate: true];
+        let _: () = msg_send![&*description, setMuteBehavior: mute_behavior];
         let uuid: Retained<NSUUID> = msg_send![&*description, UUID];
         Ok((description, uuid))
     }
@@ -400,13 +408,14 @@ unsafe impl Send for Capture {}
 
 impl Capture {
     /// Starts the capture. `changed` gets a message when the output device's rate changes: the
-    /// capture must start again then. `sink` takes each buffer as interleaved 16-bit stereo at
-    /// 48 kHz: the headset link, or a recording's file.
-    pub fn start(changed: Sender<()>, sink: fn(&[u8])) -> Result<Self, String> {
-        unsafe { Self::start_unchecked(changed, sink) }
+    /// capture must start again then. When `mute_mac` is true, Core Audio silences tapped
+    /// processes on the Mac's speakers while this capture runs. `sink` takes each buffer as
+    /// interleaved 16-bit stereo at 48 kHz: the headset link, a recording's file, or a silent sink.
+    pub fn start(changed: Sender<()>, mute_mac: bool, sink: fn(&[u8])) -> Result<Self, String> {
+        unsafe { Self::start_unchecked(changed, mute_mac, sink) }
     }
 
-    unsafe fn start_unchecked(changed: Sender<()>, sink: fn(&[u8])) -> Result<Self, String> {
+    unsafe fn start_unchecked(changed: Sender<()>, mute_mac: bool, sink: fn(&[u8])) -> Result<Self, String> {
         let output: AudioObjectID = get(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyDefaultOutputDevice, None)
             .map_err(|e| format!("no default output device ({e})"))?;
         if output == 0 {
@@ -414,7 +423,7 @@ impl Capture {
         }
         let output_uid = get_string(output, kAudioDevicePropertyDeviceUID).map_err(|e| format!("the output device has no UID ({e})"))?;
 
-        let (description, uuid) = tap_description(&own_processes())?;
+        let (description, uuid) = tap_description(&own_processes(), mute_mac)?;
         let mut tap: AudioObjectID = 0;
         let status = AudioHardwareCreateProcessTap(Retained::as_ptr(&description).cast_mut(), &mut tap);
         if status != 0 || tap == 0 {

@@ -231,7 +231,7 @@ fn a_new_headset_finds_a_host_process_waits_for_the_user_and_gets_frames() {
     let dir = std::env::temp_dir().join(format!("cranvr-find-mac-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut host = Command::new(&host_bin)
-        .args(["--native-port", &PORT.to_string(), "--status", "--fps", "60", "--no-game-audio", "--config-dir"])
+        .args(["--native-port", &PORT.to_string(), "--status", "--fps", "60", "--audio-output", "mac_only", "--config-dir"])
         .arg(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

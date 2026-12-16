@@ -168,6 +168,17 @@ impl Menu {
             })
         })
     }
+
+    /// Active capture source key reported by the host menu (`"auto"`, `"headset_adb"`,
+    /// `"headset_screen_share"`, or `"mac"`).
+    pub fn capture_source(&self) -> Option<&str> {
+        self.pages.iter().find_map(|page| {
+            page.find("capture_source", None).and_then(|item| match item {
+                Item::Choice(choice) => Some(choice.value.as_str()),
+                _ => None,
+            })
+        })
+    }
 }
 
 /// How long a request to the Mac may run before the console says that it got no answer. A game's
@@ -297,7 +308,7 @@ impl Interface {
 }
 
 /// The colors of the 3D menus (#111).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Theme {
     /// Cyan glass
     #[default]
@@ -623,6 +634,14 @@ impl Console {
     /// True when the connected Mac reports that Desktop view is off.
     pub fn desktop_off(&self) -> bool {
         self.menu.as_ref().and_then(Menu::desktop_enabled) == Some(false)
+    }
+
+    /// Active capture source key and whether a game currently runs according to the host menu.
+    pub fn capture_source_and_game(&self) -> (Option<String>, bool) {
+        match self.menu.as_ref() {
+            Some(menu) => (menu.capture_source().map(str::to_owned), menu.status.game.is_some()),
+            None => (None, false),
+        }
     }
 
     /// The mapping that the headset uses now.

@@ -89,6 +89,8 @@ pub enum Event {
     /// Updates the game render scale (`0.3..=1.0`) and rewrites `runtime-control.txt` without
     /// restarting the host.
     GameScale(f32),
+    /// Updates how Mac and headset sound routes live without restarting the host.
+    AudioOutput(cranvr_common::audio::AudioOutput),
 }
 
 /// Where the events of a link come from. The host's event loop owns it.
@@ -364,6 +366,9 @@ pub trait Headset: Send + Sync {
 
     /// Updates the game render scale (`0.3..=1.0`) and rewrites `runtime-control.txt` live.
     fn set_game_scale(&self, _scale: f32) {}
+
+    /// Updates how Mac and headset sound routes live without restarting the host.
+    fn set_audio_output(&self, _output: cranvr_common::audio::AudioOutput) {}
 
     /// What the game shows between its scenes (`game_screen.rs`), or `None` while it shows nothing.
     /// The link sends it to the headset now and at a new connection while a screen shows.

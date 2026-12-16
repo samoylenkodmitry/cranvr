@@ -24,7 +24,7 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM
 mkdir -p ${work}/config
-${root}/target/release/cranvr-host --status --config-dir ${work}/config --native-port ${port} --trust-all --no-game-audio > ${work}/host.out 2> ${work}/host.log &
+${root}/target/release/cranvr-host --status --config-dir ${work}/config --native-port ${port} --trust-all --audio-output mac_only > ${work}/host.out 2> ${work}/host.log &
 host=$!
 ${adb_cmd} logcat -v time -T 1 > ${work}/logcat.txt 2>&1 &
 logcat=$!

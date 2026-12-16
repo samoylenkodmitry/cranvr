@@ -91,7 +91,7 @@ for tool in show measure crop; do
     swiftc -O ${here}/${tool}.swift -o ${work}/bin/${tool} || exit 1
 done
 CRANVR_POINTER_DRY_RUN=1 CRANVR_DESKTOP_CURSOR_IN_VIDEO=0 ${root}/target/release/cranvr-host --status --fps 120 --mbps 200 \
-    --native-port ${port} --config-dir ${work}/host --trust-all --tcp --loopback --foveation off --no-game-audio \
+    --native-port ${port} --config-dir ${work}/host --trust-all --tcp --loopback --foveation off --audio-output mac_only \
     --desktop --virtual-display 1920x1080 > ${host_log} 2>&1 &
 host=$!
 display=""

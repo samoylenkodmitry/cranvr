@@ -19,6 +19,7 @@ use crate::{
     usb::{Connection, Download},
 };
 use cranvr_common::{
+    audio::AudioOutput,
     codec::StreamCodec,
     foveation::FoveationLevel,
     menu::{Button, Buttons, Choice, ChoiceShape, Field, Item, Opt, Page, Request, Style, Toggle, Tone, OFF, ON},
@@ -130,12 +131,12 @@ fn scale_value(scale: f32) -> String {
 fn foveation_hint(settings: &Settings) -> &'static str {
     match settings.foveation_level {
         FoveationLevel::Off => match settings.stream_codec {
-            StreamCodec::Hevc | StreamCodec::Auto => "Every pixel keeps the same detail at up to 1680 px wide per eye. Encoding and decoding add latency and load on the Mac.",
-            StreamCodec::Eac => "Every pixel keeps the same detail at up to 1680 px wide per eye. Direct GPU textures exceed the USB 3 byte budget with foveation off.",
+            StreamCodec::Hevc | StreamCodec::Auto => "Every pixel keeps full edge detail up to 1680 px wide per eye. Encoding adds latency and uses more GPU time.",
+            StreamCodec::Eac => "Every pixel keeps full edge detail up to 1680 px wide per eye. Direct GPU textures exceed the USB 3 byte budget with foveation off.",
         },
-        FoveationLevel::Low => "The center is sharp and the edges lose a little detail. Each frame takes about 2 ms longer to encode and decode than at Medium.",
-        FoveationLevel::Medium => "The center is sharp and the edges lose detail.",
-        FoveationLevel::High => "The center gets the most bits and the edges lose the most detail. This is the standard level.",
+        FoveationLevel::Low => "The center stays sharp across a wide area with light edge compression. Each frame takes about 2 ms longer to encode than Balanced.",
+        FoveationLevel::Medium => "The center stays sharp with moderate edge compression. This balances wide clarity with low latency.",
+        FoveationLevel::High => "The center keeps full sharpness while edges compress strongly for the lowest latency and highest bitrate per center pixel. This is the default.",
     }
 }
 
@@ -186,7 +187,7 @@ const STREAM_SETTINGS: &[Setting] = &[
         id: "stream_codec",
         label: "Codec",
         restarts: true,
-        hint: |_| "Auto picks 11-bit direct GPU EAC textures on foveated USB 3 links of 2 Gbps or faster when the frame fits the USB 3 rate budget. Auto picks HEVC at 125% panel resolution or when the frame exceeds that budget. Direct GPU skips video encoding and decoding to reduce latency.",
+        hint: |_| "Auto picks 11-bit direct GPU EAC textures on USB 3 links of 2 Gbps or faster when the frame fits the USB 3 byte budget (including 100% and 125% with Strong foveation). Auto picks HEVC for wider foveation or over Wi-Fi. Direct GPU skips video encoding and decoding to reduce latency.",
         kind: Kind::Choice {
             options: |_, _| {
                 StreamCodec::ALL
@@ -225,7 +226,7 @@ const STREAM_SETTINGS: &[Setting] = &[
     },
     Setting {
         id: "foveation_level",
-        label: "Foveated encoding",
+        label: "Edge foveation",
         restarts: true,
         hint: foveation_hint,
         kind: Kind::Choice {
@@ -447,15 +448,28 @@ const RECORDING_SETTINGS: &[Setting] = &[
     },
 ];
 
-/// The game sound and the microphone. The microphone needs no restart: a game's stream reads the
-/// choice when it opens.
+fn audio_output_hint(settings: &Settings) -> &'static str {
+    match settings.audio_output {
+        AudioOutput::HeadsetOnly => "Game and Mac sound plays in the headset only. This Mac stays silent while the headset is active and unmutes on disconnect. Requires System Audio Recording.",
+        AudioOutput::Both => "Game and Mac sound plays in the headset and on this Mac at the same time. Requires System Audio Recording.",
+        AudioOutput::MacOnly => "Sound plays on this Mac only. The host sends no audio to the headset.",
+        AudioOutput::Muted => "This Mac stays silent while the headset is active. The host sends no audio to the headset. Requires System Audio Recording.",
+    }
+}
+
+/// The game sound routing and the microphone. Switching Mac muting applies live; toggling headset
+/// sound on or off restarts the host cleanly. The microphone needs no restart.
 const SOUND_SETTINGS: &[Setting] = &[
     Setting {
-        id: "game_audio",
-        label: "Game sound in the headset",
-        restarts: true,
-        hint: |_| "The headset plays what this Mac plays. The capture takes the sound before the Mac's volume, so you can turn the Mac down. It needs Screen Recording.",
-        kind: Kind::Toggle { get: |s| s.game_audio, set: |s, on| s.game_audio = on },
+        id: "audio_output",
+        label: "Sound output",
+        restarts: false,
+        hint: audio_output_hint,
+        kind: Kind::Choice {
+            options: |_, _| AudioOutput::ALL.iter().map(|mode| Opt::new(mode.name(), mode.label())).collect(),
+            get: |s| s.audio_output.name().to_string(),
+            set: |s, _, v| s.audio_output = AudioOutput::parse(v).unwrap_or(s.audio_output),
+        },
     },
     Setting {
         id: "microphone",
@@ -608,10 +622,10 @@ fn setting(id: &str) -> Option<&'static Setting> {
 
 fn level_label(level: FoveationLevel) -> &'static str {
     match level {
-        FoveationLevel::Off => "Off",
-        FoveationLevel::Low => "Low",
-        FoveationLevel::Medium => "Medium",
-        FoveationLevel::High => "High",
+        FoveationLevel::Off => "Off (uniform)",
+        FoveationLevel::Low => "Light (wide)",
+        FoveationLevel::Medium => "Balanced",
+        FoveationLevel::High => "Strong (fast)",
     }
 }
 
@@ -1290,14 +1304,24 @@ fn stream_page(settings: &Settings, model: &Model) -> Page {
 fn connection_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Connection".into() }];
     items.extend(CONNECTION_SETTINGS.iter().map(|setting| setting.item(settings, model)));
-    if let Some(path) = model.headset.as_ref().and_then(|headset| headset.path) {
-        let words = match path {
-            StreamPath::Usb => "The headset is connected by USB cable",
-            StreamPath::WiFi => "The headset is connected over Wi-Fi",
-        };
-        items.push(Item::Text { text: words.into(), tone: Tone::Good });
-        if settings.connection == Connection::Usb && path == StreamPath::WiFi {
-            items.push(Item::Text { text: "The USB cable is chosen, but this headset is not on it. Plug it into this Mac.".into(), tone: Tone::Warn });
+    if let Some(headset) = &model.headset {
+        if let Some(path) = headset.path {
+            let words = match path {
+                StreamPath::Usb => match headset.link_kbps {
+                    Some(kbps) if kbps >= 1_000_000 => {
+                        format!("The headset is connected by USB cable ({:.1} Gbps)", f64::from(kbps) / 1_000_000.0)
+                    }
+                    Some(kbps) => {
+                        format!("The headset is connected by USB cable ({:.0} Mbps)", f64::from(kbps) / 1_000.0)
+                    }
+                    None => "The headset is connected by USB cable".into(),
+                },
+                StreamPath::WiFi => "The headset is connected over Wi-Fi".into(),
+            };
+            items.push(Item::Text { text: words, tone: Tone::Good });
+            if settings.connection == Connection::Usb && path == StreamPath::WiFi {
+                items.push(Item::Text { text: "The USB cable is chosen, but this headset is not on it. Plug it into this Mac.".into(), tone: Tone::Warn });
+            }
         }
     }
     let usb = &model.usb;
@@ -1382,8 +1406,10 @@ fn recording_page(settings: &Settings, model: &Model) -> Page {
 fn sound_page(settings: &Settings, model: &Model) -> Page {
     let mut items = vec![Item::Heading { text: "Sound".into() }];
     items.extend(SOUND_SETTINGS.iter().map(|setting| setting.item(settings, model)));
-    if let Some((false, why)) = &model.audio {
-        items.push(Item::Text { text: format!("No game sound in the headset: {why}"), tone: Tone::Warn });
+    if settings.audio_output.needs_tap() {
+        if let Some((false, why)) = &model.audio {
+            items.push(Item::Text { text: format!("Sound capture issue: {why}"), tone: Tone::Warn });
+        }
     }
     if let MicrophoneSource::Mac { uid, name } = &settings.microphone {
         if !model.input_devices.iter().any(|device| device.uid == *uid) {
@@ -1701,6 +1727,8 @@ pub enum Effect {
     TestRecommendedSettings,
     /// Updates the running host's `runtime-control.txt` render scale live without restarting
     TellGameScale(f32),
+    /// Updates the running host's audio output route live without restarting
+    TellAudioOutput(AudioOutput),
 }
 
 /// What a request did.
@@ -1761,12 +1789,16 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
             }
             let changed = *settings != before;
             let crosses_panel = setting.id == "game_scale" && (before.game_scale > 1.005) != (settings.game_scale > 1.005);
-            // Connection, Recording and Default render size (up to 100%) apply live.
-            // Crossing the 100% / 125% panel boundary restarts the host to renegotiate stream eye size.
+            let audio_headset_changed = setting.id == "audio_output"
+                && before.audio_output.sends_to_headset() != settings.audio_output.sends_to_headset();
+            // Connection, Recording, live audio muting and Default render size (up to 100%) apply live.
+            // Crossing the 100% / 125% panel boundary or toggling headset audio restarts the host.
             let effects = if changed && setting.id == "connection" {
                 vec![Effect::TellConnection(settings.connection)]
             } else if changed && matches!(setting.id, "capture_source" | "sync_headset_captures") {
                 vec![Effect::SetCaptureConfig(settings.capture_source, settings.sync_headset_captures)]
+            } else if changed && setting.id == "audio_output" && !audio_headset_changed {
+                vec![Effect::TellAudioOutput(settings.audio_output)]
             } else if changed && setting.id == "game_scale" && crosses_panel {
                 vec![Effect::SyncGameSizes]
             } else if changed && setting.id == "game_scale" {
@@ -1779,7 +1811,12 @@ pub fn apply(settings: &mut Settings, model: &Model, request: &Request) -> Outco
                 "desktop_fps" => settings.desktop,
                 _ => true,
             };
-            Outcome { changed, restart: changed && ((setting.restarts && live_setting) || crosses_panel), effects, ..Default::default() }
+            Outcome {
+                changed,
+                restart: changed && ((setting.restarts && live_setting) || crosses_panel || audio_headset_changed),
+                effects,
+                ..Default::default()
+            }
         }
         Request::Set { id, subject: Some(program), value } => {
             let Some(setting) = GAME_SETTINGS.iter().find(|setting| setting.id == id) else {
