@@ -1309,6 +1309,7 @@ dependencies = [
  "cranpose-ui-graphics",
  "cranvr-common",
  "cranvr-host-core",
+ "cranvr-menu-ui",
  "dispatch2",
  "libc",
  "local-ip-address",
@@ -1371,6 +1372,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cranvr-menu-ui"
+version = "0.1.0"
+dependencies = [
+ "cranpose",
+ "cranpose-core",
+ "cranvr-common",
 ]
 
 [[package]]
