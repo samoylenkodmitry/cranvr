@@ -481,6 +481,12 @@ fn virtual_desktop_lifted_windows_cutouts_input_recording_and_client_capture_e2e
             ClientEvent::Control(HostMsg::Menu(json)) => {
                 assert!(json.contains("\"id\":\"cranos\""));
                 assert!(json.contains("\"id\":\"record\""));
+                let v: serde_json::Value = serde_json::from_str(&json).expect("valid menu JSON");
+                assert!(
+                    cranvr_common::controls::Controls::from_json(&v["controls"].to_string())
+                        .is_some(),
+                    "HostMsg::Menu must include valid controls for headset Menu::parse: {json}"
+                );
                 got_menu = true;
             }
             ClientEvent::Control(HostMsg::Microphone(true)) => {

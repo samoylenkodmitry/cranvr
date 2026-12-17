@@ -53,6 +53,7 @@ pub fn build_menu_json(
     json!({
         "pages": pages,
         "notice": notice,
+        "controls": cranvr_common::controls::Controls::default(),
     })
     .to_string()
 }
