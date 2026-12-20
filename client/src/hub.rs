@@ -681,15 +681,30 @@ impl Hub {
 
     /// Forgets the saved host key for `typed_address`, the last attempted host (covering USB cable
     /// links whose address is not placed in the text field), and optionally the detected USB Mac.
-    /// Returns true when at least one stored key existed.
+    /// Also removes any legacy shared `usb-network:{port}` address entry for USB targets without
+    /// deleting an unrelated host's fingerprint entry. Returns true when at least one stored key
+    /// existed.
     pub fn forget_host_key(&self, typed_address: &str, include_usb: bool) -> bool {
         let mut removed = false;
+        let is_usb_addr = |addr: &str| {
+            crate::usb::is_loopback(addr)
+                || addr
+                    .trim()
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|sa| matches!(sa, std::net::SocketAddr::V6(v6) if v6.ip().is_unicast_link_local()))
+        };
         let typed = crate::connection::host_name(typed_address);
         if !typed.is_empty() {
             removed |= settings::forget_host_key(&typed);
+            if is_usb_addr(typed_address) {
+                removed |= settings::forget_host_key_entry(&crate::usb_network::host_name(crate::usb::port_of(typed_address)));
+            }
         }
         if let Some(wanted) = self.wanted.lock().unwrap().as_ref() {
             removed |= settings::forget_host_key(&crate::connection::host_name(&wanted.host));
+            if is_usb_addr(&wanted.host) {
+                removed |= settings::forget_host_key_entry(&crate::usb_network::host_name(crate::usb::port_of(&wanted.host)));
+            }
             if let Some(fp) = wanted.fingerprint {
                 removed |= settings::forget_host_key_by_fingerprint(&fp);
             }
@@ -697,6 +712,7 @@ impl Hub {
         if include_usb {
             if let Some(mac) = self.usb.lock().unwrap().as_ref() {
                 removed |= settings::forget_host_key(&crate::connection::host_name(&mac.address.to_string()));
+                removed |= settings::forget_host_key_entry(&crate::usb_network::host_name(mac.address.port()));
                 if let Some(fp) = mac.fingerprint() {
                     removed |= settings::forget_host_key_by_fingerprint(&fp);
                 }

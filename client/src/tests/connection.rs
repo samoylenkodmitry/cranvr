@@ -84,6 +84,60 @@ fn a_refusal_tells_the_user_what_to_press() {
 }
 
 #[test]
+fn usb_network_hosts_pin_by_fingerprint_without_colliding_on_the_shared_cable_slot() {
+    use cranvr_proto::identity::{fingerprint, Identity};
+
+    let _prefs_guard = crate::settings::PREFS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cranpose::set_platform_preferences(Arc::new(cranpose::MemoryPreferences::default()));
+
+    let mac_key = Identity::from_seed([1; 32]).public_key();
+    let mac_fp = fingerprint(&mac_key);
+    let cranos_key = Identity::from_seed([2; 32]).public_key();
+    let cranos_fp = fingerprint(&cranos_key);
+    let third_key = Identity::from_seed([3; 32]).public_key();
+    let third_fp = fingerprint(&third_key);
+
+    // Simulate a legacy Mac pairing that wrote both the shared usb-network:9950 slot and its fingerprint.
+    let shared_usb_name = crate::usb_network::host_name(9950);
+    crate::settings::remember_host_key(&shared_usb_name, &mac_key);
+    // Simulate a second paired host (CranOS) stored only by fingerprint on USB network.
+    crate::settings::remember_host_fingerprint(&cranos_key);
+
+    let usb_addr: SocketAddr = "[fe80::1%17]:9950".parse().unwrap();
+    // Both paired USB hosts resolve their own pinned key independently.
+    assert_eq!(pinned_host_key(usb_addr, true, &shared_usb_name, Some(mac_fp)), Some(mac_key));
+    assert_eq!(pinned_host_key(usb_addr, true, &shared_usb_name, Some(cranos_fp)), Some(cranos_key));
+    // An unpaired third USB host must not collide with Mac's legacy usb-network:9950 key.
+    assert_eq!(pinned_host_key(usb_addr, true, &shared_usb_name, Some(third_fp)), None);
+    // Loopback connections skip pinning.
+    let loopback_addr: SocketAddr = "127.0.0.1:9950".parse().unwrap();
+    assert_eq!(pinned_host_key(loopback_addr, false, "127.0.0.1:9950", Some(mac_fp)), None);
+
+    // LAN hosts still fall back to the address entry when a different key answers at the same IP.
+    let lan_addr: SocketAddr = "192.168.1.20:9950".parse().unwrap();
+    let lan_name = host_name("192.168.1.20:9950");
+    crate::settings::remember_host_key(&lan_name, &mac_key);
+    assert_eq!(pinned_host_key(lan_addr, false, &lan_name, Some(third_fp)), Some(mac_key));
+
+    // Forgetting a LAN address leaves the legacy shared USB slot untouched.
+    let hub = Hub::new();
+    assert!(hub.forget_host_key("192.168.1.20:9950", false));
+    assert_eq!(crate::settings::host_key(&shared_usb_name), Some(mac_key));
+
+    // Re-seed Mac's fingerprint and verify forgetting 127.0.0.1:9950 clears the legacy shared slot
+    // without wiping either host's fingerprint entry.
+    crate::settings::remember_host_fingerprint(&mac_key);
+    assert!(hub.forget_host_key("127.0.0.1:9950", false));
+    assert_eq!(crate::settings::host_key(&shared_usb_name), None);
+    assert_eq!(crate::settings::host_key_by_fingerprint(&mac_fp), Some(mac_key));
+    assert_eq!(crate::settings::host_key_by_fingerprint(&cranos_fp), Some(cranos_key));
+
+    cranpose::clear_platform_preferences();
+}
+
+#[test]
 fn a_silent_host_ends_the_session_and_returns_the_backdrop_to_the_room() {
     let _guard = SESSION_TEST_LOCK.lock().unwrap();
     let (host, client) = loopback_pair();

@@ -264,7 +264,7 @@ pub fn is_loopback(address: &str) -> bool {
 }
 
 /// The port of an address as text, or the host's default port when the text names none
-fn port_of(address: &str) -> u16 {
+pub(crate) fn port_of(address: &str) -> u16 {
     let text = address.trim();
     if let Ok(socket) = text.parse::<SocketAddr>() {
         return socket.port();

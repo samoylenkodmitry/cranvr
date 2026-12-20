@@ -152,8 +152,8 @@ pub fn find_hosts(network: &Network) -> Vec<(SocketAddr, cranvr_proto::discovery
     }
 }
 
-/// The name under which the headset remembers the key of the host on the USB network at `port`.
-/// The launch argument `forget_host_key` takes it too.
+/// The legacy name under which earlier builds stored every USB network host's key for `port`.
+/// Current builds key USB network hosts by fingerprint alone. `forget_host_key` clears this entry.
 pub fn host_name(port: u16) -> String {
     format!("usb-network:{port}")
 }

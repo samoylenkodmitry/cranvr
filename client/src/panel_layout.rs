@@ -544,6 +544,7 @@ mod tests {
     /// The only test that saves: the preferences are one store for the whole test process.
     #[test]
     fn the_saved_layout_changes_only_by_the_user_or_by_a_display_that_the_session_adds() {
+        let _prefs_guard = crate::settings::PREFS_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = std::env::temp_dir().join(format!("cranvr-client-layout-{}", std::process::id()));
         // The order of the keys differs from the order that a save writes, so any save changes the bytes
         std::fs::write(&path, "panels:room=connection,stats,display1,display2\npanels:pinned=1\n").unwrap();
