@@ -97,7 +97,7 @@ fn end_on_signals() {
 fn main() {
     end_on_signals();
     // Wine's driver reads the microphone's source from a file: it holds the choice from the start
-    let settings = backend::Settings::load();
+    let settings = backend::load_settings();
     if let Err(e) = microphone::write_choice(&backend::config_dir(), &settings.microphone) {
         eprintln!("cranvr: the microphone's choice is not written: {e}");
     }

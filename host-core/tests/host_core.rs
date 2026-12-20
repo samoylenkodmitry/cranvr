@@ -272,3 +272,171 @@ fn mp4_writer_muxes_in_memory_without_filesystem() {
     assert!(bytes.windows(4).any(|w| w == b"hvcC"));
     assert!(bytes.windows(4).any(|w| w == b"ipcm"));
 }
+
+#[test]
+fn cranos_uses_identical_canonical_pages_recommendation_and_effects() {
+    use cranvr_common::menu::{ChoiceShape, Item, Request};
+    use cranvr_host_core::{
+        pages,
+        recommend::{self, BenchmarkReport, LinkSnapshot, ProfileScore, RecommendState, StreamPath},
+        AppModel, AppSettings, DesktopWindowEntry, GameEntry, HostPlatform, RecordingControls,
+        SteamState,
+    };
+    use std::collections::HashMap;
+
+    let mut settings = AppSettings::default();
+    let mut model = AppModel {
+        platform: HostPlatform::CranOs,
+        running: true,
+        steam: SteamState::Ready,
+        steam_signed_in: true,
+        games: vec![GameEntry {
+            app_id: "620980".into(),
+            name: "Beat Saber".into(),
+            program: Some(r"C:\steamapps\common\Beat Saber\Beat Saber.exe".into()),
+            playable: true,
+            engine: Some(cranvr_host_core::launch::UNITY),
+        }],
+        desktop_windows: vec![DesktopWindowEntry {
+            window_id: 7,
+            title: "Chrome".into(),
+            owner: "Linux VM".into(),
+            size_px: [1280, 720],
+            lifted: false,
+            liftable: true,
+        }],
+        desktop_layout_controls: true,
+        recording_controls: Some(RecordingControls {
+            recording_running: false,
+            storage_detail: "vol0:/cranos/captures".into(),
+            footer_note: String::new(),
+        }),
+        ..AppModel::default()
+    };
+
+    let all_pages = pages::pages(&settings, &model);
+    let listed: Vec<&str> = all_pages
+        .iter()
+        .filter(|p| p.listed)
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            pages::PLAY,
+            pages::STEAM,
+            pages::STREAM,
+            pages::CONNECTION,
+            pages::DESKTOP,
+            pages::RECORDING,
+            pages::SOUND,
+            pages::WINE,
+            pages::HEADSET,
+            pages::HOST,
+            pages::LOG,
+        ]
+    );
+
+    // Every CranOS setting in the canonical table appears once with zero duplicates.
+    let mut seen = HashMap::new();
+    for page in &all_pages {
+        for item in &page.items {
+            let key = match item {
+                Item::Choice(c) => (c.id.clone(), c.subject.clone()),
+                Item::Toggle(t) => (t.id.clone(), t.subject.clone()),
+                Item::Field(f) => (f.id.clone(), f.subject.clone()),
+                _ => continue,
+            };
+            assert!(seen.insert(key.clone(), page.id.clone()).is_none(), "duplicate {key:?}");
+        }
+    }
+    for id in pages::setting_ids(HostPlatform::CranOs) {
+        assert!(seen.contains_key(&(id.to_string(), None)), "missing CranOS setting {id}");
+    }
+
+    // Stream page carries Test for recommended settings + 3D ChoiceShapes + playspace floor height.
+    let stream = all_pages.iter().find(|p| p.id == pages::STREAM).unwrap();
+    assert!(stream.find("stream.recommend.test", None).is_some());
+    assert!(matches!(
+        stream.find("fps", None),
+        Some(Item::Choice(c)) if c.shape == ChoiceShape::Arc
+    ));
+    assert!(matches!(
+        stream.find("mbps", None),
+        Some(Item::Choice(c)) if c.shape == ChoiceShape::Gems
+    ));
+    assert!(stream.find("vr.floor_height", None).is_some());
+
+    // Steam page carries Open Steam, Desktop page carries Lift to VR, Record carries Capture now.
+    let steam = all_pages.iter().find(|p| p.id == pages::STEAM).unwrap();
+    assert!(steam.find("steam.open", None).is_some());
+    let desktop = all_pages.iter().find(|p| p.id == pages::DESKTOP).unwrap();
+    assert!(desktop.find("window.lift", Some("7")).is_some());
+    let rec_page = all_pages.iter().find(|p| p.id == pages::RECORDING).unwrap();
+    assert!(rec_page.find("recording.toggle", None).is_some());
+
+    // Trigger recommendation benchmark, compute RTX 2070 NVENC presets, and apply Extra clarity.
+    let out = pages::apply(&mut settings, &model, &Request::run("stream.recommend.test"));
+    assert_eq!(out.effects, vec![pages::Effect::TestRecommendedSettings]);
+
+    let score = |id: &str, fov: &str, eye_w: u32, ten_bit: bool, max_fps: f64, enc_ms: f64| ProfileScore {
+        id: id.into(),
+        codec: "hevc".into(),
+        foveation: fov.into(),
+        eye_width: eye_w,
+        eye_height: 1760,
+        encoded_width: eye_w,
+        encoded_height: 1024,
+        ten_bit,
+        slices: 2,
+        render_ms: 1.0,
+        gpu_ms: 0.8,
+        encode_ms: enc_ms,
+        encode_p95_ms: enc_ms + 0.3,
+        max_fps,
+        avg_kb: 160.0,
+    };
+    let report = BenchmarkReport {
+        gpu: "NVIDIA GeForce RTX 2070".into(),
+        profiles: vec![
+            score("hevc_high_8", "high", 1680, false, 380.0, 2.2),
+            score("hevc_high_10", "high", 1680, true, 360.0, 2.5),
+            score("hevc_panel_medium_10", "medium", 2064, true, 240.0, 3.8),
+        ],
+    };
+    let link = LinkSnapshot {
+        connected: true,
+        path: Some(StreamPath::WiFi),
+        supports_foveation: true,
+        refresh_rates: vec![72, 80, 90, 120],
+        eye: Some((1680, 1760)),
+        rtt_ms: Some(3.2),
+        network_ms: Some(2.4),
+        loss_pct: Some(0.0),
+        ..LinkSnapshot::default()
+    };
+    let recommendation = recommend::choose(&report, &link);
+    assert_eq!(recommendation.reaction.settings.fps, 120);
+    assert!((recommendation.clarity.settings.game_scale - 1.25).abs() < 0.01);
+    model.recommend = RecommendState::Ready(recommendation);
+
+    let applied = pages::apply(
+        &mut settings,
+        &model,
+        &Request::run("stream.recommend.apply").of("clarity"),
+    );
+    assert!(applied.changed);
+    assert!((settings.game_scale - 1.25).abs() < 0.01);
+
+    // CranOS lift-window and floor-height actions emit typed effects.
+    let lift = pages::apply(&mut settings, &model, &Request::run("window.lift").of("7"));
+    assert_eq!(lift.effects, vec![pages::Effect::LiftWindow(7)]);
+    let floor = pages::apply(&mut settings, &model, &Request::set("vr.floor_height", "175"));
+    assert!(floor.changed);
+    assert_eq!(floor.effects, vec![pages::Effect::SetFloorHeightCm(Some(175))]);
+
+    // Wire vr-menu.json includes canonical pages, controls, and headset keys.
+    let menu = pages::vr_menu_json(&settings, &model, Some("Ready"), None);
+    assert_eq!(menu["notice"].as_str(), Some("Ready"));
+    assert!(menu["pages"].as_array().unwrap().len() >= 12);
+}

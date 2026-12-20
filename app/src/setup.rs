@@ -22,18 +22,6 @@ impl Step {
         }
     }
 
-    /// What the step does, shown before it runs. Wine in place means the game support step
-    /// updates it. A Steam that needs setup is installed already.
-    pub fn describe(self, state: SteamState) -> &'static str {
-        match (self, state) {
-            (Step::Rosetta, _) => "Lets this Mac run Wine's Intel code. macOS asks for your Mac password once.",
-            (Step::GameSupport, SteamState::NoWine) => "Wine runs Windows games on a Mac. This adds its graphics layer (DXMT) and the VR runtime (OpenXR). A download of about 320 MB.",
-            (Step::GameSupport, _) => "Updates the OpenXR runtime and DXMT in Wine.",
-            (Step::Steam, SteamState::NeedsSetup) => "Steam needs its 64-bit update or web helper repair. This takes a minute.",
-            (Step::Steam, _) => "Installs Steam and prepares it for this Mac. A download of about 1.6 GB.",
-        }
-    }
-
     fn starting(self) -> &'static str {
         match self {
             Step::Rosetta => "Installing. Type your Mac password when macOS asks.",

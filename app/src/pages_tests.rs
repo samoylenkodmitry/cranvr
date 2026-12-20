@@ -1,11 +1,16 @@
 use super::*;
 use crate::{
     backend::{vr_menu, Model, Settings},
+    launch::{GameOptions, Graphics, OpenVr},
+    microphone::MicrophoneSource,
     setup::Setup,
+    steam::SteamState,
+    usb::Download,
 };
 use cranvr_common::{
     controls::{Action, Control, Controls, Hand, ModelsInGame},
-    menu::{Buttons, Item, Page, Request},
+    foveation::FoveationLevel,
+    menu::{Buttons, Item, Page, Request, Style, Tone, OFF, ON},
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -560,8 +565,8 @@ fn every_setting_stands_on_one_page_only() {
         }
     }
     // Each setting of the table has a page
-    for setting in settings_table() {
-        assert!(seen.contains_key(&(setting.id.to_string(), None)), "{} has no page", setting.id);
+    for id in cranvr_host_core::pages::setting_ids(cranvr_host_core::HostPlatform::Mac) {
+        assert!(seen.contains_key(&(id.to_string(), None)), "{id} has no page");
     }
     let listed: Vec<&str> = pages.iter().filter(|page| page.listed).map(|page| page.short.as_str()).collect();
     assert_eq!(listed, ["Play", "Steam", "Stream", "Connection", "Desktop", "Record", "Sound", "Wine", "Headset", "Mac", "Add game", "Log"]);
@@ -994,8 +999,8 @@ fn recording_page_exposes_capture_source_sync_and_crop_request() {
 
     let out = apply(&mut settings, &model, &Request::set("capture_source", "mac"));
     assert_eq!((out.changed, out.restart), (true, false));
-    assert_eq!(settings.capture_source, CaptureSource::Mac);
-    assert_eq!(out.effects, vec![Effect::SetCaptureConfig(CaptureSource::Mac, false)]);
+    assert_eq!(settings.capture_source, CaptureSource::HostDirect);
+    assert_eq!(out.effects, vec![Effect::SetCaptureConfig(CaptureSource::HostDirect, false)]);
 
     let out = apply(&mut settings, &model, &Request::set("capture_source", "headset_screen_share"));
     assert_eq!(settings.capture_source, CaptureSource::HeadsetScreenShare);

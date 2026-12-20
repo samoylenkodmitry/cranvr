@@ -1,14 +1,12 @@
 //! Everything outside the window: the host child process, settings on disk and games under Wine.
 
-use crate::{
-    launch::{GameOptions, WineOptions},
-    usb::Connection,
-};
-use cranvr_common::{audio::AudioOutput, codec::StreamCodec, controls::Controls, foveation::FoveationLevel, game_sizes};
-use serde::{Deserialize, Serialize};
+use crate::usb::Connection;
+pub use cranvr_host_core::recommend::StreamPath;
+pub use cranvr_host_core::{AddedGame, AppSettings as Settings, CaptureSource};
+use cranvr_common::{audio::AudioOutput, foveation::FoveationLevel, game_sizes};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     env,
     ffi::OsString,
     fs,
@@ -41,325 +39,29 @@ pub fn config_dir() -> PathBuf {
     })
 }
 
-/// Where recordings and screenshots are captured from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureSource {
-    /// Uses Headset (USB debugging) when available over adb, otherwise Mac (Game / Display).
-    #[default]
-    Auto,
-    /// Meta's headset recorder over adb (requires USB cable with USB debugging).
-    HeadsetAdb,
-    /// Android MediaProjection screen share over cranvr's encrypted link (no USB debugging).
-    HeadsetScreenShare,
-    /// Direct hardware HEVC / PNG capture on the Mac (game eye, display, or display crop).
-    Mac,
+fn settings_path() -> PathBuf {
+    config_dir().join("app.json")
 }
 
-impl CaptureSource {
-    pub const ALL: [CaptureSource; 4] = [
-        CaptureSource::Auto,
-        CaptureSource::HeadsetAdb,
-        CaptureSource::HeadsetScreenShare,
-        CaptureSource::Mac,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            CaptureSource::Auto => "auto",
-            CaptureSource::HeadsetAdb => "headset_adb",
-            CaptureSource::HeadsetScreenShare => "headset_screen_share",
-            CaptureSource::Mac => "mac",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "auto" => Some(CaptureSource::Auto),
-            "headset_adb" => Some(CaptureSource::HeadsetAdb),
-            "headset_screen_share" => Some(CaptureSource::HeadsetScreenShare),
-            "mac" => Some(CaptureSource::Mac),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptureSource::Auto => "Auto",
-            CaptureSource::HeadsetAdb => "Headset (USB debugging)",
-            CaptureSource::HeadsetScreenShare => "Headset (Screen share)",
-            CaptureSource::Mac => "Mac (Game / Display)",
-        }
-    }
+/// The settings in `app.json`. An entry that cranvr cannot read keeps its standard value, and
+/// `settings_problem` names it. A missing file gives the standard settings.
+pub fn load_settings() -> Settings {
+    let path = settings_path();
+    let reading = Settings::load_from(&path);
+    set_settings_status(reading.problem(&path), reading.broken.is_some());
+    reading.settings
 }
 
-/// A program that the user added from a folder ("Add a game from a folder" in the Play tab). cranvr starts
-/// it like a Steam game: the Play tab and the console in VR list it, and it has launch options of its own.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddedGame {
-    /// The name that the lists show: the folder's name
-    pub name: String,
-    /// The program, as a Mac path
-    pub program: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub fps: u32,
-    pub mbps: u32,
-    /// Encode eye frames in 10-bit HEVC (`Main10`) to remove dark gradient banding.
-    pub ten_bit: bool,
-    /// Eye-stream codec choice (`auto`, `hevc`, or `eac`).
-    pub stream_codec: StreamCodec,
-    /// How strongly the host foveates each eye. The key is new: an old file's `foveation`, which
-    /// said yes or no, gives way to the standard level.
-    pub foveation_level: FoveationLevel,
-    pub desktop: bool,
-    /// Desktop captures per second
-    pub desktop_fps: u32,
-    /// The last game started: a Windows path inside the Wine prefix, or a Mac path
-    pub game: String,
-    /// Start the host when the window opens
-    pub autostart: bool,
-    /// How the stream reaches the headset: by the USB cable when the headset is plugged into
-    /// this Mac, or by Wi-Fi, or by the cable only (see usb.rs)
-    pub connection: Connection,
-    /// Where Mac and game sound plays while a headset is active
-    pub audio_output: AudioOutput,
-    /// The desktop view shows a virtual display made for the headset, of this size in points;
-    /// None (the default) shows the Mac's main display, as it is
-    pub virtual_display: Option<(u32, u32)>,
-    /// The virtual display is the main display while a headset is connected. Off by default:
-    /// macOS then moves the menu bar, the Dock and every window of the main display into VR.
-    pub vr_main_display: bool,
-    /// The cranvr window moves into VR while a headset is connected. Off by default.
-    pub window_in_vr: bool,
-    /// A game renders each eye at this share of the stream's eye size
-    pub game_scale: f32,
-    /// Automatically lower a game's per-game render size after a slow run of 5 minutes or more
-    pub auto_game_scale: bool,
-    /// Games under Wine may use at most this many MSAA samples; 0 leaves it to the game
-    pub game_msaa_limit: u32,
-    /// While a game runs, a display in a scaled mode shows its panel's own pixels
-    pub unscale_displays: bool,
-    /// A game without hand tracking gets controllers made of the headset's tracked hands, while the
-    /// headset tracks no controller
-    pub hand_controllers: bool,
-    /// What each button of each controller does in the headset's panels (see
-    /// `cranvr_common::controls`). The Controls page of the Settings tab and the headset's console
-    /// change it. The host sends it to the headset in `vr-menu.json`.
-    pub controls: Controls,
-    /// The launch options of each Windows program, by its Windows path. A program with no entry
-    /// starts with the default options.
-    pub launch: BTreeMap<String, GameOptions>,
-    /// The options of every Windows program that cranvr starts
-    pub wine: WineOptions,
-    /// The games that the user added from a folder, in the order of adding
-    pub added_games: Vec<AddedGame>,
-    /// What games under Wine hear from the device "cranvr microphone" (see `microphone.rs`)
-    pub microphone: crate::microphone::MicrophoneSource,
-    /// What the headset shows behind its panels while no game runs: "passthrough" or "scene". None
-    /// until the headset tells its own choice once: the headset kept it before the Mac did.
-    pub headset_room: Option<String>,
-    /// How loud the headset plays the sound, in percent of what the host sends. None until the
-    /// headset tells its own choice once.
-    pub headset_volume: Option<u32>,
-    /// How the headset draws its menus: "3d" or "flat". None until the headset tells its own choice
-    /// once.
-    pub headset_interface: Option<String>,
-    /// The colors of the headset's 3D menus: "cyan" or "amber". None until the headset tells its
-    /// own choice once.
-    pub headset_theme: Option<String>,
-    /// On-headset Snapdragon Game Super Resolution level: "off", "low", "medium", or "high". None
-    /// until the headset tells its own choice once.
-    pub headset_super_resolution: Option<String>,
-    /// A recording of what the headset shows takes the headset's microphone too. Off by default.
-    pub recording_microphone: bool,
-    /// Where recordings and screenshots capture from (Auto, Headset USB debugging, Headset Screen share, or Mac).
-    pub capture_source: CaptureSource,
-    /// Automatically copies native Quest screenshots and recordings (`Meta+Trigger`) over cranvr's link.
-    pub sync_headset_captures: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            fps: 120,
-            mbps: 100,
-            ten_bit: false,
-            stream_codec: StreamCodec::default(),
-            foveation_level: FoveationLevel::default(),
-            desktop: true,
-            desktop_fps: 30,
-            game: String::new(),
-            autostart: true,
-            connection: Connection::Automatic,
-            audio_output: AudioOutput::default(),
-            virtual_display: None,
-            vr_main_display: false,
-            window_in_vr: false,
-            game_scale: 0.7,
-            auto_game_scale: true,
-            game_msaa_limit: 2,
-            unscale_displays: true,
-            hand_controllers: true,
-            controls: Controls::default(),
-            launch: BTreeMap::new(),
-            wine: WineOptions::default(),
-            added_games: Vec::new(),
-            microphone: Default::default(),
-            headset_room: None,
-            headset_volume: None,
-            headset_interface: None,
-            headset_theme: None,
-            headset_super_resolution: None,
-            recording_microphone: false,
-            capture_source: CaptureSource::Auto,
-            sync_headset_captures: false,
-        }
+pub fn save_settings(settings: &Settings) {
+    let path = settings_path();
+    if let Err(e) = settings.save_to(&path) {
+        log(format!("Settings not saved: {e}"));
     }
-}
-
-impl Settings {
-    fn path() -> PathBuf {
-        config_dir().join("app.json")
+    if let Err(e) = crate::microphone::write_choice(&config_dir(), &settings.microphone) {
+        log(format!("The microphone's choice is not written: {e}"));
     }
-
-    /// The settings in `app.json`. An entry that cranvr cannot read keeps its standard value, and
-    /// `settings_problem` names it. A missing file gives the standard settings.
-    pub fn load() -> Self {
-        let path = Self::path();
-        let reading = Self::load_from(&path);
-        set_settings_status(reading.problem(&path), reading.broken.is_some());
-        reading.settings
-    }
-
-    fn load_from(path: &Path) -> Reading {
-        match fs::read_to_string(path) {
-            Ok(text) => Self::read(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Reading::default(),
-            Err(e) => Reading { broken: Some(e.to_string()), ..Default::default() },
-        }
-    }
-
-    /// Reads the text of `app.json` entry by entry. A wrong entry, such as an action name that no
-    /// action has, costs only that entry: the rest of the file still counts.
-    pub fn read(text: &str) -> Reading {
-        let entries = match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(entries)) => entries,
-            Ok(_) => return Reading { broken: Some("it holds no settings".into()), ..Default::default() },
-            Err(e) => return Reading { broken: Some(e.to_string()), ..Default::default() },
-        };
-        let mut doc = as_value(&Settings::default()).unwrap_or_default();
-        let mut unreadable = Vec::new();
-        for (key, value) in &entries {
-            take(&mut doc, std::slice::from_ref(key), value, &mut unreadable);
-        }
-        // `take` keeps only what reads, so the document reads as a whole
-        let settings = serde_json::from_value(doc).unwrap_or_default();
-        Reading { settings, unreadable, broken: None }
-    }
-
-    /// The text that a save writes in place of `file`, the text that `app.json` holds now. An entry
-    /// of `file` that cranvr cannot read stays as it is, while its setting keeps the value that the
-    /// read gave it. A file that cranvr cannot read at all gives an error: the save would replace
-    /// every setting in it with a standard value.
-    pub fn file_text(&self, file: Option<&str>) -> Result<String, String> {
-        let reading = file.map(Self::read).unwrap_or_default();
-        if let Some(reason) = reading.broken {
-            return Err(format!("cranvr cannot read the settings file ({reason}), so it does not save over it"));
-        }
-        // A file with no wrong entry gets the settings in the order of their fields
-        if reading.unreadable.is_empty() {
-            return serde_json::to_string_pretty(self).map_err(|e| e.to_string());
-        }
-        let mut doc = as_value(self)?;
-        let read = as_value(&reading.settings)?;
-        let original: Value = serde_json::from_str(file.unwrap_or_default()).map_err(|e| e.to_string())?;
-        for entry in &reading.unreadable {
-            let unchanged = lookup(&doc, &entry.keep) == lookup(&read, &entry.keep);
-            if let (true, Some(value)) = (unchanged, lookup(&original, &entry.keep)) {
-                put(&mut doc, &entry.keep, value.clone());
-            }
-        }
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
-    }
-
-    pub fn save(&self) {
-        let path = Self::path();
-        if let Err(e) = self.save_to(&path) {
-            log(format!("Settings not saved: {e}"));
-        }
-        if let Err(e) = crate::microphone::write_choice(&config_dir(), &self.microphone) {
-            log(format!("The microphone's choice is not written: {e}"));
-        }
-        let reading = Self::load_from(&path);
-        set_settings_status(reading.problem(&path), reading.broken.is_some());
-    }
-
-    /// Writes the settings to `path` through a new file, so a crash leaves the old file or the new
-    /// one and never a part of either.
-    fn save_to(&self, path: &Path) -> Result<(), String> {
-        let file = match fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        let text = self.file_text(file.as_deref())?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let new = path.with_extension("json.new");
-        fs::write(&new, text).map_err(|e| e.to_string())?;
-        fs::rename(&new, path).map_err(|e| e.to_string())
-    }
-}
-
-/// What a read of `app.json` gave.
-#[derive(Debug, Default)]
-pub struct Reading {
-    pub settings: Settings,
-    /// The entries that cranvr could not read. Each setting keeps its standard value.
-    pub unreadable: Vec<Unreadable>,
-    /// Why cranvr could read nothing of the file, when it could not
-    pub broken: Option<String>,
-}
-
-/// An entry of `app.json` that cranvr could not read.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Unreadable {
-    /// Where it is, such as `controls.right.grip`
-    pub entry: String,
-    /// Why it does not read, such as "no action is named grab"
-    pub reason: String,
-    /// The entry that a save keeps as the file has it: the entry itself, or the whole list that
-    /// holds it, because a list has no names for its items
-    keep: Vec<String>,
-}
-
-impl Reading {
-    /// The window's error for this read of the file at `path`, if there is one.
-    pub fn problem(&self, path: &Path) -> Option<String> {
-        let file = path.display();
-        if let Some(reason) = &self.broken {
-            return Some(format!(
-                "cranvr cannot read its settings file {file} ({reason}). The app runs with the standard settings and saves no change. Fix the file or remove it, then open cranvr again."
-            ));
-        }
-        let entries: Vec<String> = self.unreadable.iter().map(|u| format!("{} ({})", u.entry, u.reason)).collect();
-        match entries.len() {
-            0 => None,
-            1 => Some(format!(
-                "cranvr cannot read one entry of its settings file {file}: {}. The app uses the standard value for it. The file keeps the entry until you change that setting.",
-                entries[0]
-            )),
-            n => Some(format!(
-                "cranvr cannot read {n} entries of its settings file {file}: {}. The app uses the standard value for each. The file keeps each entry until you change its setting.",
-                entries.join("; ")
-            )),
-        }
-    }
+    let reading = Settings::load_from(&path);
+    set_settings_status(reading.problem(&path), reading.broken.is_some());
 }
 
 #[derive(Clone, Default)]
@@ -386,7 +88,7 @@ pub fn settings_broken() -> bool {
 
 /// Moves an unreadable `app.json` to `app.json.broken` and writes clean standard settings.
 pub fn reset_broken_settings() -> Result<Settings, String> {
-    let path = Settings::path();
+    let path = settings_path();
     let settings = reset_broken_settings_at(&path)?;
     if let Err(e) = crate::microphone::write_choice(&config_dir(), &settings.microphone) {
         log(format!("The microphone's choice is not written: {e}"));
@@ -404,102 +106,6 @@ fn reset_broken_settings_at(path: &Path) -> Result<Settings, String> {
     let settings = Settings::default();
     settings.save_to(path)?;
     Ok(settings)
-}
-
-/// Puts the file's `value` at `path` of `doc` when the settings still read with it. An object or a
-/// list that does not read whole goes in part by part, so one wrong entry inside it costs only that
-/// entry. A part that does not read keeps what `doc` held and joins `unreadable`.
-fn take(doc: &mut Value, path: &[String], value: &Value, unreadable: &mut Vec<Unreadable>) {
-    let before = lookup(doc, path).cloned();
-    put(doc, path, value.clone());
-    let Err(reason) = reads(doc) else { return };
-    match value {
-        Value::Object(fields) => {
-            let base = before.clone().filter(Value::is_object).unwrap_or_else(|| Value::Object(Default::default()));
-            put(doc, path, base);
-            if reads(doc).is_ok() {
-                for (key, field) in fields {
-                    take(doc, &[path, std::slice::from_ref(key)].concat(), field, unreadable);
-                }
-                return;
-            }
-        }
-        Value::Array(items) => {
-            put(doc, path, Value::Array(Vec::new()));
-            if reads(doc).is_ok() {
-                for (index, item) in items.iter().enumerate() {
-                    let mut list = lookup(doc, path).cloned().unwrap_or_default();
-                    let kept = list.clone();
-                    if let Value::Array(list) = &mut list {
-                        list.push(item.clone());
-                    }
-                    put(doc, path, list);
-                    if let Err(reason) = reads(doc) {
-                        put(doc, path, kept);
-                        unreadable.push(Unreadable { entry: format!("{}[{index}]", entry_name(path)), reason, keep: path.to_vec() });
-                    }
-                }
-                return;
-            }
-        }
-        _ => {}
-    }
-    match before {
-        Some(before) => put(doc, path, before),
-        None => remove(doc, path),
-    }
-    unreadable.push(Unreadable { entry: entry_name(path), reason, keep: path.to_vec() });
-}
-
-/// The settings as JSON values. The way through the text keeps a number such as 0.7 as the file
-/// shows it: a direct conversion turns the f32 into 0.699999988079071.
-fn as_value(settings: &Settings) -> Result<Value, String> {
-    serde_json::to_string(settings).and_then(|text| serde_json::from_str(&text)).map_err(|e| e.to_string())
-}
-
-fn reads(doc: &Value) -> Result<(), String> {
-    serde_json::from_value::<Settings>(doc.clone()).map(drop).map_err(|e| e.to_string())
-}
-
-fn lookup<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(doc, |value, key| value.get(key))
-}
-
-/// Sets the entry at `path`, with the objects on the way to it
-fn put(doc: &mut Value, path: &[String], value: Value) {
-    let Some((last, parents)) = path.split_last() else { return };
-    let mut parent = doc;
-    for key in parents {
-        let Value::Object(map) = parent else { return };
-        parent = map.entry(key.clone()).or_insert_with(|| Value::Object(Default::default()));
-    }
-    if let Value::Object(map) = parent {
-        map.insert(last.clone(), value);
-    }
-}
-
-fn remove(doc: &mut Value, path: &[String]) {
-    let Some((last, parents)) = path.split_last() else { return };
-    if let Some(Value::Object(map)) = parents.iter().try_fold(doc, |value, key| value.get_mut(key)) {
-        map.remove(last);
-    }
-}
-
-/// The entry as a user finds it in the file: `controls.right.grip`, or `launch["C:\game.exe"].args`
-/// for a name that is no plain word
-fn entry_name(path: &[String]) -> String {
-    let mut name = String::new();
-    for key in path {
-        if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            if !name.is_empty() {
-                name.push('.');
-            }
-            name.push_str(key);
-        } else {
-            name.push_str(&format!("[{key:?}]"));
-        }
-    }
-    name
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -520,25 +126,6 @@ pub struct Headset {
     pub supports_foveation: bool,
     /// Refresh rates the headset display supports, in Hz.
     pub refresh_rates: Vec<u32>,
-}
-
-/// The way that the stream of a connected headset travels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamPath {
-    Usb,
-    WiFi,
-}
-
-impl StreamPath {
-    /// From the `cable` of the host's `headset` line: the headset says whether its link runs over
-    /// the USB cable, through `adb reverse` or its USB network.
-    fn of(cable: bool) -> Self {
-        if cable {
-            StreamPath::Usb
-        } else {
-            StreamPath::WiFi
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1784,6 +1371,7 @@ pub fn steam_app_id(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::GameOptions;
     use cranvr_common::controls::{Action, Control, Hand};
 
     /// A file with changed settings and one wrong action name, as a hand edit leaves it

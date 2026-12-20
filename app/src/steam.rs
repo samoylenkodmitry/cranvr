@@ -124,20 +124,7 @@ pub fn steam_dir() -> PathBuf {
     prefix().join("drive_c/Program Files (x86)/Steam")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SteamState {
-    /// No Wine stack
-    #[default]
-    NoWine,
-    NotInstalled,
-    /// Installed, but still on the 32-bit Steam client, or the 64-bit web helper is missing, or it
-    /// is neither Valve's helper nor a shim with a backup of Valve's helper beside it. Only the
-    /// setup can repair it.
-    NeedsSetup,
-    /// Installed with the 64-bit client and web helper shim, or with a helper that [`start`]
-    /// replaces by the shim
-    Ready,
-}
+pub use cranvr_host_core::SteamState;
 
 pub fn state() -> SteamState {
     if !wine_ready() {
@@ -319,7 +306,7 @@ pub struct Game {
 /// folder. A name is unique in the list, because the console in VR plays a game by its name.
 pub fn games() -> Vec<Game> {
     let mut all = steam_games();
-    for added in added_games(&backend::Settings::load()) {
+    for added in added_games(&backend::load_settings()) {
         let taken = |name: &str, all: &[Game]| all.iter().any(|game| game.name.eq_ignore_ascii_case(name));
         let mut game = added;
         let base = game.name.clone();
@@ -505,7 +492,7 @@ fn find_exe(dir: &Path, installdir: &str) -> Option<PathBuf> {
 /// A Wine command with cranvr's environment: the prefix, the runtime's control file and the
 /// DXMT IOSurface gate. Games and Steam both get it, so a game Steam starts still finds the host.
 pub fn wine(program: &str) -> Command {
-    wine_with(program, backend::Settings::load().game_msaa_limit)
+    wine_with(program, backend::load_settings().game_msaa_limit)
 }
 
 /// A game's Wine command: `wine` with the options for every program and the program's own, which
@@ -516,7 +503,7 @@ pub fn wine(program: &str) -> Command {
 /// run's number, which [`spawn_game`] takes.
 fn game_wine(program: &str, steam_args: &[String], engine: Option<launch::Engine>) -> (Command, Option<u64>) {
     ensure_crash_dialogs_off();
-    let settings = backend::Settings::load();
+    let settings = backend::load_settings();
     let options = settings.launch.get(program).cloned().unwrap_or_default();
     let choice = launch::openvr(&settings.wine, &options);
     let steamvr = steamvr();
@@ -558,7 +545,7 @@ fn spawn_game(mut command: Command, run: Option<u64>) -> Result<(), String> {
 /// The Steam app ID that a program's Steam check gets: the one in its launch options, else the one of
 /// the Steam manifest that names its install folder. None when it has neither.
 fn steam_id(program: &str, manifest_id: Option<&str>) -> Option<String> {
-    app_id(backend::Settings::load().launch.get(program), manifest_id)
+    app_id(backend::load_settings().launch.get(program), manifest_id)
 }
 
 /// The Steam app ID of a game with these launch options: the one in the options, else `manifest_id`, the one of
@@ -1059,7 +1046,7 @@ pub fn restart(program: &str) -> Result<(), String> {
     let guard = LaunchGuard::acquire()?;
     let name = program.rsplit('\\').next().unwrap_or(program);
     end_program(name);
-    let settings = backend::Settings::load();
+    let settings = backend::load_settings();
     let options = settings.launch.get(program).cloned().unwrap_or_default();
     if launch::openvr(&settings.wine, &options) == launch::OpenVr::SteamVr {
         end_steamvr();
@@ -1659,18 +1646,18 @@ mod tests {
     /// A test host of the app on port 9962 with the probe as the headset at 72 Hz, as the Play tab's host. The
     /// user's host keeps port 9950, and the probe's pointer script moves no real mouse. Returns the probe.
     fn test_host(seconds: u32) -> std::process::Child {
-        use crate::backend::{self, Settings};
+        use crate::backend;
         let release = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/release");
         std::env::set_var("CRANVR_HOST_BIN", release.join("cranvr-host"));
         std::env::set_var("CRANVR_TEST_TRUST_ALL", "1");
         std::env::set_var("CRANVR_NATIVE_PORT", "9962");
         std::env::set_var("CRANVR_POINTER_DRY_RUN", "1");
-        let mut settings = Settings::load();
+        let mut settings = backend::load_settings();
         settings.fps = 72;
         settings.desktop = false;
         settings.virtual_display = None;
         settings.unscale_displays = false;
-        settings.save();
+        backend::save_settings(&settings);
         backend::start_host(&settings).expect("host starts");
         thread::sleep(Duration::from_secs(2));
         Command::new(release.join("cranvr-probe"))
@@ -1893,7 +1880,7 @@ mod tests {
     #[ignore]
     fn a_game_that_drew_nothing_through_opencomposite_starts_through_steamvr() {
         use crate::{
-            backend::{self, Model, Settings},
+            backend::{self, Model},
             game_run, pages, vr_system,
         };
         let home = PathBuf::from(std::env::var("CRANVR_HOME").expect("CRANVR_HOME names a scratch folder"));
@@ -1903,11 +1890,11 @@ mod tests {
         assert!(added.starts_with(prefix()), "the added program's path goes through the scratch folder");
         assert!(running(), "the user's Steam runs: the game's Steam check needs it");
         assert!(steamvr().is_some(), "the Steam library has SteamVR");
-        let mut settings = Settings::load();
+        let mut settings = backend::load_settings();
         settings.launch.clear();
         settings.added_games.clear();
         settings.wine = Default::default();
-        settings.save();
+        backend::save_settings(&settings);
         let file = openvr::path_file(&prefix()).unwrap();
         let before = fs::read_to_string(&file).ok();
         let mut probe = test_host(400);
@@ -1931,9 +1918,9 @@ mod tests {
         }
         let verdict = verdict.expect("a verdict that the game drew nothing through OpenComposite");
         println!("verdict {:.1} s after the start: {verdict:?}", started.elapsed().as_secs_f64());
-        let mut settings = Settings::load();
+        let mut settings = backend::load_settings();
         let response = vr_system::respond(&mut settings.launch, &games(), &verdict.program, verdict.why, true);
-        settings.save();
+        backend::save_settings(&settings);
         println!("notice: {}", response.notice.window);
         let restart_program = response.restart.clone().expect("the game starts again");
         let restarted = Instant::now();
@@ -1954,7 +1941,7 @@ mod tests {
             for request in std::mem::take(&mut model.vr_requests) {
                 let Some(request) = cranvr_common::menu::Request::from_json(&request) else { continue };
                 let state = Model { games: games(), ..Default::default() };
-                for effect in pages::apply(&mut Settings::load(), &state, &request).effects {
+                for effect in pages::apply(&mut backend::load_settings(), &state, &request).effects {
                     if let pages::Effect::Play(game) = effect {
                         play(&game).expect("the console's game starts");
                         console_started = true;
@@ -1968,12 +1955,12 @@ mod tests {
         let second_back = run_ends(&folder, &before);
 
         // 4. A game added from a folder
-        let mut settings = Settings::load();
+        let mut settings = backend::load_settings();
         add_game(&mut settings, &added, &steam_games()).expect("the program is added");
         if std::env::var_os("CRANVR_TEST_ADDED_EYE_PER_PASS").is_some() {
             settings.launch.entry(mac_to_windows(&added)).or_default().eye_per_pass = true;
         }
-        settings.save();
+        backend::save_settings(&settings);
         let added_game = added_games(&settings).into_iter().next().unwrap();
         let added_name = added.file_name().unwrap().to_string_lossy().into_owned();
         probe = next_probe(&mut probe, &["--seconds", "120"]);
@@ -1985,7 +1972,7 @@ mod tests {
         probe.kill().ok();
         probe.wait().ok();
         backend::stop_host();
-        let options = Settings::load().launch.get(&program).cloned().unwrap_or_default();
+        let options = backend::load_settings().launch.get(&program).cloned().unwrap_or_default();
 
         assert!(program.to_ascii_lowercase().ends_with(r"\thelab\win64\thelab.exe"), "Steam's program: {program}");
         assert_eq!(game.args, ["-popupwindow"]);
@@ -2011,7 +1998,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_game_starts_through_steamvr_from_the_app() {
-        use crate::backend::{self, Model, Settings};
+        use crate::backend::{self, Model};
         let program = PathBuf::from(std::env::var("CRANVR_TEST_PROGRAM").expect("CRANVR_TEST_PROGRAM names the game"));
         assert!(std::env::var_os("CRANVR_HOME").is_some(), "CRANVR_HOME names a test copy, not the user's own");
         let release = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/release");
@@ -2022,7 +2009,7 @@ mod tests {
         std::env::set_var("CRANVR_POINTER_DRY_RUN", "1");
         let name = program.file_name().unwrap().to_string_lossy().into_owned();
         let windows = mac_to_windows(&program);
-        let mut settings = Settings::load();
+        let mut settings = backend::load_settings();
         let before = settings.clone();
         settings.fps = 72;
         settings.desktop = true;
@@ -2030,7 +2017,7 @@ mod tests {
         settings.unscale_displays = false;
         settings.audio_output = cranvr_common::audio::AudioOutput::Both;
         settings.launch.entry(windows.clone()).or_default().openvr = Some(launch::OpenVr::SteamVr);
-        settings.save();
+        backend::save_settings(&settings);
         backend::start_host(&settings).expect("host starts");
         thread::sleep(Duration::from_secs(2));
         let mut probe = Command::new(release.join("cranvr-probe"))
@@ -2055,7 +2042,7 @@ mod tests {
         let audio = model.audio.clone();
         end_program(&name);
         backend::stop_host();
-        before.save();
+        backend::save_settings(&before);
         assert!(probe_status.success(), "the probe saw a good stream");
         assert!(game_frames > 100, "the game's frames reached the host: {game_frames} in a stats window");
         assert!(game.is_some(), "the host named the game");

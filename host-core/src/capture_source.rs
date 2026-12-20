@@ -14,6 +14,7 @@ pub enum CaptureSource {
     /// Captures the headset view over the encrypted link through Android screen sharing.
     HeadsetScreenShare,
     /// Captures the game eye or host display directly on the host with zero headset load.
+    #[serde(rename = "mac", alias = "host_direct", alias = "host")]
     HostDirect,
 }
 
@@ -29,6 +30,34 @@ pub enum ResolvedCaptureSource {
 }
 
 impl CaptureSource {
+    /// All capture source choices in UI order.
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::HeadsetAdb,
+        Self::HeadsetScreenShare,
+        Self::HostDirect,
+    ];
+
+    /// User-facing label parameterized by the host display name (for example `"Mac"` or `"CranOS"`).
+    pub fn label_for(self, host_noun: &str) -> String {
+        match self {
+            Self::Auto => String::from("Auto"),
+            Self::HeadsetAdb => String::from("Headset (USB debugging)"),
+            Self::HeadsetScreenShare => String::from("Headset (Screen share)"),
+            Self::HostDirect => format!("{host_noun} (Game / Display)"),
+        }
+    }
+
+    /// User-facing label on macOS.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::HeadsetAdb => "Headset (USB debugging)",
+            Self::HeadsetScreenShare => "Headset (Screen share)",
+            Self::HostDirect => "Mac (Game / Display)",
+        }
+    }
+
     /// Returns the wire key stored in settings and sent in console requests.
     pub fn key(self) -> &'static str {
         match self {
