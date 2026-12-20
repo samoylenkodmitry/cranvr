@@ -2267,8 +2267,8 @@ fn frame_loop(
             thread::sleep(PAUSED_TURN);
             continue;
         }
-        // Wake the bitrate controller immediately when a game starts while the headset was in passthrough.
-        if (game.connected || game_frame.is_some()) && test_bitrate::fixed_mbps().is_none() {
+        // Wake the bitrate controller once a game delivers frames while the headset was in passthrough.
+        if (game.holds_picture() || game_frame.is_some()) && test_bitrate::fixed_mbps().is_none() {
             let eac = matches!(active_enc, ActiveEncoder::Eac(_));
             if let Some(bitrate::Change::Seen { from, to }) = control.wake_if_unseen() {
                 unseen_before_game = true;
@@ -2288,9 +2288,8 @@ fn frame_loop(
                 }
             }
         }
-        // Skip invisible eye renders and encodes between 2 Hz probes while in passthrough with no game.
+        // Skip invisible eye renders and encodes between 2 Hz probes while in passthrough with no active game picture.
         if control.is_unseen()
-            && !game.connected
             && game_frame.is_none()
             && !game.holds_picture()
             && !shared.force_idr.load(Ordering::Relaxed)
