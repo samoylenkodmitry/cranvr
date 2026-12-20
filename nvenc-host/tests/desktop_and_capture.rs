@@ -672,7 +672,33 @@ fn virtual_desktop_lifted_windows_cutouts_input_recording_and_client_capture_e2e
     let reader = decoder.read_info().expect("valid cutout png");
     assert_eq!(reader.info().color_type, png::ColorType::Rgba);
 
+    // 7b. Default Auto capture source prefers headset eye view (HeadsetScreenShare) when capable.
+    let auto_shot_req = Request::run("screenshot.take").to_json().to_string();
+    link.duplex
+        .send_control(&ClientMsg::Console(auto_shot_req))
+        .expect("auto screenshot.take");
+    wait_for(&rx, Duration::from_secs(2), |ev| match ev {
+        ClientEvent::Control(HostMsg::ClientCapture(ClientCaptureCommand::TakeScreenshot {
+            ..
+        })) => Some(()),
+        _ => None,
+    });
+    // Complete or fail the pending screen-share capture cleanly before testing HostDirect.
+    link.duplex
+        .send_control(&ClientMsg::ClientCapture(ClientCaptureEvent::State {
+            recording: false,
+            capturing: false,
+            finalizing: false,
+        }))
+        .unwrap();
+
     // 8. Host Direct PNG screenshot + zero-reencode MP4 recording with audio via console requests.
+    let set_host_direct = Request::set("capture_source", "host_direct")
+        .to_json()
+        .to_string();
+    link.duplex
+        .send_control(&ClientMsg::Console(set_host_direct))
+        .expect("select host_direct");
     let shot_req = Request::run("screenshot.take").to_json().to_string();
     link.duplex
         .send_control(&ClientMsg::Console(shot_req))

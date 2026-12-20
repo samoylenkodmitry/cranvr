@@ -164,11 +164,18 @@ pub enum PointerSurface {
     Window(u32),
 }
 
+/// How far (in normalized panel coordinates) the inactive hand must move while the active hand
+/// holds no mouse button before it cleanly takes pointer ownership. Large enough to ignore wrist
+/// tremor (0.01 UV) yet immediate on deliberate aiming.
+const HANDOFF_DISTANCE: f32 = 0.03;
+
 /// What one controller does at a display's panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct HandAt {
     /// Where the controller points on the picture as u and v from its top left corner
     hit: Option<[f32; 2]>,
+    /// Where this hand sat when it entered or last yielded ownership, for smooth handoff
+    handoff_origin: Option<[f32; 2]>,
     /// Which surface delivered the current hover (`Panel` or `Window`)
     surface: PointerSurface,
     /// The inputs that are down, as bits of the position in `CLICK_INPUTS`
@@ -215,11 +222,30 @@ impl Pointers {
     fn on_event(&mut self, hand: Hand, kind: PointerEventKind, at: [f32; 2], surface: PointerSurface) {
         match kind {
             PointerEventKind::Enter | PointerEventKind::Move => {
+                let other = if hand == Hand::Left { Hand::Right } else { Hand::Left };
                 let slot = self.at(hand);
+                if kind == PointerEventKind::Enter || slot.handoff_origin.is_none() {
+                    slot.handoff_origin = Some(at);
+                }
+                let origin = slot.handoff_origin.unwrap_or(at);
                 slot.hit = Some(at);
                 slot.surface = surface;
-                if self.owner.is_none_or(|owner| self.hands[owner.index()].hit.is_none()) {
-                    self.owner = Some(hand);
+                match self.owner {
+                    None => self.owner = Some(hand),
+                    Some(owner) if self.hands[owner.index()].hit.is_none() => {
+                        self.owner = Some(hand);
+                    }
+                    Some(owner) if owner != hand && !self.hands[owner.index()].holds() => {
+                        let moved = (at[0] - origin[0]).hypot(at[1] - origin[1]);
+                        if moved >= HANDOFF_DISTANCE {
+                            self.owner = Some(hand);
+                            self.hands[hand.index()].handoff_origin = Some(at);
+                            if let Some(other_hit) = self.hands[other.index()].hit {
+                                self.hands[other.index()].handoff_origin = Some(other_hit);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             PointerEventKind::Down => self.press(hand, Control::Trigger, true, at, surface),
@@ -244,14 +270,19 @@ impl Pointers {
     }
 
     fn press(&mut self, hand: Hand, control: Control, down: bool, at: [f32; 2], surface: PointerSurface) {
+        let other = if hand == Hand::Left { Hand::Right } else { Hand::Left };
         let slot = self.at(hand);
         slot.hit = Some(at);
+        slot.handoff_origin = Some(at);
         slot.surface = surface;
         slot.set(control, down);
         // A controller that holds a button keeps the mouse against a press of the other
         let busy = self.owner.is_some_and(|owner| owner != hand && self.hands[owner.index()].holds());
         if down && !busy {
             self.owner = Some(hand);
+            if let Some(other_hit) = self.hands[other.index()].hit {
+                self.hands[other.index()].handoff_origin = Some(other_hit);
+            }
         }
     }
 
@@ -1698,6 +1729,26 @@ mod tests {
         assert_eq!((now(&pointers).hit, now(&pointers).buttons), (Some([0.81, 0.8]), 0));
         panel_event(&mut pointers, Hand::Right, PointerEventKind::Exit, [0.81, 0.8]);
         assert_eq!(now(&pointers), PointerNow::default());
+    }
+
+    #[test]
+    fn moving_the_other_controller_deliberately_hands_over_pointer_ownership() {
+        let mut pointers = pointing(Hand::Left, [0.2, 0.2]);
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Enter, [0.8, 0.8]);
+        // Small tremor stays with the current owner
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Move, [0.81, 0.8]);
+        assert_eq!(now(&pointers).hit, Some([0.2, 0.2]));
+        // Deliberate movement past the deadzone transfers pointer ownership cleanly
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Move, [0.74, 0.8]);
+        assert_eq!(now(&pointers).hit, Some([0.74, 0.8]));
+        // While right holds a button, moving left cannot steal it
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Down, [0.74, 0.8]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Move, [0.35, 0.2]);
+        assert_eq!((now(&pointers).hit, now(&pointers).buttons), (Some([0.74, 0.8]), mouse::LEFT));
+        // After release, deliberate left movement takes it back
+        panel_event(&mut pointers, Hand::Right, PointerEventKind::Up, [0.74, 0.8]);
+        panel_event(&mut pointers, Hand::Left, PointerEventKind::Move, [0.42, 0.2]);
+        assert_eq!(now(&pointers).hit, Some([0.42, 0.2]));
     }
 
     #[test]

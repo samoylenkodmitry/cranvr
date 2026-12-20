@@ -4,9 +4,7 @@
 use crate::capture_controller::CaptureController;
 use crate::desktop_backend::DesktopBackend;
 use crate::desktop_stream::DesktopSession;
-use cranvr_common::menu::{
-    Button, Buttons, Choice, ChoiceShape, Item, Opt, Page, Request, Style, Toggle, Tone,
-};
+use cranvr_common::menu::{Page, Request};
 use cranvr_host_core::{parse_crop_subject, CaptureSource};
 use cranvr_proto::{link::HostLink, message::HostMsg};
 use serde_json::{json, Value};
@@ -139,54 +137,13 @@ pub fn handle_console_request(
 }
 
 fn record_page(capture: &CaptureController) -> Page {
-    Page {
-        id: "record".into(),
-        title: "Record".into(),
-        short: "Record".into(),
-        listed: true,
-        items: vec![
-            Item::Heading {
-                text: "Record and screenshot".into(),
-            },
-            Item::Buttons(Buttons {
-                title: "Capture now".into(),
-                detail: String::new(),
-                hint: String::new(),
-                buttons: vec![
-                    Button::run("Record what I see", "recording.toggle").styled(Style::Primary),
-                    Button::run("Take screenshot", "screenshot.take"),
-                ],
-            }),
-            Item::Choice(Choice {
-                id: "capture_source".into(),
-                subject: None,
-                label: "Capture source".into(),
-                hint: String::new(),
-                value: capture.capture_source().key().into(),
-                options: vec![
-                    Opt::new(CaptureSource::Auto.key(), "Automatic"),
-                    Opt::new(CaptureSource::HostDirect.key(), "Host (Game / Display)"),
-                    Opt::new(
-                        CaptureSource::HeadsetScreenShare.key(),
-                        "Headset (Screen share)",
-                    ),
-                ],
-                restarts: false,
-                shape: ChoiceShape::Stepper,
-            }),
-            Item::Toggle(Toggle {
-                id: "sync_headset_captures".into(),
-                subject: None,
-                label: "Sync Quest captures".into(),
-                hint: String::new(),
-                on: capture.sync_headset_captures(),
-                restarts: false,
-            }),
-            Item::Text {
-                text: "Host direct mode records zero-reencode hardware HEVC with zero headset load."
-                    .into(),
-                tone: Tone::Muted,
-            },
-        ],
-    }
+    cranvr_host_core::build_record_page(&cranvr_host_core::RecordPageState {
+        recording_running: capture.is_tap_active(),
+        capture_source: capture.capture_source(),
+        sync_headset_captures: capture.sync_headset_captures(),
+        storage_detail: String::new(),
+        footer_note: String::from(
+            "Automatic captures what your eyes see in the headset when supported; Host mode records zero-reencode hardware HEVC.",
+        ),
+    })
 }
