@@ -306,6 +306,14 @@ pub fn host_key_by_fingerprint(fingerprint_of_host: &[u8; FINGERPRINT_LEN]) -> O
     (fingerprint(&key) == *fingerprint_of_host).then_some(key)
 }
 
+/// Remembers the key of a host under its fingerprint only. Used for USB network links whose
+/// link-local IPv6 address changes between cables and hosts.
+pub fn remember_host_fingerprint(key: &[u8; 32]) {
+    if let Err(e) = preferences().set(&host_fingerprint_entry(&fingerprint(key)), &to_hex(key)) {
+        log::warn!("the host's key was not saved, so the next connection trusts the host's key again: {e}");
+    }
+}
+
 /// Remembers the key of a host under its address and under its fingerprint. The headset refuses a
 /// host at this address, or with this fingerprint, that has another key.
 pub fn remember_host_key(name: &str, key: &[u8; 32]) {
@@ -315,6 +323,22 @@ pub fn remember_host_key(name: &str, key: &[u8; 32]) {
     if let Err(e) = saved {
         log::warn!("the host's key was not saved, so the next connection trusts the host's key again: {e}");
     }
+}
+
+/// Forgets only the stored address entry `host-key:{name}`, leaving fingerprint entries intact.
+/// Used to clear legacy shared `usb-network:{port}` slots without dropping another paired host.
+pub fn forget_host_key_entry(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let entry = host_key_entry(name);
+    if preferences().get(&entry).is_none() {
+        return false;
+    }
+    if let Err(e) = preferences().remove(&entry) {
+        log::warn!("the host's key was not forgotten: {e}");
+    }
+    true
 }
 
 /// Forgets the key of the host at `name`, under its address and under its fingerprint. Returns
@@ -375,6 +399,9 @@ pub fn identity() -> std::io::Result<&'static Identity> {
     };
     Ok(IDENTITY.get_or_init(|| identity))
 }
+
+#[cfg(test)]
+pub(crate) static PREFS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {

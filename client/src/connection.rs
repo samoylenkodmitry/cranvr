@@ -373,7 +373,7 @@ const CABLE_WAIT: Duration = Duration::from_secs(10);
 /// Where a connection to `text` goes and which path that is. A phone or a headset asks the cable
 /// now: the panel's list may be old, and a link that ended connects again through here. A flat
 /// window goes where the text says, because a host beside it is no cable.
-fn route(hub: &'static Hub, text: &str, fingerprint: Option<[u8; 8]>) -> (String, Option<Path>) {
+fn route(hub: &'static Hub, text: &str, fingerprint: Option<[u8; 8]>) -> (String, Option<Path>, Option<[u8; 8]>) {
     // A connection that the launch starts may come before the hub knows that this is a headset. A
     // flat window on a computer is never a headset, so only an Android build waits.
     let launched = Instant::now();
@@ -381,7 +381,7 @@ fn route(hub: &'static Hub, text: &str, fingerprint: Option<[u8; 8]>) -> (String
         thread::sleep(Duration::from_millis(50));
     }
     if !hub.device().is_live() {
-        return (text.to_string(), None);
+        return (text.to_string(), None, fingerprint);
     }
     // A request for the USB network that just went out switches the headset's USB functions. The
     // cable's ways come back a moment later: the first connection waits for them.
@@ -425,7 +425,32 @@ fn route(hub: &'static Hub, text: &str, fingerprint: Option<[u8; 8]>) -> (String
     if target.address != text.trim() {
         log::info!("{text} connects as {} over {:?}", target.address, target.path);
     }
-    (target.address, Some(target.path))
+    // Preserve the cryptographically probed cable fingerprint when routing a bare loopback aim
+    // onto the USB network so key lookup uses the host's own fingerprint slot.
+    let resolved_fp = mac.or_else(|| {
+        cable
+            .filter(|c| target.path == Path::Usb && c.address.to_string() == target.address)
+            .and_then(UsbMac::fingerprint)
+    });
+    (target.address, Some(target.path), resolved_fp)
+}
+
+/// Returns the stored host key expected for `host`, if one is pinned.
+///
+/// Loopback connections skip pinning. USB network hosts have no stable address and are shared
+/// across multiple computers (such as a Mac and a CranOS machine), so they pin strictly by
+/// fingerprint instead of one shared `usb-network:{port}` slot. LAN hosts check fingerprint first
+/// and fall back to the address entry to catch key changes at a known IP.
+fn pinned_host_key(host: SocketAddr, is_usb_network: bool, name: &str, fingerprint: Option<[u8; 8]>) -> Option<[u8; 32]> {
+    if host.ip().is_loopback() {
+        None
+    } else if is_usb_network {
+        fingerprint.and_then(|fp| crate::settings::host_key_by_fingerprint(&fp))
+    } else {
+        fingerprint
+            .and_then(|fp| crate::settings::host_key_by_fingerprint(&fp))
+            .or_else(|| crate::settings::host_key(name))
+    }
 }
 
 fn run(
@@ -438,7 +463,7 @@ fn run(
     slot: &Mutex<Option<Arc<ClientLink>>>,
 ) {
     // The cable or Wi-Fi: chosen now, so a link that ended and connects again chooses anew
-    let (text, path) = route(hub, text, fingerprint);
+    let (text, path, fingerprint) = route(hub, text, fingerprint);
     let text = text.as_str();
     hub.report(id, |snapshot| snapshot.path = path);
     let host = match resolve(text) {
@@ -506,17 +531,11 @@ fn run(
     hub.feed.set_host_views(views);
     // A host on this device or this Mac (USB through `adb reverse`, or a flat window beside the
     // host) is reached through no network. Its key is not checked, as the host does not check the
-    // pairing of a client on loopback. Any other host must be the one that this headset paired with.
-    // The Mac's link-local address on the USB network changes with the cable's interface, so a
-    // host there is remembered by the cable and the port
-    let name = if usb_network.is_some() { usb_network::host_name(host.port()) } else { host_name(text) };
-    // A Mac from the search may have a new address since the last pairing: the fingerprint finds its key.
-    // The fingerprint comes first: an address that moved to another paired Mac must not look like a fake
-    let pinned = if host.ip().is_loopback() {
-        None
-    } else {
-        fingerprint.and_then(|fp| crate::settings::host_key_by_fingerprint(&fp)).or_else(|| crate::settings::host_key(&name))
-    };
+    // pairing of a client on loopback. USB network hosts pin by fingerprint so multiple computers
+    // (such as a Mac and a CranOS machine) can share one cable port. Any other host pins by
+    // fingerprint first and then by address.
+    let name = host_name(text);
+    let pinned = pinned_host_key(host, usb_network.is_some(), &name, fingerprint);
     let route: &dyn Route = match &usb_network {
         Some(network) => &NetworkRoute(network.clone()),
         None => &AnyRoute,
@@ -538,7 +557,11 @@ fn run(
     if pinned.is_none() && !host.ip().is_loopback() {
         // The host accepted this headset, so this is the host that the user meant to pair with
         log::info!("paired with the host key {} at {host}", cranvr_proto::identity::to_hex(&link.host_key[..8]));
-        crate::settings::remember_host_key(&name, &link.host_key);
+        if usb_network.is_some() {
+            crate::settings::remember_host_fingerprint(&link.host_key);
+        } else {
+            crate::settings::remember_host_key(&name, &link.host_key);
+        }
     }
     hub.learn_mac(id, cranvr_proto::identity::fingerprint(&link.host_key));
     *slot.lock().unwrap() = Some(Arc::clone(&link));
