@@ -672,7 +672,7 @@ fn explicit_mac_capture_source_records_and_screenshots_on_mac() {
     let (fake, movies) = (Fake::new(), Movies::new("explicit-mac-capture"));
     fake.quest().on_cable = false;
     let (mut recorder, lines) = recorder(&fake, &movies);
-    recorder.set_config(CaptureSource::Mac, false);
+    recorder.set_config(CaptureSource::HostDirect, false);
     recorder.set_host_state(HostState { host_running: true, headset_connected: true, ..Default::default() });
     assert_eq!(recorder.view().blocked, None, "Record gem unblocks via explicit Mac capture when host runs");
     assert_eq!(recorder.screenshot_view().blocked, None, "Screenshot gem unblocks via explicit Mac capture when host runs");

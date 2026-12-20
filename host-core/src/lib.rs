@@ -1,13 +1,23 @@
 //! Platform-independent host logic shared by the Mac host (`cranvr-host`) and the Linux/CranOS
 //! host (`cranvr-nvenc-host`).
 
+pub mod app_model;
 pub mod capture_source;
 pub mod client_capture;
 pub mod cutout;
 pub mod host_menu;
+pub mod launch;
 pub mod mp4_mux;
+pub mod pages;
+pub mod recommend;
 pub mod window_geometry;
 
+pub use app_model::{
+    same_program, setup_plan, AddedGame, AppModel, AppSettings, Connection, GameEntry,
+    HeadsetInfo, HostPlatform, InputDevice, MicrophoneSource, NativeStatus, PairedHeadset,
+    PendingProgress, PendingRequest, PendingView, PermissionKind, Reading, RecordingControls,
+    SetupProgress, SetupState, SetupStep, SteamState, Unreadable, UsbDownload, UsbStatus,
+};
 pub use capture_source::{parse_crop_subject, CaptureSource, ResolvedCaptureSource};
 pub use client_capture::{CaptureNotice, ClientCaptureReceiver};
 pub use cutout::{

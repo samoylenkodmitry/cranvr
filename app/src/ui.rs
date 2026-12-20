@@ -201,7 +201,7 @@ fn label_of(model: MutableState<Model>, request: &Request, own: &str) -> String 
 
 #[composable]
 fn Window() {
-    let settings = rememberMutableStateOf(Settings::load);
+    let settings = rememberMutableStateOf(backend::load_settings);
     let model = rememberMutableStateOf(Model::default);
     let tab = rememberMutableStateOf(|| start_tab());
 
@@ -867,31 +867,31 @@ fn set_control(settings: MutableState<Settings>, hand: Hand, control: Control, a
     settings.update(|s| {
         s.controls.set(hand, control, action);
     });
-    settings.with(Settings::save);
+    settings.with(backend::save_settings);
 }
 
 /// Changes when the headset draws its models of the controllers in a game. The headset gets the
 /// choice with the mapping, through `vr-menu.json`.
 fn set_models(settings: MutableState<Settings>, choice: ModelsInGame) {
     settings.update(|s| s.controls.models_in_game = choice);
-    settings.with(Settings::save);
+    settings.with(backend::save_settings);
 }
 
 /// Changes the hand that carries the hand menu while the headset tracks both controllers. The headset
 /// gets the choice with the mapping, through `vr-menu.json`.
 fn set_menu_hand(settings: MutableState<Settings>, choice: MenuHand) {
     settings.update(|s| s.controls.menu_hand = choice);
-    settings.with(Settings::save);
+    settings.with(backend::save_settings);
 }
 
 fn reset_controls(settings: MutableState<Settings>) {
     settings.update(|s| s.controls = Controls::default());
-    settings.with(Settings::save);
+    settings.with(backend::save_settings);
 }
 
 fn restore_menu_buttons(settings: MutableState<Settings>) {
     settings.update(|s| s.controls.restore_menu_buttons());
-    settings.with(Settings::save);
+    settings.with(backend::save_settings);
 }
 
 /// What each button of each controller does in the headset. A row lists the actions that the

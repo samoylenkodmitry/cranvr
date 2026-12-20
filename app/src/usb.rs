@@ -11,7 +11,7 @@
 //! button that downloads Google's platform-tools into the cranvr folder.
 
 use crate::backend::config_dir;
-use serde::{Deserialize, Serialize};
+pub use cranvr_host_core::{Connection, UsbDownload as Download};
 use std::{
     collections::HashMap,
     env,
@@ -52,54 +52,12 @@ const ADB_TIMEOUT: Duration = Duration::from_secs(8);
 /// The longest wait between two looks while adb hangs
 const MAX_POLL: Duration = Duration::from_secs(60);
 
-/// How the stream reaches the headset: the Connection setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Connection {
-    /// The cable while the headset is plugged into this Mac, else Wi-Fi
-    #[default]
-    Automatic,
-    /// Wi-Fi only: the cable's link is taken away
-    WiFi,
-    /// The cable: the window says when the headset is not on it
-    Usb,
-}
-
-impl Connection {
-    pub fn allows_usb(self) -> bool {
-        self != Connection::WiFi
-    }
-
-    fn code(self) -> u8 {
-        match self {
-            Connection::Automatic => 0,
-            Connection::WiFi => 1,
-            Connection::Usb => 2,
-        }
-    }
-
-    fn from_code(code: u8) -> Self {
-        match code {
-            1 => Connection::WiFi,
-            2 => Connection::Usb,
-            _ => Connection::Automatic,
-        }
-    }
-}
-
 /// A device on the USB cable that has a cranvr headset app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cabled {
     pub serial: String,
     /// The device's link is set up: the headset reaches the host at 127.0.0.1
     pub reversed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub enum Download {
-    #[default]
-    Idle,
-    Working(String),
-    Failed(String),
 }
 
 /// What the window shows of the cable.

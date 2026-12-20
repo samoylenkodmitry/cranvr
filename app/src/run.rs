@@ -35,7 +35,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
         return;
     }
     if outcome.changed {
-        settings.save();
+        backend::save_settings(settings);
         if outcome.restart && backend::host_running() {
             model.game_launch_override = None;
             if let Err(e) = backend::start_host(settings) {
@@ -102,7 +102,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                 let result = steam::add_game(settings, &path, &steam::steam_games());
                 match result {
                     Ok(()) => {
-                        settings.save();
+                        backend::save_settings(settings);
                         model.games = steam::games();
                         model.found_programs = steam::found_programs(&model.games, crate::pages::FOUND_PROGRAMS);
                     }
@@ -128,7 +128,7 @@ pub fn act(settings: &mut Settings, model: &mut Model, request: &Request) {
                 }
             }
             Effect::TestRecommendedSettings => {
-                let link = crate::recommend::LinkSnapshot::from_model(model);
+                let link = crate::recommend::link_snapshot(model);
                 crate::recommend::start(link);
                 model.recommend = crate::recommend::view();
             }
@@ -259,7 +259,7 @@ fn black_eye_reports(settings: &mut Settings, model: &mut Model, reports: Vec<se
                 ov.since = Instant::now();
             }
             // The new start reads the saved options
-            settings.save();
+            backend::save_settings(settings);
             thread::spawn(move || {
                 if let Err(e) = steam::restart(&program) {
                     backend::notify(e);
@@ -286,7 +286,7 @@ fn vr_system_verdicts(settings: &mut Settings, model: &mut Model, verdicts: Vec<
                 ov.seen_game = false;
                 ov.since = Instant::now();
             }
-            settings.save();
+            backend::save_settings(settings);
             thread::spawn(move || {
                 if let Err(e) = steam::restart(&program) {
                     backend::notify(e);
@@ -302,7 +302,7 @@ fn chosen_program(settings: &mut Settings, model: &mut Model, chosen: backend::C
         backend::Chosen::Add(path) => {
             let result = steam::add_game(settings, &path, &steam::steam_games());
             if result.is_ok() {
-                settings.save();
+                backend::save_settings(settings);
                 // The list shows the game now, with its options open: they hold what cranvr filled in
                 model.games = steam::games();
                 model.open_options = Some(steam::mac_to_windows(&path));
@@ -317,7 +317,7 @@ fn chosen_program(settings: &mut Settings, model: &mut Model, chosen: backend::C
                 model.pending = Some(Pending::new(crate::pending::Request::Play(program), model, Instant::now()));
             }
             settings.game = path.display().to_string();
-            settings.save();
+            backend::save_settings(settings);
             model.message = result.err();
         }
     }
@@ -393,7 +393,7 @@ fn restore_global_host_overrides(settings: &Settings, model: &mut Model, restore
 /// so the user's app keeps all of that. It ends with SIGTERM, or when a start of the host failed.
 /// A host that ends by itself starts again (see `backend::watch_host`).
 pub fn headless() {
-    let mut settings = Settings::load();
+    let mut settings = backend::load_settings();
     let mut model = Model::default();
     let (presses, pressed) = std::sync::mpsc::channel();
     thread::spawn(move || {

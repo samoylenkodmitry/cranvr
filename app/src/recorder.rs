@@ -451,7 +451,7 @@ impl<D: Device, O: Out> Recorder<D, O> {
         match self.capture_source {
             CaptureSource::HeadsetAdb => EffectiveMode::HeadsetAdb,
             CaptureSource::HeadsetScreenShare => EffectiveMode::HeadsetScreenShare,
-            CaptureSource::Mac => EffectiveMode::Mac,
+            CaptureSource::HostDirect => EffectiveMode::Mac,
             CaptureSource::Auto => {
                 if headsets.as_ref().is_ok_and(|serials| !serials.is_empty()) {
                     EffectiveMode::HeadsetAdb

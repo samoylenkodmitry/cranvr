@@ -10,31 +10,8 @@
 //!   cranvr may use the microphone.
 //! - `off`: silence.
 
-use serde::{Deserialize, Serialize};
+pub use cranvr_host_core::{InputDevice, MicrophoneSource};
 use std::{ffi::c_void, fs, path::Path, ptr};
-
-/// What games hear from the device "cranvr microphone"
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MicrophoneSource {
-    /// The headset's microphone
-    #[default]
-    Headset,
-    /// A Mac input device: its Core Audio UID, and the name that the Settings tab shows
-    Mac { uid: String, name: String },
-    /// Silence
-    Off,
-}
-
-impl MicrophoneSource {
-    /// The line of `microphone.txt` that Wine's driver reads
-    fn line(&self) -> String {
-        match self {
-            Self::Headset => "headset".into(),
-            Self::Mac { uid, .. } => format!("mac {uid}"),
-            Self::Off => "off".into(),
-        }
-    }
-}
 
 /// Writes the choice for Wine's driver into `dir/microphone.txt`, through a new file, so a game
 /// that opens its microphone meanwhile reads the old choice or the new one.
@@ -44,13 +21,6 @@ pub fn write_choice(dir: &Path, source: &MicrophoneSource) -> Result<(), String>
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     fs::write(&new, format!("{}\n", source.line())).map_err(|e| e.to_string())?;
     fs::rename(&new, &path).map_err(|e| e.to_string())
-}
-
-/// An input device of this Mac
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InputDevice {
-    pub uid: String,
-    pub name: String,
 }
 
 #[repr(C)]
