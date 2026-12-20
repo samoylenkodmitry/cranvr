@@ -4,15 +4,20 @@
 pub mod capture_source;
 pub mod client_capture;
 pub mod cutout;
+pub mod host_menu;
 pub mod mp4_mux;
 pub mod window_geometry;
 
-pub use capture_source::{parse_crop_subject, CaptureSource};
+pub use capture_source::{parse_crop_subject, CaptureSource, ResolvedCaptureSource};
 pub use client_capture::{CaptureNotice, ClientCaptureReceiver};
 pub use cutout::{
     cut_from_bgra, cut_from_nv12, cut_from_packed, cut_with_budget, encode_png_rgba,
     free_output_path, local_timestamp, movies_dir, save_bgra_png, save_packed_png, save_png,
     screenshots_dir, CutoutOutput, PackedImage, PixelFormat, MAX_CUTOUT_DIM, MAX_CUTOUT_PNG_BYTES,
+};
+pub use host_menu::{
+    build_desktop_page, build_record_page, build_stream_page, DesktopPageState, DesktopWindowEntry,
+    RecordPageState, StreamPageState,
 };
 pub use mp4_mux::{Mp4Muxer, Mp4Summary, Mp4VideoCodec, Mp4Writer};
 pub use window_geometry::{

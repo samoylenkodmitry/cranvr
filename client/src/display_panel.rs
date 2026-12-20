@@ -631,7 +631,8 @@ fn CursorRing(
     let modifier = SubspaceModifier::new()
         .size(CURSOR_SIZE, CURSOR_SIZE)
         .with_pose(ring_pose(&current_pose, size, at, curve_radius))
-        .layer_priority(layer_rank::DISPLAY);
+        .layer_priority(layer_rank::DISPLAY)
+        .pointer_passthrough();
     SpatialPanel(modifier, || {
         Box(
             Modifier::empty()

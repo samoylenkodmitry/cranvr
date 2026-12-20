@@ -17,6 +17,17 @@ pub enum CaptureSource {
     HostDirect,
 }
 
+/// Effective capture backend chosen for a recording or screenshot request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedCaptureSource {
+    /// Captures the headset compositor view over USB debugging.
+    HeadsetAdb,
+    /// Captures what the user's eyes see in the headset over the encrypted link.
+    HeadsetScreenShare,
+    /// Captures the game eye or host 2D display directly on the host.
+    HostDirect,
+}
+
 impl CaptureSource {
     /// Returns the wire key stored in settings and sent in console requests.
     pub fn key(self) -> &'static str {
@@ -36,6 +47,33 @@ impl CaptureSource {
             "headset_screen_share" => Some(Self::HeadsetScreenShare),
             "mac" | "host" | "host_direct" => Some(Self::HostDirect),
             _ => None,
+        }
+    }
+
+    /// Resolves the active capture backend consistently across macOS, Linux, and CranOS hosts.
+    ///
+    /// In `Auto` mode, prefers capturing what the user actually sees in the headset (`HeadsetAdb`
+    /// when USB debugging is ready, else `HeadsetScreenShare` when the connected client advertises
+    /// screen capture) and only falls back to `HostDirect` when headset capture is unavailable.
+    pub const fn resolve(
+        self,
+        has_adb: bool,
+        headset_connected: bool,
+        screen_capture_capable: bool,
+    ) -> ResolvedCaptureSource {
+        match self {
+            Self::HeadsetAdb => ResolvedCaptureSource::HeadsetAdb,
+            Self::HeadsetScreenShare => ResolvedCaptureSource::HeadsetScreenShare,
+            Self::HostDirect => ResolvedCaptureSource::HostDirect,
+            Self::Auto => {
+                if has_adb {
+                    ResolvedCaptureSource::HeadsetAdb
+                } else if headset_connected && screen_capture_capable {
+                    ResolvedCaptureSource::HeadsetScreenShare
+                } else {
+                    ResolvedCaptureSource::HostDirect
+                }
+            }
         }
     }
 }

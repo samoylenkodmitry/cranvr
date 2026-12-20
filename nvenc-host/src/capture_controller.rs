@@ -10,7 +10,7 @@ use crate::desktop_backend::{DesktopBackend, DesktopEncoderConfig, DesktopFrame}
 use crate::nvenc_client::NvencCodec;
 use cranvr_host_core::{
     crop_rect_for_capture, free_output_path, local_timestamp, save_packed_png, CaptureNotice,
-    CaptureSource, ClientCaptureReceiver, Mp4Muxer, Mp4VideoCodec,
+    CaptureSource, ClientCaptureReceiver, Mp4Muxer, Mp4VideoCodec, ResolvedCaptureSource,
 };
 use cranvr_proto::{
     clock::now_ns,
@@ -312,12 +312,8 @@ impl CaptureController {
             let guard = self.inner.lock().unwrap();
             (guard.source, guard.screen_capture_capable)
         };
-        let use_screen_share = match source {
-            CaptureSource::HeadsetScreenShare => true,
-            CaptureSource::HeadsetAdb => false,
-            CaptureSource::HostDirect => false,
-            CaptureSource::Auto => !game_runs && !desktop_active && can_screen_share,
-        };
+        let resolved = source.resolve(false, true, can_screen_share);
+        let use_screen_share = resolved == ResolvedCaptureSource::HeadsetScreenShare;
         if use_screen_share {
             if !can_screen_share {
                 self.set_recording_error("Headset screen share is not supported by this client.");
@@ -513,7 +509,8 @@ impl CaptureController {
             (guard.source, guard.screen_capture_capable, crop)
         };
 
-        if source == CaptureSource::HeadsetScreenShare {
+        let resolved = source.resolve(false, true, can_screen_share);
+        if active_crop.is_none() && resolved == ResolvedCaptureSource::HeadsetScreenShare {
             if !can_screen_share {
                 self.set_screenshot_error("Headset screen share is not supported by this client.");
                 return;
