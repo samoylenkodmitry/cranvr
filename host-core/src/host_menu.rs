@@ -48,7 +48,7 @@ pub fn build_record_page(state: &RecordPageState) -> Page {
             subject: None,
             label: String::from("Capture source"),
             hint: String::from(
-                "Automatic captures what your eyes see in the headset when supported; Host captures only the host game eye or 2D desktop.",
+                "Automatic uses Headset (USB debugging) when available and otherwise captures directly on the host with no OS permission dialog. Headset (Screen share) is opt-in.",
             ),
             value: String::from(state.capture_source.key()),
             options: vec![
@@ -334,18 +334,22 @@ mod tests {
     use crate::ResolvedCaptureSource;
 
     #[test]
-    fn auto_capture_source_prefers_headset_view_before_host_direct() {
+    fn auto_capture_source_uses_adb_or_host_direct_without_screen_share_prompt() {
         assert_eq!(
             CaptureSource::Auto.resolve(true, true, true),
             ResolvedCaptureSource::HeadsetAdb
         );
         assert_eq!(
             CaptureSource::Auto.resolve(false, true, true),
-            ResolvedCaptureSource::HeadsetScreenShare
+            ResolvedCaptureSource::HostDirect
         );
         assert_eq!(
             CaptureSource::Auto.resolve(false, true, false),
             ResolvedCaptureSource::HostDirect
+        );
+        assert_eq!(
+            CaptureSource::HeadsetScreenShare.resolve(false, true, true),
+            ResolvedCaptureSource::HeadsetScreenShare
         );
         assert_eq!(
             CaptureSource::HostDirect.resolve(true, true, true),

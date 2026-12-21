@@ -544,7 +544,8 @@ fn capture_source_hint(settings: &AppSettings, platform: HostPlatform) -> String
         CaptureSource::Auto => match platform {
             HostPlatform::Mac => "Uses Headset (USB debugging) when the headset is on USB with debugging. Otherwise uses Headset (Screen share) over cranvr's encrypted link so captures always record what you see in VR. Display crop recordings always capture on the Mac.".into(),
             _ => format!(
-                "Uses Headset (USB debugging) when available over USB, otherwise Headset (Screen share) over cranvr's encrypted link so captures always record what you see in VR. Display crop recordings capture on {}.",
+                "Uses Headset (USB debugging) when available over USB, otherwise captures directly on {} with no headset permission dialog. Select Headset (Screen share) explicitly to record the headset compositor. Display crop recordings capture on {}.",
+                platform.noun(),
                 platform.noun()
             ),
         },

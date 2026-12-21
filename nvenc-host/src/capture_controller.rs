@@ -11,6 +11,8 @@ use crate::nvenc_client::NvencCodec;
 use cranvr_host_core::{
     crop_rect_for_capture, free_output_path, local_timestamp, save_packed_png, CaptureNotice,
     CaptureSource, ClientCaptureReceiver, Mp4Muxer, Mp4VideoCodec, ResolvedCaptureSource,
+    CROP_RECORD_BITRATE_BPS, CROP_RECORD_FPS, SCREEN_SHARE_BITRATE_BPS, SCREEN_SHARE_FPS,
+    SCREEN_SHARE_HEIGHT, SCREEN_SHARE_WIDTH,
 };
 use cranvr_proto::{
     clock::now_ns,
@@ -28,12 +30,6 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const SCREEN_SHARE_WIDTH: u32 = 1920;
-const SCREEN_SHARE_HEIGHT: u32 = 1080;
-const SCREEN_SHARE_FPS: u32 = 60;
-const SCREEN_SHARE_BITRATE_BPS: u32 = 16_000_000;
-const CROP_RECORD_FPS: u32 = 30;
-const CROP_RECORD_BITRATE_BPS: u64 = 16_000_000;
 const MAX_PENDING_AUDIO_BYTES: usize = 48_000 * 4;
 
 /// Target stream tapped for a host-direct recording.
@@ -554,19 +550,6 @@ impl CaptureController {
                 Ok(path) => self.finish_screenshot_saved(path),
                 Err(err) => self.set_screenshot_error(&err),
             }
-        } else if can_screen_share && source == CaptureSource::Auto {
-            let shot = {
-                let mut guard = self.inner.lock().unwrap();
-                guard.screenshot.capturing = true;
-                guard.screenshot.clone()
-            };
-            let _ = self.link.duplex.send_control(&HostMsg::Screenshot(shot));
-            let _ = self.link.duplex.send_control(&HostMsg::ClientCapture(
-                ClientCaptureCommand::TakeScreenshot {
-                    width: SCREEN_SHARE_WIDTH,
-                    height: SCREEN_SHARE_HEIGHT,
-                },
-            ));
         } else {
             self.set_screenshot_error("No desktop frame is available to capture.");
         }

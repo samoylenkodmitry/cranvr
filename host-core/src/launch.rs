@@ -206,6 +206,54 @@ impl Engine {
     }
 }
 
+/// Metadata for a known Steam VR title used when Steam's `appinfo.vdf` is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownVrApp {
+    pub app_id: &'static str,
+    pub exe_rel: &'static str,
+    pub eye_per_pass_recommended: bool,
+}
+
+/// Canonical table of known Steam VR titles and their primary Windows executables relative to
+/// `steamapps/common/<installdir>`.
+pub const KNOWN_VR_APPS: &[KnownVrApp] = &[
+    KnownVrApp { app_id: "620980", exe_rel: "Beat Saber.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "546560", exe_rel: "game/bin/win64/hlvr.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "555160", exe_rel: "Pavlov.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "438100", exe_rel: "VRChat.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "650000", exe_rel: "DOOMVFRx64.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "611660", exe_rel: "Fallout4VR.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "611670", exe_rel: "SkyrimVR.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "823500", exe_rel: "BONEWORKS.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "1079800", exe_rel: "Pistol Whip.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "450390", exe_rel: "TheLab.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "617830", exe_rel: "SHVR.exe", eye_per_pass_recommended: false },
+    KnownVrApp { app_id: "1592190", exe_rel: "BONELAB_Steam_Windows64.exe", eye_per_pass_recommended: false },
+];
+
+/// Looks up a known Steam VR title by its numeric Steam AppID.
+pub fn known_vr_app(app_id: &str) -> Option<KnownVrApp> {
+    KNOWN_VR_APPS.iter().copied().find(|entry| entry.app_id == app_id)
+}
+
+/// Detects the game engine from a Windows executable relative path or file name when the
+/// filesystem is unavailable (for example, bare-metal hosts scanning remote manifests).
+pub fn detect_game_engine(exe_rel: &str) -> Option<Engine> {
+    let lower = exe_rel.to_ascii_lowercase();
+    if lower.contains("beat saber")
+        || lower.contains("boneworks")
+        || lower.contains("bonelab")
+        || lower.contains("pistol whip")
+        || lower.contains("vrchat")
+    {
+        Some(UNITY)
+    } else if lower.contains("pavlov") {
+        Some(UNREAL)
+    } else {
+        None
+    }
+}
+
 /// Detects the game engine from files beside `program`.
 #[cfg(feature = "std-fs")]
 pub fn engine(program: &Path) -> Option<Engine> {

@@ -11,7 +11,7 @@ use crate::desktop_backend::{
 };
 use crate::nvenc_client::NvencCodec;
 use cranvr_host_core::{
-    crop_rect_for_capture, cut_from_packed, locate_window, pick_at, save_png,
+    crop_rect_for_capture, cut_from_packed, desktop_bitrate_bps, locate_window, pick_at, save_png,
 };
 use cranvr_proto::{
     clock::now_ns,
@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
 const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POINTER_SILENCE_RELEASE: Duration = Duration::from_millis(250);
-const DEFAULT_DESKTOP_BITRATE_BPS: u64 = 20_000_000;
 
 struct DisplaySlot {
     wish: Option<DesktopWish>,
@@ -666,6 +665,9 @@ fn pump_display_slot(ctx: &PumpContext<'_>, slot_idx: usize, wish: DesktopWish) 
         .encode_frame(&frame, None, force_idr_now, &mut slot.bitstream)
         .is_err()
     {
+        // Clear configuration so the next tick reopens NVENC and emits a fresh IDR.
+        slot.configured = None;
+        slot.force_idr = true;
         return;
     }
     slot.force_idr = false;
@@ -815,6 +817,9 @@ fn pump_window_slot(ctx: &PumpContext<'_>, job: &WindowJob) {
         .encode_frame(&frame, crop, force_idr_now, &mut slot.bitstream)
         .is_err()
     {
+        // Clear configuration so the next tick reopens NVENC and emits a fresh IDR.
+        slot.configured = None;
+        slot.force_idr = true;
         return;
     }
     slot.force_idr = false;
@@ -926,11 +931,4 @@ fn reconcile_lifted_windows(
     if let Some(list) = changed_list {
         let _ = link.duplex.send_control(&HostMsg::Windows(list));
     }
-}
-
-fn desktop_bitrate_bps(width: u32, height: u32, fps: u32) -> u64 {
-    let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
-    let ref_pps = 3840u64 * 2160 * 60;
-    let scaled = (40_000_000u128 * u128::from(pixels_per_sec) / u128::from(ref_pps)) as u64;
-    scaled.clamp(6_000_000, DEFAULT_DESKTOP_BITRATE_BPS.max(40_000_000))
 }

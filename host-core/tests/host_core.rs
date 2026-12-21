@@ -440,3 +440,30 @@ fn cranos_uses_identical_canonical_pages_recommendation_and_effects() {
     assert_eq!(menu["notice"].as_str(), Some("Ready"));
     assert!(menu["pages"].as_array().unwrap().len() >= 12);
 }
+
+#[test]
+fn shared_game_metadata_capture_source_and_desktop_bitrate_constants() {
+    use cranvr_host_core::{
+        desktop_bitrate_bps, detect_game_engine, known_vr_app, CaptureSource,
+        ResolvedCaptureSource, DEFAULT_DESKTOP_BITRATE_BPS, MAX_DESKTOP_BITRATE_BPS,
+        MIN_DESKTOP_BITRATE_BPS,
+    };
+
+    assert_eq!(known_vr_app("620980").unwrap().exe_rel, "Beat Saber.exe");
+    assert_eq!(known_vr_app("546560").unwrap().exe_rel, "game/bin/win64/hlvr.exe");
+    assert!(known_vr_app("999999999").is_none());
+    assert_eq!(detect_game_engine("Beat Saber.exe").unwrap().name, "Unity");
+    assert_eq!(detect_game_engine("Pavlov.exe").unwrap().name, "Unreal Engine");
+    assert!(detect_game_engine("Unknown.exe").is_none());
+
+    assert_eq!(CaptureSource::Auto.resolve(true, true, true), ResolvedCaptureSource::HeadsetAdb);
+    assert_eq!(CaptureSource::Auto.resolve(false, true, true), ResolvedCaptureSource::HostDirect);
+    assert_eq!(
+        CaptureSource::HeadsetScreenShare.resolve(false, true, true),
+        ResolvedCaptureSource::HeadsetScreenShare
+    );
+
+    assert_eq!(DEFAULT_DESKTOP_BITRATE_BPS, 20_000_000);
+    assert_eq!(desktop_bitrate_bps(64, 32, 30), MIN_DESKTOP_BITRATE_BPS);
+    assert_eq!(desktop_bitrate_bps(3840, 2160, 60), MAX_DESKTOP_BITRATE_BPS);
+}

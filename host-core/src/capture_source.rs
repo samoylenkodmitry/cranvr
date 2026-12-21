@@ -79,17 +79,18 @@ impl CaptureSource {
         }
     }
 
-    /// Resolves the active capture backend consistently across macOS, Linux, and CranOS hosts.
+    /// Resolves the active capture backend consistently across Linux and CranOS hosts.
     ///
-    /// In `Auto` mode, prefers capturing what the user actually sees in the headset (`HeadsetAdb`
-    /// when USB debugging is ready, else `HeadsetScreenShare` when the connected client advertises
-    /// screen capture) and only falls back to `HostDirect` when headset capture is unavailable.
+    /// In `Auto` mode, uses `HeadsetAdb` when USB debugging is ready and otherwise falls back to
+    /// `HostDirect` so routine screenshots never pop Android's `MediaProjection` confirmation
+    /// dialog. `HeadsetScreenShare` is strictly opt-in when explicitly selected.
     pub const fn resolve(
         self,
         has_adb: bool,
         headset_connected: bool,
         screen_capture_capable: bool,
     ) -> ResolvedCaptureSource {
+        let _ = (headset_connected, screen_capture_capable);
         match self {
             Self::HeadsetAdb => ResolvedCaptureSource::HeadsetAdb,
             Self::HeadsetScreenShare => ResolvedCaptureSource::HeadsetScreenShare,
@@ -97,8 +98,6 @@ impl CaptureSource {
             Self::Auto => {
                 if has_adb {
                     ResolvedCaptureSource::HeadsetAdb
-                } else if headset_connected && screen_capture_capable {
-                    ResolvedCaptureSource::HeadsetScreenShare
                 } else {
                     ResolvedCaptureSource::HostDirect
                 }
