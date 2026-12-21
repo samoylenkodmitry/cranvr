@@ -8,6 +8,7 @@ pub mod cranos_nvenc;
 pub mod desktop_backend;
 pub mod desktop_stream;
 pub mod identity_file;
+pub mod launcher;
 pub mod nvenc_client;
 pub mod nvenc_desktop_encoder;
 pub mod runtime_link;
