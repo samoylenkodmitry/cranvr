@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "1c12055ad491437c2a31e1db2a56c9a594896211", default-features = false }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "1c12055ad491437c2a31e1db2a56c9a594896211", default-features = false }
 cranvr-common.workspace = true
 cranvr-host-core = { path = "../host-core", default-features = false, features = ["pure-crypto"] }
