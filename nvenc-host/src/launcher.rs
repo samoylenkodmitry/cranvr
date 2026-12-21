@@ -190,6 +190,52 @@ fn write_vrpath_guarded(
     }
 }
 
+fn user_reg_has_alsa_audio(raw: &str) -> bool {
+    let mut in_drivers = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_drivers = trimmed.starts_with("[Software\\\\Wine\\\\Drivers]");
+            continue;
+        }
+        if in_drivers && trimmed.eq_ignore_ascii_case("\"Audio\"=\"alsa\"") {
+            return true;
+        }
+    }
+    false
+}
+
+fn configure_wine_alsa(prefix: &Path) {
+    let user_reg = prefix.join("user.reg");
+    if fs::read_to_string(&user_reg).is_ok_and(|raw| user_reg_has_alsa_audio(&raw)) {
+        return;
+    }
+    let _ = Command::new("wine")
+        .args([
+            "reg",
+            "add",
+            r"HKCU\Software\Wine\Drivers",
+            "/v",
+            "Audio",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "alsa",
+            "/f",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn should_spawn_vr_audio(
+    audio_disabled: bool,
+    cranos_unified_audio: bool,
+    custom_capture_dev: bool,
+) -> bool {
+    !audio_disabled && (!cranos_unified_audio || custom_capture_dev)
+}
+
 fn configure_openxr_direct(prefix: &Path) -> io::Result<Option<VrPathLockGuard>> {
     let rt_path = fs_ops::opencomposite_runtime_path(prefix).unwrap_or(CRANOS_RUNTIME);
     let expected = opencomposite_vrpath(rt_path);
@@ -508,11 +554,17 @@ pub fn run_launch() -> i32 {
             host_args.extend([String::from("--eye-height"), eh]);
         }
 
-        // Keep `--audio-socket` active even when `CRANOS_AUDIO=1` unless explicitly disabled.
+        // When CranOS unified audio (`CRANOS_AUDIO=1`) is active, `launch.sh` already owns
+        // `hw:Loopback,1,0` (`pcm_substreams=1`) via `/mnt/vr_audio --speakers` and routes mixed
+        // PCM to local speakers and/or the Quest headset according to CranOS Audio Hub policy.
+        // Spawning a second `vr_audio` on the same loopback substream fails with `-EBUSY`.
         let audio_disabled = matches!(
             env_nonempty("CRANVR_AUDIO").as_deref(),
             Some("0" | "off" | "false" | "disabled")
         ) || env_nonempty("CRANVR_DISABLE_AUDIO").as_deref() == Some("1");
+        let cranos_unified_audio = env_nonempty("CRANOS_AUDIO").as_deref() == Some("1");
+        let custom_capture_dev = env_nonempty("CRANVR_AUDIO_CAPTURE_DEV").is_some()
+            || env_nonempty("CRANVR_AUDIO_ALSA_DEV").is_some();
         let audio_bin = PathBuf::from(
             env_nonempty("CRANVR_AUDIO_BIN").unwrap_or_else(|| String::from("/mnt/vr_audio")),
         );
@@ -520,7 +572,13 @@ pub fn run_launch() -> i32 {
             env_nonempty("CRANVR_AUDIO_CAPTURE_DEV")
                 .unwrap_or_else(|| String::from("/dev/snd/pcmC0D1c")),
         );
-        let audio_sock = if !audio_disabled && audio_bin.is_file() && is_char_device(&audio_dev) {
+        let audio_sock = if should_spawn_vr_audio(
+            audio_disabled,
+            cranos_unified_audio,
+            custom_capture_dev,
+        ) && audio_bin.is_file()
+            && is_char_device(&audio_dev)
+        {
             let sock_env = env_nonempty("CRANVR_AUDIO_SOCKET");
             let sock = PathBuf::from(
                 sock_env
@@ -654,6 +712,24 @@ pub fn run_launch() -> i32 {
     }
 
     mount_host_steam_libraries(&prefix, &host_root);
+    configure_wine_alsa(&prefix);
+    extra_env
+        .entry(String::from("SDL_AUDIODRIVER"))
+        .or_insert_with(|| String::from("alsa"));
+    if env_nonempty("WINEFSYNC").is_none() {
+        extra_env.insert(String::from("WINEFSYNC"), String::from("1"));
+    }
+    if env_nonempty("WINEESYNC").is_none() {
+        extra_env.insert(String::from("WINEESYNC"), String::from("1"));
+    }
+    if env_nonempty("DXVK_STATE_CACHE_PATH").is_none() {
+        let cache_dir = prefix.join("dxvk-cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        extra_env.insert(
+            String::from("DXVK_STATE_CACHE_PATH"),
+            cache_dir.to_string_lossy().into_owned(),
+        );
+    }
 
     let mut steam_opts = vec![
         String::from("-cef-disable-gpu"),
@@ -746,9 +822,9 @@ pub fn run_launch() -> i32 {
                 String::from("-screen-fullscreen"),
                 String::from("0"),
                 String::from("-screen-width"),
-                String::from("960"),
+                String::from("640"),
                 String::from("-screen-height"),
-                String::from("540"),
+                String::from("360"),
             ]);
         }
         if let Some(extra_args) = direct.get("CRANVR_LAUNCH_ARGS") {
@@ -874,5 +950,19 @@ UNRELATED=ignored\n";
             "gameoverlayrenderer64=d;winhttp=n,b"
         );
         assert_eq!(merge_dll_overrides(None, "winhttp=n,b"), "winhttp=n,b");
+    }
+
+    #[test]
+    fn audio_spawn_avoids_loopback_contention_under_cranos_unified_audio() {
+        assert!(should_spawn_vr_audio(false, false, false));
+        assert!(!should_spawn_vr_audio(false, true, false));
+        assert!(should_spawn_vr_audio(false, true, true));
+        assert!(!should_spawn_vr_audio(true, false, true));
+        assert!(user_reg_has_alsa_audio(
+            "[Software\\\\Wine\\\\Drivers] 1234\n\"Audio\"=\"alsa\"\n"
+        ));
+        assert!(!user_reg_has_alsa_audio(
+            "[Software\\\\Wine\\\\Drivers] 1234\n\"Audio\"=\"pulse\"\n"
+        ));
     }
 }
