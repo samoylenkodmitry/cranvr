@@ -115,22 +115,6 @@ impl Permission {
             .status()
             .ok();
     }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Permission::ScreenRecording => "Screen Recording",
-            Permission::SystemAudio => "System Audio Recording",
-            Permission::Accessibility => "Accessibility",
-        }
-    }
-
-    pub fn reason(self) -> &'static str {
-        match self {
-            Permission::ScreenRecording => "shows your Mac's screen in the headset",
-            Permission::SystemAudio => "plays your Mac's sound in the headset",
-            Permission::Accessibility => "lets the controller move the mouse and click",
-        }
-    }
 }
 
 /// Whether this process runs from an app bundle. Permissions go to the bundle then; from a

@@ -22,11 +22,11 @@ use cranvr_host_core::{
 use std::time::Instant;
 
 #[cfg(test)]
-pub use cranvr_host_core::pages::game_page;
 pub use cranvr_host_core::pages::{
-    CONNECTION, DESKTOP, FOUND_PROGRAMS, GAME_PAGE, HEADSET, LOG, MAC, PLAY, PROGRAMS, RECORDING,
-    SOUND, STEAM, STREAM, WINE,
+    game_page, CONNECTION, DESKTOP, GAME_PAGE, HEADSET, LOG, MAC, PLAY, PROGRAMS, RECORDING, SOUND,
+    STEAM, STREAM, WINE,
 };
+pub use cranvr_host_core::pages::FOUND_PROGRAMS;
 
 /// How long the log page carries the newest lines after the headset asked for them.
 pub const LOG_TIME: std::time::Duration = std::time::Duration::from_secs(60);
@@ -132,7 +132,7 @@ fn from_core_permission(kind: PermissionKind) -> Permission {
     }
 }
 
-fn to_core_model(settings: &Settings, model: &Model, now: Instant) -> AppModel {
+pub(crate) fn to_core_model(settings: &Settings, model: &Model, now: Instant) -> AppModel {
     let last_game_program = settings
         .game
         .starts_with('/')
@@ -241,12 +241,6 @@ pub fn pages(settings: &Settings, model: &Model) -> Vec<Page> {
 pub fn game_startup_status(model: &Model, now: Instant) -> Option<String> {
     let core = to_core_model(&Settings::default(), model, now);
     core_pages::game_startup_status(&core)
-}
-
-/// The launch options of `program` as a page.
-pub fn options_page(settings: &Settings, model: &Model, program: &str) -> Page {
-    let core = to_core_model(settings, model, Instant::now());
-    core_pages::options_page(settings, &core, program)
 }
 
 /// Applies a press of either app to `settings` via `cranvr_host_core::pages::apply`.

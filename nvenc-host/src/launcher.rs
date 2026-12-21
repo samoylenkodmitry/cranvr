@@ -82,6 +82,54 @@ fn same_device_inode(a: &Path, b: &Path) -> bool {
     }
 }
 
+const DIRECT_LAUNCH_KEYS: [&str; 9] = [
+    "CRANVR_LAUNCH_APPID",
+    "CRANVR_LAUNCH_NAME",
+    "CRANVR_LAUNCH_INSTALLDIR",
+    "CRANVR_LAUNCH_EXE",
+    "CRANVR_EYE_PER_PASS",
+    "CRANVR_LAUNCH_ARGS",
+    "CRANVR_DLL_OVERRIDES",
+    "CRANVR_RENDER_SCALE",
+    "CRANVR_OPENVR",
+];
+
+fn parse_direct_launch_env_text(text: &str, out: &mut BTreeMap<String, String>) {
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if DIRECT_LAUNCH_KEYS.contains(&k) {
+                out.insert(String::from(k), String::from(v.trim_end_matches('\r')));
+            }
+        }
+    }
+}
+
+fn merge_dll_overrides(existing: Option<&str>, added: &str) -> String {
+    let added = added.trim();
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) if !added.is_empty() => format!("{prev};{added}"),
+        Some(prev) => prev.to_owned(),
+        None => added.to_owned(),
+    }
+}
+
+fn print_log_tail(path: &Path, max_lines: usize) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    const MAX_TAIL_BYTES: usize = 16 * 1024;
+    let start = bytes.len().saturating_sub(MAX_TAIL_BYTES);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let lines: Vec<&str> = text.lines().collect();
+    let tail_start = lines.len().saturating_sub(max_lines);
+    if tail_start < lines.len() {
+        eprintln!("cranvr launch: tail of {}:", path.display());
+        for line in &lines[tail_start..] {
+            eprintln!("  {line}");
+        }
+    }
+}
+
 fn select_vr_runtime(prefix: &Path, requested: &str) -> Result<SelectedRuntime, String> {
     let steamvr_dir = prefix.join("drive_c/Program Files (x86)/Steam/steamapps/common/SteamVR");
     let has_direct = fs_ops::installed(prefix)
@@ -113,8 +161,9 @@ fn select_vr_runtime(prefix: &Path, requested: &str) -> Result<SelectedRuntime, 
             }
             Ok(SelectedRuntime::SteamVr)
         }
+        "off" => Ok(SelectedRuntime::None),
         other => Err(format!(
-            "invalid CRANVR_OPENVR='{other}' (expected auto, opencomposite, or steamvr)"
+            "invalid CRANVR_OPENVR='{other}' (expected auto, opencomposite, steamvr, or off)"
         )),
     }
 }
@@ -258,13 +307,7 @@ fn mount_host_steam_libraries(prefix: &Path, host_root: &Path) {
 
 fn load_direct_launch_env() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for key in [
-        "CRANVR_LAUNCH_APPID",
-        "CRANVR_LAUNCH_NAME",
-        "CRANVR_LAUNCH_INSTALLDIR",
-        "CRANVR_LAUNCH_EXE",
-        "CRANVR_EYE_PER_PASS",
-    ] {
+    for key in DIRECT_LAUNCH_KEYS {
         if let Some(v) = env_nonempty(key) {
             out.insert(String::from(key), v);
         }
@@ -281,20 +324,7 @@ fn load_direct_launch_env() -> BTreeMap<String, String> {
         });
     if let Some(path) = src {
         if let Ok(text) = fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    if matches!(
-                        k,
-                        "CRANVR_LAUNCH_APPID"
-                            | "CRANVR_LAUNCH_NAME"
-                            | "CRANVR_LAUNCH_INSTALLDIR"
-                            | "CRANVR_LAUNCH_EXE"
-                            | "CRANVR_EYE_PER_PASS"
-                    ) {
-                        out.insert(String::from(k), String::from(v.trim_end_matches('\r')));
-                    }
-                }
-            }
+            parse_direct_launch_env_text(&text, &mut out);
         }
     }
     out
@@ -401,7 +431,12 @@ pub fn run_launch() -> i32 {
         }
     }
 
-    if transport_args.is_empty() && env_nonempty("CRANVR_OPENVR").is_some() {
+    let direct = load_direct_launch_env();
+    let requested_openvr_env = direct
+        .get("CRANVR_OPENVR")
+        .filter(|v| !v.is_empty())
+        .cloned();
+    if transport_args.is_empty() && requested_openvr_env.is_some() {
         eprintln!("cranvr launch: CRANVR_OPENVR requires a valid VR encoder and transport");
         return 78;
     }
@@ -411,9 +446,10 @@ pub fn run_launch() -> i32 {
     let mut _vrpath_lock: Option<VrPathLockGuard> = None;
 
     let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut vr_host_log: Option<PathBuf> = None;
 
     if !transport_args.is_empty() {
-        let requested_rt = env_nonempty("CRANVR_OPENVR").unwrap_or_else(|| String::from("auto"));
+        let requested_rt = requested_openvr_env.unwrap_or_else(|| String::from("auto"));
         let vr_runtime = match select_vr_runtime(&prefix, &requested_rt) {
             Ok(rt) => rt,
             Err(e) => {
@@ -472,8 +508,11 @@ pub fn run_launch() -> i32 {
             host_args.extend([String::from("--eye-height"), eh]);
         }
 
-        // Legacy audio fallback only when container does NOT already use CranOS unified +audio.
-        let use_unified_audio = env_nonempty("CRANOS_AUDIO").as_deref() == Some("1");
+        // Keep `--audio-socket` active even when `CRANOS_AUDIO=1` unless explicitly disabled.
+        let audio_disabled = matches!(
+            env_nonempty("CRANVR_AUDIO").as_deref(),
+            Some("0" | "off" | "false" | "disabled")
+        ) || env_nonempty("CRANVR_DISABLE_AUDIO").as_deref() == Some("1");
         let audio_bin = PathBuf::from(
             env_nonempty("CRANVR_AUDIO_BIN").unwrap_or_else(|| String::from("/mnt/vr_audio")),
         );
@@ -481,7 +520,7 @@ pub fn run_launch() -> i32 {
             env_nonempty("CRANVR_AUDIO_CAPTURE_DEV")
                 .unwrap_or_else(|| String::from("/dev/snd/pcmC0D1c")),
         );
-        let audio_sock = if !use_unified_audio && audio_bin.is_file() && is_char_device(&audio_dev) {
+        let audio_sock = if !audio_disabled && audio_bin.is_file() && is_char_device(&audio_dev) {
             let sock_env = env_nonempty("CRANVR_AUDIO_SOCKET");
             let sock = PathBuf::from(
                 sock_env
@@ -505,6 +544,7 @@ pub fn run_launch() -> i32 {
         } else {
             PathBuf::from("/tmp/cranvr-nvenc-host.log")
         };
+        vr_host_log = Some(log_path.clone());
         let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/cranvr-nvenc-host"));
         let log_file = fs::File::create(&log_path).ok();
         let mut cmd = Command::new(self_exe);
@@ -531,11 +571,12 @@ pub fn run_launch() -> i32 {
                 ready = true;
                 break;
             }
-            if child.try_wait().ok().flatten().is_some() {
+            if let Ok(Some(status)) = child.try_wait() {
                 eprintln!(
-                    "cranvr launch: cranvr-nvenc-host exited before initializing {}",
+                    "cranvr launch: cranvr-nvenc-host exited ({status}) before initializing {}",
                     slot_sock.display()
                 );
+                print_log_tail(&log_path, 40);
                 return 78;
             }
             thread::sleep(Duration::from_millis(100));
@@ -547,6 +588,7 @@ pub fn run_launch() -> i32 {
                 "cranvr launch: timed out waiting for cranvr-nvenc-host socket {}",
                 slot_sock.display()
             );
+            print_log_tail(&log_path, 40);
             return 78;
         }
         _vr_host_guard.0 = Some(child);
@@ -630,21 +672,46 @@ pub fn run_launch() -> i32 {
     });
 
     // 2. Direct VR game launch if staged by CranVR Play tab.
-    let direct = load_direct_launch_env();
     let direct_target = match (
         direct.get("CRANVR_LAUNCH_APPID"),
         direct.get("CRANVR_LAUNCH_INSTALLDIR"),
         direct.get("CRANVR_LAUNCH_EXE"),
     ) {
         (Some(appid), Some(install_dir), Some(exe_rel)) => {
-            resolve_direct_vr_exe(&prefix, &host_root, install_dir, exe_rel)
-                .map(|exe| (appid, exe_rel, exe))
+            match resolve_direct_vr_exe(&prefix, &host_root, install_dir, exe_rel) {
+                Some(exe) => Some((appid, exe_rel, exe)),
+                None => {
+                    eprintln!(
+                        "cranvr launch: executable not found for app {appid} ({install_dir}/{exe_rel})"
+                    );
+                    if let Some(ref log_path) = vr_host_log {
+                        print_log_tail(log_path, 40);
+                    }
+                    return 78;
+                }
+            }
         }
         _ => None,
     };
     if let Some((appid, exe_rel, game_unix)) = direct_target {
         if direct.get("CRANVR_EYE_PER_PASS").map(String::as_str) == Some("1") {
             extra_env.insert(String::from("BASALT_MAX_ARRAY_SIZE"), String::from("1"));
+        }
+        if let Some(name) = direct.get("CRANVR_LAUNCH_NAME").filter(|v| !v.is_empty()) {
+            extra_env.insert(String::from("CRANVR_LAUNCH_NAME"), name.clone());
+        }
+        if let Some(scale) = direct.get("CRANVR_RENDER_SCALE").filter(|v| !v.is_empty()) {
+            extra_env.insert(String::from("CRANVR_RENDER_SCALE"), scale.clone());
+        }
+        if let Some(added) = direct.get("CRANVR_DLL_OVERRIDES").filter(|v| !v.trim().is_empty()) {
+            let base = extra_env
+                .get("WINEDLLOVERRIDES")
+                .cloned()
+                .or_else(|| env_nonempty("WINEDLLOVERRIDES"));
+            let merged = merge_dll_overrides(base.as_deref(), added);
+            if !merged.is_empty() {
+                extra_env.insert(String::from("WINEDLLOVERRIDES"), merged);
+            }
         }
         let _ = fs::remove_file(steam_dir.join(".crash"));
         let conn_off = fs::metadata(steam_dir.join("logs/connection_log.txt"))
@@ -684,6 +751,9 @@ pub fn run_launch() -> i32 {
                 String::from("540"),
             ]);
         }
+        if let Some(extra_args) = direct.get("CRANVR_LAUNCH_ARGS") {
+            game_args.extend(extra_args.split_whitespace().map(str::to_owned));
+        }
 
         let mut game_cmd = Command::new("wine");
         if let Some(parent) = game_unix.parent() {
@@ -697,7 +767,22 @@ pub fn run_launch() -> i32 {
             .env("CRANVR_GAME", exe_rel)
             .env("SteamAppId", appid)
             .env("SteamGameId", appid);
-        let rc = game_cmd.status().ok().and_then(|s| s.code()).unwrap_or(1);
+        let rc = match game_cmd.status() {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("cranvr launch: failed to run {}: {e}", game_unix.display());
+                1
+            }
+        };
+        if rc != 0 {
+            eprintln!(
+                "cranvr launch: game {} exited with code {rc}",
+                game_unix.display()
+            );
+            if let Some(ref log_path) = vr_host_log {
+                print_log_tail(log_path, 40);
+            }
+        }
 
         let _ = Command::new("wine")
             .args([r"C:\Program Files (x86)\Steam\steam.exe", "-shutdown"])
@@ -717,7 +802,20 @@ pub fn run_launch() -> i32 {
         .envs(&extra_env)
         .status();
     let _ = Command::new("wineserver").arg("-w").status();
-    status.ok().and_then(|s| s.code()).unwrap_or(1)
+    let rc = match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("cranvr launch: failed to start Steam desktop: {e}");
+            1
+        }
+    };
+    if rc != 0 {
+        eprintln!("cranvr launch: Steam desktop exited with code {rc}");
+        if let Some(ref log_path) = vr_host_log {
+            print_log_tail(log_path, 40);
+        }
+    }
+    rc
 }
 
 #[cfg(test)]
@@ -740,8 +838,41 @@ mod tests {
         assert_eq!(select_vr_runtime(&dir, "auto").unwrap(), SelectedRuntime::OpenComposite);
         assert_eq!(select_vr_runtime(&dir, "opencomposite").unwrap(), SelectedRuntime::OpenComposite);
         assert_eq!(select_vr_runtime(&dir, "steamvr").unwrap(), SelectedRuntime::SteamVr);
+        assert_eq!(select_vr_runtime(&dir, "off").unwrap(), SelectedRuntime::None);
         assert!(select_vr_runtime(&dir, "bogus").is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_direct_launch_env_accepts_all_nine_keys_and_merges_dll_overrides() {
+        let mut out = BTreeMap::new();
+        let raw = "\
+CRANVR_LAUNCH_APPID=620980\r\n\
+CRANVR_LAUNCH_NAME=Beat Saber\n\
+CRANVR_LAUNCH_INSTALLDIR=Beat Saber\n\
+CRANVR_LAUNCH_EXE=Beat Saber.exe\n\
+CRANVR_EYE_PER_PASS=1\n\
+CRANVR_LAUNCH_ARGS=-vrmode openvr fpfc\n\
+CRANVR_DLL_OVERRIDES=winhttp=n,b\n\
+CRANVR_RENDER_SCALE=85\n\
+CRANVR_OPENVR=steamvr\n\
+UNRELATED=ignored\n";
+        parse_direct_launch_env_text(raw, &mut out);
+        assert_eq!(out.len(), 9);
+        assert_eq!(out.get("CRANVR_LAUNCH_APPID").map(String::as_str), Some("620980"));
+        assert_eq!(out.get("CRANVR_LAUNCH_NAME").map(String::as_str), Some("Beat Saber"));
+        assert_eq!(out.get("CRANVR_LAUNCH_INSTALLDIR").map(String::as_str), Some("Beat Saber"));
+        assert_eq!(out.get("CRANVR_LAUNCH_EXE").map(String::as_str), Some("Beat Saber.exe"));
+        assert_eq!(out.get("CRANVR_EYE_PER_PASS").map(String::as_str), Some("1"));
+        assert_eq!(out.get("CRANVR_LAUNCH_ARGS").map(String::as_str), Some("-vrmode openvr fpfc"));
+        assert_eq!(out.get("CRANVR_DLL_OVERRIDES").map(String::as_str), Some("winhttp=n,b"));
+        assert_eq!(out.get("CRANVR_RENDER_SCALE").map(String::as_str), Some("85"));
+        assert_eq!(out.get("CRANVR_OPENVR").map(String::as_str), Some("steamvr"));
+        assert_eq!(
+            merge_dll_overrides(Some("gameoverlayrenderer64=d"), "winhttp=n,b"),
+            "gameoverlayrenderer64=d;winhttp=n,b"
+        );
+        assert_eq!(merge_dll_overrides(None, "winhttp=n,b"), "winhttp=n,b");
     }
 }

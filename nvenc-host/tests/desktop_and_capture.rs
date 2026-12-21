@@ -672,18 +672,38 @@ fn virtual_desktop_lifted_windows_cutouts_input_recording_and_client_capture_e2e
     let reader = decoder.read_info().expect("valid cutout png");
     assert_eq!(reader.info().color_type, png::ColorType::Rgba);
 
-    // 7b. Default Auto capture source prefers headset eye view (HeadsetScreenShare) when capable.
+    // 7b. Default Auto capture source captures directly on the host without prompting MediaProjection.
     let auto_shot_req = Request::run("screenshot.take").to_json().to_string();
     link.duplex
         .send_control(&ClientMsg::Console(auto_shot_req))
         .expect("auto screenshot.take");
+    let auto_shot_note = wait_for(&rx, Duration::from_secs(2), |ev| match ev {
+        ClientEvent::Control(HostMsg::ClientCapture(ClientCaptureCommand::TakeScreenshot {
+            ..
+        })) => panic!("Auto capture source must not send ClientCaptureCommand::TakeScreenshot"),
+        ClientEvent::Control(HostMsg::Screenshot(s)) if s.note.is_some() => s.note,
+        _ => None,
+    });
+    assert!(auto_shot_note.starts_with("Saved: cranvr-"), "got {auto_shot_note}");
+
+    // 7c. Explicit HeadsetScreenShare remains opt-in and requests a screenshot from the headset.
+    let set_share = Request::set("capture_source", "headset_screen_share")
+        .to_json()
+        .to_string();
+    link.duplex
+        .send_control(&ClientMsg::Console(set_share))
+        .expect("select headset_screen_share");
+    link.duplex
+        .send_control(&ClientMsg::Console(
+            Request::run("screenshot.take").to_json().to_string(),
+        ))
+        .expect("screen-share screenshot.take");
     wait_for(&rx, Duration::from_secs(2), |ev| match ev {
         ClientEvent::Control(HostMsg::ClientCapture(ClientCaptureCommand::TakeScreenshot {
             ..
         })) => Some(()),
         _ => None,
     });
-    // Complete or fail the pending screen-share capture cleanly before testing HostDirect.
     link.duplex
         .send_control(&ClientMsg::ClientCapture(ClientCaptureEvent::State {
             recording: false,
@@ -1091,4 +1111,205 @@ fn nvenc_desktop_encoder_crops_and_streams_through_shm_slot() {
     // Last pixel of crop (x=5, y=2): [50, 40, 0xAA, 0xFF].
     assert_eq!(&captured_pixels[28..32], &[50, 40, 0xAA, 0xFF]);
     let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn desktop_stream_reconfigures_and_emits_idr_after_encode_error() {
+    struct RecoveringEncoder {
+        configured: bool,
+        failed_once: bool,
+        configure_calls: Arc<AtomicU64>,
+        idr_after_fail: Arc<AtomicBool>,
+    }
+
+    impl DesktopEncoder for RecoveringEncoder {
+        fn configure(&mut self, _cfg: DesktopEncoderConfig) -> Result<(), String> {
+            self.configured = true;
+            self.configure_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            _frame: &DesktopFrame,
+            _crop: Option<[u32; 4]>,
+            force_idr: bool,
+            bitstream_out: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            if !self.configured {
+                return Err("NVENC desktop encoder was not configured".into());
+            }
+            if !self.failed_once {
+                self.failed_once = true;
+                self.configured = false;
+                return Err("transient NVENC socket drop".into());
+            }
+            bitstream_out.clear();
+            if force_idr {
+                self.idr_after_fail.store(true, Ordering::Release);
+                bitstream_out.extend_from_slice(&sample_hevc_idr());
+            } else {
+                bitstream_out.extend_from_slice(&sample_hevc_pframe());
+            }
+            Ok(())
+        }
+    }
+
+    struct RecoveringBackend {
+        shots_dir: PathBuf,
+        movies_dir: PathBuf,
+        configure_calls: Arc<AtomicU64>,
+        idr_after_fail: Arc<AtomicBool>,
+    }
+
+    impl DesktopBackend for RecoveringBackend {
+        fn displays(&self) -> DisplayList {
+            DisplayList {
+                displays: vec![DisplayInfo {
+                    stream: DESKTOP_STREAM,
+                    name: "Main".into(),
+                    points: [64, 32],
+                    removable: false,
+                }],
+                can_add: false,
+                notice: None,
+            }
+        }
+
+        fn display_rects(&self) -> Vec<DisplayRect> {
+            vec![DisplayRect {
+                stream: DESKTOP_STREAM,
+                display_id: 1,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 64.0,
+                    h: 32.0,
+                },
+                pixels: [64, 32],
+            }]
+        }
+
+        fn capture_display(&self, _stream: u8, _after_seq: u64) -> Option<DesktopFrame> {
+            Some(DesktopFrame {
+                content_seq: 1,
+                width: 64,
+                height: 32,
+                stride: 64 * 4,
+                format: PixelFormat::Bgrx8,
+                cursor_in_video: false,
+                pixels: vec![0u8; 64 * 32 * 4],
+            })
+        }
+
+        fn cursor(&self, _stream: u8) -> Option<Cursor> {
+            None
+        }
+
+        fn windows(&self) -> Vec<WindowInfo> {
+            Vec::new()
+        }
+
+        fn focus_window(&self, _window_id: u32) -> bool {
+            false
+        }
+
+        fn inject_mouse(&self, _stream: u8, _mouse: Mouse) {}
+        fn inject_key_text(&self, _text: &str) {}
+        fn inject_key(&self, _code: KeyCode, _modifiers: KeyModifiers) {}
+        fn release_inputs(&self) {}
+
+        fn create_encoder(&self) -> Option<Box<dyn DesktopEncoder>> {
+            Some(Box::new(RecoveringEncoder {
+                configured: false,
+                failed_once: false,
+                configure_calls: Arc::clone(&self.configure_calls),
+                idr_after_fail: Arc::clone(&self.idr_after_fail),
+            }))
+        }
+
+        fn media_dirs(&self) -> (PathBuf, PathBuf) {
+            (self.shots_dir.clone(), self.movies_dir.clone())
+        }
+
+        fn notify(&self, _text: &str) {}
+    }
+
+    let root = unique_temp_dir("recover");
+    let configure_calls = Arc::new(AtomicU64::new(0));
+    let idr_after_fail = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(RecoveringBackend {
+        shots_dir: root.join("shots"),
+        movies_dir: root.join("movies"),
+        configure_calls: Arc::clone(&configure_calls),
+        idr_after_fail: Arc::clone(&idr_after_fail),
+    });
+
+    let cfg = HostConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        host_name: "Recover Test".into(),
+        discovery_port: None,
+        fps: 90.0,
+        eye_width: 1024,
+        bitrate_bps: 40_000_000,
+        codec: NvencCodec::Hevc,
+        tcp_media: true,
+        audio: false,
+    };
+    let host_id = Identity::generate().expect("host id");
+    let host_pub = host_id.public_key();
+    let mut server = StreamServer::bind(cfg, host_id).expect("bind");
+    server.set_desktop_backend(Arc::clone(&backend) as Arc<dyn DesktopBackend>);
+    let addr = server.local_addr().expect("local addr");
+
+    let srv_handle = thread::spawn(move || {
+        server.accept_one(None).expect("accept headset");
+        run_desktop_only_loop(&mut server);
+    });
+
+    let client_id = Identity::generate().expect("client id");
+    let link = Arc::new(
+        ClientLink::connect(
+            addr,
+            &quest_caps(),
+            &client_id,
+            Some(host_pub),
+            Duration::from_secs(3),
+        )
+        .expect("connect"),
+    );
+    let rx = spawn_client_reader(Arc::clone(&link));
+
+    link.duplex
+        .send_control(&ClientMsg::DisplayWish {
+            stream: DESKTOP_STREAM,
+            wish: DesktopWish {
+                enabled: true,
+                max_fps: 30,
+                max_width: 64,
+            },
+        })
+        .expect("wish desktop");
+
+    let (stream_id, key) = wait_for(&rx, Duration::from_secs(3), |ev| match ev {
+        ClientEvent::Frame { stream, key, bytes } if stream == DESKTOP_STREAM && bytes > 0 => {
+            Some((stream, key))
+        }
+        _ => None,
+    });
+    assert_eq!(stream_id, DESKTOP_STREAM);
+    assert!(key);
+    assert!(
+        configure_calls.load(Ordering::Acquire) >= 2,
+        "must reconfigure after encode error"
+    );
+    assert!(
+        idr_after_fail.load(Ordering::Acquire),
+        "must emit fresh IDR after reconfigure"
+    );
+
+    link.duplex.close();
+    drop(link);
+    let _ = srv_handle.join();
+    let _ = fs::remove_dir_all(&root);
 }

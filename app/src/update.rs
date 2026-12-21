@@ -109,6 +109,7 @@ impl Default for Status {
 
 impl Status {
     /// Whether the window shows the top update banner.
+    #[cfg(test)]
     pub fn show_banner(&self) -> bool {
         !self.dismissed
             && matches!(

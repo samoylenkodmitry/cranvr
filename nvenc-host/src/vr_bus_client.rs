@@ -179,10 +179,9 @@ impl Reader {
                     if !s.connected || (!was_connected && s.connected) {
                         h.room.reset();
                     }
-                    if s != (SessionState {
-                        focus: s.focus,
-                        ..h.session
-                    }) {
+                    // Bitrate-only updates keep the active NVENC session attached and tracking
+                    // history intact so adaptive bitrate control never causes a blackout flash.
+                    if session_geometry_changed(h.session, s) {
                         h.epoch = h.epoch.wrapping_add(1);
                         h.room.clear_samples();
                     }
@@ -212,6 +211,19 @@ impl Reader {
             }
         }
         Ok(())
+    }
+}
+
+/// Returns true when `next` requires tearing down and reattaching the VR encoder session.
+///
+/// Focus changes and bitrate-only updates stay on the active session.
+/// Note: `cranos-runtime::nvenc_bridge` v1 has no guest `OP_RECONFIGURE` opcode, so live
+/// bitrate enforcement stays on the host side without calling `detach()`.
+fn session_geometry_changed(prev: SessionState, next: SessionState) -> bool {
+    next != SessionState {
+        focus: next.focus,
+        max_bitrate_mbps: next.max_bitrate_mbps,
+        ..prev
     }
 }
 
@@ -559,3 +571,7 @@ impl VrBusClient<'_> {
         game.run(events, &mut reader)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/vr_bus_client.rs"]
+mod tests;

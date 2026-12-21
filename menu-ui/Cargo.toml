@@ -1,6 +1,6 @@
 [package]
 name = "cranvr-menu-ui"
-description = "Shared Cranpose UI for cranvr menu pages across macOS and CranOS"
+description = "Shared Cranpose UI for cranvr host windows and menu pages across macOS and CranOS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,4 @@ license.workspace = true
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false }
 cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false }
 cranvr-common.workspace = true
+cranvr-host-core = { path = "../host-core", default-features = false, features = ["pure-crypto"] }

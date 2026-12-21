@@ -1386,6 +1386,7 @@ dependencies = [
  "cranpose",
  "cranpose-core",
  "cranvr-common",
+ "cranvr-host-core",
 ]
 
 [[package]]

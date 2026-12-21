@@ -22,6 +22,41 @@ pub fn start_for(ceiling: u64, cable: bool, fps: f32) -> u64 {
     }
 }
 
+/// Default target bitrate for desktop panel streams (20 Mbps).
+pub const DEFAULT_DESKTOP_BITRATE_BPS: u64 = 20_000_000;
+/// Minimum target bitrate for desktop panel streams (6 Mbps).
+pub const MIN_DESKTOP_BITRATE_BPS: u64 = 6_000_000;
+/// Maximum target bitrate for desktop panel streams (40 Mbps at 4K 60 fps).
+pub const MAX_DESKTOP_BITRATE_BPS: u64 = 40_000_000;
+/// Default width requested for headset screen-share capture.
+pub const SCREEN_SHARE_WIDTH: u32 = 1920;
+/// Default height requested for headset screen-share capture.
+pub const SCREEN_SHARE_HEIGHT: u32 = 1080;
+/// Default frame rate requested for headset screen-share capture.
+pub const SCREEN_SHARE_FPS: u32 = 60;
+/// Default bitrate requested for headset screen-share capture (16 Mbps).
+pub const SCREEN_SHARE_BITRATE_BPS: u32 = 16_000_000;
+/// Default frame rate for host-direct crop recordings.
+pub const CROP_RECORD_FPS: u32 = 30;
+/// Default bitrate for host-direct crop recordings (16 Mbps).
+pub const CROP_RECORD_BITRATE_BPS: u64 = 16_000_000;
+
+/// Computes target bitrate in bps for a desktop or lifted-window stream sized `width x height`
+/// at `fps`, scaled linearly from 4K 60 fps (`MAX_DESKTOP_BITRATE_BPS`).
+pub const fn desktop_bitrate_bps(width: u32, height: u32, fps: u32) -> u64 {
+    let eff_fps = if fps == 0 { 1 } else { fps };
+    let pixels_per_sec = (width as u128) * (height as u128) * (eff_fps as u128);
+    let ref_pps: u128 = 3840 * 2160 * 60;
+    let scaled = (MAX_DESKTOP_BITRATE_BPS as u128 * pixels_per_sec / ref_pps) as u64;
+    if scaled < MIN_DESKTOP_BITRATE_BPS {
+        MIN_DESKTOP_BITRATE_BPS
+    } else if scaled > MAX_DESKTOP_BITRATE_BPS {
+        MAX_DESKTOP_BITRATE_BPS
+    } else {
+        scaled
+    }
+}
+
 /// Lowest adaptive target bitrate (10 Mbps).
 pub const FLOOR_BPS: u64 = 10_000_000;
 const MIN_FRAMES_SHARE: f64 = 0.25;

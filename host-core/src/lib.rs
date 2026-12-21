@@ -25,6 +25,11 @@ pub use app_model::{
     PendingProgress, PendingRequest, PendingView, PermissionKind, Reading, RecordingControls,
     SetupProgress, SetupState, SetupStep, SteamState, Unreadable, UsbDownload, UsbStatus,
 };
+pub use bitrate::{
+    desktop_bitrate_bps, CROP_RECORD_BITRATE_BPS, CROP_RECORD_FPS, DEFAULT_DESKTOP_BITRATE_BPS,
+    MAX_DESKTOP_BITRATE_BPS, MIN_DESKTOP_BITRATE_BPS, SCREEN_SHARE_BITRATE_BPS, SCREEN_SHARE_FPS,
+    SCREEN_SHARE_HEIGHT, SCREEN_SHARE_WIDTH,
+};
 pub use capture_source::{parse_crop_subject, CaptureSource, ResolvedCaptureSource};
 pub use client_capture::{CaptureNotice, ClientCaptureReceiver};
 pub use cutout::{
@@ -36,6 +41,7 @@ pub use host_menu::{
     build_desktop_page, build_record_page, build_stream_page, DesktopPageState, DesktopWindowEntry,
     RecordPageState, StreamPageState,
 };
+pub use launch::{detect_game_engine, known_vr_app, KnownVrApp, KNOWN_VR_APPS};
 pub use mp4_mux::{Mp4Muxer, Mp4Summary, Mp4VideoCodec, Mp4Writer};
 pub use window_geometry::{
     clip_to_display, crop_rect_for_capture, format_title, is_liftable, locate_window, pick_at,
