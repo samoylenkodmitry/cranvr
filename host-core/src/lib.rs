@@ -2,13 +2,20 @@
 //! host (`cranvr-nvenc-host`).
 
 pub mod app_model;
+pub mod bitrate;
 pub mod capture_source;
 pub mod client_capture;
 pub mod cutout;
+pub mod game_pace;
+pub mod hand_controller;
+pub mod hand_interaction;
 pub mod host_menu;
 pub mod launch;
+pub mod ltr;
 pub mod mp4_mux;
+pub mod openvr;
 pub mod pages;
+pub mod pose;
 pub mod recommend;
 pub mod window_geometry;
 

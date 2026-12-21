@@ -1370,6 +1370,7 @@ version = "0.1.0"
 dependencies = [
  "cranvr-common",
  "cranvr-proto",
+ "glam",
  "libc",
  "log",
  "png",

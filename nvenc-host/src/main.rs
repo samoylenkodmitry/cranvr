@@ -18,6 +18,9 @@ enum NvencBackend {
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("launch") {
+        std::process::exit(cranvr_nvenc_host::launcher::run_launch());
+    }
     let mut cfg = HostConfig::default();
     let mut discovery_port_override: Option<u16> = None;
     let mut eye_height: Option<u32> = None;

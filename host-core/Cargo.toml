@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 cranvr-common.workspace = true
 cranvr-proto = { path = "../proto", default-features = false }
+glam.workspace = true
 libc = { version = "0.2", optional = true }
 log.workspace = true
 png = "0.18.1"
