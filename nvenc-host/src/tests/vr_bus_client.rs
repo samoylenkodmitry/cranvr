@@ -59,3 +59,18 @@ fn bitrate_and_focus_changes_keep_session_attached() {
         }
     ));
 }
+
+
+#[test]
+fn worker_busy_drops_p_frame_without_idr_storm_and_preserves_unissued_idr() {
+    let busy = NvencError::WorkerStatus {
+        status: GUEST_STATUS_BUSY,
+        opcode: 0,
+    };
+    // Dropping a regular P-frame on pre-encode BUSY leaves NVENC DPB intact -> no IDR storm.
+    assert!(!force_idr_on_submit_error(&busy, false));
+    // If an IDR itself could not be queued due to BUSY, preserve the pending IDR flag.
+    assert!(force_idr_on_submit_error(&busy, true));
+    assert!(force_idr_on_submit_error(&NvencError::StaleSlot(1), false));
+    assert!(force_idr_on_submit_error(&NvencError::InvalidSlot(2), false));
+}

@@ -415,6 +415,18 @@ fn wait_for_steam_logon(steam_dir: &Path, start_offset: usize, timeout: Duration
     false
 }
 
+fn offline_eye_width(explicit_width: Option<&str>, render_scale: Option<&str>) -> String {
+    if let Some(w) = explicit_width {
+        return String::from(w);
+    }
+    if let Some(pct) = render_scale.and_then(|s| s.trim().parse::<u32>().ok()) {
+        let clamped = pct.clamp(40, 125);
+        let w = (((1680 * clamped + 50) / 100).clamp(64, 2048)) & !1;
+        return w.to_string();
+    }
+    String::from("1024")
+}
+
 /// Runs the native Rust Steam / VR game launcher (invoked as `cranvr-nvenc-host launch`).
 pub fn run_launch() -> i32 {
     let prefix = PathBuf::from(
@@ -542,11 +554,15 @@ pub fn run_launch() -> i32 {
             ctrl_file.to_string_lossy().into_owned(),
         ]);
         host_args.extend(transport_args);
+        let fallback_eye_w = offline_eye_width(
+            env_nonempty("CRANVR_EYE_WIDTH").as_deref(),
+            direct.get("CRANVR_RENDER_SCALE").map(String::as_str),
+        );
         host_args.extend([
             String::from("--fps"),
             env_nonempty("CRANVR_FPS").unwrap_or_else(|| String::from("90")),
             String::from("--eye-width"),
-            env_nonempty("CRANVR_EYE_WIDTH").unwrap_or_else(|| String::from("1024")),
+            fallback_eye_w,
             String::from("--mbps"),
             env_nonempty("CRANVR_MBPS").unwrap_or_else(|| String::from("80")),
         ]);
@@ -964,5 +980,14 @@ UNRELATED=ignored\n";
         assert!(!user_reg_has_alsa_audio(
             "[Software\\\\Wine\\\\Drivers] 1234\n\"Audio\"=\"pulse\"\n"
         ));
+    }
+
+    #[test]
+    fn offline_eye_width_honors_explicit_width_or_render_scale() {
+        assert_eq!(offline_eye_width(Some("1428"), Some("85")), "1428");
+        assert_eq!(offline_eye_width(None, Some("125")), "2048");
+        assert_eq!(offline_eye_width(None, Some("85")), "1428");
+        assert_eq!(offline_eye_width(None, Some("50")), "840");
+        assert_eq!(offline_eye_width(None, None), "1024");
     }
 }

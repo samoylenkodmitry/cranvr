@@ -227,6 +227,19 @@ fn session_geometry_changed(prev: SessionState, next: SessionState) -> bool {
     }
 }
 
+fn force_idr_on_submit_error(err: &NvencError, was_idr: bool) -> bool {
+    match err {
+        NvencError::StaleSlot(_) | NvencError::InvalidSlot(_) => true,
+        // `GUEST_STATUS_BUSY` rejects the frame before NVENC touches its DPB, so P-frame drops
+        // preserve GOP continuity; only restore an unconsumed IDR request if one was attempted.
+        NvencError::WorkerStatus {
+            status: GUEST_STATUS_BUSY,
+            ..
+        } => was_idr,
+        _ => false,
+    }
+}
+
 struct Encoder {
     client: CranosNvencClient,
     synced: [u64; MAX_SLOTS],
@@ -271,25 +284,31 @@ impl Encoder {
             runtime.frame_consumed(frame.number);
             return Ok(());
         }
+        let want_idr = idr.swap(false, Ordering::AcqRel);
         match self.client.encode_to_vr_bus(
             frame,
             meta.eye_poses,
             meta.target,
-            idr.swap(false, Ordering::AcqRel),
+            want_idr,
         ) {
             Ok(_) => {}
-            Err(NvencError::StaleSlot(slot)) => {
-                slots.invalidate_resource_slot(slot, self.synced[slot as usize]);
-                idr.store(true, Ordering::Release);
+            Err(err @ (NvencError::StaleSlot(_) | NvencError::InvalidSlot(_))) => {
+                if let NvencError::StaleSlot(slot) = err {
+                    slots.invalidate_resource_slot(slot, self.synced[slot as usize]);
+                }
+                if force_idr_on_submit_error(&err, want_idr) {
+                    idr.store(true, Ordering::Release);
+                }
             }
             Err(
-                NvencError::InvalidSlot(_)
-                | NvencError::WorkerStatus {
+                ref err @ NvencError::WorkerStatus {
                     status: GUEST_STATUS_BUSY,
                     ..
                 },
             ) => {
-                idr.store(true, Ordering::Release);
+                if force_idr_on_submit_error(err, want_idr) {
+                    idr.store(true, Ordering::Release);
+                }
             }
             Err(e) => {
                 // A timeout can leave the GPU reading this slot. Require a
@@ -499,7 +518,23 @@ impl Game<'_> {
                 while !input.is_finished() {
                     self.update()?;
                     match events.recv_timeout(Duration::from_millis(10)) {
-                        Ok(event) => self.event(event)?,
+                        Ok(mut event) => {
+                            // If bursty Beat Saber frames already queued up in the channel behind an
+                            // earlier frame, retire the superseded frame pre-encode rather than
+                            // flooding NVENC with stale work.
+                            while matches!(event, GameEvent::Frame(_)) {
+                                match events.try_recv() {
+                                    Ok(next) => {
+                                        if let GameEvent::Frame(stale) = event {
+                                            self.runtime.frame_consumed(stale.number);
+                                        }
+                                        event = next;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            self.event(event)?;
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
