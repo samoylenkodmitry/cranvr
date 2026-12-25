@@ -179,7 +179,7 @@ fn pose_from_text(text: &str) -> Option<Pose> {
     let [x, y, z, qx, qy, qz, qw] = <[f32; 7]>::try_from(numbers).ok()?;
     let length = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
     let sane = [x, y, z, length].iter().all(|v| v.is_finite()) && (0.9..=1.1).contains(&length) && (x * x + y * y + z * z).sqrt() <= FAR;
-    sane.then(|| Pose { position: [x, y, z], orientation: [qx / length, qy / length, qz / length, qw / length] })
+    sane.then_some(Pose { position: [x, y, z], orientation: [qx / length, qy / length, qz / length, qw / length] })
 }
 
 #[cfg(test)]

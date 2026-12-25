@@ -497,7 +497,7 @@ impl Feed {
         let mut inner = self.inner.lock().unwrap();
         let rate = std::mem::take(&mut inner.rate);
         let seconds = rate.since?.elapsed().as_secs_f32();
-        (seconds > 0.0).then(|| (rate.frames as f32 / seconds, rate.longest_gap))
+        (seconds > 0.0).then_some((rate.frames as f32 / seconds, rate.longest_gap))
     }
 
     /// How late the sender took the frames, since the app started
