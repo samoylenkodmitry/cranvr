@@ -375,7 +375,7 @@ fn stats_of(player: &Player, reset: bool) -> Stats {
         fill_min_ms: if min == u64::MAX { frames_to_ms(fill) } else { frames_to_ms(min) },
         fill_max_ms: frames_to_ms(max.max(fill)),
         target_ms: f32::from_bits(s.target_ms.load(Ordering::Relaxed)),
-        age_ms: (age_n > 0).then(|| age_us as f32 / age_n as f32 / 1000.0),
+        age_ms: (age_n > 0).then_some(age_us as f32 / age_n as f32 / 1000.0),
         packets: s.packets.load(Ordering::Relaxed),
         lost_packets: s.lost_packets.load(Ordering::Relaxed),
         late_packets: s.late_packets.load(Ordering::Relaxed),

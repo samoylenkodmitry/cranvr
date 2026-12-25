@@ -17,15 +17,6 @@ cranvr-proto = { path = "proto" }
 cranvr-host-core = { path = "host-core" }
 cranvr-menu-ui = { path = "menu-ui" }
 
-# Cranpose's wgpu forks at the revision that the app and the client pin. That Cranpose needs fork
-# versions that crates.io gets only with Cranpose's next release.
-[patch.crates-io]
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-
 [profile.release]
 debug = 1
 

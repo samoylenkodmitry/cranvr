@@ -99,7 +99,7 @@ pub fn take_stats() -> Stats {
     let mut guard = MEASURE.lock().unwrap();
     let Some(m) = guard.as_mut() else { return Stats::default() };
     let stats = Stats {
-        age_ms: (m.age_count > 0).then(|| (m.ages_ns as f64 / m.age_count as f64 / 1e6, m.age_max_ns as f64 / 1e6)),
+        age_ms: (m.age_count > 0).then_some((m.ages_ns as f64 / m.age_count as f64 / 1e6, m.age_max_ns as f64 / 1e6)),
         peak: f64::from(m.peak) / 32768.0,
         gaps: m.gaps,
         clock_ppm: clock_ppm(m.first, m.newest, m.rate),
@@ -113,7 +113,7 @@ pub fn take_stats() -> Stats {
 fn clock_ppm(first: Option<(u64, f64)>, newest: Option<(u64, f64)>, rate: f64) -> Option<f64> {
     let ((t0, f0), (t1, f1)) = (first?, newest?);
     let seconds = unsafe { AudioConvertHostTimeToNanos(t1.checked_sub(t0)?) } as f64 / 1e9;
-    (seconds >= 10.0 && rate > 0.0).then(|| ((f1 - f0) / rate / seconds - 1.0) * 1e6)
+    (seconds >= 10.0 && rate > 0.0).then_some(((f1 - f0) / rate / seconds - 1.0) * 1e6)
 }
 
 #[repr(C)]

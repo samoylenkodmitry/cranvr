@@ -44,10 +44,10 @@ cranvr-proto = { path = "../proto" }
 # The foveated layout that the host encodes: the client derives the same sizes
 cranvr-common = { path = "../common" }
 # One Cranpose revision for every Cranpose crate: the main branch of the Cranpose repository
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", features = ["embedded-default-font"] }
-cranpose-xr = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
+cranpose = { version = "0.33.1", features = ["embedded-default-font"] }
+cranpose-xr = "0.33.1"
 # The output device and the queue for the host's sound (see src/audio.rs)
-cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
+cranpose-audio = "0.33.1"
 log = "0.4"
 serde_json = "1"
 env_logger = { version = "0.11", optional = true }
@@ -55,20 +55,14 @@ png = "0.18.1"
 
 [dev-dependencies]
 # A test composes the console's rows in a headless shell and reads the words on the screen
-cranpose-testing = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
+cranpose-testing = "0.33.1"
 
 [build-dependencies]
-cranpose-capabilities = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
+cranpose-capabilities = "0.33.1"
 
 # Cranpose's forks (wgpu, basisu) at the same revision. The pinned Cranpose needs fork versions that crates.io
 # gets only with Cranpose's next release.
 [patch.crates-io]
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-wgpu-core = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-wgpu-hal = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
-cranpose-basisu = { git = "https://github.com/samoylenkodmitry/Cranpose", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5" }
 
 # The Reed-Solomon code of the protocol is about ten times slower without optimization.
 [profile.dev.package.reed-solomon-simd]
