@@ -9,13 +9,20 @@
 use crate::pose::{Pose, Quat, Vec3};
 use cranvr_common::controls::mouse::{LEFT, MIDDLE, RIGHT};
 use log::warn;
+use cranvr_mac_desktop::{
+    capture::{make_stream_configuration, StreamConfigSpec},
+    display::{CGRect, DisplayBoundsCache, DEFAULT_BOUNDS_TTL},
+};
+pub(crate) use cranvr_mac_desktop::display::{
+    accessibility_trusted, display_bounds_rect, mouse_location, CGPoint,
+};
 use cranvr_vt::PixelBuffer;
 use crate::screen_capture::{self, SendBox};
 use dispatch2::DispatchQueue;
 use objc2::{define_class, msg_send, rc::Retained, runtime::ProtocolObject, AllocAnyThread, DefinedClass};
-use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol};
-use objc2_screen_capture_kit::{SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput, SCStreamOutputType};
+use objc2_screen_capture_kit::{SCContentFilter, SCStream, SCStreamOutput, SCStreamOutputType};
 use std::{
     ffi::c_void,
     sync::{
@@ -76,48 +83,12 @@ extern "C" {
     fn CMSampleBufferGetImageBuffer(sample: *const c_void) -> *mut c_void;
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct CGPoint {
-    pub x: f64,
-    pub y: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct CGRect {
-    origin: CGPoint,
-    size: CGPoint,
-}
-
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGDisplayBounds(display: u32) -> CGRect;
-    fn CGEventCreate(source: *const c_void) -> *mut c_void;
-    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, point: CGPoint, button: u32) -> *mut c_void;
     fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> *mut c_void;
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-}
-
-/// The mouse position in global display coordinates. Reading it needs no permission.
-pub(crate) fn mouse_location() -> Option<CGPoint> {
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        if event.is_null() {
-            return None;
-        }
-        let point = CGEventGetLocation(event);
-        CFRelease(event);
-        Some(point)
-    }
-}
-
-/// Global display bounds `[x, y, width, height]` in points.
-pub(crate) fn display_bounds_rect(display_id: u32) -> [f64; 4] {
-    let r = unsafe { CGDisplayBounds(display_id) };
-    [r.origin.x, r.origin.y, r.size.x, r.size.y]
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -125,21 +96,8 @@ extern "C" {
     fn CFRelease(cf: *mut c_void);
 }
 
-#[link(name = "ApplicationServices", kind = "framework")]
-extern "C" {
-    fn AXIsProcessTrusted() -> bool;
-}
-
-/// Whether macOS Accessibility allows this process to post mouse and keyboard events.
-pub(crate) fn accessibility_trusted() -> bool {
-    unsafe { AXIsProcessTrusted() }
-}
-
 /// The wait after a failed start or stop of a capture before the next try
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
-const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
-/// kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: what the video encoder takes without a conversion
-const K_CV_PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
 
 /// How a capture runs.
 pub struct CaptureSpec {
@@ -175,19 +133,6 @@ pub struct Capture {
     pub points: (f64, f64),
 }
 
-fn configuration((width, height): (usize, usize), yuv: bool, cursor: bool, fps: i32) -> Retained<SCStreamConfiguration> {
-    let config = unsafe { SCStreamConfiguration::new() };
-    unsafe {
-        config.setWidth(width);
-        config.setHeight(height);
-        config.setPixelFormat(if yuv { K_CV_PIXEL_FORMAT_420_FULL } else { K_CV_PIXEL_FORMAT_32BGRA });
-        config.setMinimumFrameInterval(CMTime { value: 1, timescale: fps.max(1), flags: CMTimeFlags::Valid, epoch: 0 });
-        config.setQueueDepth(4);
-        config.setShowsCursor(cursor);
-    }
-    config
-}
-
 impl Capture {
     /// Captures a display (the main one without `display_id`) at up to `max_width` pixels wide,
     /// up to `fps` times per second (only when something on the display changes).
@@ -211,7 +156,16 @@ impl Capture {
         let width = pixels_w.min(max_width) & !1;
         let height = (width * points_h / points_w.max(1)) & !1;
 
-        let config = configuration((width, height), yuv, cursor, fps);
+        let config = make_stream_configuration(StreamConfigSpec {
+            width,
+            height,
+            fps,
+            yuv,
+            ten_bit: false,
+            shows_cursor: cursor,
+            queue_depth: 4,
+            source_rect: None,
+        });
         let stream = unsafe { SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, None) };
         let latest: Latest = Arc::default();
         let output = Output::new(OutputState { latest: Arc::clone(&latest), notify });
@@ -260,7 +214,7 @@ impl Capture {
             // The first few failures go to the log: the retries come every few milliseconds
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if !error.is_null() {
-                if !run && screen_capture::is_already_stopped(error) {
+                if !run && unsafe { screen_capture::is_already_stopped(error) } {
                     // Stream was already torn down by macOS (for example when removing a virtual display).
                     *failed_at.lock().unwrap() = None;
                     running.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -269,7 +223,7 @@ impl Capture {
                 *failed_at.lock().unwrap() = Some(std::time::Instant::now());
                 running.store(!run, std::sync::atomic::Ordering::Relaxed);
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
-                    warn!("Desktop: the capture did not {}: {}", if run { "start" } else { "stop" }, screen_capture::describe(error));
+                    warn!("Desktop: the capture did not {}: {}", if run { "start" } else { "stop" }, unsafe { screen_capture::describe(error) });
                 }
             } else {
                 *failed_at.lock().unwrap() = None;
@@ -392,6 +346,7 @@ pub struct Pointer {
     /// When the Accessibility permission was last checked: the user may allow it while the
     /// host runs
     checked: std::time::Instant,
+    bounds_cache: DisplayBoundsCache,
 }
 
 /// The presses of one button that follow each other closely, which the Mac counts as a double or a
@@ -440,11 +395,20 @@ struct PointerInput {
 
 impl Pointer {
     pub fn new(display_id: u32) -> Self {
-        let trusted = unsafe { AXIsProcessTrusted() };
+        let trusted = accessibility_trusted();
         if !trusted {
             warn!("Desktop: no Accessibility permission, so the controller cannot move the mouse. Allow cranvr-host (or the terminal running it) under Privacy & Security > Accessibility.");
         }
-        Self { display_id, held: 0, last: None, scroll: [0.0; 2], run: None, trusted, checked: std::time::Instant::now() }
+        Self {
+            display_id,
+            held: 0,
+            last: None,
+            scroll: [0.0; 2],
+            run: None,
+            trusted,
+            checked: std::time::Instant::now(),
+            bounds_cache: DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL),
+        }
     }
 
     /// Points on another display from now on.
@@ -474,7 +438,7 @@ impl Pointer {
     pub fn update_mouse(&mut self, hit: Option<[f32; 2]>, buttons: u8, lean: [f32; 2], scroll_scale: f32) {
         if !self.trusted && self.checked.elapsed() > std::time::Duration::from_secs(2) {
             self.checked = std::time::Instant::now();
-            self.trusted = unsafe { AXIsProcessTrusted() };
+            self.trusted = accessibility_trusted();
             if self.trusted {
                 log::info!("Desktop: Accessibility allowed, the controller moves the mouse");
             }
@@ -484,7 +448,7 @@ impl Pointer {
         if !self.trusted && !dry_run() {
             return;
         }
-        let bounds = unsafe { CGDisplayBounds(self.display_id) };
+        let bounds = self.bounds_cache.get(self.display_id);
         let cursor = (hit.is_some() && self.last.is_some() && self.starts_press(buttons)).then(mouse_location).flatten();
         let input = PointerInput { hit, buttons, lean, scroll_scale };
         for event in self.plan(bounds, input, std::time::Instant::now(), cursor) {
@@ -828,7 +792,16 @@ mod tests {
 
     /// A pointer with no display behind it, so the tests plan the events and post none.
     fn pointer() -> Pointer {
-        Pointer { display_id: 0, held: 0, last: None, scroll: [0.0; 2], run: None, trusted: true, checked: std::time::Instant::now() }
+        Pointer {
+            display_id: 0,
+            held: 0,
+            last: None,
+            scroll: [0.0; 2],
+            run: None,
+            trusted: true,
+            checked: std::time::Instant::now(),
+            bounds_cache: DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL),
+        }
     }
 
     fn at(u: f32, v: f32) -> CGPoint {

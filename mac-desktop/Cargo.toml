@@ -1,0 +1,18 @@
+[package]
+name = "cranvr-mac-desktop"
+description = "Shared macOS ScreenCaptureKit, CoreGraphics display metrics, and CGEvent keyboard primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranvr-vt.workspace = true
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"

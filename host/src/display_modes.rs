@@ -98,15 +98,7 @@ unsafe fn mode_of(mode: CFTypeRef) -> Mode {
 
 /// The pixels across of `display` in its current mode: twice its points in a HiDPI mode.
 pub fn pixel_width(display: u32) -> Option<usize> {
-    unsafe {
-        let mode = CGDisplayCopyDisplayMode(display);
-        if mode.is_null() {
-            return None;
-        }
-        let width = CGDisplayModeGetPixelWidth(mode);
-        CFRelease(mode as *mut c_void);
-        (width > 0).then_some(width)
-    }
+    cranvr_mac_desktop::display::display_pixel_width(display)
 }
 
 fn describe(m: &Mode) -> String {

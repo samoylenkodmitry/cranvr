@@ -29,15 +29,18 @@ use crate::{
     window_list,
 };
 use log::{info, warn};
+use cranvr_mac_desktop::display::{DisplayBoundsCache, DEFAULT_BOUNDS_TTL};
 use cranvr_proto::{
     clock::now_ns,
     media::FrameMeta,
     message::{Cursor, DesktopParams, DesktopWish, HostDatagram, HostMsg, Mouse, DESKTOP_STREAM},
     wire::{Codec, Pose, Rect},
 };
-use cranvr_vt::{EncodedFrame, Encoder, EncoderConfig, Flipper, PixelBuffer, Scaler};
+use cranvr_vt::{
+    adaptive_qp::{AdaptiveQp, DEFAULT_MAX_QP},
+    EncodedFrame, Encoder, EncoderConfig, Flipper, PixelBuffer, Scaler,
+};
 use std::{
-    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
@@ -330,24 +333,6 @@ struct Running {
     cropper: Option<Cropper>,
 }
 
-/// The highest quantizer of a display's frames while its stream stays under its bitrate. In
-/// `display_quality.rs` it held the made-up text of the hand's display at 39 dB in every scene, against
-/// 33 to 37 dB without it.
-const DISPLAY_MAX_QP: u8 = 18;
-/// The cap holds while the frames of the last second stay under `CAP_OFF` halves of the bitrate.
-/// VideoToolbox passes the bitrate on a hard picture with the cap and without it: a video in a part of
-/// the hand's display sent 13 Mbps at a target of 6 with the cap, and 11 Mbps without it. A video
-/// that fills the display sent ten times the bitrate with the cap. VideoToolbox reads the cap only
-/// when a session starts, so the display then changes to a session without the cap. It changes back,
-/// with a key frame of the newest picture, once the last second's frames fall under the bitrate
-/// divided by `CAP_BACK`.
-const RATE_WINDOW: Duration = Duration::from_secs(1);
-const CAP_OFF: u64 = 5;
-/// The session without the cap stayed at a third to a half of the bitrate during a video, so a higher
-/// share made the display change sessions every second.
-const CAP_BACK: u64 = 8;
-/// The shortest time between two changes of the session: each change costs a key frame
-const SWAP_GAP: Duration = Duration::from_secs(1);
 /// A display that stopped changing gets its last picture again after this time, so a picture that the
 /// encoder dropped does not stay missing
 const REFRESH_AFTER: Duration = Duration::from_millis(250);
@@ -388,7 +373,7 @@ impl DisplayEncoder {
     }
 
     fn session([width, height]: [u32; 2], fps: i32, mbps: u64, sender: &Sender<EncodedFrame>, capped: bool) -> Result<Encoder, String> {
-        let max_qp = capped.then_some(DISPLAY_MAX_QP);
+        let max_qp = capped.then_some(DEFAULT_MAX_QP);
         // Out of real time: the eye stream's real-time session goes first on the Mac's encoder
         let config = EncoderConfig {
             width,
@@ -455,8 +440,6 @@ impl DisplayEncoder {
 /// display changes, so the pictures come at uneven times.
 pub(super) struct Feed {
     started: Instant,
-    /// The bytes that the stream may send in a second
-    budget: u64,
     /// The number of the capture that went in last
     last_seq: u64,
     last_presentation: Option<Duration>,
@@ -468,12 +451,8 @@ pub(super) struct Feed {
     refresh: bool,
     /// Re-encode the latest capture immediately (for example when a lifted window's crop moved)
     force_refresh: bool,
-    /// The cap holds, and when it changed last
-    cap: bool,
-    cap_changed: Option<Instant>,
-    /// The frames other than key frames that came out of the encoder in the last `RATE_WINDOW`: when
-    /// and how many bytes
-    out: VecDeque<(Instant, u64)>,
+    /// Adaptive quantizer ceiling gate (drops max_qp on sustained video, restores when calm)
+    qp: AdaptiveQp,
 }
 
 /// One picture for the encoder.
@@ -492,16 +471,13 @@ impl Feed {
     pub(super) fn new(now: Instant, bitrate_bps: u64) -> Self {
         Self {
             started: now,
-            budget: bitrate_bps / 8,
             last_seq: 0,
             last_presentation: None,
             key: true,
             sent_at: now,
             refresh: false,
             force_refresh: false,
-            cap: true,
-            cap_changed: None,
-            out: VecDeque::new(),
+            qp: AdaptiveQp::new(bitrate_bps),
         }
     }
 
@@ -518,26 +494,17 @@ impl Feed {
     /// A frame of `bytes` came out of the encoder at `now`. A key frame does not count: it comes once,
     /// and a sharp key frame of a rich desktop may be larger than a second's bitrate on its own.
     pub(super) fn sent(&mut self, bytes: usize, key: bool, now: Instant) {
-        if !key {
-            self.out.push_back((now, bytes as u64));
-        }
+        self.qp.record_frame(bytes, key, now);
     }
 
     /// The picture to encode at `now`, if any. `latest` is the newest capture and its number. A new
     /// capture goes in at once. The last capture goes in again for a key frame, when the cap comes
     /// back and once more after the display stays still for `REFRESH_AFTER`.
     pub(super) fn next(&mut self, latest: Option<(u64, PixelBuffer)>, now: Instant) -> Option<Picture> {
-        while self.out.front().is_some_and(|(at, _)| now.duration_since(*at) > RATE_WINDOW) {
-            self.out.pop_front();
-        }
-        let last_second: u64 = self.out.iter().map(|(_, bytes)| bytes).sum();
-        let cap = if self.cap { last_second <= self.budget * CAP_OFF / 2 } else { last_second < self.budget / CAP_BACK };
-        let swap = cap != self.cap && self.cap_changed.is_none_or(|at| now.duration_since(at) >= SWAP_GAP);
-        if swap {
-            (self.cap, self.cap_changed) = (cap, Some(now));
-        }
+        let swap = self.qp.evaluate(now);
         let (seq, image) = latest?;
-        let back = swap && self.cap;
+        let cap = self.qp.is_capped();
+        let back = swap && cap;
         let refresh = self.force_refresh || (self.refresh && now.duration_since(self.sent_at) >= REFRESH_AFTER);
         if seq == self.last_seq && !self.key && !refresh && !back {
             return None;
@@ -547,7 +514,7 @@ impl Feed {
         // The time line must grow, so a picture in the same microsecond as the last moves on by one.
         let elapsed = now.duration_since(self.started);
         let presentation = self.last_presentation.map_or(elapsed, |last| elapsed.max(last + Duration::from_micros(1)));
-        Some(Picture { image, seq, presentation, key: self.key, cap: self.cap })
+        Some(Picture { image, seq, presentation, key: self.key, cap })
     }
 
     /// The encoder took `picture` at `now`, the time of the `next` call that gave it.
@@ -1194,22 +1161,11 @@ fn pointer_loop(inner: &Inner, receiver: &Receiver<Mouse>) {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CGRect {
-    origin: desktop::CGPoint,
-    size: desktop::CGPoint,
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGDisplayBounds(display: u32) -> CGRect;
-}
-
 /// Sends the Mac's cursor position on the captured display every 2 ms while it moves. It sends it every
 /// 50 ms otherwise, so a lost datagram does not leave the client with an old position.
 fn cursor_loop(inner: &Inner, session: &Session) {
     let (mut seq, mut last, mut sent) = (0u32, None::<(u32, u32, bool)>, Instant::now());
+    let mut bounds_cache = DisplayBoundsCache::new(DEFAULT_BOUNDS_TTL);
     // For tests without a real mouse: CRANVR_CURSOR_TEST=circle makes the cursor circle the middle of
     // the display once a second
     let circle = std::env::var("CRANVR_CURSOR_TEST").is_ok_and(|v| v == "circle");
@@ -1225,7 +1181,7 @@ fn cursor_loop(inner: &Inner, session: &Session) {
         if display == 0 {
             continue;
         }
-        let bounds = unsafe { CGDisplayBounds(display) };
+        let bounds = bounds_cache.get(display);
         let point = if circle {
             let a = start.elapsed().as_secs_f64() * std::f64::consts::TAU;
             Some(desktop::CGPoint { x: bounds.origin.x + bounds.size.x * (0.5 + 0.2 * a.cos()), y: bounds.origin.y + bounds.size.y * (0.5 + 0.2 * a.sin()) })

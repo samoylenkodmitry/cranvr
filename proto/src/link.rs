@@ -17,6 +17,7 @@ use crate::{
         approval_code, approval_commit, derive, sign_as_client, sign_as_host, transcript_hash, verify_client, verify_host, Channels,
         ClientAuth, Ephemeral, HostHello, Role, TcpRx, TcpTx, UdpRx, UdpTx, CLIENT_HELLO_LEN, HOST_HELLO_LEN, OVERHEAD,
     },
+    udp_pace::{is_tx_queue_full, send_with_backpressure, UdpBurstPacer},
     wire::{decode, encode, read_tcp_packet, read_tcp_packet_limited, Error, PacketBuf, KIND_CONTROL, KIND_DATAGRAM, KIND_HANDSHAKE, KIND_MEDIA},
     MTU, PROTOCOL_VERSION,
 };
@@ -167,14 +168,9 @@ pub struct Duplex<S: Side> {
     side: PhantomData<fn() -> S>,
 }
 
-/// A send error that a datagram path counts as loss.
+/// A send error that a datagram path counts as loss after local backpressure retries.
 fn is_transient(e: &io::Error) -> bool {
-    // ENOBUFS: macOS 55, Linux and Android 105. A burst of packets can fill the send buffer.
-    #[cfg(target_os = "macos")]
-    const ENOBUFS: i32 = 55;
-    #[cfg(not(target_os = "macos"))]
-    const ENOBUFS: i32 = 105;
-    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused) || e.raw_os_error() == Some(ENOBUFS)
+    is_tx_queue_full(e) || e.kind() == io::ErrorKind::ConnectionRefused
 }
 
 impl<S: Side> Duplex<S> {
@@ -220,9 +216,11 @@ impl<S: Side> Duplex<S> {
         self.send_wire(&mut out)
     }
 
-    /// Sends one UDP packet and returns its wire length and optional seal timing without touching
-    /// the shared atomic counters; callers sending a full media unit commit one batch at the end.
-    fn send_udp_sampled(&self, udp: &UdpSocket, buf: &mut PacketBuf, timed: bool) -> Result<(u64, u64), Error> {
+    /// Sends one UDP packet and returns `(wire_len, optional_seal_ns, hit_backpressure)` without
+    /// touching the shared atomic counters; callers sending a full media unit commit one batch at
+    /// the end. Retries briefly on local `ENOBUFS` / `WouldBlock` instead of immediately dropping
+    /// fragments of large Wi-Fi bursts.
+    fn send_udp_sampled(&self, udp: &UdpSocket, buf: &mut PacketBuf, timed: bool) -> Result<(u64, u64, bool), Error> {
         if buf.content().len() + OVERHEAD > MTU {
             return Err(Error::TooLarge(buf.content().len() + OVERHEAD));
         }
@@ -230,11 +228,12 @@ impl<S: Side> Duplex<S> {
         self.udp_tx.seal(buf)?;
         let elapsed = started.map_or(0, |t| t.elapsed().as_nanos() as u64);
         let len = buf.datagram().len() as u64;
-        match udp.send(buf.datagram()) {
-            Ok(_) => Ok((len, elapsed)),
+        let (res, congested) = send_with_backpressure(|| udp.send(buf.datagram()));
+        match res {
+            Ok(_) => Ok((len, elapsed, congested)),
             Err(e) if is_transient(&e) => {
                 self.dropped_sends.fetch_add(1, Ordering::Relaxed);
-                Ok((len, elapsed))
+                Ok((len, elapsed, congested))
             }
             Err(e) => Err(e.into()),
         }
@@ -246,7 +245,7 @@ impl<S: Side> Duplex<S> {
     pub fn send_wire(&self, buf: &mut PacketBuf) -> Result<(), Error> {
         match &self.udp {
             Some(udp) => {
-                let (len, elapsed) = self.send_udp_sampled(udp, buf, true)?;
+                let (len, elapsed, _) = self.send_udp_sampled(udp, buf, true)?;
                 self.crypto.sealed_batch(1, len, elapsed);
                 Ok(())
             }
@@ -763,13 +762,31 @@ impl HostLink {
     pub fn send_unit(&self, meta: &FrameMeta, payload: &[u8], parity: &ParityController) -> Result<SendStats, Error> {
         if let (MediaPlan::Udp { .. }, Some(udp)) = (self.media, &self.duplex.udp) {
             let (mut packets, mut bytes, mut sampled, mut sample_ns) = (0u64, 0u64, 0u64, 0u64);
+            let peer_ip = self.peer.ip();
+            let total_packets = std::cell::Cell::new(0usize);
+            let pacer = std::cell::Cell::new(UdpBurstPacer::for_burst(peer_ip, 0));
             let result = self.sender.lock().unwrap().send_unit(
                 meta,
                 payload,
-                |n| parity.parity_count(n),
+                |n| {
+                    let par = parity.parity_count(n);
+                    let total = n + par;
+                    total_packets.set(total);
+                    // Keep 120 Hz VR eye slices (<= 64 packets) unpaced unless ENOBUFS hits,
+                    // while pacing large key frames and 4K desktop bursts.
+                    pacer.set(UdpBurstPacer::for_burst_over(peer_ip, total, 64));
+                    par
+                },
                 |packet| {
+                    let idx = packets as usize;
                     let timed = packets.is_multiple_of(CRYPTO_SAMPLE_STRIDE);
-                    let (len, elapsed) = self.duplex.send_udp_sampled(udp, packet, timed)?;
+                    let (len, elapsed, congested) = self.duplex.send_udp_sampled(udp, packet, timed)?;
+                    let mut p = pacer.get();
+                    if congested {
+                        p.on_congestion();
+                        pacer.set(p);
+                    }
+                    p.after_packet(idx, total_packets.get());
                     packets += 1;
                     bytes += len;
                     if timed {

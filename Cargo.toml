@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "vt", "proto", "host-core", "host", "nvenc-host", "probe", "menu-ui", "app"]
+members = ["common", "vt", "proto", "host-core", "mac-desktop", "host", "nvenc-host", "probe", "menu-ui", "app"]
 resolver = "2"
 
 [workspace.package]
@@ -15,6 +15,7 @@ cranvr-vt = { path = "vt" }
 cranvr-common = { path = "common" }
 cranvr-proto = { path = "proto" }
 cranvr-host-core = { path = "host-core" }
+cranvr-mac-desktop = { path = "mac-desktop" }
 cranvr-menu-ui = { path = "menu-ui" }
 
 [profile.release]
