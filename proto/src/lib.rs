@@ -37,13 +37,16 @@ pub mod fec;
 pub mod identity;
 #[cfg(feature = "std-link")]
 pub mod link;
+pub mod ltr;
 pub mod media;
 pub mod message;
 pub mod motion;
 pub mod secure;
+pub mod sequence_gate;
 pub mod session;
 pub mod space;
 pub mod tracking;
+pub mod udp_pace;
 pub mod wire;
 
 pub use wire::{Error, Nanos};

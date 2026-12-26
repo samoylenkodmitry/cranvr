@@ -10,44 +10,21 @@
 //! does. Under `CRANVR_POINTER_DRY_RUN=1` the module counts and logs every event without posting,
 //! and typed characters are never written into live logs.
 
+use cranvr_mac_desktop::keyboard::{
+    self as mac_kb, PlannedText, FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT,
+};
+#[cfg(test)]
+use cranvr_mac_desktop::keyboard::MAX_UNICODE_UNITS;
 use cranvr_proto::message::{KeyCode, KeyModifiers};
+#[cfg(test)]
+use std::ffi::c_void;
 use std::{
-    ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
 };
-
-/// `kCGHIDEventTap`
-const HID_EVENT_TAP: u32 = 0;
-/// `kCGEventSourceStatePrivate`: isolates posted events from held physical keys on the Mac.
-const EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
-/// Apple's documented maximum UTF-16 code units for one `CGEventKeyboardSetUnicodeString` call.
-const MAX_UNICODE_UNITS: usize = 20;
-/// Upper bound on one `ClientMsg::KeyText` message so a malformed message cannot stall the loop.
-const MAX_TEXT_BYTES: usize = 4096;
-
-/// `CGEventFlags` bitmasks from `<IOKit/hidsystem/IOLLEvent.h>`.
-const FLAG_SHIFT: u64 = 0x0002_0000;
-const FLAG_CONTROL: u64 = 0x0004_0000;
-const FLAG_OPTION: u64 = 0x0008_0000;
-const FLAG_COMMAND: u64 = 0x0010_0000;
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
-    fn CGEventCreateKeyboardEvent(source: *const c_void, virtual_key: u16, key_down: bool) -> *mut c_void;
-    fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, string: *const u16);
-    fn CGEventSetFlags(event: *mut c_void, flags: u64);
-    fn CGEventPost(tap: u32, event: *mut c_void);
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFRelease(cf: *mut c_void);
-}
 
 /// What the keyboard injected since the host started, or would have injected in a dry run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,47 +60,14 @@ enum Planned {
 /// Splits `text` into `CGEvent`-sized chunks (`<= MAX_UNICODE_UNITS` UTF-16 code units, never
 /// splitting a surrogate pair), turning newlines and tabs into explicit Return and Tab key events.
 fn plan_text(text: &str) -> Vec<Planned> {
-    let end = text.floor_char_boundary(text.len().min(MAX_TEXT_BYTES));
-    let mut actions = Vec::new();
-    let mut units = Vec::new();
-    let mut chars = text[..end].chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                if !units.is_empty() {
-                    actions.push(Planned::Unicode(std::mem::take(&mut units)));
-                }
-                actions.push(Planned::Key { code: KeyCode::Return, modifiers: KeyModifiers::default() });
-            }
-            '\n' => {
-                if !units.is_empty() {
-                    actions.push(Planned::Unicode(std::mem::take(&mut units)));
-                }
-                actions.push(Planned::Key { code: KeyCode::Return, modifiers: KeyModifiers::default() });
-            }
-            '\t' => {
-                if !units.is_empty() {
-                    actions.push(Planned::Unicode(std::mem::take(&mut units)));
-                }
-                actions.push(Planned::Key { code: KeyCode::Tab, modifiers: KeyModifiers::default() });
-            }
-            other => {
-                let mut encoded = [0u16; 2];
-                let slice = other.encode_utf16(&mut encoded);
-                if units.len() + slice.len() > MAX_UNICODE_UNITS {
-                    actions.push(Planned::Unicode(std::mem::take(&mut units)));
-                }
-                units.extend_from_slice(slice);
-            }
-        }
-    }
-    if !units.is_empty() {
-        actions.push(Planned::Unicode(units));
-    }
-    actions
+    mac_kb::plan_text(text)
+        .into_iter()
+        .map(|step| match step {
+            PlannedText::Unicode(units) => Planned::Unicode(units),
+            PlannedText::Return => Planned::Key { code: KeyCode::Return, modifiers: KeyModifiers::default() },
+            PlannedText::Tab => Planned::Key { code: KeyCode::Tab, modifiers: KeyModifiers::default() },
+        })
+        .collect()
 }
 
 /// macOS virtual keycode (`kVK_*` from `<Carbon/HIToolbox/Events.h>`).
@@ -222,25 +166,14 @@ fn modifier_flags(modifiers: KeyModifiers) -> u64 {
     flags
 }
 
+#[cfg(test)]
 fn build_unicode_event(source: *const c_void, units: &[u16], down: bool) -> *mut c_void {
-    unsafe {
-        let event = CGEventCreateKeyboardEvent(source, 0, down);
-        if !event.is_null() {
-            CGEventSetFlags(event, 0);
-            CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
-        }
-        event
-    }
+    unsafe { mac_kb::build_unicode_event(source, units, down) }
 }
 
+#[cfg(test)]
 fn build_key_event(source: *const c_void, code: KeyCode, modifiers: KeyModifiers, down: bool) -> *mut c_void {
-    unsafe {
-        let event = CGEventCreateKeyboardEvent(source, virtual_key(code), down);
-        if !event.is_null() {
-            CGEventSetFlags(event, modifier_flags(modifiers));
-        }
-        event
-    }
+    unsafe { mac_kb::build_virtual_key_event(source, virtual_key(code), modifier_flags(modifiers), down) }
 }
 
 /// Checks macOS Accessibility permission, refreshing at most every two seconds while untrusted.
@@ -283,17 +216,9 @@ fn post_planned(action: &Planned) {
                 return;
             }
             unsafe {
-                let source = CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE);
-                for down in [true, false] {
-                    let event = build_unicode_event(source, units, down);
-                    if !event.is_null() {
-                        CGEventPost(HID_EVENT_TAP, event);
-                        CFRelease(event);
-                    }
-                }
-                if !source.is_null() {
-                    CFRelease(source);
-                }
+                let source = mac_kb::create_private_event_source();
+                mac_kb::post_unicode_tap(source, units);
+                mac_kb::release_cf(source);
             }
         }
         Planned::Key { code, modifiers } => {
@@ -303,17 +228,9 @@ fn post_planned(action: &Planned) {
                 return;
             }
             unsafe {
-                let source = CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE);
-                for down in [true, false] {
-                    let event = build_key_event(source, *code, *modifiers, down);
-                    if !event.is_null() {
-                        CGEventPost(HID_EVENT_TAP, event);
-                        CFRelease(event);
-                    }
-                }
-                if !source.is_null() {
-                    CFRelease(source);
-                }
+                let source = mac_kb::create_private_event_source();
+                mac_kb::post_virtual_key_tap(source, virtual_key(*code), modifier_flags(*modifiers));
+                mac_kb::release_cf(source);
             }
         }
     }

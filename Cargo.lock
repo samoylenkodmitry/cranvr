@@ -1393,6 +1393,7 @@ dependencies = [
  "block2 0.6.2",
  "cranvr-common",
  "cranvr-host-core",
+ "cranvr-mac-desktop",
  "cranvr-proto",
  "cranvr-vt",
  "dispatch2",
@@ -1428,6 +1429,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cranvr-mac-desktop"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "cranvr-vt",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
 ]
 
 [[package]]

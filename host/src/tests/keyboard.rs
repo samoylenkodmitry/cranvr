@@ -14,7 +14,7 @@ const KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
 fn read_unicode(units: &[u16], down: bool) -> (u32, u64, Vec<u16>) {
     unsafe {
-        let source = CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE);
+        let source = mac_kb::create_private_event_source();
         let event = build_unicode_event(source, units, down);
         assert!(!event.is_null());
         let kind = CGEventGetType(event);
@@ -23,26 +23,22 @@ fn read_unicode(units: &[u16], down: bool) -> (u32, u64, Vec<u16>) {
         let mut buf = vec![0u16; MAX_UNICODE_UNITS + 4];
         CGEventKeyboardGetUnicodeString(event, buf.len(), &mut actual, buf.as_mut_ptr());
         buf.truncate(actual);
-        CFRelease(event);
-        if !source.is_null() {
-            CFRelease(source);
-        }
+        mac_kb::release_cf(event);
+        mac_kb::release_cf(source);
         (kind, flags, buf)
     }
 }
 
 fn read_key(code: KeyCode, modifiers: KeyModifiers, down: bool) -> (u32, i64, u64) {
     unsafe {
-        let source = CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE);
+        let source = mac_kb::create_private_event_source();
         let event = build_key_event(source, code, modifiers, down);
         assert!(!event.is_null());
         let kind = CGEventGetType(event);
         let keycode = CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE);
         let flags = CGEventGetFlags(event);
-        CFRelease(event);
-        if !source.is_null() {
-            CFRelease(source);
-        }
+        mac_kb::release_cf(event);
+        mac_kb::release_cf(source);
         (kind, keycode, flags)
     }
 }

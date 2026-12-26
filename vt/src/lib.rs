@@ -1,6 +1,7 @@
 //! HEVC encode and decode with VideoToolbox, in the form of the stream: Annex-B frames, with the
 //! VPS, SPS and PPS of each IDR frame returned apart from the frame data.
 
+pub mod adaptive_qp;
 pub mod ffi;
 
 use ffi::*;
