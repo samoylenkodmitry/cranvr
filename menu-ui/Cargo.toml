@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cranpose = { version = "0.33.1", default-features = false }
-cranpose-core = { version = "0.33.1", default-features = false }
+cranpose = { version = "0.34.0", default-features = false }
+cranpose-core = { version = "0.34.0", default-features = false }
 cranvr-common.workspace = true
 cranvr-host-core = { path = "../host-core", default-features = false, features = ["pure-crypto"] }
