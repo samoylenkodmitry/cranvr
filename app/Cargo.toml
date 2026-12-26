@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 # The same Cranpose revision as the headset client (client/Cargo.toml)
-cranpose = { version = "0.33.1", features = ["desktop", "renderer-wgpu"] }
-cranpose-core = "0.33.1"
+cranpose = { version = "0.34.0", features = ["desktop", "renderer-wgpu"] }
+cranpose-core = "0.34.0"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 cranvr-common.workspace = true
@@ -30,6 +30,6 @@ sha2 = "0.11"
 
 [dev-dependencies]
 # A test moves the mouse over the window's buttons with a headless shell and reads what they draw
-cranpose-testing = "0.33.1"
-cranpose-render-common = "0.33.1"
-cranpose-ui-graphics = "0.33.1"
+cranpose-testing = "0.34.0"
+cranpose-render-common = "0.34.0"
+cranpose-ui-graphics = "0.34.0"
