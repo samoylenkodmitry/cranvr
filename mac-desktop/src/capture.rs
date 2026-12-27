@@ -20,6 +20,10 @@ pub const PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 pub const PIXEL_FORMAT_420_FULL: u32 = 0x3432_3066;
 /// `kCVPixelFormatType_420YpCbCr10BiPlanarFullRange` (`xf20`)
 pub const PIXEL_FORMAT_420_10BIT_FULL: u32 = 0x7866_3230;
+/// `kCVPixelFormatType_444YpCbCr8BiPlanarFullRange` (`444f`)
+pub const PIXEL_FORMAT_444_FULL: u32 = 0x3434_3466;
+/// `kCVPixelFormatType_444YpCbCr10BiPlanarFullRange` (`xf44`)
+pub const PIXEL_FORMAT_444_10BIT_FULL: u32 = 0x7866_3434;
 
 /// `SCStreamErrorAttemptToStopStreamState` from Apple's `ScreenCaptureKit/SCError.h`.
 const SC_STREAM_ERROR_ATTEMPT_TO_STOP_STATE: isize = -3808;
@@ -67,6 +71,15 @@ pub struct StreamConfigSpec {
 /// Builds an `SCStreamConfiguration` with exact sRGB primaries and, for YUV output, ITU-R BT.709
 /// YCbCr matrix so frames feed directly into VideoToolbox without implicit color conversion.
 pub fn make_stream_configuration(spec: StreamConfigSpec) -> Retained<SCStreamConfiguration> {
+    make_stream_configuration_with_chroma(spec, false)
+}
+
+/// Like [`make_stream_configuration`], selecting native 4:4:4 bi-planar full-range capture
+/// (`444f` or `xf44`) when `spec.yuv && chroma_444` so colored desktop text avoids 4:2:0 blur.
+pub fn make_stream_configuration_with_chroma(
+    spec: StreamConfigSpec,
+    chroma_444: bool,
+) -> Retained<SCStreamConfiguration> {
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setWidth(spec.width);
@@ -79,10 +92,11 @@ pub fn make_stream_configuration(spec: StreamConfigSpec) -> Retained<SCStreamCon
             config.setSourceRect(rect);
         }
         config.setPixelFormat(if spec.yuv {
-            if spec.ten_bit {
-                PIXEL_FORMAT_420_10BIT_FULL
-            } else {
-                PIXEL_FORMAT_420_FULL
+            match (chroma_444, spec.ten_bit) {
+                (true, true) => PIXEL_FORMAT_444_10BIT_FULL,
+                (true, false) => PIXEL_FORMAT_444_FULL,
+                (false, true) => PIXEL_FORMAT_420_10BIT_FULL,
+                (false, false) => PIXEL_FORMAT_420_FULL,
             }
         } else {
             PIXEL_FORMAT_32BGRA
@@ -106,13 +120,15 @@ pub fn make_stream_configuration(spec: StreamConfigSpec) -> Retained<SCStreamCon
 /// Looks up `id` (or the main display) once in `SCShareableContent`.
 pub fn find_display(id: Option<u32>) -> Result<Option<Retained<SCDisplay>>, String> {
     let (sender, receiver) = mpsc::channel();
-    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        let result = match unsafe { Retained::retain(content) } {
-            Some(c) => Ok(SendBox(c)),
-            None => Err(unsafe { describe_error(error) }),
-        };
-        sender.send(result).ok();
-    });
+    let handler = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            let result = match unsafe { Retained::retain(content) } {
+                Some(c) => Ok(SendBox(c)),
+                None => Err(unsafe { describe_error(error) }),
+            };
+            sender.send(result).ok();
+        },
+    );
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
     let content = receiver
         .recv_timeout(Duration::from_secs(10))
@@ -171,7 +187,9 @@ pub unsafe fn is_already_stopped(error: *mut NSError) -> bool {
     match error.as_ref() {
         Some(e) => {
             e.code() == SC_STREAM_ERROR_ATTEMPT_TO_STOP_STATE
-                || e.localizedDescription().to_string().contains("already stopped")
+                || e.localizedDescription()
+                    .to_string()
+                    .contains("already stopped")
         }
         None => false,
     }
@@ -194,10 +212,12 @@ pub fn capture_still_bgra(id: Option<u32>) -> Result<PixelBuffer, String> {
     if AnyClass::get(c"SCScreenshotManager").is_none() {
         return Err("SCScreenshotManager requires macOS 14 or newer".into());
     }
-    let display = find_display(id)?.ok_or_else(|| format!("no display {} to capture", id.unwrap_or(0)))?;
+    let display =
+        find_display(id)?.ok_or_else(|| format!("no display {} to capture", id.unwrap_or(0)))?;
     let display_id = unsafe { display.displayID() };
     let (points_w, points_h) = unsafe { (display.width() as usize, display.height() as usize) };
-    let pixels_w = display::display_pixel_width(display_id).map_or(points_w * 2, |pixels| pixels.min(points_w * 2));
+    let pixels_w = display::display_pixel_width(display_id)
+        .map_or(points_w * 2, |pixels| pixels.min(points_w * 2));
     let width = (pixels_w & !1).max(2);
     let height = ((width * points_h / points_w.max(1)) & !1).max(2);
 
@@ -275,7 +295,11 @@ pub unsafe fn extract_dirty_rects(
     let scale_num = CFDictionaryGetValue(dict, scale_key);
     if !scale_num.is_null() {
         let mut s = 1.0f64;
-        if CFNumberGetValue(scale_num, K_CF_NUMBER_FLOAT64_TYPE, &mut s as *mut _ as *mut c_void) != 0
+        if CFNumberGetValue(
+            scale_num,
+            K_CF_NUMBER_FLOAT64_TYPE,
+            &mut s as *mut _ as *mut c_void,
+        ) != 0
             && s.is_finite()
             && s > 0.1
         {
@@ -289,14 +313,16 @@ pub unsafe fn extract_dirty_rects(
             continue;
         }
         let mut r = CGRect::default();
-        if CGRectMakeWithDictionaryRepresentation(rdict, &mut r)
-            && r.size.x > 0.0
-            && r.size.y > 0.0
+        if CGRectMakeWithDictionaryRepresentation(rdict, &mut r) && r.size.x > 0.0 && r.size.y > 0.0
         {
             let x0 = (r.origin.x * scale).floor().clamp(0.0, width as f64) as u32;
             let y0 = (r.origin.y * scale).floor().clamp(0.0, height as f64) as u32;
-            let x1 = ((r.origin.x + r.size.x) * scale).ceil().clamp(0.0, width as f64) as u32;
-            let y1 = ((r.origin.y + r.size.y) * scale).ceil().clamp(0.0, height as f64) as u32;
+            let x1 = ((r.origin.x + r.size.x) * scale)
+                .ceil()
+                .clamp(0.0, width as f64) as u32;
+            let y1 = ((r.origin.y + r.size.y) * scale)
+                .ceil()
+                .clamp(0.0, height as f64) as u32;
             if x1 > x0 && y1 > y0 {
                 rects.push((x0, y0, x1 - x0, y1 - y0));
             }

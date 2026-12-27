@@ -32,7 +32,9 @@ fn backpressure_passes_non_congestion_errors_immediately() {
     assert_eq!(attempts, 1);
     assert!(is_tx_queue_full(&io::Error::from_raw_os_error(55)));
     assert!(is_tx_queue_full(&io::Error::from_raw_os_error(105)));
-    assert!(is_tx_queue_full(&io::Error::from(io::ErrorKind::WouldBlock)));
+    assert!(is_tx_queue_full(&io::Error::from(
+        io::ErrorKind::WouldBlock
+    )));
 }
 
 #[test]
@@ -53,4 +55,9 @@ fn burst_pacer_keeps_zero_delay_on_loopback_and_small_frames_and_escalates_on_co
     assert_eq!(large.pace_us(), 480);
     large.on_congestion();
     assert_eq!(large.pace_us(), 900);
+
+    assert_eq!(UdpBurstPacer::for_lan_burst(loopback, 500).pace_us(), 0);
+    assert_eq!(UdpBurstPacer::for_lan_burst(lan, 96).pace_us(), 0);
+    assert_eq!(UdpBurstPacer::for_lan_burst(lan, 160).pace_us(), 40);
+    assert_eq!(UdpBurstPacer::for_lan_burst(lan, 400).pace_us(), 90);
 }
