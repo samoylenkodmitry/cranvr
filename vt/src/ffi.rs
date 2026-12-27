@@ -1,7 +1,12 @@
 //! The small part of CoreFoundation, CoreVideo, CoreMedia and VideoToolbox that the encoder and
 //! the decoder use. These are plain C APIs, so plain `extern "C"` declarations cover them.
 
-#![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code)]
+#![allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code
+)]
 
 use std::ffi::c_void;
 
@@ -34,11 +39,21 @@ pub struct CMTime {
 }
 
 impl CMTime {
-    pub const INVALID: Self = Self { value: 0, timescale: 0, flags: 0, epoch: 0 };
+    pub const INVALID: Self = Self {
+        value: 0,
+        timescale: 0,
+        flags: 0,
+        epoch: 0,
+    };
 
     pub fn new(value: i64, timescale: i32) -> Self {
         // flags 1 = kCMTimeFlags_Valid
-        Self { value, timescale, flags: 1, epoch: 0 }
+        Self {
+            value,
+            timescale,
+            flags: 1,
+            epoch: 0,
+        }
     }
 }
 
@@ -59,11 +74,16 @@ pub struct CFArrayCallBacks {
 pub const kCFNumberSInt32Type: CFIndex = 3;
 pub const kCFNumberSInt64Type: CFIndex = 4;
 pub const kCFNumberFloat64Type: CFIndex = 6;
+pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = 0x3432_3076; // '420v'
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: u32 = 0x3432_3066; // '420f'
 pub const kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: u32 = 0x7834_3230; // 'x420'
 pub const kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: u32 = 0x7866_3230; // 'xf20'
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange: u32 = 0x3434_3476; // '444v'
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarFullRange: u32 = 0x3434_3466; // '444f'
+pub const kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange: u32 = 0x7834_3434; // 'x444'
+pub const kCVPixelFormatType_444YpCbCr10BiPlanarFullRange: u32 = 0x7866_3434; // 'xf44'
 pub const kCMVideoCodecType_HEVC: u32 = 0x6876_6331; // 'hvc1'
 pub const kCMBlockBufferAssureMemoryNowFlag: u32 = 1;
 pub const kVTEncodeInfo_FrameDropped: u32 = 1 << 1;
@@ -92,11 +112,20 @@ extern "C" {
         value_callbacks: *const CFDictionaryValueCallBacks,
     ) -> CFDictionaryRef;
     pub fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
-    pub fn CFNumberCreate(allocator: CFAllocatorRef, kind: CFIndex, value: *const c_void) -> CFNumberRef;
+    pub fn CFNumberCreate(
+        allocator: CFAllocatorRef,
+        kind: CFIndex,
+        value: *const c_void,
+    ) -> CFNumberRef;
     pub fn CFNumberGetValue(number: CFNumberRef, kind: CFIndex, value_out: *mut c_void) -> u8;
     pub fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(array: CFArrayRef, index: CFIndex) -> *const c_void;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
+    pub fn CFStringCreateWithCString(
+        alloc: CFAllocatorRef,
+        c_str: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> CFStringRef;
     pub fn CFRelease(cf: CFTypeRef);
 }
 
@@ -116,7 +145,10 @@ extern "C" {
     ) -> i32;
     pub fn CVPixelBufferLockBaseAddress(buffer: CVPixelBufferRef, flags: u64) -> i32;
     pub fn CVPixelBufferUnlockBaseAddress(buffer: CVPixelBufferRef, flags: u64) -> i32;
-    pub fn CVPixelBufferGetBaseAddressOfPlane(buffer: CVPixelBufferRef, plane: usize) -> *mut c_void;
+    pub fn CVPixelBufferGetBaseAddressOfPlane(
+        buffer: CVPixelBufferRef,
+        plane: usize,
+    ) -> *mut c_void;
     pub fn CVPixelBufferGetBytesPerRowOfPlane(buffer: CVPixelBufferRef, plane: usize) -> usize;
     pub fn CVPixelBufferGetWidth(buffer: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetHeight(buffer: CVPixelBufferRef) -> usize;
@@ -203,8 +235,15 @@ extern "C" {
 
     pub fn CMSampleBufferGetDataBuffer(sample: CMSampleBufferRef) -> CMBlockBufferRef;
     pub fn CMSampleBufferGetFormatDescription(sample: CMSampleBufferRef) -> CMFormatDescriptionRef;
-    pub fn CMSampleBufferGetSampleAttachmentsArray(sample: CMSampleBufferRef, create: u8) -> CFArrayRef;
-    pub fn CMGetAttachment(target: CFTypeRef, key: CFStringRef, attachment_mode_out: *mut u32) -> CFTypeRef;
+    pub fn CMSampleBufferGetSampleAttachmentsArray(
+        sample: CMSampleBufferRef,
+        create: u8,
+    ) -> CFArrayRef;
+    pub fn CMGetAttachment(
+        target: CFTypeRef,
+        key: CFStringRef,
+        attachment_mode_out: *mut u32,
+    ) -> CFTypeRef;
     pub fn CMBlockBufferGetDataLength(block: CMBlockBufferRef) -> usize;
     pub fn CMBlockBufferCopyDataBytes(
         block: CMBlockBufferRef,
@@ -321,11 +360,18 @@ extern "C" {
         output_refcon: *mut c_void,
         out: *mut VTCompressionSessionRef,
     ) -> OSStatus;
-    pub fn VTSessionSetProperty(session: *mut c_void, key: CFStringRef, value: CFTypeRef) -> OSStatus;
+    pub fn VTSessionSetProperty(
+        session: *mut c_void,
+        key: CFStringRef,
+        value: CFTypeRef,
+    ) -> OSStatus;
 
     // VTPixelRotationSession, macOS 13 and later: turns or mirrors a picture into another buffer
     pub static kVTPixelRotationPropertyKey_FlipVerticalOrientation: CFStringRef;
-    pub fn VTPixelRotationSessionCreate(allocator: CFAllocatorRef, out: *mut *mut c_void) -> OSStatus;
+    pub fn VTPixelRotationSessionCreate(
+        allocator: CFAllocatorRef,
+        out: *mut *mut c_void,
+    ) -> OSStatus;
     pub fn VTPixelRotationSessionRotateImage(
         session: *mut c_void,
         source: CVPixelBufferRef,
@@ -338,7 +384,10 @@ extern "C" {
     pub static kVTScalingMode_Normal: CFStringRef;
     pub static kVTPixelTransferPropertyKey_DownsamplingMode: CFStringRef;
     pub static kVTDownsamplingMode_Average: CFStringRef;
-    pub fn VTPixelTransferSessionCreate(allocator: CFAllocatorRef, out: *mut *mut c_void) -> OSStatus;
+    pub fn VTPixelTransferSessionCreate(
+        allocator: CFAllocatorRef,
+        out: *mut *mut c_void,
+    ) -> OSStatus;
     pub fn VTPixelTransferSessionTransferImage(
         session: *mut c_void,
         source: CVPixelBufferRef,
@@ -346,7 +395,9 @@ extern "C" {
     ) -> OSStatus;
     pub fn VTPixelTransferSessionInvalidate(session: *mut c_void);
     pub fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
-    pub fn VTCompressionSessionGetPixelBufferPool(session: VTCompressionSessionRef) -> CVPixelBufferPoolRef;
+    pub fn VTCompressionSessionGetPixelBufferPool(
+        session: VTCompressionSessionRef,
+    ) -> CVPixelBufferPoolRef;
     pub fn VTCompressionSessionEncodeFrame(
         session: VTCompressionSessionRef,
         image: CVPixelBufferRef,
@@ -356,7 +407,10 @@ extern "C" {
         source_frame_refcon: *mut c_void,
         info_flags_out: *mut u32,
     ) -> OSStatus;
-    pub fn VTCompressionSessionCompleteFrames(session: VTCompressionSessionRef, until: CMTime) -> OSStatus;
+    pub fn VTCompressionSessionCompleteFrames(
+        session: VTCompressionSessionRef,
+        until: CMTime,
+    ) -> OSStatus;
     pub fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
 
     pub fn VTDecompressionSessionCreate(
@@ -374,7 +428,9 @@ extern "C" {
         source_frame_refcon: *mut c_void,
         info_flags_out: *mut u32,
     ) -> OSStatus;
-    pub fn VTDecompressionSessionWaitForAsynchronousFrames(session: VTDecompressionSessionRef) -> OSStatus;
+    pub fn VTDecompressionSessionWaitForAsynchronousFrames(
+        session: VTDecompressionSessionRef,
+    ) -> OSStatus;
     pub fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
 }
 
@@ -400,7 +456,11 @@ pub unsafe fn dictionary(pairs: &[(CFStringRef, CFTypeRef)]) -> CFDictionaryRef 
 /// # Safety
 /// The caller must release the result with `CFRelease`.
 pub unsafe fn number_i64(value: i64) -> CFNumberRef {
-    CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value as *const i64 as *const c_void)
+    CFNumberCreate(
+        kCFAllocatorDefault,
+        kCFNumberSInt64Type,
+        &value as *const i64 as *const c_void,
+    )
 }
 
 /// A CFNumber holding an f64. The caller owns the result.
@@ -408,5 +468,9 @@ pub unsafe fn number_i64(value: i64) -> CFNumberRef {
 /// # Safety
 /// The caller must release the result with `CFRelease`.
 pub unsafe fn number_f64(value: f64) -> CFNumberRef {
-    CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &value as *const f64 as *const c_void)
+    CFNumberCreate(
+        kCFAllocatorDefault,
+        kCFNumberFloat64Type,
+        &value as *const f64 as *const c_void,
+    )
 }

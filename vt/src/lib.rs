@@ -48,7 +48,12 @@ impl PixelBuffer {
                 return None;
             }
             let mut buffer = ptr::null_mut();
-            let status = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, ptr::null(), &mut buffer);
+            let status = CVPixelBufferCreateWithIOSurface(
+                kCFAllocatorDefault,
+                surface,
+                ptr::null(),
+                &mut buffer,
+            );
             CFRelease(surface);
             if status != 0 || buffer.is_null() {
                 return None;
@@ -76,13 +81,24 @@ impl PixelBuffer {
 
     fn bgra(width: usize, height: usize, shared: bool) -> Option<Self> {
         unsafe {
-            let empty = if shared { dictionary(&[(kIOSurfaceIsGlobal, kCFBooleanTrue)]) } else { dictionary(&[]) };
+            let empty = if shared {
+                dictionary(&[(kIOSurfaceIsGlobal, kCFBooleanTrue)])
+            } else {
+                dictionary(&[])
+            };
             let attrs = dictionary(&[
                 (kCVPixelBufferIOSurfacePropertiesKey, empty),
                 (kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue),
             ]);
             let mut buffer = ptr::null_mut();
-            let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs, &mut buffer);
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                attrs,
+                &mut buffer,
+            );
             CFRelease(attrs);
             CFRelease(empty);
             (status == 0 && !buffer.is_null()).then_some(PixelBuffer(buffer))
@@ -93,8 +109,12 @@ impl PixelBuffer {
     pub fn with_bgra_mut<R>(&mut self, f: impl FnOnce(&mut [u8], usize) -> R) -> R {
         unsafe {
             CVPixelBufferLockBaseAddress(self.0, 0);
-            let stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 0).max(cv_bytes_per_row(self.0));
-            let data = std::slice::from_raw_parts_mut(cv_base_address(self.0) as *mut u8, stride * self.height());
+            let stride =
+                CVPixelBufferGetBytesPerRowOfPlane(self.0, 0).max(cv_bytes_per_row(self.0));
+            let data = std::slice::from_raw_parts_mut(
+                cv_base_address(self.0) as *mut u8,
+                stride * self.height(),
+            );
             let r = f(data, stride);
             CVPixelBufferUnlockBaseAddress(self.0, 0);
             r
@@ -111,7 +131,12 @@ impl PixelBuffer {
             }
             let base = cv_base_address(self.0) as *const u8;
             let stride = cv_bytes_per_row(self.0);
-            let result = (!base.is_null()).then(|| f(std::slice::from_raw_parts(base, stride * self.height()), stride));
+            let result = (!base.is_null()).then(|| {
+                f(
+                    std::slice::from_raw_parts(base, stride * self.height()),
+                    stride,
+                )
+            });
             CVPixelBufferUnlockBaseAddress(self.0, LOCK_READ_ONLY);
             result
         }
@@ -121,10 +146,22 @@ impl PixelBuffer {
         unsafe { CVPixelBufferGetPixelFormatType(self.0) }
     }
 
-    /// True when the buffer holds 10-bit bi-planar 4:2:0 samples (`x420` or `xf20`, upper 10 bits of `u16`).
+    /// True when the buffer holds 10-bit bi-planar samples (`x420`, `xf20`, `x444`, or `xf44`).
     pub fn is_10bit(&self) -> bool {
         let fmt = self.pixel_format();
-        fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+    }
+
+    /// True when the buffer holds full-resolution 4:4:4 bi-planar samples (`444f`, `444v`, `xf44`, `x444`).
+    pub fn is_444(&self) -> bool {
+        let fmt = self.pixel_format();
+        fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+            || fmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
     }
 
     pub fn width(&self) -> usize {
@@ -143,13 +180,14 @@ impl PixelBuffer {
                 return None;
             }
             let h = self.height();
+            let uv_h = if self.is_444() { h } else { h.div_ceil(2) };
             let y_stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 0);
             let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 1);
             let y_ptr = CVPixelBufferGetBaseAddressOfPlane(self.0, 0) as *const u8;
             let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(self.0, 1) as *const u8;
             let r = (!y_ptr.is_null() && !uv_ptr.is_null()).then(|| {
                 let y = std::slice::from_raw_parts(y_ptr, y_stride * h);
-                let uv = std::slice::from_raw_parts(uv_ptr, uv_stride * h.div_ceil(2));
+                let uv = std::slice::from_raw_parts(uv_ptr, uv_stride * uv_h);
                 f(y, y_stride, uv, uv_stride)
             });
             CVPixelBufferUnlockBaseAddress(self.0, READ_ONLY);
@@ -158,16 +196,23 @@ impl PixelBuffer {
     }
 
     /// Calls `f` with (Y plane, Y bytes per row, CbCr plane, CbCr bytes per row), for CPU writes.
-    pub fn with_planes_mut<R>(&mut self, f: impl FnOnce(&mut [u8], usize, &mut [u8], usize) -> R) -> R {
+    pub fn with_planes_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut [u8], usize, &mut [u8], usize) -> R,
+    ) -> R {
         unsafe {
             CVPixelBufferLockBaseAddress(self.0, 0);
             let h = self.height();
+            let uv_h = if self.is_444() { h } else { h.div_ceil(2) };
             let y_stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 0);
             let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(self.0, 1);
-            let y = std::slice::from_raw_parts_mut(CVPixelBufferGetBaseAddressOfPlane(self.0, 0) as *mut u8, y_stride * h);
+            let y = std::slice::from_raw_parts_mut(
+                CVPixelBufferGetBaseAddressOfPlane(self.0, 0) as *mut u8,
+                y_stride * h,
+            );
             let uv = std::slice::from_raw_parts_mut(
                 CVPixelBufferGetBaseAddressOfPlane(self.0, 1) as *mut u8,
-                uv_stride * h.div_ceil(2),
+                uv_stride * uv_h,
             );
             let r = f(y, y_stride, uv, uv_stride);
             CVPixelBufferUnlockBaseAddress(self.0, 0);
@@ -236,7 +281,7 @@ pub struct EncodeOptions<'a> {
     pub acknowledged_ltr_tokens: &'a [i64],
 }
 
-/// Sample bit depth of an HEVC encoder session.
+/// Sample bit depth and chroma format of an HEVC encoder session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BitDepth {
     /// 8-bit 4:2:0 (`HEVC Main`, `420f` or `420v`).
@@ -244,6 +289,10 @@ pub enum BitDepth {
     Eight,
     /// 10-bit 4:2:0 (`HEVC Main10`, `xf20` or `x420`, upper 10 bits of `u16`).
     Ten,
+    /// 8-bit 4:4:4 (`HEVC Main444`, `444f` or `444v`, full-resolution bi-planar chroma).
+    Eight444,
+    /// 10-bit 4:4:4 (`HEVC Main44410`, `xf44` or `x444`, full-resolution 10-bit bi-planar chroma).
+    Ten444,
 }
 
 impl BitDepth {
@@ -253,16 +302,46 @@ impl BitDepth {
             (Self::Eight, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             (Self::Ten, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
             (Self::Ten, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            (Self::Eight444, true) => kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+            (Self::Eight444, false) => kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+            (Self::Ten444, true) => kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+            (Self::Ten444, false) => kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
         }
     }
 
     fn profile_level(self) -> CFStringRef {
+        static MAIN444: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static MAIN44410: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         unsafe {
             match self {
                 Self::Eight => kVTProfileLevel_HEVC_Main_AutoLevel,
                 Self::Ten => kVTProfileLevel_HEVC_Main10_AutoLevel,
+                Self::Eight444 => *MAIN444.get_or_init(|| {
+                    CFStringCreateWithCString(
+                        kCFAllocatorDefault,
+                        c"HEVC_Main444_AutoLevel".as_ptr(),
+                        kCFStringEncodingUTF8,
+                    ) as usize
+                }) as CFStringRef,
+                Self::Ten444 => *MAIN44410.get_or_init(|| {
+                    CFStringCreateWithCString(
+                        kCFAllocatorDefault,
+                        c"HEVC_Main44410_AutoLevel".as_ptr(),
+                        kCFStringEncodingUTF8,
+                    ) as usize
+                }) as CFStringRef,
             }
         }
+    }
+
+    /// True when this format uses full-resolution 4:4:4 chroma.
+    pub const fn is_444(self) -> bool {
+        matches!(self, Self::Eight444 | Self::Ten444)
+    }
+
+    /// True when this format uses 10-bit samples.
+    pub const fn is_10bit(self) -> bool {
+        matches!(self, Self::Ten | Self::Ten444)
     }
 }
 
@@ -420,14 +499,24 @@ struct Output {
 impl Output {
     // The frame's submit time and whether an LTR refresh was requested for it, optionally updating
     // the fade burst guard in the same lock acquisition.
-    fn take_submitted(&self, timestamp_ns: u64, emitted_bytes: Option<usize>) -> Option<(Instant, bool)> {
+    fn take_submitted(
+        &self,
+        timestamp_ns: u64,
+        emitted_bytes: Option<usize>,
+    ) -> Option<(Instant, bool)> {
         let mut state = self.state.lock().unwrap();
         if let (Some(bytes), Some(guard)) = (emitted_bytes, state.burst_guard.as_mut()) {
             let clamped = guard.observe(bytes, self.bitrate_bps.load(Ordering::Relaxed));
             self.want_clamped.store(clamped, Ordering::Relaxed);
         }
-        let index = state.submitted.iter().position(|(t, _, _)| *t == timestamp_ns)?;
-        state.submitted.remove(index).map(|(_, at, ltr_refresh)| (at, ltr_refresh))
+        let index = state
+            .submitted
+            .iter()
+            .position(|(t, _, _)| *t == timestamp_ns)?;
+        state
+            .submitted
+            .remove(index)
+            .map(|(_, at, ltr_refresh)| (at, ltr_refresh))
     }
 }
 
@@ -457,17 +546,27 @@ impl Encoder {
 
     /// Encoded frames go to `deliver`, on a VideoToolbox thread. A caller whose
     /// consumer may fall behind bounds what waits for it there (the host's eye stream, #157).
-    pub fn with_output(config: &EncoderConfig, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn with_output(
+        config: &EncoderConfig,
+        deliver: impl Fn(EncodedFrame) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         Self::create(config, false, deliver)
     }
 
     /// Like [`Encoder::with_output`], enabling VideoToolbox Long-Term Reference (LTR) frames when
     /// the hardware encoder supports `kVTCompressionPropertyKey_EnableLTR`.
-    pub fn with_ltr_output(config: &EncoderConfig, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn with_ltr_output(
+        config: &EncoderConfig,
+        deliver: impl Fn(EncodedFrame) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         Self::create(config, true, deliver)
     }
 
-    fn create(config: &EncoderConfig, want_ltr: bool, deliver: impl Fn(EncodedFrame) + Send + Sync + 'static) -> Result<Self, String> {
+    fn create(
+        config: &EncoderConfig,
+        want_ltr: bool,
+        deliver: impl Fn(EncodedFrame) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         unsafe {
             let guard_enabled = config.real_time && !config.strict_rate && config.max_qp.is_none();
             let output = Box::into_raw(Box::new(Output {
@@ -492,7 +591,10 @@ impl Encoder {
                 (kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue),
             ]);
             let spec = if config.strict_rate {
-                dictionary(&[(kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue)])
+                dictionary(&[(
+                    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                    kCFBooleanTrue,
+                )])
             } else {
                 dictionary(&[])
             };
@@ -528,31 +630,85 @@ impl Encoder {
                 burst_clamp_window_s: guard_enabled.then(|| clamp_window_s(config.fps)),
                 applied_clamped: AtomicBool::new(false),
             };
-            encoder.set(kVTCompressionPropertyKey_RealTime, if config.real_time { kCFBooleanTrue } else { kCFBooleanFalse })?;
-            encoder.set(kVTCompressionPropertyKey_ProfileLevel, config.bit_depth.profile_level())?;
-            encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
-            encoder.set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue).ok();
-            encoder.set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse).ok();
+            encoder.set(
+                kVTCompressionPropertyKey_RealTime,
+                if config.real_time {
+                    kCFBooleanTrue
+                } else {
+                    kCFBooleanFalse
+                },
+            )?;
+            encoder.set(
+                kVTCompressionPropertyKey_ProfileLevel,
+                config.bit_depth.profile_level(),
+            )?;
+            encoder.set(
+                kVTCompressionPropertyKey_AllowFrameReordering,
+                kCFBooleanFalse,
+            )?;
+            encoder
+                .set(
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    kCFBooleanTrue,
+                )
+                .ok();
+            encoder
+                .set(
+                    kVTCompressionPropertyKey_MaximizePowerEfficiency,
+                    kCFBooleanFalse,
+                )
+                .ok();
             // Tag BT.709 color and chroma sample siting in the HEVC SPS VUI so decoders match the producer.
-            encoder.set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2).ok();
-            encoder.set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2).ok();
-            encoder.set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2).ok();
+            encoder
+                .set(
+                    kVTCompressionPropertyKey_ColorPrimaries,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                )
+                .ok();
+            encoder
+                .set(
+                    kVTCompressionPropertyKey_TransferFunction,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                )
+                .ok();
+            encoder
+                .set(
+                    kVTCompressionPropertyKey_YCbCrMatrix,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                )
+                .ok();
             let chroma_loc = config.chroma_location.as_cf();
-            encoder.set(kVTCompressionPropertyKey_ChromaLocationTopField, chroma_loc).ok();
-            encoder.set(kVTCompressionPropertyKey_ChromaLocationBottomField, chroma_loc).ok();
-            encoder.set_number(kVTCompressionPropertyKey_ExpectedFrameRate, config.fps as f64)?;
+            encoder
+                .set(kVTCompressionPropertyKey_ChromaLocationTopField, chroma_loc)
+                .ok();
+            encoder
+                .set(
+                    kVTCompressionPropertyKey_ChromaLocationBottomField,
+                    chroma_loc,
+                )
+                .ok();
+            encoder.set_number(
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                config.fps as f64,
+            )?;
             // The host asks for an IDR frame when a client needs one; a long interval avoids bitrate spikes.
             // 0 means no interval: key frames come only when the host asks.
-            let key_interval = config.key_every.map_or(f64::from(i32::MAX), |every| (config.fps * every.as_secs_f32()).round() as f64);
+            let key_interval = config.key_every.map_or(f64::from(i32::MAX), |every| {
+                (config.fps * every.as_secs_f32()).round() as f64
+            });
             encoder.set_number(kVTCompressionPropertyKey_MaxKeyFrameInterval, key_interval)?;
             // A cap on the quantizer is a floor under the quality: the encoder spends what a frame needs
             // and passes the average bitrate on a hard picture. VideoToolbox reads it once, here: a
             // change later in the session had no effect. macOS 12 and later; an older one keeps no cap.
             if let Some(qp) = config.max_qp {
-                encoder.set_number(kVTCompressionPropertyKey_MaxAllowedFrameQP, f64::from(qp)).ok();
+                encoder
+                    .set_number(kVTCompressionPropertyKey_MaxAllowedFrameQP, f64::from(qp))
+                    .ok();
             }
             if want_ltr {
-                encoder.ltr_enabled = encoder.set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue).is_ok();
+                encoder.ltr_enabled = encoder
+                    .set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue)
+                    .is_ok();
             }
             encoder.set_bitrate(config.bitrate_bps);
             VTCompressionSessionPrepareToEncodeFrames(session);
@@ -585,12 +741,23 @@ impl Encoder {
     /// Whether the session runs in real time (see [`EncoderConfig::real_time`]). A test turns it back
     /// on for a display's session to compare the two.
     pub fn set_real_time(&self, real_time: bool) -> Result<(), String> {
-        unsafe { self.set(kVTCompressionPropertyKey_RealTime, if real_time { kCFBooleanTrue } else { kCFBooleanFalse }) }
+        unsafe {
+            self.set(
+                kVTCompressionPropertyKey_RealTime,
+                if real_time {
+                    kCFBooleanTrue
+                } else {
+                    kCFBooleanFalse
+                },
+            )
+        }
     }
 
     pub fn set_bitrate(&self, bitrate_bps: u64) {
         unsafe {
-            (*self.output).bitrate_bps.store(bitrate_bps, Ordering::Relaxed);
+            (*self.output)
+                .bitrate_bps
+                .store(bitrate_bps, Ordering::Relaxed);
             let n = number_i64(bitrate_bps as i64);
             VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AverageBitRate, n);
             CFRelease(n);
@@ -598,7 +765,8 @@ impl Encoder {
             // encoder sent 12 to 16 Mbps. A hard limit per window makes it follow the target,
             // which the host can lower when the network falls behind.
             if !self.strict_rate {
-                let clamped = self.burst_clamp_window_s.is_some() && (*self.output).want_clamped.load(Ordering::Relaxed);
+                let clamped = self.burst_clamp_window_s.is_some()
+                    && (*self.output).want_clamped.load(Ordering::Relaxed);
                 self.apply_rate_limits(bitrate_bps, clamped);
             }
         }
@@ -618,7 +786,11 @@ impl Encoder {
             limits.len() as CFIndex,
             &kCFTypeArrayCallBacks,
         );
-        VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, array);
+        VTSessionSetProperty(
+            self.session,
+            kVTCompressionPropertyKey_DataRateLimits,
+            array,
+        );
         CFRelease(array);
         for number in limits {
             CFRelease(number);
@@ -634,16 +806,43 @@ impl Encoder {
                 return None;
             }
             let mut buffer = ptr::null_mut();
-            if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &mut buffer) != 0 || buffer.is_null() {
+            if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &mut buffer) != 0
+                || buffer.is_null()
+            {
                 return None;
             }
             // kCMAttachmentMode_ShouldPropagate = 1
-            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
-            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, 1);
-            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, 1);
+            CVBufferSetAttachment(
+                buffer,
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                1,
+            );
+            CVBufferSetAttachment(
+                buffer,
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+                1,
+            );
+            CVBufferSetAttachment(
+                buffer,
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                1,
+            );
             let chroma_loc = self.chroma_location.as_cf();
-            CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, chroma_loc, 1);
-            CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationBottomFieldKey, chroma_loc, 1);
+            CVBufferSetAttachment(
+                buffer,
+                kCVImageBufferChromaLocationTopFieldKey,
+                chroma_loc,
+                1,
+            );
+            CVBufferSetAttachment(
+                buffer,
+                kCVImageBufferChromaLocationBottomFieldKey,
+                chroma_loc,
+                1,
+            );
             Some(PixelBuffer(buffer))
         }
     }
@@ -657,12 +856,32 @@ impl Encoder {
     /// frame to frame. The rate control spreads the average bitrate over that time line: frames that
     /// stand 1 ms apart on it get the bits of 1 ms each, whatever time passes between the calls.
     /// `timestamp_ns` comes back with the output.
-    pub fn encode(&self, buffer: &PixelBuffer, presentation: Duration, timestamp_ns: u64, force_idr: bool) -> Result<(), String> {
-        self.encode_with(buffer, presentation, timestamp_ns, EncodeOptions { force_idr, ..Default::default() })
+    pub fn encode(
+        &self,
+        buffer: &PixelBuffer,
+        presentation: Duration,
+        timestamp_ns: u64,
+        force_idr: bool,
+    ) -> Result<(), String> {
+        self.encode_with(
+            buffer,
+            presentation,
+            timestamp_ns,
+            EncodeOptions {
+                force_idr,
+                ..Default::default()
+            },
+        )
     }
 
     /// Queues one frame with explicit keyframe and LTR refresh / acknowledgement options.
-    pub fn encode_with(&self, buffer: &PixelBuffer, presentation: Duration, timestamp_ns: u64, options: EncodeOptions<'_>) -> Result<(), String> {
+    pub fn encode_with(
+        &self,
+        buffer: &PixelBuffer,
+        presentation: Duration,
+        timestamp_ns: u64,
+        options: EncodeOptions<'_>,
+    ) -> Result<(), String> {
         unsafe {
             if self.burst_clamp_window_s.is_some() {
                 let want = (*self.output).want_clamped.load(Ordering::Relaxed);
@@ -672,7 +891,11 @@ impl Encoder {
                 }
             }
             let ltr_refresh = self.ltr_enabled && options.force_ltr_refresh && !options.force_idr;
-            (*self.output).state.lock().unwrap().submitted.push_back((timestamp_ns, Instant::now(), ltr_refresh));
+            (*self.output).state.lock().unwrap().submitted.push_back((
+                timestamp_ns,
+                Instant::now(),
+                ltr_refresh,
+            ));
             let mut pairs: [(CFStringRef, CFTypeRef); 3] = [(ptr::null(), ptr::null()); 3];
             let mut pair_len = 0usize;
             let mut ack_array: CFTypeRef = ptr::null();
@@ -772,7 +995,10 @@ extern "C" fn output_callback(
     }
     if let Some(mut frame) = unsafe { read_sample(sample, timestamp_ns) } {
         let submitted = output.take_submitted(timestamp_ns, Some(frame.data.len()));
-        let (encode_time, wanted_ltr_refresh) = submitted.map_or((Duration::ZERO, false), |(at, r)| (done.saturating_duration_since(at), r));
+        let (encode_time, wanted_ltr_refresh) = submitted
+            .map_or((Duration::ZERO, false), |(at, r)| {
+                (done.saturating_duration_since(at), r)
+            });
         frame.encode_time = encode_time;
         frame.is_ltr_refresh = wanted_ltr_refresh && !frame.is_idr;
         (output.deliver)(frame);
@@ -791,25 +1017,44 @@ unsafe fn read_sample(sample: CMSampleBufferRef, timestamp_ns: u64) -> Option<En
         if !not_sync.is_null() && CFBooleanGetValue(not_sync) != 0 {
             is_idr = false;
         }
-        let token_ref = CFDictionaryGetValue(first, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken);
+        let token_ref =
+            CFDictionaryGetValue(first, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken);
         if !token_ref.is_null() {
             let mut value: i64 = 0;
-            if CFNumberGetValue(token_ref, kCFNumberSInt64Type, &mut value as *mut i64 as *mut c_void) != 0 {
+            if CFNumberGetValue(
+                token_ref,
+                kCFNumberSInt64Type,
+                &mut value as *mut i64 as *mut c_void,
+            ) != 0
+            {
                 ltr_token = Some(value);
             }
         }
     }
     if ltr_token.is_none() {
-        let token_ref = CMGetAttachment(sample as CFTypeRef, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken, ptr::null_mut());
+        let token_ref = CMGetAttachment(
+            sample as CFTypeRef,
+            kVTSampleAttachmentKey_RequireLTRAcknowledgementToken,
+            ptr::null_mut(),
+        );
         if !token_ref.is_null() {
             let mut value: i64 = 0;
-            if CFNumberGetValue(token_ref, kCFNumberSInt64Type, &mut value as *mut i64 as *mut c_void) != 0 {
+            if CFNumberGetValue(
+                token_ref,
+                kCFNumberSInt64Type,
+                &mut value as *mut i64 as *mut c_void,
+            ) != 0
+            {
                 ltr_token = Some(value);
             }
         }
     }
 
-    let config_nals = if is_idr { parameter_sets(CMSampleBufferGetFormatDescription(sample)) } else { None };
+    let config_nals = if is_idr {
+        parameter_sets(CMSampleBufferGetFormatDescription(sample))
+    } else {
+        None
+    };
 
     let block = CMSampleBufferGetDataBuffer(sample);
     if block.is_null() {
@@ -840,14 +1085,30 @@ unsafe fn parameter_sets(format: CMFormatDescriptionRef) -> Option<Vec<u8>> {
         return None;
     }
     let mut count = 0;
-    if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, ptr::null_mut(), ptr::null_mut(), &mut count, ptr::null_mut()) != 0 {
+    if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        format,
+        0,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        &mut count,
+        ptr::null_mut(),
+    ) != 0
+    {
         return None;
     }
     let mut out = Vec::new();
     for i in 0..count {
         let mut p = ptr::null();
         let mut size = 0;
-        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &mut p, &mut size, ptr::null_mut(), ptr::null_mut()) == 0 {
+        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            format,
+            i,
+            &mut p,
+            &mut size,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) == 0
+        {
             out.extend_from_slice(&START_CODE);
             out.extend_from_slice(std::slice::from_raw_parts(p, size));
         }
@@ -873,12 +1134,20 @@ impl Scaler {
             }
             let scaler = Self(session);
             for (key, value) in [
-                (kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal),
-                (kVTPixelTransferPropertyKey_DownsamplingMode, kVTDownsamplingMode_Average),
+                (
+                    kVTPixelTransferPropertyKey_ScalingMode,
+                    kVTScalingMode_Normal,
+                ),
+                (
+                    kVTPixelTransferPropertyKey_DownsamplingMode,
+                    kVTDownsamplingMode_Average,
+                ),
             ] {
                 let status = VTSessionSetProperty(session, key, value as CFTypeRef);
                 if status != 0 {
-                    return Err(format!("the transfer session takes no scaling mode: {status}"));
+                    return Err(format!(
+                        "the transfer session takes no scaling mode: {status}"
+                    ));
                 }
             }
             Ok(scaler)
@@ -887,9 +1156,13 @@ impl Scaler {
 
     /// Writes `source` into `destination` at the destination's size.
     pub fn scale(&self, source: &PixelBuffer, destination: &PixelBuffer) -> Result<(), String> {
-        match unsafe { VTPixelTransferSessionTransferImage(self.0, source.raw(), destination.raw()) } {
+        match unsafe {
+            VTPixelTransferSessionTransferImage(self.0, source.raw(), destination.raw())
+        } {
             0 => Ok(()),
-            status => Err(format!("VTPixelTransferSessionTransferImage failed: {status}")),
+            status => Err(format!(
+                "VTPixelTransferSessionTransferImage failed: {status}"
+            )),
         }
     }
 }
@@ -919,18 +1192,27 @@ impl Flipper {
                 return Err(format!("VTPixelRotationSessionCreate failed: {status}"));
             }
             let flipper = Self(session);
-            match VTSessionSetProperty(session, kVTPixelRotationPropertyKey_FlipVerticalOrientation, kCFBooleanTrue) {
+            match VTSessionSetProperty(
+                session,
+                kVTPixelRotationPropertyKey_FlipVerticalOrientation,
+                kCFBooleanTrue,
+            ) {
                 0 => Ok(flipper),
-                status => Err(format!("the rotation session takes no vertical flip: {status}")),
+                status => Err(format!(
+                    "the rotation session takes no vertical flip: {status}"
+                )),
             }
         }
     }
 
     /// Writes `source` mirrored top to bottom into `destination`, which has the same size.
     pub fn flip(&self, source: &PixelBuffer, destination: &PixelBuffer) -> Result<(), String> {
-        match unsafe { VTPixelRotationSessionRotateImage(self.0, source.raw(), destination.raw()) } {
+        match unsafe { VTPixelRotationSessionRotateImage(self.0, source.raw(), destination.raw()) }
+        {
             0 => Ok(()),
-            status => Err(format!("VTPixelRotationSessionRotateImage failed: {status}")),
+            status => Err(format!(
+                "VTPixelRotationSessionRotateImage failed: {status}"
+            )),
         }
     }
 }
@@ -951,7 +1233,11 @@ pub fn avcc_to_annex_b_in_place(buf: &mut Vec<u8>) {
     while off + 4 <= buf.len() {
         let n = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         let payload_start = off + 4;
-        if n == 0 || payload_start.checked_add(n).is_none_or(|end| end > buf.len()) {
+        if n == 0
+            || payload_start
+                .checked_add(n)
+                .is_none_or(|end| end > buf.len())
+        {
             break;
         }
         buf[off..payload_start].copy_from_slice(&START_CODE);
@@ -1029,7 +1315,11 @@ pub struct Decoder {
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    pub fn new(config_nals: &[u8], points: Vec<(f32, f32)>, sender: Sender<DecodedFrame>) -> Result<Self, String> {
+    pub fn new(
+        config_nals: &[u8],
+        points: Vec<(f32, f32)>,
+        sender: Sender<DecodedFrame>,
+    ) -> Result<Self, String> {
         Self::open(config_nals, points, false, sender)
     }
 
@@ -1039,11 +1329,19 @@ impl Decoder {
         Self::open(config_nals, Vec::new(), true, sender)
     }
 
-    fn open(config_nals: &[u8], points: Vec<(f32, f32)>, luma: bool, sender: Sender<DecodedFrame>) -> Result<Self, String> {
+    fn open(
+        config_nals: &[u8],
+        points: Vec<(f32, f32)>,
+        luma: bool,
+        sender: Sender<DecodedFrame>,
+    ) -> Result<Self, String> {
         unsafe {
             let nals = split_annex_b(config_nals);
             if nals.len() < 3 {
-                return Err(format!("expected VPS, SPS and PPS, got {} NALs", nals.len()));
+                return Err(format!(
+                    "expected VPS, SPS and PPS, got {} NALs",
+                    nals.len()
+                ));
             }
             let pointers: Vec<*const u8> = nals.iter().map(|n| n.as_ptr()).collect();
             let sizes: Vec<usize> = nals.iter().map(|n| n.len()).collect();
@@ -1058,23 +1356,55 @@ impl Decoder {
                 &mut format,
             );
             if status != 0 {
-                return Err(format!("CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: {status}"));
+                return Err(format!(
+                    "CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: {status}"
+                ));
             }
 
-            let pixel_format = number_i64(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i64);
-            let attrs = dictionary(&[(kCVPixelBufferPixelFormatTypeKey, pixel_format)]);
-            let output = Box::into_raw(Box::new(DecoderOutput { sender, points, luma }));
-            let record = VTDecompressionOutputCallbackRecord { callback: decode_callback, refcon: output as *mut c_void };
+            let fmts = [
+                number_i64(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i64),
+                number_i64(kCVPixelFormatType_444YpCbCr8BiPlanarFullRange as i64),
+            ];
+            let fmt_arr = CFArrayCreate(
+                kCFAllocatorDefault,
+                fmts.as_ptr(),
+                fmts.len() as CFIndex,
+                &kCFTypeArrayCallBacks,
+            );
+            let attrs = dictionary(&[(kCVPixelBufferPixelFormatTypeKey, fmt_arr)]);
+            let output = Box::into_raw(Box::new(DecoderOutput {
+                sender,
+                points,
+                luma,
+            }));
+            let record = VTDecompressionOutputCallbackRecord {
+                callback: decode_callback,
+                refcon: output as *mut c_void,
+            };
             let mut session = ptr::null_mut();
-            let status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, ptr::null(), attrs, &record, &mut session);
-            CFRelease(pixel_format);
+            let status = VTDecompressionSessionCreate(
+                kCFAllocatorDefault,
+                format,
+                ptr::null(),
+                attrs,
+                &record,
+                &mut session,
+            );
+            for f in fmts {
+                CFRelease(f);
+            }
+            CFRelease(fmt_arr);
             CFRelease(attrs);
             if status != 0 {
                 CFRelease(format);
                 drop(Box::from_raw(output));
                 return Err(format!("VTDecompressionSessionCreate failed: {status}"));
             }
-            Ok(Self { session, format, output })
+            Ok(Self {
+                session,
+                format,
+                output,
+            })
         }
     }
 
@@ -1099,22 +1429,42 @@ impl Decoder {
                 &mut block,
             );
             if status != 0 {
-                return Err(format!("CMBlockBufferCreateWithMemoryBlock failed: {status}"));
+                return Err(format!(
+                    "CMBlockBufferCreateWithMemoryBlock failed: {status}"
+                ));
             }
             CMBlockBufferReplaceDataBytes(avcc.as_ptr() as *const c_void, block, 0, avcc.len());
             let mut sample = ptr::null_mut();
             let size = avcc.len();
-            let status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, self.format, 1, 0, ptr::null(), 1, &size, &mut sample);
+            let status = CMSampleBufferCreateReady(
+                kCFAllocatorDefault,
+                block,
+                self.format,
+                1,
+                0,
+                ptr::null(),
+                1,
+                &size,
+                &mut sample,
+            );
             CFRelease(block);
             if status != 0 {
                 return Err(format!("CMSampleBufferCreateReady failed: {status}"));
             }
-            let status = VTDecompressionSessionDecodeFrame(self.session, sample, 0, timestamp_ns as *mut c_void, ptr::null_mut());
+            let status = VTDecompressionSessionDecodeFrame(
+                self.session,
+                sample,
+                0,
+                timestamp_ns as *mut c_void,
+                ptr::null_mut(),
+            );
             VTDecompressionSessionWaitForAsynchronousFrames(self.session);
             CFRelease(sample);
             match status {
                 0 => Ok(()),
-                _ => Err(format!("VTDecompressionSessionDecodeFrame failed: {status}")),
+                _ => Err(format!(
+                    "VTDecompressionSessionDecodeFrame failed: {status}"
+                )),
             }
         }
     }
@@ -1153,25 +1503,45 @@ extern "C" fn decode_callback(
         let uv_plane = CVPixelBufferGetBaseAddressOfPlane(image, 1) as *const u8;
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
         let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+        let fmt = CVPixelBufferGetPixelFormatType(image);
+        let is_444 = fmt == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+            || fmt == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
         let samples = output
             .points
             .iter()
             .map(|&(fx, fy)| {
                 let x = ((fx * width as f32) as usize).min(width - 1);
                 let y = ((fy * height as f32) as usize).min(height - 1);
-                let uv = uv_plane.add((y / 2) * uv_stride + (x / 2) * 2);
-                Sample { y: *y_plane.add(y * y_stride + x), cb: *uv, cr: *uv.add(1) }
+                let uv = if is_444 {
+                    uv_plane.add(y * uv_stride + x * 2)
+                } else {
+                    uv_plane.add((y / 2) * uv_stride + (x / 2) * 2)
+                };
+                Sample {
+                    y: *y_plane.add(y * y_stride + x),
+                    cb: *uv,
+                    cr: *uv.add(1),
+                }
             })
             .collect();
         let luma = if output.luma {
-            (0..height).flat_map(|row| std::slice::from_raw_parts(y_plane.add(row * y_stride), width)).copied().collect()
+            (0..height)
+                .flat_map(|row| std::slice::from_raw_parts(y_plane.add(row * y_stride), width))
+                .copied()
+                .collect()
         } else {
             Vec::new()
         };
         CVPixelBufferUnlockBaseAddress(image, 1);
         output
             .sender
-            .send(DecodedFrame { timestamp_ns: source_frame_refcon as u64, width, height, samples, luma })
+            .send(DecodedFrame {
+                timestamp_ns: source_frame_refcon as u64,
+                width,
+                height,
+                samples,
+                luma,
+            })
             .ok();
     }
 }
@@ -1183,15 +1553,23 @@ mod tests {
 
     #[test]
     fn split_handles_three_and_four_byte_start_codes() {
-        let data = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 2, 3, 0, 0, 0, 1, 0x44, 4];
+        let data = [
+            0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 2, 3, 0, 0, 0, 1, 0x44, 4,
+        ];
         let nals = split_annex_b(&data);
-        assert_eq!(nals, vec![&[0x40, 1][..], &[0x42, 2, 3][..], &[0x44, 4][..]]);
+        assert_eq!(
+            nals,
+            vec![&[0x40, 1][..], &[0x42, 2, 3][..], &[0x44, 4][..]]
+        );
     }
 
     #[test]
     fn avcc_converts_to_annex_b() {
         let avcc = [0, 0, 0, 2, 0x40, 1, 0, 0, 0, 1, 0x42];
-        assert_eq!(avcc_to_annex_b(&avcc), vec![0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42]);
+        assert_eq!(
+            avcc_to_annex_b(&avcc),
+            vec![0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42]
+        );
     }
 
     /// Encodes a frame that is red on the left half and blue on the right half, decodes it, and
@@ -1229,7 +1607,14 @@ mod tests {
                     }
                 }
             });
-            encoder.encode(&buffer, Duration::from_millis(i as u64 * 11), 1000 + i as u64, i == 0).expect("encode");
+            encoder
+                .encode(
+                    &buffer,
+                    Duration::from_millis(i as u64 * 11),
+                    1000 + i as u64,
+                    i == 0,
+                )
+                .expect("encode");
         }
         drop(encoder);
         let frames: Vec<EncodedFrame> = rx.try_iter().collect();
@@ -1239,14 +1624,79 @@ mod tests {
         assert_eq!(frames[2].timestamp_ns, 1002);
 
         let (dtx, drx) = mpsc::channel();
-        let mut decoder = Decoder::new(frames[0].config_nals.as_ref().unwrap(), vec![(0.25, 0.5), (0.75, 0.5)], dtx).expect("decoder");
+        let mut decoder = Decoder::new(
+            frames[0].config_nals.as_ref().unwrap(),
+            vec![(0.25, 0.5), (0.75, 0.5)],
+            dtx,
+        )
+        .expect("decoder");
         for f in &frames {
             decoder.decode(f.timestamp_ns, &f.data).expect("decode");
         }
-        let decoded = drx.recv_timeout(Duration::from_secs(2)).expect("decoded frame");
+        let decoded = drx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("decoded frame");
         assert_eq!((decoded.width, decoded.height), (1024, 512));
         let (left, right) = (decoded.samples[0], decoded.samples[1]);
         assert!(left.cr > 200 && left.cb < 130, "left {left:?}");
         assert!(right.cb > 200 && right.cr < 150, "right {right:?}");
+    }
+
+    #[test]
+    fn encode_then_decode_444_preserves_full_chroma() {
+        let (tx, rx) = mpsc::channel();
+        let config = EncoderConfig {
+            width: 512,
+            height: 256,
+            fps: 60.0,
+            bitrate_bps: 30_000_000,
+            full_range: true,
+            strict_rate: false,
+            key_every: Some(KEY_EVERY),
+            max_qp: Some(14),
+            real_time: true,
+            chroma_location: ChromaLocation::Left,
+            bit_depth: BitDepth::Eight444,
+        };
+        let encoder = Encoder::new(&config, tx).expect("4:4:4 encoder");
+        let mut buffer = encoder.pixel_buffer().expect("4:4:4 pixel buffer");
+        assert!(buffer.is_444());
+        let w = buffer.width();
+        let h = buffer.height();
+        buffer.with_planes_mut(|y, ys, uv, uvs| {
+            for row in 0..h {
+                y[row * ys..row * ys + w].fill(110);
+                for x in 0..w {
+                    let (cb, cr) = if x < w / 2 { (80, 240) } else { (240, 80) };
+                    uv[row * uvs + x * 2] = cb;
+                    uv[row * uvs + x * 2 + 1] = cr;
+                }
+            }
+        });
+        encoder
+            .encode(&buffer, Duration::ZERO, 42, true)
+            .expect("encode 444");
+        drop(encoder);
+        let frames: Vec<EncodedFrame> = rx.try_iter().collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_idr && frames[0].config_nals.is_some());
+
+        let (dtx, drx) = mpsc::channel();
+        let mut decoder = Decoder::new(
+            frames[0].config_nals.as_ref().unwrap(),
+            vec![(0.25, 0.5), (0.75, 0.5)],
+            dtx,
+        )
+        .expect("4:4:4 decoder");
+        decoder
+            .decode(frames[0].timestamp_ns, &frames[0].data)
+            .expect("decode 444");
+        let decoded = drx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("decoded 444 frame");
+        assert_eq!((decoded.width, decoded.height), (512, 256));
+        let (left, right) = (decoded.samples[0], decoded.samples[1]);
+        assert!(left.cr > 200 && left.cb < 120, "444 left {left:?}");
+        assert!(right.cb > 200 && right.cr < 120, "444 right {right:?}");
     }
 }

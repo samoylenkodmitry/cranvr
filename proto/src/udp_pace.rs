@@ -33,9 +33,7 @@ pub fn spin_pause(dur: Duration) {
 
 /// Invokes a UDP send closure, backing off briefly when the local kernel TX ring is full instead
 /// of immediately dropping a fragment. Returns `(result, hit_backpressure)`.
-pub fn send_with_backpressure<T>(
-    mut send: impl FnMut() -> io::Result<T>,
-) -> (io::Result<T>, bool) {
+pub fn send_with_backpressure<T>(mut send: impl FnMut() -> io::Result<T>) -> (io::Result<T>, bool) {
     let mut congested = false;
     for attempt in 0..MAX_BACKPRESSURE_RETRIES {
         match send() {
@@ -73,6 +71,20 @@ impl UdpBurstPacer {
         Self::for_burst_over(peer_ip, packet_count, 24)
     }
 
+    /// Creates a pacer tailored for high-bandwidth local LAN / Thunderbolt bursts: zero delay
+    /// up to 96 packets (~130 KB) and light pacing on huge keyframes, still escalating smoothly
+    /// via [`Self::on_congestion`] if the local kernel TX ring ever reports `ENOBUFS`.
+    pub fn for_lan_burst(peer_ip: IpAddr, packet_count: usize) -> Self {
+        let pace_us = if peer_ip.is_loopback() || packet_count <= 96 {
+            0
+        } else if packet_count > 320 {
+            90
+        } else {
+            40
+        };
+        Self { pace_us }
+    }
+
     /// Creates a pacer that stays at zero delay for loopback links and bursts up to `min_packets`,
     /// while smoothly pacing larger bursts (and still escalating on `ENOBUFS` via
     /// [`Self::on_congestion`]).
@@ -102,10 +114,7 @@ impl UdpBurstPacer {
 
     /// Pauses briefly after packet `idx` (0-based) of `total_packets` when pacing is active.
     pub fn after_packet(&self, idx: usize, total_packets: usize) {
-        if self.pace_us > 0
-            && idx % PACE_GROUP == PACE_GROUP - 1
-            && idx + 1 < total_packets
-        {
+        if self.pace_us > 0 && idx % PACE_GROUP == PACE_GROUP - 1 && idx + 1 < total_packets {
             spin_pause(Duration::from_micros(self.pace_us));
         }
     }
